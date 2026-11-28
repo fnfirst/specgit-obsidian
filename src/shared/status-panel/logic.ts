@@ -20,6 +20,7 @@ export function laneOf(item: { lane?: Lane; check?: CheckKind; state?: StatusDoc
     case "ready":
       return item.teammate ? "others" : "publish";
     case "held":
+    case "offline":
     case "changes-requested":
     case "changed-in-both":
     case "deleted":
@@ -93,11 +94,14 @@ export function layoutOf(model: StatusPanelModel): Layout {
   if (openGroup) add(openGroup, true, true);
   else if (pinned) {
     const matchingDoc = model.items.find((item): item is StatusDoc => item.kind === "doc" && item.id === pinned.id);
+    const matchingButton = matchingDoc?.button && matchingDoc.state === pinned.state ? matchingDoc.button : undefined;
     add(
       {
         kind: "doc",
         id: pinned.id,
         name: pinned.name,
+        ...(matchingDoc?.folder ? { folder: matchingDoc.folder } : {}),
+        ...(matchingDoc?.renamedFrom ? { renamedFrom: matchingDoc.renamedFrom } : {}),
         state: pinned.state,
         people: pinned.people,
         asksYou: pinned.asksYou,
@@ -109,6 +113,8 @@ export function layoutOf(model: StatusPanelModel): Layout {
         hasChanges: pinned.hasChanges,
         hasReview: pinned.hasReview,
         ...(matchingDoc?.noStopReview ? { noStopReview: true } : {}),
+        ...(matchingDoc?.bringIn ? { bringIn: true } : {}),
+        ...(matchingButton ? { button: matchingButton } : {}),
         ...(pinned.draft ? { draft: true } : {}),
         teammate: pinned.teammate,
         openComments: pinned.openComments,
@@ -126,6 +132,8 @@ export function layoutOf(model: StatusPanelModel): Layout {
   const sorted = byChange(entries);
   const byLane: Record<Lane, Entry[]> = { approve: [], publish: [], drafts: [], others: [], none: [] };
   for (const entry of liveFirst(sorted)) byLane[entry.lane].push(entry);
+  const isDeleted = (entry: Entry): boolean => entry.item.kind === "doc" && entry.item.state === "deleted";
+  byLane.publish.sort((a, b) => Number(b.needs) - Number(a.needs) || Number(isDeleted(b)) - Number(isDeleted(a)));
   const counts = { approve: 0, publish: 0, drafts: 0, others: 0 };
   for (const lane of LANES) counts[lane] = byLane[lane].length;
   return {
@@ -195,11 +203,18 @@ export function pillRepeatsChip(chip: Lane, state: StatusDoc["state"], asksYou?:
 }
 
 export function isSoleOpen(layout: Pick<Layout, "pinned" | "all" | "live">, folds?: readonly StatusFold[]): boolean {
+  const only = layout.all[0];
+  const uncoveredButton =
+    only?.item.kind === "doc" &&
+    (only.item.button === "resolve" ||
+      only.item.button === "save-now" ||
+      (only.item.button === "resume-sync" && layout.pinned?.plugin?.action !== "resume-sync"));
   return (
     layout.pinned !== null &&
     layout.all.length === 1 &&
-    layout.all[0]?.open === true &&
-    layout.all[0].item.kind === "doc" &&
+    only?.open === true &&
+    only.item.kind === "doc" &&
+    !uncoveredButton &&
     layout.live.length === 0 &&
     (!folds || folds.length === 0)
   );

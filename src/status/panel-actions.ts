@@ -1,5 +1,5 @@
 import type { CatchUpPreview, ItemOutcome } from "../shared/review-flow";
-import { groupControls, heldWords, HOLD_PICKS, ENDING_STOP } from "../shared/review-flow";
+import { groupControls, heldWords, HOLD_PICKS, ENDING_STOP, STATUS_RESOLVE } from "../shared/review-flow";
 import type { ActionAnswer, ConfirmQuestion, PanelAction, StatusNotice, StatusReviewer } from "../shared/status-panel";
 import type { BroughtDraft } from "../changes/bring-in";
 import { groupableRows } from "../changes/group-flows";
@@ -9,6 +9,8 @@ import type { NoteChoice } from "../changes/awareness";
 import type { Reviewer } from "../review/review-api";
 import { sameLogin } from "../shared/review-flow";
 import { comparedOf, type VaultFile } from "../changes/vault-state";
+import { noteName } from "../mapping";
+import { classifyLocalHold, type HeldResolveKind } from "./held-rows";
 import type { Units } from "./panel-model";
 import { groupId } from "./panel-model";
 
@@ -35,13 +37,18 @@ export type StatusFlows = Pick<
   | "renameGroup"
   | "preview"
   | "settleFromMain"
->;
+> & {
+  closeHeldDraft?: (path: string) => Promise<boolean>;
+  startNewDraftAfterClose?: (path: string) => Promise<boolean>;
+  saveHeldNow?: (path: string) => Promise<boolean>;
+};
 
 export interface StatusPorts {
   flows: StatusFlows;
   units: () => Units;
   active: () => string | null;
   choice: (path: string) => NoteChoice | undefined;
+  holdOf?: (path: string) => string | null;
   stayOn?: () => boolean;
   inVault: (path: string) => boolean;
   openNote: (path: string) => void;
@@ -74,6 +81,71 @@ export interface StatusPorts {
 const asReviewer = (one: Reviewer): StatusReviewer => ({ login: one.login, ...(one.avatarUrl ? { avatarUrl: one.avatarUrl } : {}) });
 
 const rowsOf = (units: Units, ids: readonly string[]): ChangeRow[] => ids.flatMap((id) => units.rows.get(id) ?? []);
+
+function actionRowsOf(ports: StatusPorts, units: Units, ids: readonly string[]): ChangeRow[] {
+  const direct = rowsOf(units, ids);
+  if (direct.length > 0) return direct;
+  if (ids.length === 1 && ids[0] === ports.active()) {
+    const pinned = pinnedUnit(ports);
+    if (pinned) return [pinned];
+  }
+  return [];
+}
+
+async function resolveHeldRow(ports: StatusPorts, path: string, kind: HeldResolveKind, row: ChangeRow | undefined): Promise<void> {
+  const name = noteName(path);
+  const { flows } = ports;
+  if (kind === "missing-draft") {
+    const picked = await ports.ask({
+      title: STATUS_RESOLVE.missingDraft.title(name),
+      choices: [
+        { id: "bring-back", label: STATUS_RESOLVE.missingDraft.bringBack, primary: true },
+        { id: "delete-everywhere", label: STATUS_RESOLVE.missingDraft.deleteEverywhere },
+      ],
+    });
+    if (picked === "bring-back") {
+      const brought = await ports.bringInDraft(path);
+      if (brought.kind !== "brought" && brought.kind !== "exists") ports.toast(ports.notBrought);
+    } else if (picked === "delete-everywhere") {
+      if (flows.closeHeldDraft) await flows.closeHeldDraft(path);
+      else if (row) await flows.abandon([row]);
+    }
+    return;
+  }
+  if (kind === "removed-on-github") {
+    const picked = await ports.ask({
+      title: STATUS_RESOLVE.removedOnGitHub.title(name),
+      choices: [
+        { id: "keep-copy", label: STATUS_RESOLVE.removedOnGitHub.keepCopy, primary: true },
+        { id: "move-to-trash", label: STATUS_RESOLVE.removedOnGitHub.moveToTrash },
+      ],
+    });
+    if (picked === "keep-copy") {
+      if (flows.saveHeldNow) await flows.saveHeldNow(path);
+      else if (flows.startNewDraftAfterClose) await flows.startNewDraftAfterClose(path);
+      else await ports.refresh();
+    } else if (picked === "move-to-trash") {
+      if (row) await flows.discard([row]);
+      else await ports.refresh();
+    }
+    return;
+  }
+  const picked = await ports.ask({
+    title: STATUS_RESOLVE.closedOnGitHub.title(name),
+    choices: [
+      { id: "start-new-draft", label: STATUS_RESOLVE.closedOnGitHub.startNewDraft, primary: true },
+      { id: "discard-local", label: STATUS_RESOLVE.closedOnGitHub.discardLocal },
+    ],
+  });
+  if (picked === "start-new-draft") {
+    if (flows.startNewDraftAfterClose) await flows.startNewDraftAfterClose(path);
+    else if (flows.saveHeldNow) await flows.saveHeldNow(path);
+    else await ports.refresh();
+  } else if (picked === "discard-local") {
+    if (row) await flows.discard([row]);
+    else await ports.refresh();
+  }
+}
 
 function pinnedUnit(ports: StatusPorts): ChangeRow | undefined {
   const path = ports.active();
@@ -186,6 +258,16 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
           return chooseForNote(ports, action.id, row);
         case "catch-up":
           return catchUp(ports, row);
+        case "resolve": {
+          const kind =
+            units.resolves?.get(action.id) ??
+            (!ports.inVault(action.id) ? "missing-draft" : classifyLocalHold(ports.holdOf?.(action.id) ?? null)?.resolve ?? "closed-on-github");
+          return resolveHeldRow(ports, action.id, kind, row);
+        }
+        case "save-now":
+          return flows.saveHeldNow ? void (await flows.saveHeldNow(action.id)) : ports.refresh();
+        case "resume-sync":
+          return ports.connect(action.id);
         case "submit-only":
         case "publish-only":
           return;
@@ -238,6 +320,8 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
           return path === null ? undefined : ports.openNoteInSpecgit(path);
         case "copy-link":
           return path === null ? undefined : ports.copyLink(path);
+        case "discard":
+          return note ? flows.discard([note]) : undefined;
         case "view-on-github":
         case "propose":
           return;
@@ -268,16 +352,16 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
       return path === null ? undefined : ports.showSince(path, action.on);
     }
     case "submit": {
-      const rows = rowsOf(units, action.ids);
+      const rows = actionRowsOf(ports, units, action.ids);
       if (rows.length === 0) return;
       await bulk(ports, rows, "submit", () => flows.submit(rows, action.reviewers, { asked: true }));
       ports.setReviewers(() => []);
       return;
     }
     case "approve":
-      return approve(ports, rowsOf(units, action.ids));
+      return approve(ports, actionRowsOf(ports, units, action.ids));
     case "publish": {
-      const rows = rowsOf(units, action.ids);
+      const rows = actionRowsOf(ports, units, action.ids);
       const own = rows.length === 1 && action.ids.length === 1 && action.ids[0] === ports.active();
       return rows.length === 0 ? undefined : bulk(ports, rows, "publish", () => (own ? flows.publish(rows, { document: true }) : flows.publish(rows)));
     }

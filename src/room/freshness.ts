@@ -48,6 +48,19 @@ export function refusedBy(awareness: Awareness, clients: Iterable<number>): Map<
 
 export const isFresh = (doc: Y.Doc, awareness: Awareness): boolean => showsBridge(doc, awareness, awareness.getStates().keys());
 
+export function isBridgeBehind(doc: Y.Doc, awareness: Awareness): boolean {
+  const meta = doc.getMap(MARKDOWN_META_ROOT);
+  if (meta.get("behind") === true || meta.get("saverBehind") === true) return true;
+  for (const state of awareness.getStates().values()) {
+    const bridge: unknown = state?.[BRIDGE_FIELD];
+    if (typeof bridge !== "object" || bridge === null) continue;
+    const info = bridge as { behind?: unknown; conflict?: unknown; saverBehind?: unknown; saver?: { state?: unknown; reason?: unknown } | null };
+    if (info.behind === true || info.conflict === true || info.saverBehind === true) return true;
+    if (info.saver?.state === "waiting" && info.saver.reason === "behind") return true;
+  }
+  return false;
+}
+
 export function watchFreshness(doc: Y.Doc, awareness: Awareness, onChange: () => void): () => void {
   const meta = doc.getMap(MARKDOWN_META_ROOT);
   meta.observe(onChange);

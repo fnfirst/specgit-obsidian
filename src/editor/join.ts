@@ -2,11 +2,12 @@ import { Budget, diffTokens, withoutFinalBreaks } from "../disk/diff";
 import { toLf } from "../disk/line-endings";
 import { reconcile, roomIsUnwritten } from "../disk/reconcile";
 import type { Region } from "../disk/regions";
-import { type DocumentRef, docKey } from "../mapping";
+import { type DocumentRef, docKey, noteName } from "../mapping";
 import { GIT_COPY_PATIENCE_MS, SENT_BASE_PATIENCE_MS, withDeadline } from "../patience";
 import { holdsLineage } from "../room/lineage";
 import type { Room } from "../room/room";
-import type { EditorServices } from "./services";
+import { reconcileRemoteBranch, type RemoteBranchState } from "./resume-branch";
+import type { EditorServices, ReviewSide } from "./services";
 
 const MERGE_MS = 400;
 
@@ -55,8 +56,9 @@ export type Outcome =
   | { kind: "block"; why: string }
   | { kind: "lock"; why: string }
   | { kind: "apart"; why: string }
-  | { kind: "review"; regions: Region[]; fromBase: boolean; snapshot: Snapshot; base: string | null }
-  | { kind: "bind"; text: string; notice: string | null; kept: boolean; base: string | null; git?: string | null };
+  | { kind: "behind" }
+  | { kind: "review"; regions: Region[]; fromBase: boolean; snapshot: Snapshot; base: string | null; other?: ReviewSide }
+  | { kind: "bind"; text: string; notice: string | null; kept: boolean; base: string | null; git?: string | null; remoteSynced?: boolean };
 
 const WAIT: Outcome = { kind: "wait" };
 
@@ -78,6 +80,9 @@ export class Join {
   private settling = false;
   private letOutWith: string | null = null;
   private joiningFrom: string | null = null;
+  private checkRemote = false;
+  private remote: RemoteBranchState | null | undefined = undefined;
+  private remoteAbort: AbortController | null = null;
 
   constructor(
     private readonly services: EditorServices,
@@ -86,6 +91,17 @@ export class Join {
 
   enterJoining(editableText: string | null): void {
     this.joiningFrom = editableText === null ? null : toLf(editableText);
+  }
+
+  expectResume(): void {
+    this.checkRemote = true;
+    this.cancelRemote();
+  }
+
+  private cancelRemote(): void {
+    this.remote = undefined;
+    this.remoteAbort?.abort();
+    this.remoteAbort = null;
   }
 
   private cancelSent(): void {
@@ -115,8 +131,10 @@ export class Join {
     this.apart = null;
     this.either = null;
     this.joiningFrom = null;
+    this.checkRemote = false;
     this.cancelGit();
     this.cancelSent();
+    this.cancelRemote();
   }
 
   letOut(text: string): void {
@@ -125,8 +143,10 @@ export class Join {
 
   leave(): void {
     this.joiningFrom = null;
+    this.checkRemote = false;
     this.cancelGit();
     this.cancelSent();
+    this.cancelRemote();
   }
 
   bound(): void {
@@ -134,8 +154,10 @@ export class Join {
     this.either = null;
     this.letOutWith = null;
     this.joiningFrom = null;
+    this.checkRemote = false;
     this.cancelGit();
     this.cancelSent();
+    this.cancelRemote();
   }
 
   meet(editor: string, room: Room): Outcome {
@@ -214,6 +236,70 @@ export class Join {
       if (this.git === null) safeApart = { base: roomText, startedOver: false, fromGit: false };
     }
     const effective: Apart = this.sent !== null && this.sent !== undefined ? { base: this.sent, startedOver: false, fromGit: false } : safeApart;
+    const needsRemote = this.checkRemote || room.bridgeBehind;
+    if (needsRemote) {
+      if (this.services.remoteBranchState !== undefined) {
+        if (this.remote === undefined) {
+          void this.askRemote();
+          return WAIT;
+        }
+        if (this.remote === null) {
+          if (room.bridgeBehind) return { kind: "behind" };
+        } else {
+          const locallyEdited =
+            effective.base !== null
+              ? withoutFinalBreaks(editor) !== withoutFinalBreaks(effective.base)
+              : withoutFinalBreaks(editor) !== withoutFinalBreaks(roomText);
+          const remoteOutcome = reconcileRemoteBranch({
+            editor,
+            roomText,
+            base: effective.base,
+            remote: room.bridgeBehind ? { ...this.remote, saverBehind: true } : this.remote,
+            locallyEdited,
+            readOnly: room.readOnly,
+          });
+          switch (remoteOutcome.kind) {
+            case "behind":
+              return { kind: "behind" };
+            case "apart":
+              return { kind: "apart", why: SAID.apart };
+            case "review":
+              return {
+                kind: "review",
+                regions: remoteOutcome.regions,
+                fromBase: remoteOutcome.fromBase,
+                snapshot: remoteOutcome.snapshot,
+                base: remoteOutcome.base,
+                other: remoteOutcome.other,
+              };
+            case "merged":
+              return {
+                kind: "bind",
+                text: remoteOutcome.text,
+                notice: null,
+                kept: true,
+                base: remoteOutcome.base,
+                remoteSynced: true,
+                ...(this.git !== undefined ? { git: this.git } : {}),
+              };
+            case "take-remote":
+              return {
+                kind: "bind",
+                text: remoteOutcome.text,
+                notice: remoteOutcome.notifyUpdated ? `${noteName(this.host.path())} was updated on GitHub.` : null,
+                kept: false,
+                base: remoteOutcome.text,
+                ...(this.git !== undefined ? { git: this.git } : {}),
+              };
+            case "none":
+              if (room.bridgeBehind) return { kind: "behind" };
+              break;
+          }
+        }
+      } else if (room.bridgeBehind) {
+        return { kind: "behind" };
+      }
+    }
     const meeting = { editor, room: roomText, base: effective.base, emptied, git: this.git, baseIsGit: effective.fromGit, readOnly: room.readOnly, source: "room" as const };
     const joined = reconcile(meeting, new Budget(MERGE_MS));
     switch (joined.kind) {
@@ -256,6 +342,27 @@ export class Join {
         }
       } finally {
         if (this.sentAbort === abort) this.sentAbort = null;
+      }
+    });
+  }
+
+  private askRemote(): Promise<void> {
+    const ref = this.host.ref();
+    return this.settle(async () => {
+      if (!ref || !this.services.remoteBranchState) {
+        this.remote = null;
+        return;
+      }
+      const abort = new AbortController();
+      this.remoteAbort?.abort();
+      this.remoteAbort = abort;
+      try {
+        const state = await withDeadline((signal) => this.services.remoteBranchState!(this.host.path(), ref, signal), GIT_COPY_PATIENCE_MS, null, abort.signal);
+        if (!abort.signal.aborted && !this.host.destroyed() && this.host.ref() === ref) this.remote = state;
+      } catch {
+        if (!abort.signal.aborted && !this.host.destroyed() && this.host.ref() === ref) this.remote = null;
+      } finally {
+        if (this.remoteAbort === abort) this.remoteAbort = null;
       }
     });
   }

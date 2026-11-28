@@ -178,7 +178,7 @@ export class AutoCommitFlows {
       if (draft === null) {
         if (hooks.ended === true) return { result: "later" };
         if (this.host.model.sentSha(row.change.path) !== null) {
-          if (!this.host.model.wasRecentlyClosedDraft(row.change.path)) return { result: "later" };
+          if (!this.host.model.wasRecentlyClosedDraft(row.change.path)) return { result: "held" };
           this.host.model.learnSent(row.change.path, null);
         }
       }

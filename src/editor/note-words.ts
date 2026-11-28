@@ -1,0 +1,26 @@
+export const JOIN_PATIENCE_MS = 8_000;
+
+export const LOCAL_FALLBACK_MS = 75_000;
+
+export const MAX_REBINDS = 3;
+
+export const DRAFT_AUTHOR_PATIENCE_MS = 5_000;
+
+export const SAID = {
+  outOfStep: "Live editing stopped because this note got out of sync. Click Disconnect, then Connect Live.",
+  paused: "specgit is updating this note, so you can't type in it for a moment.",
+  stillPaused: "Reconnecting. Keep writing, and your changes are shared when it's back.",
+  readOnly: "You can read this note but not change it. You don't have write access on GitHub.",
+  diverged:
+    "Some of your changes couldn't be shared, so this note is read-only. Click Disconnect, then Connect Live to add them.",
+  declined: "Working offline on this note. Nothing was changed.",
+  refused: (name: string, why: "riff" | "schema"): string =>
+    why === "schema"
+      ? `A change to ${name} couldn't be kept because specgit.com can't show it. It was put back.`
+      : `A change to ${name} couldn't be kept because Obsidian can't show it. It was put back.`,
+  mainMoved: "The published version has changed since you started. Open the Status tab to catch up.",
+  joining: "Connecting to specgit. Wait a moment before typing.",
+  followerReplaced: "Another pane had different text while connecting, so it now matches the live note.",
+  changedInBoth: (name: string): string => `${name} changed in both your vault and GitHub. Choose what to keep.`,
+  updatedOnGithub: (name: string): string => `${name} was updated on GitHub.`,
+};

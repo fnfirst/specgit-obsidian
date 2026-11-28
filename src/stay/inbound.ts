@@ -14,9 +14,13 @@ import type { ReviewPayload } from "../editor/services";
 import { CasePathIndex, casePathKey, type DocumentRef, noteName } from "../mapping";
 import type { NotePhase } from "../status";
 import type { Activity } from "./activity";
+import { rewriteCanvasFileRefsOnRename } from "./canvas-rename";
+import { notifyChoiceWithDedupe } from "./draft-hydrate";
 import { caseCollisionWords, StayHolds, vaultCaseIndex } from "./holds";
 import { BURST_FILES } from "./limits";
+import type { StayNoticeDedupe } from "./notice-dedupe";
 import { yieldQuiet } from "./outbound-pass";
+import { pairTrailingNewlineMoves, type PairedMove, trailingNewlineMatch } from "./text-match";
 import { CHOICE_WORDS, DRAFT_SAID } from "./words";
 import type { StayState } from "./state";
 import type { StayPorts } from "./types";
@@ -67,8 +71,15 @@ export async function prefetchBranchDrafts(
   return out;
 }
 
-export const trashedWords = (names: readonly string[]): string => `Moved ${names.length === 1 ? names[0]! : `${names.length} notes`} to the trash. ${names.length === 1 ? "It was" : "They were"} deleted on GitHub.`;
-export const heldDeletesWords = (count: number): string => `${count} notes were deleted on GitHub at once, so none was moved to the trash.`;
+export const trashedWords = (names: readonly string[], options?: { permanent?: boolean; source?: "github" | "specgit" }): string => {
+  const one = names.length === 1;
+  const target = one ? names[0]! : `${names.length} notes`;
+  const where = options?.source === "specgit" ? "specgit.com" : "GitHub";
+  const action = options?.permanent === true ? `Permanently deleted ${target}.` : `Moved ${target} to the trash.`;
+  return `${action} ${one ? "It was" : "They were"} deleted on ${where}.`;
+};
+export const heldDeletesWords = (count: number, permanent = false): string =>
+  `${count} notes were deleted on GitHub at once, so none was ${permanent ? "permanently deleted" : "moved to the trash"}.`;
 export const TEXTS_PER_PASS = 200;
 export const FIRST_WAIT_MS = 20_000;
 export const MAX_WAIT_MS = 5 * 60_000;
@@ -89,6 +100,8 @@ export interface InboundContext {
   state: StayState;
   activity: Activity;
   holds?: StayHolds;
+  notices?: StayNoticeDedupe;
+  isLiveDeleted?(path: string): boolean;
   isRemoteRoom?(path: string, sha: string): boolean;
   isOwnBlob?(path: string, sha: string): boolean;
   onSettled?(path: string, sha: string | null): void;
@@ -111,7 +124,7 @@ interface Said {
   updated: string[];
   merged: string[];
   created: string[];
-  moved: string[];
+  moved: Array<{ from: string; to: string }>;
   trashed: string[];
   came: Array<{ name: string; shown: Shown[] }>;
 }
@@ -228,14 +241,28 @@ export class Inbound {
     const removed = Object.entries(seen).filter(([path]) => !looked.repo.has(path));
     const active = new Set<string>([...added.map(([path]) => path), ...removed.map(([path]) => path)]);
     for (const path of [...this.deferredUnsaved]) if (!active.has(path)) this.deferredUnsaved.delete(path);
-    const moves = this.pairMoves(looked, added, removed);
+    const exactMoves: PairedMove[] = this.pairMoves(looked, added, removed);
+    const exactInMove = new Set(exactMoves.flatMap((move) => [move.from, move.to]));
+    this.texts = await this.fetchTexts(looked, added, exactInMove);
+    const nlMoves = await pairTrailingNewlineMoves({
+      looked,
+      added,
+      removed,
+      seen,
+      inMove: exactInMove,
+      texts: this.texts,
+      emptyBlob: EMPTY_BLOB,
+      isUnchanged: (path, entry) => this.isUnchanged(path, entry),
+      readVault: (path) => this.ctx.ports.vault.read(path),
+      isCurrent: () => this.ctx.current(),
+    });
+    const moves: PairedMove[] = [...exactMoves, ...nlMoves];
     const inMove = new Set(moves.flatMap((move) => [move.from, move.to]));
     const deletes = removed.filter(([path]) => !inMove.has(path));
     const deleteTops = new Set(deletes.filter(([path]) => looked.files.has(path)).map(([path]) => topSegmentKey(path)));
     const deferredCaseAdds: Array<[string, string]> = [];
     this.notePendingRenames(looked, added, removed, inMove);
     this.noteCues(looked, added);
-    this.texts = await this.fetchTexts(looked, added, inMove);
     for (const move of moves) if (this.ready(move.from, move.sha)) await this.guarded(move.from, move.sha, () => this.move(move, said));
     for (const [path, sha] of added) {
       if (inMove.has(path) || !this.ready(path, sha)) continue;
@@ -257,11 +284,12 @@ export class Inbound {
         this.ctx.ports.heldDeletes?.(null);
         this.ctx.ports.lookAgain();
       };
-      const words = heldDeletesWords(asked.length);
+      const permanent = this.ctx.ports.deletesForGood?.() === true;
+      const words = heldDeletesWords(asked.length, permanent);
       if (this.ctx.ports.aware()) {
         this.ctx.ports.heldDeletes?.({ count: asked.length, move: release });
         this.ctx.ports.notify(words, { label: "Show them", run: () => this.ctx.ports.openStatus?.() }, { lasting: true });
-      } else this.ctx.ports.notify(words, { label: "Move them to the trash", run: release });
+      } else this.ctx.ports.notify(words, { label: permanent ? "Delete them permanently" : "Move them to the trash", run: release });
     }
     if (!holdDeletes) {
       if (this.announcedDeletes !== 0) this.ctx.ports.heldDeletes?.(null);
@@ -384,9 +412,11 @@ export class Inbound {
     list(said.updated, "Updated");
     list(said.merged, "Merged GitHub's changes into");
     list(said.created, "Added");
-    list(said.moved, "Renamed");
+    if (said.moved.length === 1) parts.push(`Renamed ${said.moved[0]!.from} to ${said.moved[0]!.to}`);
+    else if (said.moved.length > 1) parts.push(`Renamed ${said.moved.length} notes`);
     const matched = parts.length ? [`${parts.join(". ")}, to match GitHub.`] : [];
-    const trashed = said.trashed.length ? [trashedWords(said.trashed)] : [];
+    const permanent = this.ctx.ports.deletesForGood?.() === true;
+    const trashed = said.trashed.length ? [trashedWords(said.trashed, { permanent })] : [];
     if (matched.length + trashed.length === 0) return;
     const message = [...matched, ...trashed].join(" ");
     const { ports } = this.ctx;
@@ -428,16 +458,12 @@ export class Inbound {
   private readonly choices = new Set<string>();
 
   private askChoice(path: string, words: string, label: string, run: () => void, notice: string, plain: string = notice): void {
-    if (!this.ctx.ports.aware()) {
-      this.ctx.ports.notify(plain, { label, run }, { lasting: true });
-      return;
-    }
-    this.choices.add(path);
-    this.ctx.ports.choice?.(path, { words, label, run });
-    this.ctx.ports.notify(notice, { label: CHOICE_WORDS.show, run: () => this.ctx.ports.openStatus?.() }, { lasting: true });
+    if (this.ctx.ports.aware()) this.choices.add(path);
+    notifyChoiceWithDedupe({ ports: this.ctx.ports, ...(this.ctx.notices ? { notices: this.ctx.notices } : {}), path, kind: "inbound-choice", words, label, run, notice, plain });
   }
 
   private dropChoice(path: string): void {
+    this.ctx.notices?.hide(path, "inbound-choice");
     if (this.choices.delete(path)) this.ctx.ports.choice?.(path, null);
   }
 
@@ -446,7 +472,7 @@ export class Inbound {
     for (const [path, cue] of this.cues) {
       if (cue.told || now - cue.since < STUCK_MS || this.declined.get(path) === cue.sha || this.announced.get(path) === cue.sha || this.reviewTold.get(path) === cue.sha || this.deciding.has(path)) continue;
       cue.told = true;
-      this.askChoice(path, CHOICE_WORDS.main, CHOICE_WORDS.choose, () => this.settleNow(path, cue.sha), `${noteName(path)} changed on GitHub, and you changed it here too. Stay connected hasn't been able to merge the two yet.`);
+      this.askChoice(path, CHOICE_WORDS.main, CHOICE_WORDS.choose, () => this.settleNow(path, cue.sha), `${noteName(path)} was changed here and on GitHub, in the same place. Nothing was overwritten.`);
     }
   }
 
@@ -824,11 +850,15 @@ export class Inbound {
     });
   }
 
-  private async move(move: { from: string; to: string; sha: string; held: string }, said: Said): Promise<void> {
+  private async move(move: PairedMove, said: Said): Promise<void> {
     const { ports, activity } = this.ctx;
     const [from, to] = [ports.documentFor(move.from), ports.documentFor(move.to)];
     if (!from || !to) return this.settled(move.from, null);
-    if (ports.disconnected(from) || ports.disconnected(to)) return;
+    if (ports.disconnected(from) || ports.disconnected(to)) {
+      if (ports.disconnected(from)) this.holds.holdPausedRename(move.from, move.to);
+      return;
+    }
+    this.holds.clearPausedRename(move.from);
     if (this.caseIndex.collision(move.to, move.from) !== null) return this.holdCaseCollision(move.to, move.sha, move.from);
     if (NOTE_PHASE_POLICY[ports.phaseOf(move.to)].blocksInbound || !(await this.free(move.from, from, move.sha))) return this.wait(move.from, move.sha);
     await yieldQuiet(this.ctx);
@@ -843,12 +873,31 @@ export class Inbound {
       return this.holdCaseCollision(move.to, move.sha, move.from);
     }
     if (moved !== "renamed") return this.unwritten(move.from, move.sha, move.to);
+    let finalText = current;
+    let baseText = current;
+    if (move.sha !== move.held) {
+      const targetText = move.targetText ?? this.texts.get(move.sha) ?? trailingNewlineMatch(current, move.sha);
+      if (targetText !== null) {
+        baseText = targetText;
+        if (targetText !== current) {
+          activity.ownWrite(move.to);
+          if ((await ports.vault.process(move.to, (disk) => (disk === current ? targetText : null))) === "written") {
+            finalText = targetText;
+          } else {
+            activity.notWritten(move.to);
+          }
+        }
+      }
+    }
+    this.keepAsBase(move.to, to, { kind: "file", text: baseText, sha: move.sha });
+    void finalText;
+    await rewriteCanvasFileRefsOnRename(ports.vault, activity, this.ctx.state, ports.now(), move.from, move.to);
     this.caseIndex.removeFile(move.from, (dir) => ports.vault.exists(dir));
     this.caseIndex.add(move.to);
     if (move.from !== move.to) ports.forgetDelete(move.from);
     this.settled(move.from, null);
     this.settled(move.to, move.sha);
-    said.moved.push(noteName(move.to));
+    said.moved.push({ from: noteName(move.from), to: noteName(move.to) });
   }
 
   private async remove(looked: Looked, path: string, sha: string, said: Said): Promise<void> {
@@ -865,21 +914,30 @@ export class Inbound {
       if (!state.data.kept.includes(path)) state.data.kept.push(path);
       const moved = this.pendingRenames.get(path);
       if (moved !== undefined && moved.sha === sha && state.noteRenameTold(path, moved.to, sha, ports.now())) {
-        ports.notify(DRAFT_SAID.renameKept(noteName(path), noteName(moved.to)));
+        ports.notify(DRAFT_SAID.renameKept(noteName(path), noteName(moved.to), true));
       }
       return this.settled(path, null);
     }
     if (!(await this.free(path, doc, sha))) return;
     const mirror = looked.repo.get(path);
     if (mirror !== undefined) return this.settled(path, mirror);
+    const liveDeleted = this.ctx.isLiveDeleted?.(path) === true;
     if (this.gone !== null) {
       const there = this.gone.get(path);
-      if (there !== false || !this.ctx.current()) return this.wait(path, sha);
+      if (there !== false || !this.ctx.current()) {
+        if (liveDeleted) this.wake.at(2_000);
+        else this.wait(path, sha);
+        return;
+      }
     } else {
       this.reads++;
       const main = await ports.gitFile(doc);
       if (main.kind === "file") return this.settled(path, main.sha);
-      if (main.kind !== "absent" || !this.ctx.current()) return this.wait(path, sha);
+      if (main.kind !== "absent" || !this.ctx.current()) {
+        if (liveDeleted) this.wake.at(2_000);
+        else this.wait(path, sha);
+        return;
+      }
     }
     await yieldQuiet(this.ctx);
     if (!this.ctx.current()) return this.wait(path, sha);
@@ -888,6 +946,6 @@ export class Inbound {
     this.caseIndex.removeFile(path, (dir) => ports.vault.exists(dir));
     ports.forgetDelete(path);
     this.settled(path, null);
-    said.trashed.push(noteName(path));
+    if (!liveDeleted) said.trashed.push(noteName(path));
   }
 }

@@ -93,17 +93,16 @@ export class SinceView {
   }
 }
 
-const CHECKED_KEY = (place: string): string => `specgit-status-checked:${place}`;
-
 function saverSignature(saver: SaverStatus | null): string {
   return saver ? `${saver.state}\0${saver.reason ?? ""}` : "";
 }
 
 function statusSignature(status: NoteStatus | null): string {
   const phase = phaseOf(status);
+  const why = status?.why ?? "";
   const here = status?.here;
-  if (!here || here.length === 0) return phase;
-  return `${phase}\0${here.map((one) => `${one.login ?? one.name}\u0001${one.picture ?? ""}`).join("\0")}`;
+  if (!here || here.length === 0) return why ? `${phase}\0${why}` : phase;
+  return `${phase}\0${why}\0${here.map((one) => `${one.login ?? one.name}\u0001${one.picture ?? ""}`).join("\0")}`;
 }
 
 function unchangedSignature(row: ChangeRow | undefined): string {
@@ -424,14 +423,11 @@ export class StatusController {
     if (!this.vaultBuilt) return true;
     const { model } = this.env;
     if (this.vaultBuilt.key[4] !== (this.env.offered?.().length ?? 0)) return true;
-    if (this.vaultBuilt.key[5] !== this.env.viewer()) return true;
-    if (this.vaultBuilt.key[6] !== this.env.folder()) return true;
-    for (const [id, prev] of this.vaultBuilt.value.holdById) {
-      if (model.holdOf(id) !== prev) return true;
-    }
-    for (const [id, prev] of this.vaultToldById) {
-      if (model.toldWords(id) !== prev) return true;
-    }
+    if (this.vaultBuilt.key[5] !== this.env.viewer() || this.vaultBuilt.key[6] !== this.env.folder()) return true;
+    for (const [id, prev] of this.vaultBuilt.value.holdById) if (model.holdOf(id) !== prev) return true;
+    for (const [id, prev] of this.vaultBuilt.value.liveDeleteById) if ((typeof model.liveDeleteState === "function" ? model.liveDeleteState(id) : null) !== prev) return true;
+    for (const [id, prev] of this.vaultBuilt.value.pausedById) if ((this.env.isPaused?.(id) === true) !== prev) return true;
+    for (const [id, prev] of this.vaultToldById) if (model.toldWords(id) !== prev) return true;
     return false;
   }
 
@@ -750,6 +746,7 @@ export class StatusController {
     const path = active?.path ?? null;
     const liveCapable = active?.liveCapable ?? true;
     const hold = path !== null ? model.holdOf(path) : null;
+    const activeLiveDelete = path !== null && typeof model.liveDeleteState === "function" ? model.liveDeleteState(path) : null;
     const vaultKey: unknown[] = [state, this.facts, this.vaultVersion, vault, offered, viewer, linked, this.editing];
     let learnedExpired = false;
     if (this.vaultBuilt !== null) {
@@ -765,7 +762,9 @@ export class StatusController {
       this.vaultBuilt.key.length === vaultKey.length &&
       this.vaultBuilt.key.every((one, at) => one === vaultKey[at]) &&
       !learnedExpired &&
-      !(path !== null && !this.vaultBuilt.value.looseByPath.has(path) && this.vaultBuilt.value.holdById.has(path) && hold !== this.vaultBuilt.value.holdById.get(path));
+      !(path !== null && !this.vaultBuilt.value.looseByPath.has(path) && this.vaultBuilt.value.holdById.has(path) && hold !== this.vaultBuilt.value.holdById.get(path)) &&
+      !(path !== null && this.vaultBuilt.value.liveDeleteById.has(path) && activeLiveDelete !== this.vaultBuilt.value.liveDeleteById.get(path)) &&
+      !(path !== null && this.vaultBuilt.value.pausedById.has(path) && (this.env.isPaused?.(path) === true) !== this.vaultBuilt.value.pausedById.get(path));
     let vaultBase: VaultPanelBase;
     if (vaultMatches) {
       vaultBase = this.vaultBuilt!.value;
@@ -781,12 +780,13 @@ export class StatusController {
         }
       }
       const toldById = new Map<string, string | null>();
+      const flight = model.flightAnswer();
       vaultBase = vaultPanelOf({
         state,
         viewer,
         now: this.now(),
         facts: this.holds.apply(this.facts),
-        flight: model.flightAnswer(),
+        flight,
         rooms: model.roomsNow(),
         vaultHas: (one) => model.vaultHas(one),
         docFor: this.env.documentFor,
@@ -803,6 +803,11 @@ export class StatusController {
         offered,
         isLive: (one) => this.env.isLive(one),
         isLearned: (one) => model.isLearned?.(one) === true,
+        ...(this.env.isPaused ? { isPaused: this.env.isPaused } : {}),
+        ...(typeof model.liveDeleteState === "function" ? { liveDeleteState: (one) => model.liveDeleteState(one) } : {}),
+        ...(typeof model.wasDeletedLocally === "function" ? { wasDeletedLocally: (one) => model.wasDeletedLocally(one) } : {}),
+        ...(typeof model.sentSha === "function" ? { isDraftNewer: (one) => { const s = model.sentSha(one); const b = flight?.paths[one]?.[0]?.docBlobSha ?? null; return s !== null && b !== null && b !== s; } } : {}),
+        ...(vault ? { repoShaOf: (one) => vault.files.get(one)?.repoSha ?? null } : {}),
         openComments: (one) => this.env.openComments(one),
         mtimeOf: (one) => model.mtimeOf?.(one),
         linked,
@@ -826,14 +831,21 @@ export class StatusController {
     this.lastViewMeta = [stay ? "1" : "0", paused ? "1" : "0", hold ?? "", joinKey].join("\0");
     const place = this.env.place();
     if (this.checked === null || this.checkedFor !== place) {
-      const stored = this.env.storage.load(CHECKED_KEY(place));
-      this.checked = Array.isArray(stored) ? stored.filter((one): one is string => typeof one === "string") : [];
+      this.checked = [];
       this.checkedFor = place;
+    }
+    const draftsKnown = typeof model.draftsKnown === "function" ? model.draftsKnown() : true;
+    if (this.checked.length > 0 && state.phase === "ready" && draftsKnown) {
+      const validIds = new Set(vaultBase.items.map((one) => one.id));
+      if (path !== null && unchanged?.entry) validIds.add(path);
+      const pruned = this.checked.filter((id) => validIds.has(id));
+      if (pruned.length !== this.checked.length) this.checked = pruned;
     }
     const githubStatus = this.env.githubStatus?.snapshot() ?? null;
     const activePeople = liveCapable && phaseOf(status) === "local" && (view?.state.people ?? 0) > 0 ? view!.state.people! : 0;
     const activeLearned = path !== null && model.isLearned?.(path) === true;
-    const key: unknown[] = [vaultBase, this.version, path, liveCapable, behind, statusSignature(status), activePeople, saverSignature(saver), stay, paused, hold, showChanges, unchangedSignature(unchanged), activeComments, activeLearned, this.checked, this.notice, githubStatus, this.reviewers, readOnly, plansUrl, joinKey, repo];
+    const activePublished = path === null ? true : !this.isLocalOnlyNew(path) && (vault === null || typeof model.hasRepoFile !== "function" || model.hasRepoFile(path));
+    const key: unknown[] = [vaultBase, this.version, path, liveCapable, behind, statusSignature(status), activePeople, saverSignature(saver), stay, paused, hold, showChanges, unchangedSignature(unchanged), activeComments, activeLearned, draftsKnown, activePublished, activeLiveDelete, this.checked, this.notice, githubStatus, this.reviewers, readOnly, plansUrl, joinKey, repo];
     if (this.built && this.built.key.length === key.length && this.built.key.every((one, at) => one === key[at])) {
       this.lastView = view;
       return this.built.value;
@@ -846,6 +858,9 @@ export class StatusController {
       plansUrl,
       holdOf: (one) => (one === path ? hold : model.holdOf(one)),
       isLive: (one) => this.env.isLive(one),
+      draftsKnown,
+      isPublished: (one) => (one === path ? activePublished : !this.isLocalOnlyNew(one) && (vault === null || typeof model.hasRepoFile !== "function" || model.hasRepoFile(one))),
+      ...(typeof model.liveDeleteState === "function" ? { liveDeleteState: (one) => model.liveDeleteState(one) } : {}),
       ...(stay ? { stay: true } : {}),
       ...(this.env.isPaused ? { isPaused: this.env.isPaused } : {}),
       openComments: (one) => this.env.openComments(one),
@@ -871,7 +886,6 @@ export class StatusController {
 
   private remember(ids: readonly string[]): void {
     this.checked = ids;
-    this.env.storage.save(CHECKED_KEY(this.checkedFor || this.env.place()), [...ids]);
   }
 
   get host(): PanelHost {
@@ -892,6 +906,7 @@ export class StatusController {
       units: () => this.units,
       active: () => this.activeFile(view)?.path ?? null,
       choice: (path) => env.model.state().choices.get(path),
+      holdOf: (path) => env.model.holdOf(path),
       ...(env.stayOn ? { stayOn: env.stayOn } : {}),
       inVault: env.inVault,
       openNote: env.note.open,
@@ -899,7 +914,7 @@ export class StatusController {
       openNoteInSpecgit: (path) => view?.actions.openInSpecgit(path),
       openUrl: env.note.openUrl,
       join: (path) => env.note.join?.(path),
-      connect: (path) => view?.actions.connect(path),
+      connect: (path) => (view ? view.actions.connect(path) : env.note.join?.(path)),
       disconnect: (path) => view?.actions.disconnect(path),
       copyLink: (path) => view?.actions.copyLink(path),
       copyIn: env.copyIn,

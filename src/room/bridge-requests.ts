@@ -1,4 +1,5 @@
 import { retryAfterFromError } from "../api/retry-after";
+import type { BridgeReason } from "../auth/token-source";
 
 export const BRIDGE_ASK_WAITS_MS: readonly number[] = [8_000, 2_000, 5_000, 10_000, 10_000, 10_000, 10_000, 10_000, 60_000];
 
@@ -7,9 +8,23 @@ export const LEAVE_WAIT_MAX_MS = 5_000;
 
 const MOST_TOLD_S = 600;
 
+export interface BridgeHint {
+  waitSeconds?: number;
+  reason?: BridgeReason;
+}
+
 function waitFrom(answer: unknown): number {
-  const seconds = typeof answer === "object" && answer !== null ? (answer as { bridgeWaitSeconds?: unknown }).bridgeWaitSeconds : undefined;
+  if (typeof answer !== "object" || answer === null) return 0;
+  const raw = answer as { bridgeWaitSeconds?: unknown; bridge?: { waitSeconds?: unknown } | null };
+  const seconds = raw.bridgeWaitSeconds ?? raw.bridge?.waitSeconds;
   return typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds, MOST_TOLD_S) * 1000 : 0;
+}
+
+function reasonFrom(answer: unknown): BridgeReason | null {
+  if (typeof answer !== "object" || answer === null) return null;
+  const raw = answer as { bridgeReason?: unknown; bridge?: { reason?: unknown } | null };
+  const reason = raw.bridgeReason ?? raw.bridge?.reason;
+  return reason === "full" ? "full" : null;
 }
 
 const JITTER = 0.25;
@@ -21,19 +36,58 @@ export class BridgeRequests {
   private tries = 0;
   private stopped = false;
   private told = 0;
+  private holdUntil: number | null = null;
+  private latestReason: BridgeReason | null = null;
 
   constructor(
     private readonly ask: () => Promise<unknown>,
     private readonly random: () => number = () => Math.random(),
+    private readonly onChange?: () => void,
+    private readonly now: () => number = Date.now,
   ) {}
 
-  missing(missing: boolean): void {
+  get retryAt(): number | null {
+    return this.holdUntil !== null && this.holdUntil > this.now() ? this.holdUntil : null;
+  }
+
+  get reason(): BridgeReason | null {
+    return this.latestReason;
+  }
+
+  seed(hint: BridgeHint | null | undefined): void {
+    if (this.stopped || !hint) return;
+    let changed = false;
+    const wait = typeof hint.waitSeconds === "number" && Number.isFinite(hint.waitSeconds) && hint.waitSeconds > 0 ? Math.min(hint.waitSeconds, MOST_TOLD_S) * 1000 : 0;
+    if (wait > 0) {
+      this.told = wait;
+      this.holdUntil = this.now() + wait;
+      changed = true;
+    }
+    if (hint.reason === "full" && this.latestReason !== "full") {
+      this.latestReason = "full";
+      changed = true;
+    }
+    if (changed) {
+      if (this.wanted && !this.asking) {
+        this.clear();
+        this.wait();
+      }
+      this.onChange?.();
+    }
+  }
+
+  missing(missing: boolean, clearHint = true): void {
     if (this.stopped) return;
     this.wanted = missing;
     if (!missing) {
       this.clear();
       this.tries = 0;
+      if (!clearHint) return;
+      const had = this.told > 0 || this.holdUntil !== null || this.latestReason !== null;
       this.told = 0;
+      this.holdUntil = null;
+      this.latestReason = null;
+      if (had) this.onChange?.();
     } else this.wait();
   }
 
@@ -43,8 +97,12 @@ export class BridgeRequests {
     this.timer = window.setTimeout(() => void this.run(), LEAVE_WAIT_MIN_MS + (LEAVE_WAIT_MAX_MS - LEAVE_WAIT_MIN_MS) * this.random());
   }
 
-  askNow(): void {
-    if (this.stopped || !this.wanted || this.asking || this.told > 0) return;
+  askNow(force = false): void {
+    if (this.holdUntil !== null && this.now() >= this.holdUntil) {
+      this.told = 0;
+      this.holdUntil = null;
+    }
+    if (this.stopped || !this.wanted || this.asking || (!force && this.told > 0)) return;
     this.clear();
     void this.run();
   }
@@ -52,6 +110,7 @@ export class BridgeRequests {
   stop(): void {
     this.stopped = true;
     this.clear();
+    this.holdUntil = null;
   }
 
   private clear(): void {
@@ -70,13 +129,22 @@ export class BridgeRequests {
     this.asking = true;
     this.tries++;
     this.told = 0;
+    const prevHold = this.holdUntil;
+    this.holdUntil = null;
+    if (prevHold !== null) this.onChange?.();
     try {
-      this.told = waitFrom(await this.ask());
+      const answer = await this.ask();
+      this.told = waitFrom(answer);
+      this.latestReason = reasonFrom(answer);
+      this.holdUntil = this.told > 0 ? this.now() + this.told : null;
     } catch (error) {
       this.told = retryAfterFromError(error, MOST_TOLD_S * 1000) ?? 0;
+      this.latestReason = null;
+      this.holdUntil = this.told > 0 ? this.now() + this.told : null;
     } finally {
       this.asking = false;
     }
+    this.onChange?.();
     this.wait();
   }
 }

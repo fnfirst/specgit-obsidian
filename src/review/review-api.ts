@@ -252,7 +252,7 @@ export class ReviewApi {
     }
   }
 
-  group(repo: string, action: GroupAction, body: { id?: string; paths?: readonly string[]; name?: string; resolve?: "mine" | "theirs";  unsent?: readonly { path: string; sha: string }[]; dryRun?: boolean; upload?: { uploadId: string; last: boolean; files: readonly BurstFile[]; attachments?: readonly { filePath: string; sha: string; size: number; base64?: string }[] } }): Promise<StepResult> {
+  group(repo: string, action: GroupAction, body: { id?: string; paths?: readonly string[]; name?: string; resolve?: "mine" | "theirs"; discard?: boolean; unsent?: readonly { path: string; sha: string }[]; dryRun?: boolean; upload?: { uploadId: string; last: boolean; files: readonly BurstFile[]; attachments?: readonly { filePath: string; sha: string; size: number; base64?: string }[] } }): Promise<StepResult> {
     const named = splitRepo(repo);
     return this.sendRaw("/api/docs/group", named && { provider: GIT_PROVIDER, ...named, branch: NOTE_BRANCH, action, ...body });
   }

@@ -83,6 +83,7 @@ export interface ChangesState {
 
 export interface ChangesDeps {
   listFiles(): Listed[];
+  vaultHas?(path: string): boolean;
   readBytes(path: string): Promise<ArrayBuffer>;
   cache: FileCache;
   mirror: MirrorClient;

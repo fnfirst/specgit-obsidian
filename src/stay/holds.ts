@@ -2,11 +2,11 @@ import { gitBlobShaOfText } from "../changes/blob-sha";
 import { agreedOf } from "../changes/cache";
 import type { ChangeRow, Looked } from "../changes/model";
 import type { GuardedVault } from "../disk/guarded-vault";
-import { CasePathIndex, type DocumentRef } from "../mapping";
+import { CasePathIndex, type DocumentRef, noteName } from "../mapping";
 import type { Activity } from "./activity";
 import { changeKey, hasOwnOrAgreedRow, isEdit } from "./outbound";
 import type { StayData, StayState } from "./state";
-import { STAY_HELD } from "./words";
+import { DRAFT_SAID, STAY_HELD } from "./words";
 
 export type HoldReason = NonNullable<StayData["heldWhy"]>[string];
 
@@ -41,6 +41,8 @@ export class StayHolds {
   private heldCache: { ref: readonly string[]; length: number; set: Set<string> } | null = null;
   private burstCache: { ref: readonly string[]; length: number; set: Set<string> } | null = null;
   private baselineCache: { ref: readonly string[]; length: number; set: Set<string> } | null = null;
+  private readonly pausedRenames = new Map<string, string>();
+  private readonly pendingRenameTargets = new Map<string, { from: string; paused: boolean }>();
 
   constructor(
     private readonly state: StayState,
@@ -166,14 +168,88 @@ export class StayHolds {
     this.noteChanged();
   }
 
+  holdPausedRename(from: string, to: string): void {
+    const prev = this.pausedRenames.get(from);
+    if (prev === to) return;
+    this.pausedRenames.set(from, to);
+    this.noteChanged();
+  }
+
+  clearPausedRename(from: string): void {
+    if (!this.pausedRenames.delete(from)) return;
+    this.noteChanged();
+  }
+
+  pausedRenameTarget(from: string): string | undefined {
+    return this.pausedRenames.get(from);
+  }
+
+  setPendingRenameTargets(targets: ReadonlyMap<string, { from: string; paused: boolean }>): void {
+    let changed = this.pendingRenameTargets.size !== targets.size;
+    if (!changed) {
+      for (const [to, next] of targets) {
+        const prev = this.pendingRenameTargets.get(to);
+        if (!prev || prev.from !== next.from || prev.paused !== next.paused) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed) return;
+    this.pendingRenameTargets.clear();
+    for (const [to, next] of targets) this.pendingRenameTargets.set(to, next);
+    this.noteChanged();
+  }
+
   holdClosedElsewhere(looked: Looked, path: string): boolean {
+    const { data } = this.state;
     const entry = looked.files.get(path);
     if (entry === undefined || entry.sha === looked.repo.get(path)) return false;
-    (this.state.data.editsHeld ??= {})[path] = entry.sha;
-    (this.state.data.heldWhy ??= {})[path] = "closedElsewhere";
+    const already = data.heldWhy?.[path] === "closedElsewhere" && data.editsHeld?.[path] === entry.sha;
+    if (!looked.repo.has(path)) {
+      const newKey = changeKey({ kind: "new", path });
+      data.committed = data.committed.filter((key) => key !== newKey && !key.startsWith(`renamed|${path}|`));
+      this.addHeld(newKey);
+      (data.heldShas ??= {})[newKey] = entry.sha;
+    }
+    (data.editsHeld ??= {})[path] = entry.sha;
+    (data.heldWhy ??= {})[path] = "closedElsewhere";
     this.setFlurryUntil(path, null);
     this.noteChanged();
-    return true;
+    return !already;
+  }
+
+  holdRemovedOnBranch(looked: Looked, path: string): boolean {
+    const { data } = this.state;
+    const entry = looked.files.get(path);
+    if (entry === undefined) return false;
+    const already = data.heldWhy?.[path] === "removedOnBranch" && data.editsHeld?.[path] === entry.sha;
+    if (!looked.repo.has(path)) {
+      const newKey = changeKey({ kind: "new", path });
+      data.committed = data.committed.filter((key) => key !== newKey && !key.startsWith(`renamed|${path}|`));
+      this.addHeld(newKey);
+      (data.heldShas ??= {})[newKey] = entry.sha;
+    }
+    (data.editsHeld ??= {})[path] = entry.sha;
+    (data.heldWhy ??= {})[path] = "removedOnBranch";
+    this.setFlurryUntil(path, null);
+    this.noteChanged();
+    return !already;
+  }
+
+  holdReopenedDeleted(path: string): boolean {
+    const { data } = this.state;
+    const already = data.heldWhy?.[path] === "reopenedAfterDelete";
+    (data.heldWhy ??= {})[path] = "reopenedAfterDelete";
+    if (!already) this.noteChanged();
+    return !already;
+  }
+
+  clearReopenedDeleted(path: string): void {
+    const { data } = this.state;
+    if (data.heldWhy?.[path] !== "reopenedAfterDelete") return;
+    delete data.heldWhy[path];
+    this.noteChanged();
   }
 
   holdEnded(path: string, sha: string): void {
@@ -329,6 +405,10 @@ export class StayHolds {
         data.editsHeld![path] = entry.sha;
         continue;
       }
+      if (data.heldWhy?.[path] === "removedOnBranch" && entry !== undefined && (draft === undefined ? entry.sha !== looked.repo.get(path) : draft.blob === null)) {
+        data.editsHeld![path] = entry.sha;
+        continue;
+      }
       const suspect = this.activity.isSuspect(path);
       if (this.expireFlurry(path, now)) {
         delete data.editsHeld![path];
@@ -337,7 +417,7 @@ export class StayHolds {
         changed = true;
         continue;
       }
-      if (data.heldWhy?.[path] === "closedElsewhere" || entry === undefined) {
+      if (data.heldWhy?.[path] === "closedElsewhere" || data.heldWhy?.[path] === "removedOnBranch" || entry === undefined) {
         delete data.editsHeld![path];
         if (data.heldWhy) delete data.heldWhy[path];
         this.setFlurryUntil(path, null);
@@ -368,7 +448,13 @@ export class StayHolds {
       const path = row.change.path;
       const entry = looked.files.get(path);
       const heldSha = data.heldShas?.[key];
-      const deleted = data.heldWhy?.[path] === "deleted" && data.deletedAt?.[path] !== undefined && !looked.repo.has(path);
+      const why = data.heldWhy?.[path];
+      const draft = looked.drafts?.byPath.get(path);
+      const reopened = draft !== undefined && ((draft.by ?? "").toLowerCase() === this.ports.login().toLowerCase() || (entry !== undefined && agreedOf(entry) !== undefined));
+      const sticky =
+        (why === "deleted" && data.deletedAt?.[path] !== undefined && !looked.repo.has(path)) ||
+        (why === "closedElsewhere" && entry !== undefined && entry.sha !== looked.repo.get(path) && !reopened) ||
+        (why === "removedOnBranch" && entry !== undefined && (draft === undefined ? entry.sha !== looked.repo.get(path) : draft.blob === null));
       const suspect = this.activity.isSuspect(path);
       if (this.expireFlurry(path, now)) {
         delete data.heldShas?.[key];
@@ -377,14 +463,14 @@ export class StayHolds {
         changed = true;
         continue;
       }
-      if (!deleted && heldSha !== undefined && entry !== undefined && entry.sha !== heldSha && !suspect) {
+      if (!sticky && heldSha !== undefined && entry !== undefined && entry.sha !== heldSha && !suspect) {
         delete data.heldShas?.[key];
         this.setFlurryUntil(path, null);
         onUnhold(key);
         changed = true;
         continue;
       }
-      if (entry !== undefined && (deleted || heldSha === undefined || suspect)) {
+      if (entry !== undefined && (sticky || heldSha === undefined || suspect)) {
         if (heldSha !== entry.sha) changed = true;
         (data.heldShas ??= {})[key] = entry.sha;
       }
@@ -397,6 +483,7 @@ export class StayHolds {
     this.invalidateSets();
     if (data.heldShas) for (const key of Object.keys(data.heldShas)) if (!keptHeldSet.has(key)) delete data.heldShas[key];
     for (const path of Object.keys(data.heldWhy ?? {})) {
+      if (data.heldWhy![path] === "reopenedAfterDelete" && !looked.files.has(path) && looked.drafts?.byPath.has(path) === true) continue;
       if (data.editsHeld?.[path] === undefined && !heldPaths.has(path)) {
         delete data.heldWhy![path];
         changed = true;
@@ -417,6 +504,12 @@ export class StayHolds {
       }),
     );
     for (const path of Object.keys(data.typed ?? {})) if (!own.has(path)) delete data.typed![path];
+    for (const [from, to] of [...this.pausedRenames]) {
+      if (!looked.files.has(from) || (!looked.repo.has(to) && looked.drafts?.byPath.has(to) !== true)) {
+        this.pausedRenames.delete(from);
+        changed = true;
+      }
+    }
     if (changed) this.noteChanged();
     return { changed, releasedFlurry };
   }
@@ -473,8 +566,20 @@ export class StayHolds {
   why(looked: Looked | null, path: string, on: boolean, attachmentNote: string | null): string | null {
     if (!on) return null;
     const doc = this.ports.documentFor(path);
-    if (doc !== null && this.ports.disconnected(doc)) return attachmentNote !== null ? `${STAY_HELD.offline} ${attachmentNote}` : STAY_HELD.offline;
+    if (doc !== null && this.ports.disconnected(doc)) {
+      const renamedTo = this.pausedRenames.get(path);
+      const base = renamedTo !== undefined ? DRAFT_SAID.renamedWhileOffline(noteName(renamedTo)) : STAY_HELD.offline;
+      return attachmentNote !== null ? `${base} ${attachmentNote}` : base;
+    }
     const { data } = this.state;
+    if (data.heldWhy?.[path] === "reopenedAfterDelete" && !looked?.files.has(path) && looked?.drafts?.byPath.has(path) === true) {
+      return attachmentNote !== null ? `${STAY_HELD.reopenedAfterDelete} ${attachmentNote}` : STAY_HELD.reopenedAfterDelete;
+    }
+    const pendingTarget = !looked?.files.has(path) ? this.pendingRenameTargets.get(path) : undefined;
+    if (pendingTarget !== undefined) {
+      const words = DRAFT_SAID.renamePendingTarget(noteName(pendingTarget.from), pendingTarget.paused);
+      return attachmentNote !== null ? `${words} ${attachmentNote}` : words;
+    }
     const held = data.editsHeld?.[path];
     const reason = data.heldWhy?.[path] ?? "github";
     const own = held !== undefined && looked?.files.get(path)?.sha === held ? (reason === "closedElsewhere" && looked?.drafts?.byPath.has(path) ? STAY_HELD.closedElsewhereNew : STAY_HELD[reason]) : null;

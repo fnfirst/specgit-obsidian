@@ -1,7 +1,7 @@
 import type { LocalState } from "../disk/bases";
 import { hashText } from "../hash";
 
-export const HOLD_REASONS = ["closed", "stopped", "ended", "closedElsewhere", "flurry", "github", "tries", "deleted", "baseline"] as const;
+export const HOLD_REASONS = ["closed", "stopped", "ended", "closedElsewhere", "removedOnBranch", "reopenedAfterDelete", "flurry", "github", "tries", "deleted", "baseline"] as const;
 
 export type StayHoldReason = (typeof HOLD_REASONS)[number];
 
@@ -31,6 +31,7 @@ export interface StayData {
   heldWhy?: Record<string, StayHoldReason>;
   flurryUntil?: Record<string, number>;
   deletedAt?: Record<string, number>;
+  deletedLocally?: Record<string, number>;
   offerTold?: number;
   caseHeld?: Record<string, string>;
   attachments?: Record<string, { problems: Array<{ name: string; why: string; server?: true }>; tries: number }>;
@@ -123,6 +124,8 @@ function read(stored: unknown): StayData {
   const flurryUntil = typeof flurry === "object" && flurry !== null && !Array.isArray(flurry) && Object.values(flurry).every((at) => typeof at === "number" && Number.isFinite(at)) ? { flurryUntil: flurry as Record<string, number> } : {};
   const gone = record.deletedAt;
   const deletedAt = typeof gone === "object" && gone !== null && !Array.isArray(gone) && Object.values(gone).every((at) => typeof at === "number" && Number.isFinite(at)) ? { deletedAt: gone as Record<string, number> } : {};
+  const goneLocally = record.deletedLocally;
+  const deletedLocally = typeof goneLocally === "object" && goneLocally !== null && !Array.isArray(goneLocally) && Object.values(goneLocally).every((at) => typeof at === "number" && Number.isFinite(at)) ? { deletedLocally: goneLocally as Record<string, number> } : {};
   const toldCount = record.offerTold;
   const offerTold = typeof toldCount === "number" && Number.isInteger(toldCount) && toldCount >= 0 ? { offerTold: toldCount } : {};
   const caseMap = record.caseHeld;
@@ -136,7 +139,7 @@ function read(stored: unknown): StayData {
   const renamed = record.renameTold;
   const renameTold = typeof renamed === "object" && renamed !== null && !Array.isArray(renamed) && Object.values(renamed).every((at) => typeof at === "number" && Number.isFinite(at)) ? { renameTold: renamed as Record<string, number> } : {};
   const baselinePending = record.baselinePending === true ? { baselinePending: true as const } : {};
-  return { v: 1, baseline: isStrings(record.baseline) ? record.baseline : null, ...baselinePending, seen, guessed: isStrings(record.guessed) ? record.guessed : [], committed: isStrings(record.committed) ? record.committed : [], held: isStrings(record.held) ? record.held : [], kept: isStrings(record.kept) ? record.kept : [], burst: isStrings(record.burst) ? record.burst : [], ...heldShas, ...editsHeld, ...endedOwn, ...typed, ...roomWrote, ...ownBlobs, ...heldWhy, ...flurryUntil, ...deletedAt, ...offerTold, ...caseHeld, ...attachments, ...gitMark, ...renameTold };
+  return { v: 1, baseline: isStrings(record.baseline) ? record.baseline : null, ...baselinePending, seen, guessed: isStrings(record.guessed) ? record.guessed : [], committed: isStrings(record.committed) ? record.committed : [], held: isStrings(record.held) ? record.held : [], kept: isStrings(record.kept) ? record.kept : [], burst: isStrings(record.burst) ? record.burst : [], ...heldShas, ...editsHeld, ...endedOwn, ...typed, ...roomWrote, ...ownBlobs, ...heldWhy, ...flurryUntil, ...deletedAt, ...deletedLocally, ...offerTold, ...caseHeld, ...attachments, ...gitMark, ...renameTold };
 }
 
 export class StayState {
@@ -182,6 +185,7 @@ export class StayState {
     capRecord(this.data.ownBlobs, TYPED_KEPT);
     capRecord(this.data.endedOwn, ENDED_OWN_KEPT);
     capByTimestamp(this.data.deletedAt, MAX_DELETED_AT, (at) => at);
+    capByTimestamp(this.data.deletedLocally, MAX_DELETED_AT, (at) => at);
     capByTimestamp(this.data.renameTold, RENAME_TOLD_KEPT, (at) => at);
   }
 

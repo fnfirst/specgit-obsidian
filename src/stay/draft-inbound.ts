@@ -1,30 +1,26 @@
-import { gitBlobShaOfText } from "../changes/blob-sha";
 import { agreedOf, clearSent, RETIRED_DRAFT_TTL_MS, type CacheEntry } from "../changes/cache";
 import { notifyLookedInboundRename } from "../changes/draft-lifecycle";
 import type { Looked } from "../changes/model";
-import { unchangedHere } from "../changes/unchanged-here";
-import { Budget } from "../disk/diff";
-import { stripBom, toLf } from "../disk/line-endings";
-import { buildReviewRequest, mergeFile } from "../disk/structured-merge";
 import { CasePathIndex, type DocumentRef, noteName } from "../mapping";
 import type { Activity } from "./activity";
-import { type Case, draftCase, type Draft, draftKey, draftWriter, type Ended, type FileFacts, follows, isClean, type LeftAlone, type StayDrafts } from "./draft-state";
+import { type Case, draftCase, type Draft, draftKey, type Ended, type FileFacts, follows, type LeftAlone, type StayDrafts } from "./draft-state";
 import type { BranchFile, MainFile } from "../auth/git-copy";
 import { DraftDeletes } from "./draft-deletes";
+import { handleRemovedOnBranchCheck, notifyChoiceWithDedupe, resolvePausedRenameConflict, resolveReopenedDeletedDraft, runDraftCreate, runDraftEnd, runDraftMergeOrClassify, runDraftTake, runSettleDraftNow, syncDraftAttachments } from "./draft-hydrate";
 import { TeammateOffers } from "./draft-offers";
 import { captureRetiredInboundSource, DraftRenames, isFreshDraftAtRetired, RENAME_HOLD_MS, type RetiredInboundSource } from "./draft-renames";
 import type { End } from "./ends";
 import { caseCollisionWords, StayHolds, vaultCaseIndex } from "./holds";
 import { FIRST_WAIT_MS, MAX_WAIT_MS, NOTE_PHASE_POLICY, prefetchBranchDrafts, READS_PER_PASS } from "./inbound";
-import { changeKey } from "./outbound";
+import type { StayNoticeDedupe } from "./notice-dedupe";
 import { admitDraftReads, backfillAgreed, collectDraftEnds, computeBusyBeforeDraftRun, endedMemoOf, excludeRenameLooked, fallbackHeardDraft, fileFactsOf, finalizeDraftBusy, isFreshLocalUntitled, isSkippableDraftMerge, matchesDraftBlobOnDisk, prioritizeDraftPaths, readDraftMergeBase, snapshotDraftBusy, stepBackoff, writeDraftText, yieldQuiet } from "./outbound-pass";
 import type { StayState } from "./state";
 import type { StayPorts } from "./types";
 import { BackoffWaits, WakeClock } from "./wait";
-import { CHOICE_WORDS, DRAFT_SAID } from "./words";
+import { CHOICE_WORDS, DRAFT_SAID, STAY_HELD } from "./words";
 
-export const TEXTS_PER_PASS = 25;
-export const DRAFTS_PER_PASS = 25;
+export const TEXTS_PER_PASS = 150;
+export const DRAFTS_PER_PASS = 150;
 export const RECENT_MS = 5_000;
 export const ENDED_AFTER_MS = 60_000;
 export const UNLEVEL_ENDED_WAITS_MS = [10_000, 20_000, 40_000, 80_000, 120_000] as const;
@@ -33,7 +29,6 @@ export const UNSAVED_WAITS_MS = [5_000, 10_000, 20_000, 40_000] as const;
 export const TRANSIT_MS = 2_000;
 
 const CHOOSE_MATCHED = "This note already matches GitHub. Nothing to resolve.";
-const CHOOSE_BLOCKED = "Save or disconnect this note first, then try Choose what to keep again.";
 const CHOOSE_UNREADABLE = "specgit couldn't read GitHub's version just now. Try again in a moment.";
 
 export { RENAME_HOLD_MS };
@@ -43,6 +38,9 @@ export interface DraftContext {
   state: StayState;
   activity: Activity;
   holds?: StayHolds;
+  notices?: StayNoticeDedupe;
+  isLiveDeleted?(path: string): boolean;
+  shouldYieldDrafts?(): boolean;
   isRemoteRoom?(path: string, sha: string): boolean;
   isRemoteRoomBlob?(path: string, diskSha: string, draftBlob: string): boolean;
   noteOwnBlob?(path: string, sha: string): void;
@@ -102,9 +100,14 @@ export class DraftInbound {
   private draftTexts = new Map<string, string>();
   private prefetchedDrafts = new Map<string, BranchFile>();
   private draftsDeferred = new Set<string>();
+  private chunkCutPaths = new Set<string>();
   private known: (sha: string) => string | undefined = () => undefined;
-  private readonly awaiting = new Map<string, { sent: string; to: string | null; agreed: string }>();
+  private readonly awaiting = new Map<string, { sent: string; to: string | null; agreed?: string }>();
   private readonly retiredInboundSources = new Map<string, RetiredInboundSource>();
+  private readonly seenLiveDrafts = new Map<string, { prNumber: number | null; branch: string; group: boolean }>();
+  private readonly branchRemovedChecked = new Map<string, { tag: string; result: "present" | "removed" }>();
+  private readonly reopenedTold = new Map<string, string>();
+  private readonly pausedRenameConflicts = new Map<string, { to: string; draft: Draft }>();
   private readonly crlfMiss = new Map<string, string>();
   private readonly deciding = new Set<string>();
   private queue: Promise<void> = Promise.resolve();
@@ -135,6 +138,12 @@ export class DraftInbound {
       caseCollision: (to, from) => this.caseIndex.collision(to, from) !== null,
       holdCaseCollision: (path, key) => this.holdCaseCollision(path, key),
       holdRenamedKept: (looked, path) => this.holds.holdRenamedKept(looked, path),
+      holdPausedRename: (from, to) => this.holds.holdPausedRename(from, to),
+      clearPausedRename: (from) => this.holds.clearPausedRename(from),
+      pausedRenameTarget: (from) => this.holds.pausedRenameTarget(from),
+      setPendingRenameTargets: (targets) => this.holds.setPendingRenameTargets(targets),
+      offerPausedRenameConflict: (from, to, draft) => this.offerPausedRenameConflict(from, to, draft),
+      clearPausedRenameConflict: (from) => this.clearPausedRenameConflict(from),
       forgetEnded: (path) => this.endedMemo.delete(path),
       noteRenamed: (from, to) => {
         this.caseIndex.removeFile(from, (dir) => this.ctx.ports.vault.exists(dir));
@@ -160,7 +169,22 @@ export class DraftInbound {
       forgetEnded: (path) => this.endedMemo.delete(path),
       holdDeleted: (looked, path, deletedAt) => this.holds.holdDeleted(looked, path, deletedAt),
       noteRemoved: (path) => this.caseIndex.removeFile(path, (dir) => this.ctx.ports.vault.exists(dir)),
+      ...(ctx.isLiveDeleted ? { isLiveDeleted: (path: string) => ctx.isLiveDeleted!(path) } : {}),
     });
+  }
+
+  isRetired(path: string): boolean {
+    return this.retiredInboundSources.has(path);
+  }
+
+  evictRetiredOnHeard(path: string, sha?: string): boolean {
+    const retired = this.retiredInboundSources.get(path);
+    if (!retired) return false;
+    if (sha === undefined || sha === "" || !retired.blobs.has(sha)) {
+      this.retiredInboundSources.delete(path);
+      return true;
+    }
+    return false;
   }
 
   private holdCaseCollision(path: string, key: string): void {
@@ -180,7 +204,61 @@ export class DraftInbound {
     this.unsaved.clear();
     this.deferredUnsaved.clear();
     this.crlfMiss.clear();
+    this.seenLiveDrafts.clear();
+    this.branchRemovedChecked.clear();
+    this.reopenedTold.clear();
+    this.pausedRenameConflicts.clear();
     this.deferredRenameSources = new Set();
+  }
+
+  private offerPausedRenameConflict(from: string, to: string, draft: Draft): void {
+    const prev = this.pausedRenameConflicts.get(from);
+    if (prev?.to === to && prev.draft.blob === draft.blob) return;
+    this.pausedRenameConflicts.set(from, { to, draft });
+    const notice = DRAFT_SAID.renameConflict(noteName(from), noteName(to));
+    notifyChoiceWithDedupe({
+      ports: this.ctx.ports,
+      ...(this.ctx.notices ? { notices: this.ctx.notices } : {}),
+      path: from,
+      kind: "paused-rename-conflict",
+      words: DRAFT_SAID.renamedWhileOffline(noteName(to)),
+      label: CHOICE_WORDS.choose,
+      run: () => void this.runPausedRenameConflict(from),
+      notice,
+    });
+  }
+
+  private clearPausedRenameConflict(from: string): void {
+    if (!this.pausedRenameConflicts.delete(from)) return;
+    this.ctx.notices?.hide(from, "paused-rename-conflict");
+    this.ctx.ports.choice?.(from, null);
+  }
+
+  private runPausedRenameConflict(from: string): Promise<void> {
+    const pending = this.pausedRenameConflicts.get(from);
+    const looked = this.looked;
+    if (!pending || !looked || !this.ctx.current() || this.deciding.has(from)) return Promise.resolve();
+    this.deciding.add(from);
+    this.queue = this.queue.then(async () => {
+      try {
+        await resolvePausedRenameConflict({
+          from, to: pending.to, draft: pending.draft, looked, ports: this.ctx.ports, state: this.ctx.state, activity: this.ctx.activity, holds: this.holds,
+          ...(this.ctx.notices ? { notices: this.ctx.notices } : {}), signal: this.abort.signal,
+          readBase: (p, d, e, dr) => this.readBase(p, d, e, dr), isCurrent: () => this.ctx.current(),
+          onRenamed: (f, t, sentSha, agreedSha, dr) => {
+            this.pausedRenameConflicts.delete(f);
+            this.caseIndex.removeFile(f, (dir) => this.ctx.ports.vault.exists(dir));
+            this.caseIndex.add(t);
+            this.ctx.ports.agreed(f, null);
+            this.ctx.renameOwnBlobs?.(f, t);
+            this.endedMemo.delete(f);
+            this.settled(f);
+            this.awaiting.set(t, { sent: sentSha, to: draftKey(dr), ...(agreedSha !== undefined ? { agreed: agreedSha } : {}) });
+          },
+        });
+      } finally { this.deciding.delete(from); }
+    });
+    return this.queue;
   }
 
   private conflictTag(path: string, blob: string | null): string {
@@ -195,16 +273,21 @@ export class DraftInbound {
     this.progressed = true;
     if (this.noticed.has(path)) return;
     this.noticed.add(path);
-    if (!this.ctx.ports.aware()) {
-      this.ctx.ports.notify(DRAFT_SAID.conflict(noteName(path)), { label: DRAFT_SAID.chooseButton, run: () => void this.settleNow(path) }, { lasting: true });
-      return;
-    }
-    this.ctx.ports.choice?.(path, { words: CHOICE_WORDS.draft, label: CHOICE_WORDS.choose, run: () => void this.settleNow(path) });
-    this.ctx.ports.notify(DRAFT_SAID.conflict(noteName(path)), { label: CHOICE_WORDS.show, run: () => this.ctx.ports.openStatus?.() }, { lasting: true });
+    notifyChoiceWithDedupe({
+      ports: this.ctx.ports,
+      ...(this.ctx.notices ? { notices: this.ctx.notices } : {}),
+      path,
+      kind: "draft-conflict",
+      words: CHOICE_WORDS.draft,
+      label: DRAFT_SAID.chooseButton,
+      run: () => void this.settleNow(path),
+      notice: DRAFT_SAID.conflict(noteName(path)),
+    });
   }
 
   clearConflict(path: string): void {
     this.toldConflict.delete(path);
+    this.ctx.notices?.hide(path, "draft-conflict");
     if (this.noticed.delete(path)) this.ctx.ports.choice?.(path, null);
   }
 
@@ -322,26 +405,64 @@ export class DraftInbound {
         this.retiredInboundSources.delete(src);
       }
     }
+    for (const [from, pending] of [...this.pausedRenameConflicts]) {
+      if (!looked.files.has(from) || !drafts.byPath.has(pending.to)) this.clearPausedRenameConflict(from);
+    }
     const pairLooked = excludeRenameLooked(looked, this.ctx.sentSinceLook?.() ?? new Set(), extraSkip);
     const pairByPath = extraSkip.size > 0 ? new Map([...drafts.byPath].filter(([path]) => !extraSkip.has(path))) : drafts.byPath;
     this.renames.dropSettled(pairLooked, pairByPath);
     const renamed = await this.renames.pair(pairLooked, pairByPath);
     this.deferredRenameSources = renamed.heldFrom;
     changed += renamed.changed;
-    const paths = new Set<string>([...drafts.byPath.keys(), ...this.endedMemo.keys(), ...[...looked.files].filter(([, entry]) => entry.sent !== undefined).map(([path]) => path)]);
+    const paths = new Set<string>([...drafts.byPath.keys(), ...this.endedMemo.keys(), ...this.seenLiveDrafts.keys(), ...[...looked.files].filter(([, entry]) => entry.sent !== undefined).map(([path]) => path)]);
     const skip = new Set<string>([...renamed.paths, ...renamed.heldFrom, ...this.retiredInboundSources.keys(), ...extraSkip]);
     await this.readEnds(looked, paths, drafts, skip);
-    await this.readDrafts(looked, paths, drafts, skip);
     for (const path of [...this.unlevel.keys()]) if (!paths.has(path)) this.unlevel.delete(path);
     for (const path of [...this.crlfMiss.keys()]) if (!paths.has(path)) this.crlfMiss.delete(path);
     for (const path of [...this.cleanMerges.keys()]) if (!paths.has(path)) this.cleanMerges.delete(path);
     for (const path of [...this.attachmentWaits.keys()]) if (!paths.has(path)) this.attachmentWaits.delete(path);
     for (const path of [...this.deferredUnsaved]) if (!paths.has(path) && !renamed.heldFrom.has(path)) this.clearUnsaved(path);
     for (const path of [...this.unsaved.keys()]) if (!paths.has(path) && !renamed.heldFrom.has(path)) this.unsaved.delete(path);
-    for (const path of prioritizeDraftPaths(paths, this.ctx.ports.activePath?.() ?? null)) {
-      if (!this.ctx.current()) break;
-      if (skip.has(path)) continue;
-      if (await this.one(looked, path, drafts.byPath.get(path) ?? null, drafts.level)) changed++;
+    const ordered = prioritizeDraftPaths(paths, this.ctx.ports.activePath?.() ?? null);
+    const batched = this.ctx.ports.draftTexts !== undefined && drafts.level;
+    const drained = new Set<string>();
+    while (this.ctx.current()) {
+      const chunkSkip = drained.size > 0 ? new Set<string>([...skip, ...drained]) : skip;
+      const prevChanged = changed;
+      const prevProgressed = this.progressed;
+      const prevDrained = drained.size;
+      this.progressed = false;
+      this.draftOps = 0;
+      this.chunkCutPaths = new Set();
+      await this.readDrafts(looked, paths, drafts, chunkSkip);
+      for (const path of ordered) {
+        if (!this.ctx.current()) break;
+        if (chunkSkip.has(path)) continue;
+        if (await this.one(looked, path, drafts.byPath.get(path) ?? null, drafts.level)) changed++;
+        if (!this.chunkCutPaths.has(path)) drained.add(path);
+      }
+      const chunkProgress = changed > prevChanged || this.progressed;
+      this.progressed = prevProgressed || this.progressed;
+      const canContinue =
+        this.cut &&
+        batched &&
+        this.chunkCutPaths.size > 0 &&
+        drained.size > prevDrained &&
+        chunkProgress &&
+        this.reads < READS_PER_PASS &&
+        this.ctx.current() &&
+        !this.ctx.ports.personBusy() &&
+        !this.ctx.ports.hidden() &&
+        !this.ctx.ports.offline() &&
+        this.ctx.shouldYieldDrafts?.() !== true;
+      if (!canContinue) break;
+      this.ctx.state.save();
+      this.cut = false;
+      await (this.ctx.ports.yieldChunk ? this.ctx.ports.yieldChunk() : Promise.resolve());
+      if (!this.ctx.current() || this.ctx.ports.personBusy() || this.ctx.ports.hidden() || this.ctx.ports.offline() || this.ctx.shouldYieldDrafts?.() === true) {
+        this.cut = true;
+        break;
+      }
     }
     changed += await this.deletes.flush(looked);
     this.offers.tell(drafts);
@@ -364,9 +485,9 @@ export class DraftInbound {
       const entry = looked.files.get(path);
       if (!entry) continue;
       this.awaiting.delete(path);
-      if (entry.sha !== record.agreed) continue;
+      if (record.agreed !== undefined && entry.sha !== record.agreed) continue;
       this.ctx.ports.agreed(path, record);
-      Object.assign(entry, { sent: record.sent, agreed: record.agreed, ...(record.to === null ? {} : { sentTo: record.to }) });
+      Object.assign(entry, { sent: record.sent, ...(record.agreed !== undefined ? { agreed: record.agreed } : {}), ...(record.to === null ? {} : { sentTo: record.to }) });
       kept++;
     }
     return kept;
@@ -380,8 +501,17 @@ export class DraftInbound {
     return this.ctx.isRemoteRoomBlob?.(path, diskSha, draftBlob) === true;
   }
 
+  private isDeletedLocally(path: string): boolean {
+    if (this.ctx.ports.wasDeletedLocally !== undefined) {
+      const deleted = this.ctx.ports.wasDeletedLocally(path);
+      if (!deleted && this.ctx.state.data.deletedLocally?.[path] !== undefined) delete this.ctx.state.data.deletedLocally[path];
+      return deleted;
+    }
+    return this.ctx.state.data.deletedLocally?.[path] !== undefined;
+  }
+
   private facts(looked: Looked, path: string): FileFacts {
-    return fileFactsOf(looked, path, (one, sha) => this.isRemoteRoom(one, sha));
+    return fileFactsOf(looked, path, (one, sha) => this.isRemoteRoom(one, sha), this.isDeletedLocally(path));
   }
 
   private async leftAlone(looked: Looked, path: string, options?: { allowLive?: boolean; transientOnly?: boolean; quietWake?: boolean }): Promise<LeftAlone | null> {
@@ -497,6 +627,24 @@ export class DraftInbound {
       return false;
     }
     const same = looked.files.get(path);
+    if (same !== undefined) {
+      if (this.ctx.state.data.deletedLocally?.[path] !== undefined) delete this.ctx.state.data.deletedLocally[path];
+      this.holds.clearReopenedDeleted(path);
+      this.reopenedTold.delete(path);
+      this.ctx.notices?.hide(path, "reopened-deleted");
+    }
+    const phase = ports.phaseOf(path);
+    if (draft !== null && phase === "live") {
+      this.seenLiveDrafts.set(path, { prNumber: draft.prNumber, branch: draft.branch, group: draft.inGroup === true });
+    }
+    if (draft !== null && draft.blob !== null) {
+      this.branchRemovedChecked.delete(path);
+      this.ctx.notices?.hide(path, "removed-on-branch");
+    }
+    if (draft !== null && draft.blob === null && same !== undefined && level && !ports.disconnected(doc) && (same.sent !== undefined || phase === "live") && !this.renames.moving(looked, path, same)) {
+      const handled = await handleRemovedOnBranchCheck({ path, doc, draft, looked, ports, holds: this.holds, ...(this.ctx.notices ? { notices: this.ctx.notices } : {}), checked: this.branchRemovedChecked, isCurrent: () => this.ctx.current(), ready: () => this.ready(path, true), spendRead: () => { this.reads++; this.progressed = true; }, wait: () => this.wait(path), settled: () => this.settled(path) });
+      if (handled) return false;
+    }
     if (draft !== null && isFreshLocalUntitled(path, same)) {
       this.offers.drop(path);
       this.unlevel.delete(path);
@@ -566,21 +714,32 @@ export class DraftInbound {
     if (!draft && entry?.sent !== undefined && level && !memo && ports.now() - (entry.sentAt ?? 0) <= ENDED_AFTER_MS && (answer.kind === "none" || answer.kind === "wait")) {
       this.wake.at(ENDED_AFTER_MS - (ports.now() - (entry.sentAt ?? 0)));
     }
-    if (!draft && entry?.sent !== undefined && level && ports.now() - (entry.sentAt ?? 0) > ENDED_AFTER_MS && (answer.kind === "none" || answer.kind === "wait")) {
-      if (this.renames.moving(looked, path, entry)) {
+    const liveDraftSeen = phase === "live" ? this.seenLiveDrafts.get(path) : undefined;
+    const canCheckEnd =
+      !draft &&
+      level &&
+      same !== undefined &&
+      !memo &&
+      ((entry?.sent !== undefined && ports.now() - (entry.sentAt ?? 0) > ENDED_AFTER_MS) || liveDraftSeen !== undefined) &&
+      (answer.kind === "none" || answer.kind === "wait");
+    if (canCheckEnd) {
+      if (entry && this.renames.moving(looked, path, entry)) {
         this.waitEnd(path);
         return false;
       }
       const together = this.ends.get(path);
       if (!this.ready(path, together === undefined && !this.endsAsked.has(path))) return false;
       if (together === undefined && !this.endsAsked.has(path)) this.reads++;
-      const end = together ?? (this.endsAsked.has(path) ? "unknown" : await ports.reviewEnd(doc, entry?.sentTo?.startsWith("group:") === true));
+      const end = together ?? (this.endsAsked.has(path) ? "unknown" : await ports.reviewEnd(doc, entry?.sentTo?.startsWith("group:") === true || liveDraftSeen?.group === true));
       if (!this.ctx.current()) return false;
       if (end === "unknown" || end === "open") {
         this.waitEnd(path, end === "unknown" && this.endsAsked.has(path) ? this.endsRetryAfterMs : undefined);
         return false;
       }
-      if (end === "closed" || end === "closedUnnamed") return this.keepClosed(looked, path, end === "closedUnnamed");
+      this.seenLiveDrafts.delete(path);
+      if (end === "closed" || end === "closedUnnamed" || (phase === "live" && (end === "discarded" || end === "none"))) {
+        return this.keepClosed(looked, path, true);
+      }
       ended = end === "published" ? "published" : "discarded";
       answer = draftCase({ ...input, ended });
       if (answer.kind === "end-own" && entry?.sent !== undefined) {
@@ -588,6 +747,26 @@ export class DraftInbound {
         this.endedMemo.set(path, { sent: entry.sent, ended, base: entry.base });
         ports.agreed(path, null);
       }
+    }
+    if (answer.kind === "hold-deleted" && draft !== null) {
+      const tag = draftKey(draft) ?? draft.blob ?? draft.branch;
+      this.holds.holdReopenedDeleted(path);
+      if (this.reopenedTold.get(path) !== tag) {
+        this.reopenedTold.set(path, tag);
+        notifyChoiceWithDedupe({
+          ports,
+          ...(this.ctx.notices ? { notices: this.ctx.notices } : {}),
+          path,
+          kind: "reopened-deleted",
+          words: STAY_HELD.reopenedAfterDelete,
+          label: CHOICE_WORDS.choose,
+          run: () => void this.resolveReopened(path),
+          notice: DRAFT_SAID.reopenedAfterDelete(noteName(path)),
+        });
+      }
+      this.offers.drop(path);
+      this.clearUnsaved(path);
+      return false;
     }
     const needAttachments = draft !== null && answer.kind === "settled" && this.needsAttachments(path, draft);
     const alone = needAttachments ? await this.leftAlone(looked, path) : null;
@@ -613,6 +792,7 @@ export class DraftInbound {
     }
     if (readsDraft && (this.draftsDeferred.has(path) || this.draftOps >= DRAFTS_PER_PASS)) {
       this.cut = true;
+      this.chunkCutPaths.add(path);
       return false;
     }
     const left = await this.leftAlone(looked, path);
@@ -671,7 +851,35 @@ export class DraftInbound {
   private tellClosed(): void {
     if (this.closedNow.length === 0) return;
     const closed = this.closedNow.splice(0);
-    this.ctx.ports.notify(DRAFT_SAID.closedElsewhere(closed.map((one) => one.name), closed.some((one) => one.unnamed) ? "unknown" : "someone else"), { label: DRAFT_SAID.closedElsewhereButton, run: () => this.ctx.ports.openStatus?.() }, { lasting: true });
+    const msg = DRAFT_SAID.closedElsewhere(closed.map((one) => one.name));
+    const action = { label: DRAFT_SAID.closedElsewhereButton, run: () => this.ctx.ports.openStatus?.() };
+    const key = closed.length === 1 ? closed[0]!.name : "*";
+    if (this.ctx.notices) this.ctx.notices.show(this.ctx.ports, key, "closed-elsewhere", msg, action, { lasting: true });
+    else this.ctx.ports.notify(msg, action, { lasting: true });
+  }
+
+  private resolveReopened(path: string): Promise<void> {
+    const looked = this.looked;
+    const draft = looked?.drafts?.byPath.get(path);
+    const doc = this.ctx.ports.documentFor(path);
+    if (!looked || !draft || !doc || !this.ctx.current() || this.deciding.has(path)) return Promise.resolve();
+    this.deciding.add(path);
+    this.queue = this.queue.then(async () => {
+      try {
+        await resolveReopenedDeletedDraft({
+          path, doc, draft, ports: this.ctx.ports, state: this.ctx.state, activity: this.ctx.activity, holds: this.holds,
+          ...(this.ctx.notices ? { notices: this.ctx.notices } : {}), signal: this.abort.signal, isCurrent: () => this.ctx.current(),
+          onRestored: async (p, sha, text, agreedSha) => {
+            this.caseIndex.add(p);
+            this.awaiting.set(p, { sent: sha, to: draftKey(draft), ...(agreedSha !== undefined ? { agreed: agreedSha } : {}) });
+            this.reopenedTold.delete(p);
+            this.settled(p);
+            await this.attachments(p, doc, draft, true, text);
+          },
+        });
+      } finally { this.deciding.delete(path); }
+    });
+    return this.queue;
   }
 
   private needsAttachments(path: string, draft: Draft): boolean {
@@ -679,26 +887,8 @@ export class DraftInbound {
     return this.ctx.ports.bringAttachments !== undefined && draft.blob !== null && !(done?.blob === draft.blob && done.replaced);
   }
 
-  private async attachments(path: string, doc: DocumentRef, draft: Draft, replace = true, knownText?: string): Promise<void> {
-    const { ports } = this.ctx;
-    const done = this.attachmentsFor.get(path);
-    if (!ports.bringAttachments || draft.blob === null || (done?.blob === draft.blob && (done.replaced || !replace))) return;
-    const text = knownText ?? (await ports.vault.read(path));
-    if (text === null || !this.ctx.current()) return;
-    let completed = false;
-    try {
-      await ports.bringAttachments(doc, draft.branch, path, text, (words) => ((completed = true), ports.attachmentRow?.(path, words)), { replace });
-    } catch {
-      ports.diagnose("the attachments of a draft could not be brought in");
-    }
-    if (!this.ctx.current()) return;
-    if (completed) {
-      this.attachmentWaits.delete(path);
-      this.attachmentsFor.set(path, { blob: draft.blob, replaced: replace || (done?.blob === draft.blob && done.replaced) });
-      return;
-    }
-    const until = stepBackoff(this.attachmentWaits, path, ports.now(), UNLEVEL_ENDED_WAITS_MS);
-    if (until !== null) this.wake.until(until, ports.now());
+  private attachments(path: string, doc: DocumentRef, draft: Draft, replace = true, knownText?: string): Promise<void> {
+    return syncDraftAttachments({ path, doc, draft, replace, ...(knownText !== undefined ? { knownText } : {}), ports: this.ctx.ports, attachmentsFor: this.attachmentsFor, attachmentWaits: this.attachmentWaits, waitsMs: UNLEVEL_ENDED_WAITS_MS, isCurrent: () => this.ctx.current(), stepWait: stepBackoff, onWakeUntil: (until, now) => this.wake.until(until, now) });
   }
 
   noteInitial(looked: Looked): void {
@@ -753,152 +943,24 @@ export class DraftInbound {
     return there;
   }
 
-  private async take(path: string, doc: DocumentRef, looked: Looked, draft: Draft, knownMine?: string): Promise<boolean> {
-    const { ports } = this.ctx;
-    const entry = looked.files.get(path)!;
-    const there = await this.readDraft(path, doc, draft);
-    if (there === null) return false;
-    const mine = knownMine ?? (await ports.vault.read(path));
-    if (mine === null || gitBlobShaOfText(mine) !== entry.sha) return false;
-    const wrote = await this.writeText(path, mine, there.text);
-    if (!wrote.ok) return false;
-    this.agreeDraft(path, entry, { sent: there.sha, to: draftKey(draft), agreed: gitBlobShaOfText(wrote.text) });
-    this.settled(path);
-    this.clearConflict(path);
-    this.ctx.onResolved?.(path);
-    await this.attachments(path, doc, draft, true, wrote.text);
-    return wrote.changed;
+  private take(path: string, doc: DocumentRef, looked: Looked, draft: Draft, knownMine?: string): Promise<boolean> {
+    return runDraftTake({ path, doc, looked, draft, ...(knownMine !== undefined ? { knownMine } : {}), ports: this.ctx.ports, readDraft: (p, d, dr) => this.readDraft(p, d, dr), writeText: (p, m, t) => this.writeText(p, m, t), agreeDraft: (p, e, a) => this.agreeDraft(p, e, a), settled: (p) => this.settled(p), clearConflict: (p) => this.clearConflict(p), ...(this.ctx.onResolved ? { onResolved: (p: string) => this.ctx.onResolved!(p) } : {}), attachments: (p, d, dr, r, k) => this.attachments(p, d, dr, r, k) });
   }
 
-  private async create(path: string, doc: DocumentRef, draft: Draft): Promise<boolean> {
-    const { ports, activity, state } = this.ctx;
-    const there = await this.readDraft(path, doc, draft);
-    if (there === null) return false;
-    activity.ownWrite(path);
-    const made = await ports.vault.create(path, there.text);
-    if (made !== "created") {
-      activity.notWritten(path);
-      if (made === "exists" && !ports.vault.exists(path)) {
-        this.holdCaseCollision(path, there.sha);
-        return false;
-      }
-      this.wait(path);
-      return false;
-    }
-    this.caseIndex.add(path);
-    state.data.committed.push(changeKey({ kind: "new", path }));
-    this.awaiting.set(path, { sent: there.sha, to: draftKey(draft), agreed: gitBlobShaOfText(there.text) });
-    this.settled(path);
-    await this.attachments(path, doc, draft, true, there.text);
-    return true;
+  private create(path: string, doc: DocumentRef, draft: Draft): Promise<boolean> {
+    return runDraftCreate({ path, doc, draft, ports: this.ctx.ports, activity: this.ctx.activity, state: this.ctx.state, caseIndex: this.caseIndex, awaiting: this.awaiting, readDraft: (p, d, dr) => this.readDraft(p, d, dr), holdCaseCollision: (p, k) => this.holdCaseCollision(p, k), wait: (p) => this.wait(p), settled: (p) => this.settled(p), attachments: (p, d, dr, r, k) => this.attachments(p, d, dr, r, k) });
   }
 
   private readBase(path: string, doc: DocumentRef, entry: Pick<CacheEntry, "sent" | "base"> | undefined, draft: Pick<Draft, "branch" | "prNumber" | "inGroup">, countRead = false): Promise<string | null> {
     return readDraftMergeBase(this.ctx.ports, path, doc, entry, draft, countRead ? () => void this.reads++ : undefined);
   }
 
-  private async mergeOrClassify(path: string, doc: DocumentRef, looked: Looked, draft: Draft, knownMine?: string): Promise<boolean> {
-    const { ports } = this.ctx;
-    const entry = looked.files.get(path)!;
-    if (this.told(path, draft.blob)) return false;
-    const there = await this.readDraft(path, doc, draft);
-    if (there === null) return false;
-    const mine = knownMine ?? (await ports.vault.read(path));
-    if (!this.ctx.current() || mine === null || gitBlobShaOfText(mine) !== entry.sha) return false;
-    const base = await this.readBase(path, doc, entry, draft, true);
-    if (!this.ctx.current()) return false;
-    if (base === null) {
-      this.wait(path);
-      return false;
-    }
-    const merged = mergeFile(path, stripBom(toLf(base)), stripBom(toLf(mine)), stripBom(toLf(there.text)), new Budget(400));
-    if (merged.kind === "conflict") {
-      this.cleanMerges.delete(path);
-      this.tellConflict(path, there.sha);
-      this.settled(path);
-      return false;
-    }
-    if (!this.holds.isEditHeld(path, entry.sha)) {
-      const cleanKey = `${entry.sha}|${draft.blob ?? there.sha}`;
-      if (this.cleanMerges.get(path) !== cleanKey) {
-        this.cleanMerges.set(path, cleanKey);
-        this.progressed = true;
-      }
-      this.clearConflict(path);
-      this.settled(path);
-      return false;
-    }
-    const wrote = await this.writeText(path, mine, merged.text);
-    if (!wrote.ok) return false;
-    const nextSha = gitBlobShaOfText(wrote.text);
-    const holdsDraft = stripBom(toLf(wrote.text)) === stripBom(toLf(there.text));
-    this.agreeDraft(path, entry, { sent: there.sha, to: draftKey(draft), ...(holdsDraft ? { agreed: nextSha } : {}) });
-    if (holdsDraft) this.holds.clearEditHold(path);
-    else this.holds.advanceEditHold(path, entry.sha, nextSha);
-    if (!wrote.changed) this.rescan = true;
-    this.settled(path);
-    this.clearConflict(path);
-    if (holdsDraft) this.ctx.onResolved?.(path);
-    await this.attachments(path, doc, draft);
-    return wrote.changed;
+  private mergeOrClassify(path: string, doc: DocumentRef, looked: Looked, draft: Draft, knownMine?: string): Promise<boolean> {
+    return runDraftMergeOrClassify({ path, doc, looked, draft, ...(knownMine !== undefined ? { knownMine } : {}), ports: this.ctx.ports, holds: this.holds, cleanMerges: this.cleanMerges, isCurrent: () => this.ctx.current(), told: (p, b) => this.told(p, b), readDraft: (p, d, dr) => this.readDraft(p, d, dr), readBase: (p, d, e, dr, c) => this.readBase(p, d, e, dr, c), writeText: (p, m, t) => this.writeText(p, m, t), agreeDraft: (p, e, a) => this.agreeDraft(p, e, a), tellConflict: (p, b) => this.tellConflict(p, b), clearConflict: (p) => this.clearConflict(p), wait: (p) => this.wait(p), settled: (p) => this.settled(p), markProgressed: () => void (this.progressed = true), markRescan: () => void (this.rescan = true), ...(this.ctx.onResolved ? { onResolved: (p: string) => this.ctx.onResolved!(p) } : {}), attachments: (p, d, dr) => this.attachments(p, d, dr) });
   }
 
-  private async end(path: string, doc: DocumentRef, looked: Looked, kind: "settle" | "restore" | "end-own", discarded: boolean, choose = false): Promise<boolean> {
-    const { ports, state } = this.ctx;
-    const entry = looked.files.get(path)!;
-    const batched = this.mainOf(path);
-    if (batched === null) this.reads++;
-    const main = batched ?? (await ports.gitFile(doc));
-    if (!this.ctx.current()) return false;
-    if (main.kind === "unreadable") {
-      if (choose) ports.notify(CHOOSE_UNREADABLE);
-      this.wait(path);
-      return false;
-    }
-    if (main.kind === "absent") {
-      if (this.renames.moving(looked, path, entry)) {
-        this.waitEnd(path);
-        return false;
-      }
-      await this.deletes.absentMain(path, doc, entry.sha, looked, kind);
-      return false;
-    }
-    const mine = await ports.vault.read(path);
-    if (mine === null || (!choose && gitBlobShaOfText(mine) !== entry.sha)) {
-      if (choose && mine === null) ports.notify(CHOOSE_UNREADABLE);
-      return false;
-    }
-    let target = main.text;
-    if (kind === "end-own") {
-      const sentSha = this.endedMemo.get(path)?.sent ?? entry.sent!;
-      const base = sentSha === main.sha ? main.text : (this.reads++, await ports.blobText(doc, sentSha));
-      const merged = mergeFile(path, base === null ? null : stripBom(toLf(base)), stripBom(toLf(mine)), stripBom(toLf(main.text)), new Budget(400));
-      if (merged.kind === "conflict") {
-        if (!choose) {
-          this.tellConflict(path, `ended|${main.sha}`);
-          return false;
-        }
-        const chosen = await ports.chooseWhatToKeep(buildReviewRequest(path, merged.review, { other: "github", signal: this.abort.signal }));
-        if (chosen === null || !this.ctx.current()) return false;
-        target = chosen;
-      } else target = merged.text;
-    }
-    const wrote = await this.writeText(path, mine, target, { confirmed: choose, notifyOnFail: choose });
-    if (!wrote.ok) return false;
-    ports.recordBase(path, doc, toLf(main.text), main.text);
-    ports.rebase(path, main.sha);
-    if (state.data.seen) state.data.seen[path] = main.sha;
-    ports.agreed(path, null);
-    this.ctx.clearOwnBlobs?.(path);
-    this.endedMemo.delete(path);
-    if (kind === "end-own" && discarded) this.holds.holdEnded(path, gitBlobShaOfText(wrote.text));
-    this.settled(path);
-    this.clearConflict(path);
-    this.ctx.onResolved?.(path);
-    if (kind === "restore" && wrote.changed) ports.notify(DRAFT_SAID.discarded(noteName(path)));
-    if (choose && !wrote.changed) ports.notify(CHOOSE_MATCHED);
-    if (!wrote.changed) this.rescan = true;
-    return wrote.changed;
+  private end(path: string, doc: DocumentRef, looked: Looked, kind: "settle" | "restore" | "end-own", discarded: boolean, choose = false): Promise<boolean> {
+    return runDraftEnd({ path, doc, looked, kind, discarded, choose, ports: this.ctx.ports, state: this.ctx.state, holds: this.holds, renames: this.renames, deletes: this.deletes, endedMemo: this.endedMemo, signal: this.abort.signal, isCurrent: () => this.ctx.current(), mainOf: (p) => this.mainOf(p), spendRead: () => void this.reads++, wait: (p) => this.wait(p), waitEnd: (p) => this.waitEnd(p), tellConflict: (p, b) => this.tellConflict(p, b), writeText: (p, m, t, o) => this.writeText(p, m, t, o), ...(this.ctx.clearOwnBlobs ? { clearOwnBlobs: (p: string) => this.ctx.clearOwnBlobs!(p) } : {}), settled: (p) => this.settled(p), clearConflict: (p) => this.clearConflict(p), ...(this.ctx.onResolved ? { onResolved: (p: string) => this.ctx.onResolved!(p) } : {}), markRescan: () => void (this.rescan = true) });
   }
 
   private settleNow(path: string): Promise<void> {
@@ -921,73 +983,9 @@ export class DraftInbound {
     }
     this.deciding.add(path);
     this.queue = this.queue.then(async () => {
-      const { ports } = this.ctx;
       try {
-        if (!this.ctx.current() || this.abort.signal.aborted) return;
-        const phase = ports.phaseOf(path);
-        if (!NOTE_PHASE_POLICY[phase].allowsStayOutbound) {
-          const mainMoved = looked.repo.has(path) && looked.files.get(path)?.base !== looked.repo.get(path);
-          if (draft && phase === "live" && mainMoved && !(await ports.vault.hasUnsavedText(path))) ports.settleReview(path);
-          else ports.notify(CHOOSE_BLOCKED);
-          return;
-        }
-        if (!draft) {
-          await this.end(path, doc, looked, "end-own", false, true);
-          ports.lookAgain();
-          return;
-        }
-        const there = await ports.draftFile(doc, draft.branch);
-        const mine = await ports.vault.read(path);
-        if (!this.ctx.current()) return;
-        if (there.kind === "absent") {
-          this.clearConflict(path);
-          this.ctx.onResolved?.(path);
-          ports.notify(CHOOSE_MATCHED);
-          ports.lookAgain();
-          return;
-        }
-        if (there.kind !== "file" || mine === null) {
-          ports.notify(CHOOSE_UNREADABLE);
-          ports.lookAgain();
-          return;
-        }
-        const entry = looked.files.get(path);
-        if (isFreshLocalUntitled(path, entry)) return;
-        if (stripBom(toLf(mine)) === stripBom(toLf(there.text))) {
-          this.agreeDraft(path, entry, { sent: there.sha, to: draftKey(draft), agreed: gitBlobShaOfText(mine) });
-          this.clearConflict(path);
-          this.ctx.onResolved?.(path);
-          ports.notify(CHOOSE_MATCHED);
-          ports.lookAgain();
-          return;
-        }
-        const base = await this.readBase(path, doc, entry, draft);
-        if (!this.ctx.current()) return;
-        const merged = mergeFile(path, base === null ? null : stripBom(toLf(base)), stripBom(toLf(mine)), stripBom(toLf(there.text)), new Budget(400));
-        const mineSha = gitBlobShaOfText(mine);
-        const clean = this.isRemoteRoom(path, mineSha) || (entry !== undefined && mineSha === entry.sha && isClean({ sha: entry.sha, ...(agreedOf(entry) !== undefined ? { agreed: agreedOf(entry)! } : {}), unchanged: unchangedHere(entry) }));
-        let chosen: string | null;
-        if (clean) chosen = there.text;
-        else if (merged.kind === "clean") chosen = merged.text;
-        else {
-          const writer = draftWriter(draft);
-          const other = writer !== null && writer.toLowerCase() !== ports.login().toLowerCase() ? { teammate: writer } : ("github" as const);
-          chosen = await ports.chooseWhatToKeep(buildReviewRequest(path, merged.review, { other, signal: this.abort.signal }));
-        }
-        if (chosen === null || !this.ctx.current()) return;
-        const wrote = await this.writeText(path, mine, chosen, { confirmed: true, notifyOnFail: true });
-        if (!wrote.ok) return;
-        const holdsDraft = stripBom(toLf(wrote.text)) === stripBom(toLf(there.text));
-        this.agreeDraft(path, entry, { sent: there.sha, to: draftKey(draft), ...(holdsDraft ? { agreed: gitBlobShaOfText(wrote.text) } : {}) });
-        this.clearConflict(path);
-        this.ctx.onResolved?.(path);
-        ports.lookAgain();
-      } catch {
-        ports.diagnose(draft ? "a choice between a note and its draft could not be applied" : "a choice between a note and the published version could not be applied");
-        ports.notify(CHOOSE_UNREADABLE);
-      } finally {
-        this.deciding.delete(path);
-      }
+        await runSettleDraftNow({ path, doc, draft, looked, ports: this.ctx.ports, signal: this.abort.signal, isCurrent: () => this.ctx.current(), isRemoteRoom: (p, sha) => this.isRemoteRoom(p, sha), endOwn: (p, d, l) => this.end(p, d, l, "end-own", false, true), readBase: (p, d, e, dr) => this.readBase(p, d, e, dr), writeText: (p, m, t) => this.writeText(p, m, t, { confirmed: true, notifyOnFail: true }), agreeDraft: (p, e, a) => this.agreeDraft(p, e, a), clearConflict: (p) => this.clearConflict(p), ...(this.ctx.onResolved ? { onResolved: (p: string) => this.ctx.onResolved!(p) } : {}) });
+      } finally { this.deciding.delete(path); }
     });
     return this.queue;
   }

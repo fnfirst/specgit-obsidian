@@ -46,7 +46,13 @@ export const ADD_REVIEWER_DESCRIPTION = "They'll get a GitHub notification with 
 export const MOVED_BACK: Words = { title: "Moved back to draft", description: "Submit it again when it's ready." };
 export const MOVE_BACK_FAILED = "Couldn't move it back to a draft";
 
-export const publishConfirm = (noun: Noun = "document") => ({ title: `Publish this ${noun}?`, description: "Your changes become the official version everyone sees.", confirm: "Publish" }) as const;
+export const publishConfirm = (noun: Noun = "document", options?: { deleted?: boolean }) => ({
+  title: `Publish this ${noun}?`,
+  description: options?.deleted
+    ? `This removes the ${noun} from the official version.`
+    : "Your changes become the official version everyone sees.",
+  confirm: "Publish",
+}) as const;
 export const PUBLISH_CONFIRM = publishConfirm();
 export const PUBLISHED: Words = { title: "Published", description: "Your changes are now live." };
 export const ALREADY_PUBLISHED: Words = { title: "Already published", description: "This review was already published on GitHub." };
@@ -205,11 +211,22 @@ export const unsentSentence = (unsent: number, count: number): string | null =>
 
 export const submitReviewsWords = (reviews: number): string | null => (reviews > 1 ? `This sends ${reviews} reviews, one for each.` : null);
 
-export function setPublishConfirm(names: readonly string[], count: number, withBoard = false, quota?: PublishQuota | null, unsent = 0, publishes = count): { title: string; description: string; confirm: string } {
+export const deletedPublishSentence = (deleted: number, count: number, noun: Noun = "note"): string | null =>
+  deleted <= 0
+    ? null
+    : deleted === 1 && count === 1
+      ? `This removes the ${noun} from the official version.`
+      : deleted === count
+        ? `This removes these ${noun}s from the official version.`
+        : deleted === 1
+          ? `This removes 1 ${noun} from the official version.`
+          : `This removes ${deleted} ${noun}s from the official version.`;
+
+export function setPublishConfirm(names: readonly string[], count: number, withBoard = false, quota?: PublishQuota | null, unsent = 0, publishes = count, deleted = 0, noun: Noun = "note"): { title: string; description: string; confirm: string } {
   const board = count > 1 && withBoard ? "Notes publish first and the board last, so its cards never point at unpublished notes." : "";
   return {
     title: count === 1 ? "Publish 1 file?" : `Publish ${count} files together?`,
-    description: [`${names.join(", ")}.`, board, unsentSentence(unsent, count), publishQuotaSentence(publishes, quota)].filter(Boolean).join(" "),
+    description: [`${names.join(", ")}.`, deletedPublishSentence(deleted, count, noun), board, unsentSentence(unsent, count), publishQuotaSentence(publishes, quota)].filter(Boolean).join(" "),
     confirm: "Publish",
   };
 }

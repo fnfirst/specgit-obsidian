@@ -17,6 +17,7 @@ const NOT_READY = "specgit is catching this note up. Try again in a moment.";
 export class Review {
   private asked: AbortController | null = null;
   private snapshot: Snapshot = { mine: "", theirs: "" };
+  private githubSide = false;
 
   constructor(
     private readonly services: EditorServices,
@@ -31,10 +32,12 @@ export class Review {
     const asked = new AbortController();
     this.asked = asked;
     this.snapshot = outcome.snapshot;
+    this.githubSide = outcome.other === "github";
     try {
       const text = await this.services.review({
         kind: "text",
         name: this.host.name(),
+        ...(outcome.other ? { other: outcome.other } : {}),
         regions: outcome.regions,
         fromBase: outcome.fromBase,
         settle: () => this.settle(),
@@ -49,12 +52,15 @@ export class Review {
   withdraw(): void {
     this.asked?.abort();
     this.asked = null;
+    this.githubSide = false;
   }
 
   private settle(): Settle {
     const room = this.host.room();
+    const mine = this.host.text();
+    if (this.githubSide) return mine === this.snapshot.mine ? null : { error: NOT_READY };
     if (!room?.bindable) return { error: NOT_READY };
-    const [mine, theirs] = [this.host.text(), toLf(room.text.toJSON())];
+    const theirs = toLf(room.text.toJSON());
     if (mine === this.snapshot.mine && theirs === this.snapshot.theirs) return null;
     const again = this.host.meet(mine, room);
     if (again.kind === "review") {
@@ -65,6 +71,6 @@ export class Review {
       this.snapshot = { mine, theirs };
       return { regions: [{ kind: "same", text: again.text }] };
     }
-    return { error: again.kind === "wait" ? NOT_READY : again.why };
+    return { error: again.kind === "wait" || again.kind === "behind" ? NOT_READY : again.why };
   }
 }

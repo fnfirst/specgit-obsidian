@@ -2,11 +2,13 @@ import { WebSocketStatus } from "@hocuspocus/provider";
 import type { Awareness } from "y-protocols/awareness";
 import type * as Y from "yjs";
 import { AuthError } from "../auth/errors";
+import type { BridgeReason, RoomTokenAnswer } from "../auth/token-source";
 import type { DocumentRef } from "../mapping";
 import { type Lease, rejoinDelay, type SocketPool } from "../network/sockets";
 import { ROOM_DIVERGED_MESSAGE, ROOM_ENDED_REASON, ROOM_OVER_BUDGET, ROOM_TOO_LARGE, sessionSeedClaim } from "../protocol";
 import type { RoomSteps, RoomToken, TokenSource } from "../token-source";
 import { sameAccount, tokenSub } from "./account";
+import type { BridgeHint } from "./bridge-requests";
 import { GuardedProvider, sameLineage } from "./lineage";
 
 export type Stop = "diverged" | "too_large" | "deleted";
@@ -14,6 +16,7 @@ export type Stop = "diverged" | "too_large" | "deleted";
 export interface Transport {
   readonly name: string;
   readonly steps: RoomSteps | null;
+  readonly bridgeHint?: BridgeHint | null;
   setSteps(steps: RoomSteps | null): void;
   readonly synced: boolean;
   readonly acknowledged: boolean;
@@ -38,9 +41,28 @@ interface TokenEvents {
   deleted(): void;
   outdated(message: string): void;
   steps(steps: RoomSteps | null): void;
+  bridgeHint(hint: BridgeHint | null): void;
 }
 
-function tokensFor(ref: DocumentRef, source: TokenSource, first: RoomToken, now: () => number, on: TokenEvents, session: () => string | null): () => Promise<string> {
+function hintOfToken(token: RoomTokenAnswer): BridgeHint | null {
+  const wait = typeof token.bridgeWaitSeconds === "number" && Number.isFinite(token.bridgeWaitSeconds) && token.bridgeWaitSeconds > 0 ? token.bridgeWaitSeconds : undefined;
+  const reason: BridgeReason | undefined = token.bridgeReason === "full" ? "full" : undefined;
+  return wait === undefined && reason === undefined ? null : { ...(wait === undefined ? {} : { waitSeconds: wait }), ...(reason === undefined ? {} : { reason }) };
+}
+
+type ActiveTokenSource = Pick<TokenSource, "roomToken"> & {
+  roomToken(doc: DocumentRef, options?: { session?: string | null; active?: boolean }): Promise<RoomTokenAnswer>;
+};
+
+function tokensFor(
+  ref: DocumentRef,
+  source: ActiveTokenSource,
+  first: RoomToken,
+  now: () => number,
+  on: TokenEvents,
+  session: () => string | null,
+  isActive?: (ref: DocumentRef) => boolean,
+): () => Promise<string> {
   const issued = now();
   const account = tokenSub(first.token);
   let unused: string | null = first.token;
@@ -48,9 +70,9 @@ function tokensFor(ref: DocumentRef, source: TokenSource, first: RoomToken, now:
     const given = unused;
     unused = null;
     if (given !== null && now() - issued < FIRST_TOKEN_MAX_AGE_MS) return given;
-    let fresh: RoomToken;
+    let fresh: RoomTokenAnswer;
     try {
-      fresh = await source.roomToken(ref, { session: session() });
+      fresh = await source.roomToken(ref, { session: session(), ...(isActive?.(ref) ? { active: true } : {}) });
     } catch (error) {
       if (error instanceof AuthError && (error.code === "room_ended" || error.code === "signed_out")) on.startOver();
       if (error instanceof AuthError && error.code === "document_deleted") on.deleted();
@@ -64,6 +86,7 @@ function tokensFor(ref: DocumentRef, source: TokenSource, first: RoomToken, now:
     }
     on.readOnly(fresh.readOnly === true);
     on.steps(fresh.steps ?? null);
+    on.bridgeHint(hintOfToken(fresh));
     return fresh.token;
   };
 }
@@ -110,6 +133,7 @@ class HocuspocusTransport implements Transport {
     doc: Y.Doc,
     private isReadOnly: boolean,
     private latestSteps: RoomSteps | null,
+    private latestBridgeHint: BridgeHint | null = null,
   ) {
     provider.on("synced", () => {
       this.rejoins = 0;
@@ -181,6 +205,16 @@ class HocuspocusTransport implements Transport {
 
   get steps(): RoomSteps | null {
     return this.latestSteps;
+  }
+
+  get bridgeHint(): BridgeHint | null {
+    return this.latestBridgeHint;
+  }
+
+  setBridgeHint(hint: BridgeHint | null): void {
+    if (hint === null && this.latestBridgeHint === null) return;
+    this.latestBridgeHint = hint;
+    this.changed();
   }
 
   setSteps(steps: RoomSteps | null): void {
@@ -282,14 +316,35 @@ class HocuspocusTransport implements Transport {
   }
 }
 
-export function hocuspocusTransport(sockets: SocketPool, tokens: TokenSource, now: () => number = Date.now): OpenTransport {
+export function hocuspocusTransport(
+  sockets: SocketPool,
+  tokens: TokenSource,
+  now: () => number = Date.now,
+  isActive?: (ref: DocumentRef) => boolean,
+): OpenTransport {
+  const source = tokens as ActiveTokenSource;
   return async (ref, doc, awareness) => {
-    const first = await tokens.roomToken(ref, { session: sessionSeedClaim(doc) });
+    const first = await source.roomToken(ref, { session: sessionSeedClaim(doc), ...(isActive?.(ref) ? { active: true } : {}) });
     const lease = sockets.lease(first.url);
     let transport: HocuspocusTransport | null = null;
-    const token = tokensFor(ref, tokens, first, now, { readOnly: (readOnly) => transport?.setReadOnly(readOnly), startOver: () => transport?.restart(), deleted: () => transport?.stopForDeleted(), outdated: (message) => transport?.stopForOutdated(message), steps: (steps) => transport?.setSteps(steps) }, () => sessionSeedClaim(doc));
+    const token = tokensFor(
+      ref,
+      source,
+      first,
+      now,
+      {
+        readOnly: (readOnly) => transport?.setReadOnly(readOnly),
+        startOver: () => transport?.restart(),
+        deleted: () => transport?.stopForDeleted(),
+        outdated: (message) => transport?.stopForOutdated(message),
+        steps: (steps) => transport?.setSteps(steps),
+        bridgeHint: (hint) => transport?.setBridgeHint(hint),
+      },
+      () => sessionSeedClaim(doc),
+      isActive,
+    );
     const provider = new ManagedProvider({ websocketProvider: lease.socket, name: first.room, document: doc, awareness, token });
-    transport = new HocuspocusTransport(provider, lease, first.room, doc, first.readOnly === true, first.steps ?? null);
+    transport = new HocuspocusTransport(provider, lease, first.room, doc, first.readOnly === true, first.steps ?? null, hintOfToken(first));
     return transport;
   };
 }

@@ -29,22 +29,29 @@ export const DRAFT_SAID = {
   discarded: (name: string): string => `The unpublished changes to ${name} were dropped, so it shows the published version again.`,
   offer: (by: string, name: string): string => `${by} has unpublished changes to ${name}.`,
   offerButton: "Add to my note",
-  offerTogether: (count: number): string => `${count === 1 ? "1 note has" : `${count} notes have`} changes you can add.`,
+  offerTogether: (count: number): string => `Other people have unpublished changes to ${count} ${count === 1 ? "note" : "notes"}.`,
   offerTogetherButton: "Show them",
   offerTogetherPlain: (count: number): string => `Other people have unpublished changes to ${count} ${count === 1 ? "note" : "notes"}.`,
   offerTogetherPlainButton: "Add them to my notes",
-  renameKept: (name: string, newName: string): string => `${name} was renamed to ${newName} elsewhere, and you changed it here. Both are in Changes.`,
+  renameKept: (name: string, newName: string, editedLocally = true): string =>
+    editedLocally
+      ? `${name} was renamed to ${newName} elsewhere, and you changed it here. Both are in Status.`
+      : `${name} was renamed to ${newName} elsewhere. Both are in Status.`,
+  renamedWhileOffline: (newName: string): string => `Renamed to ${newName} on GitHub. Resume sync to update.`,
+  renamePendingTarget: (oldName: string, paused = false): string =>
+    paused ? `Renamed from ${oldName}. Resume sync to update.` : `Waiting for ${oldName} to finish renaming.`,
+  renameConflict: (name: string, newName: string): string => `${name} was renamed to ${newName} on GitHub, and changed here. Choose what to keep.`,
   away: (count: number): string => `specgit added changes to ${count === 1 ? "1 note" : `${count} notes`} while this window was hidden.`,
   theirsDraft: (by: string, name: string): string => `${by} has unpublished changes to ${name}.`,
   theirsInReview: (by: string): string => `${by} has this file in review. It may publish soon.`,
   chooseButton: "Choose what to keep",
-  closedElsewhere: (names: readonly string[], byWhom: "someone else" | "unknown" = "someone else"): string => {
-    const by = byWhom === "someone else" ? " by someone else" : "";
-    return names.length === 1
-      ? `The review of ${names[0]} was closed on GitHub${by}. Your note keeps the changes.`
-      : `${names.length} reviews were closed on GitHub${by}. Your notes keep the changes.`;
-  },
+  closedElsewhere: (names: readonly string[], _byWhom: "someone else" | "unknown" = "someone else"): string =>
+    names.length === 1
+      ? `The review of ${names[0]} was closed on GitHub. Your note keeps the changes.`
+      : `${names.length} reviews were closed on GitHub. Your notes keep the changes.`,
   closedElsewhereButton: "Show them",
+  removedOnBranch: (name: string): string => `${name} was removed from its review on GitHub. Your note stays here.`,
+  reopenedAfterDelete: (name: string): string => `${name} was deleted here, then reopened on GitHub. Choose what to keep.`,
   deletedKept: (name: string): string => `${name} was deleted on GitHub. Your note keeps your changes. Submit it to bring it back.`,
 } as const;
 
@@ -52,8 +59,10 @@ export const STAY_HELD = {
   closed: "Changed while Obsidian was closed. Not saved yet.",
   stopped: "Review stopped. Edit the note to save it again.",
   ended: "Review ended. Edit the note to save it again.",
-  closedElsewhere: "Its review was closed on GitHub.",
+  closedElsewhere: "Closed on GitHub. Changes kept here.",
   closedElsewhereNew: "Its review was closed, and someone started a new one.",
+  removedOnBranch: "Removed on GitHub. Kept here.",
+  reopenedAfterDelete: "Deleted here. Reopened on GitHub.",
   flurry: "Changed with many files at once. Not saved yet.",
   group: "Waiting for its group. Your changes are safe here.",
   github: "Changed or deleted on GitHub. Not saved yet.",

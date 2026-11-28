@@ -2562,6 +2562,27 @@ button.specgit-button.is-warning:hover:not(:disabled) {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.sp-theme-obsidian .sp-name-group {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  flex: 0 1 auto;
+  min-width: 3rem;
+  overflow: hidden;
+}
+.sp-theme-obsidian .sp-name-group > .sp-name {
+  min-width: 2rem;
+}
+.sp-theme-obsidian .sp-folder {
+  flex: 0 2 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--sp-faint, var(--sp-muted));
+  font-size: 0.88em;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .sp-theme-obsidian .sp-name-link {
   display: block;
   padding: 0;
@@ -2665,15 +2686,8 @@ button.specgit-button.is-warning:hover:not(:disabled) {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.sp-theme-obsidian .sp-edge {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex: none;
-  width: 3.75rem;
-  min-height: 24px;
-}
+.sp-theme-obsidian .sp-edge { position: relative; display: inline-flex; align-items: center; justify-content: flex-end; flex: none; width: 3.75rem; min-height: 24px; }
+.sp-theme-obsidian .sp-edge.sp-edge-no-when { width: 28px; }
 .sp-theme-obsidian .sp-edge .sp-more {
   position: absolute;
   inset-block: 50% auto;
@@ -2707,9 +2721,11 @@ button.specgit-button.is-warning:hover:not(:disabled) {
   background: var(--sp-live);
 }
 .sp-theme-obsidian .sp-line-2 > .sp-reason {
-  order: 5;
-  flex: 1 1 100%;
-  white-space: normal;
+  flex: 1 1 6rem;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .sp-theme-obsidian .sp-row-button {
   min-height: 26px;
@@ -2748,6 +2764,15 @@ button.specgit-button.is-warning:hover:not(:disabled) {
 }
 .sp-theme-obsidian .sp-member-deleted .sp-name-link {
   color: var(--sp-muted);
+}
+.sp-theme-obsidian .sp-member-resolve {
+  min-height: 22px;
+  padding: 1px 7px;
+  font-size: 0.9em;
+  margin-inline-start: auto;
+}
+.sp-theme-obsidian .sp-member-deleted .sp-more {
+  margin-inline-start: 0;
 }
 .sp-theme-obsidian .sp-member .sp-more {
   margin-inline-start: auto;
@@ -2816,7 +2841,8 @@ button.specgit-button.is-warning:hover:not(:disabled) {
 }
 .sp-theme-obsidian .sp-pill-changes-requested,
 .sp-theme-obsidian .sp-pill-out-of-date,
-.sp-theme-obsidian .sp-pill-held {
+.sp-theme-obsidian .sp-pill-held,
+.sp-theme-obsidian .sp-pill-offline {
   --pill: var(--sp-warning);
 }
 .sp-theme-obsidian .sp-pill-ready,
@@ -2990,6 +3016,12 @@ button.specgit-button.is-warning:hover:not(:disabled) {
   align-items: center;
   gap: 6px;
   color: var(--sp-muted);
+}
+.sp-theme-obsidian .sp-live-btn {
+  min-height: 24px;
+  padding: 2px 8px;
+  font-size: 0.9em;
+  color: var(--sp-fg);
 }
 .sp-theme-obsidian .sp-link.sp-live-connect {
   color: var(--sp-fg);
@@ -3220,6 +3252,19 @@ button.specgit-button.is-warning:hover:not(:disabled) {
   align-items: center;
   gap: 8px;
   padding: var(--sp-row-gap) 0;
+}
+.sp-theme-obsidian .sp-fold-text {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 1px;
+}
+.sp-theme-obsidian .sp-fold-subtitle {
+  color: var(--sp-muted);
+  font-size: 0.88em;
+  line-height: 1.3;
+  white-space: normal;
 }
 .sp-theme-obsidian .sp-skeleton {
   height: 44px;

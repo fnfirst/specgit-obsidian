@@ -10,6 +10,7 @@ import type { OwnRestarts } from "../room/own-restarts";
 import type { RoomPool } from "../room/pool";
 import type { CanvasMergeResult } from "../shared/canvas/canvas-types";
 import type { NoteStatus } from "../status";
+import type { RemoteBranchEvent, RemoteBranchState } from "./resume-branch";
 
 export type ReviewFormat = "note" | "canvas" | "base";
 
@@ -74,4 +75,12 @@ export interface EditorServices {
   hasLocalEdit?(path: string, text: string): boolean;
   sentBase?(path: string, doc: DocumentRef, since?: number, signal?: AbortSignal): Promise<string | null> | null;
   gitCopy(doc: DocumentRef, signal?: AbortSignal): Promise<string | null>;
+  stayOn?(): boolean;
+  signedIn?(): boolean;
+  isVisible?(path: string): boolean | null;
+  onVisibilityChange?(listener: () => void): () => void;
+  onBackgroundPark?(doc: DocumentRef): void;
+  remoteBranchState?(path: string, doc: DocumentRef, signal?: AbortSignal): Promise<RemoteBranchState | null>;
+  onRemoteBranchEvent?(listener: (event: RemoteBranchEvent) => void): () => void;
+  saveResolved?(path: string, doc: DocumentRef, text: string): Promise<void> | void;
 }

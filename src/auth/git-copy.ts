@@ -98,8 +98,8 @@ export class SpecgitGitCopy {
     return typeof path === "string" && path !== "" && typeof branch === "string" && branch !== "" ? { path, branch } : "unknown";
   }
 
-  async readBranchFile(doc: DocumentRef, branch: string): Promise<BranchFile> {
-    const body = await this.content(doc, { branch });
+  async readBranchFile(doc: DocumentRef, branch: string, signal?: AbortSignal): Promise<BranchFile> {
+    const body = await this.content(doc, { branch }, signal);
     if (!body) return { kind: "unreadable" };
     if (body.exists === false || (typeof body.gitBranch === "string" && body.gitBranch !== branch)) return { kind: "absent" };
     return body.exists === true && typeof body.source === "string" && typeof body.sha === "string" ? { kind: "file", text: body.source, sha: body.sha } : { kind: "unreadable" };

@@ -272,10 +272,21 @@ export class GroupFlows {
     const doc = this.host.deps.documentFor(path);
     if (!doc) return { ok: false };
     const wasChecked = this.host.model.isSelected(unitKey(group.unit));
+    const missing = !this.host.deps.vault.exists(path);
     return this.host.busy(async () => {
-      const out = await this.host.deps.review.group(group.doc.repo, "remove", { id: group.group!.id, paths: [doc.path] });
+      const out = await this.host.deps.review.group(group.doc.repo, "remove", {
+        id: group.group!.id,
+        paths: [doc.path],
+        ...(missing ? { discard: true } : {}),
+      });
       if (!out.ok) return this.groupFailed(out.message, out.code, out.body);
-      this.host.model.leftGroup([path], wasChecked);
+      if (missing) {
+        this.host.model.clearLocallyDeleted(path);
+        this.host.model.learnSent(path, null);
+        this.host.model.selectMany([path], false);
+      } else {
+        this.host.model.leftGroup([path], wasChecked);
+      }
       return { ok: true };
     }, { words: GROUP_BUSY_WORDS.remove, paths: [path] });
   }

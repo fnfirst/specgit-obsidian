@@ -242,6 +242,7 @@ export async function closeOneRetiredDraft(
   oldPath: string,
   deps: FlowDeps,
   hooks: DraftCloseHooks,
+  known?: { prNumber?: number | null; branch?: string | null; authorLogin?: string | null },
 ): Promise<boolean> {
   if (deps.vault.exists(oldPath) || (await deps.readText(oldPath)) !== null || deps.model.hasRepoFile(oldPath)) return true;
   const oldDoc = deps.documentFor(oldPath);
@@ -249,18 +250,37 @@ export async function closeOneRetiredDraft(
   const oldMain = await deps.gitFile(oldDoc);
   if (oldMain.kind === "unreadable") return false;
   if (oldMain.kind === "file") return true;
-  const status = await deps.review.status(oldDoc);
-  if (status === null) return false;
-  if (!reviewIsOpen(status) || !status.reviewBranch) return true;
   const viewer = deps.viewerLogin();
-  const prNum = status.pr && status.pr.number > 0 ? status.pr.number : null;
-  const soleOwn =
-    !isGroupBranch(status.reviewBranch) &&
-    !status.pr?.group &&
-    status.pr?.isDraft !== false &&
-    (viewer === "" ? (status.pr?.authorLogin ?? null) === null : !isAnotherAuthor(status.pr?.authorLogin ?? null, viewer)) &&
-    !deps.model.hasOtherWriterInDraft(oldPath, prNum);
-  if (!soleOwn) return true;
+  const knownPr = typeof known?.prNumber === "number" && known.prNumber > 0 ? known.prNumber : null;
+  const knownBranch = typeof known?.branch === "string" && known.branch !== "" ? known.branch : null;
+  const knownAuthor = typeof known?.authorLogin === "string" ? known.authorLogin : null;
+  if (knownAuthor !== null && (viewer === "" || isAnotherAuthor(knownAuthor, viewer))) {
+    return true;
+  }
+  const knownAuthorVerified = viewer === "" ? knownAuthor === null : knownAuthor !== null && !isAnotherAuthor(knownAuthor, viewer);
+  let reviewBranch: string | null = knownBranch;
+  let prNum: number | null = knownPr;
+  if (knownPr !== null && knownAuthorVerified) {
+    if ((knownBranch !== null && isGroupBranch(knownBranch)) || deps.model.hasOtherWriterInDraft(oldPath, knownPr)) {
+      return true;
+    }
+  } else {
+    const status = await deps.review.status(oldDoc);
+    if (status === null) return false;
+    if (reviewIsOpen(status) && status.reviewBranch) {
+      prNum = status.pr && status.pr.number > 0 ? status.pr.number : null;
+      const soleOwn =
+        !isGroupBranch(status.reviewBranch) &&
+        !status.pr?.group &&
+        status.pr?.isDraft !== false &&
+        (viewer === "" ? (status.pr?.authorLogin ?? null) === null : !isAnotherAuthor(status.pr?.authorLogin ?? null, viewer)) &&
+        !deps.model.hasOtherWriterInDraft(oldPath, prNum);
+      if (!soleOwn) return true;
+      reviewBranch = status.reviewBranch;
+    } else if (knownBranch === null || !knownAuthorVerified || isGroupBranch(knownBranch) || deps.model.hasOtherWriterInDraft(oldPath, null)) {
+      return true;
+    }
+  }
   const expectPr = prNum ?? undefined;
   const closed = await deps.review.abandon(oldDoc, undefined, expectPr);
   if (!closed.ok && closed.status !== 404) {
@@ -270,7 +290,10 @@ export async function closeOneRetiredDraft(
   hooks.forgetMemory(oldPath);
   deps.model.learnSent(oldPath, null);
   deps.model.learn(oldPath, { reviewBranch: null, pr: null });
-  deps.model.clearInFlightPath(oldPath, status.reviewBranch, expectPr ?? null);
+  deps.model.clearInFlightPath(oldPath, reviewBranch, expectPr ?? null);
+  if (expectPr !== undefined) {
+    deps.model.change({ kind: "gone", prNumbers: [expectPr], paths: [oldDoc.path], groupIds: [] });
+  }
   return true;
 }
 
@@ -278,7 +301,7 @@ export async function closeOneDoomedDraft(
   path: string,
   deps: FlowDeps,
   hooks: DraftCloseHooks,
-  options: { allowArmed?: boolean } = {},
+  options: { allowArmed?: boolean; onDoomed?: (doomed: DoomedDraftRef) => void } = {},
 ): Promise<CloseDoomedResult> {
   const initialInfo = deps.model.doomedDraftFor(path);
   if (!initialInfo || deps.model.hasRepoFile(path)) {
@@ -385,7 +408,9 @@ export async function closeOneDoomedDraft(
   }
   const expectPr = statusPrNum ?? undefined;
   const closedKey = expectPr !== undefined ? `pr:${expectPr}` : null;
-  deps.model.updateDoomedDraft(path, { prNumber: statusPrNum, branch: status.reviewBranch, sha: beforeSentSha });
+  const discovered: DoomedDraftRef = { prNumber: statusPrNum, branch: status.reviewBranch, sha: beforeSentSha };
+  deps.model.updateDoomedDraft(path, discovered);
+  options.onDoomed?.(discovered);
   let resolveAbandon!: (abandonedOk: boolean) => void;
   const abandonDone = new Promise<boolean>((resolve) => {
     resolveAbandon = resolve;

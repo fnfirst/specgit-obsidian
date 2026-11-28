@@ -204,6 +204,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
         mayRead,
       ),
     listFiles: () => app.vault.getFiles().map((file) => ({ path: file.path, mtime: file.stat.mtime, size: file.stat.size })),
+    vaultHas: (path) => app.vault.getFileByPath(path) !== null,
     readBytes: async (path) => {
       const file = app.vault.getFileByPath(path);
       if (!file) throw new Error("gone");
@@ -368,6 +369,26 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
       if (yours) since.opened(() => modal.close());
     },
     notifyDeleteWithUndo: (message, actionLabel, run) => showNoticeWithAction(message, actionLabel, run),
+    liveText: (path) => {
+      let found: string | null = null;
+      app.workspace.iterateAllLeaves((leaf) => {
+        if (found !== null) return;
+        const view = leaf.view as { file?: { path: string } | null; editor?: { getValue(): string }; getViewData?: () => string };
+        if (view?.file?.path !== path) return;
+        if (typeof view.editor?.getValue === "function") {
+          found = view.editor.getValue();
+        } else if (typeof view.getViewData === "function") {
+          try {
+            const data = view.getViewData();
+            if (typeof data === "string") found = data;
+          } catch {
+            void 0;
+          }
+        }
+      });
+      return found;
+    },
+    openNote: (path) => openNote(app, path),
     publishedBranch: NOTE_BRANCH,
     ...(deps.stopped ? { stopped: deps.stopped } : {}),
     ...(deps.deleted ? { deleted: deps.deleted } : {}),

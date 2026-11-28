@@ -125,7 +125,7 @@ export interface StatusPinned extends StatusPeople {
   plugin?: { connected: boolean; joining?: boolean; people?: number; action?: PluginLiveAction };
 }
 
-export type PinnedMenuItem = "open-in-specgit" | "copy-link" | "view-on-github";
+export type PinnedMenuItem = "open-in-specgit" | "copy-link" | "discard" | "view-on-github";
 
 export interface StatusFold {
   id: "not-here" | "newer" | "deleted" | "offered";
@@ -142,7 +142,7 @@ export interface StatusFoldItem {
 
 export type RowAction = StatusRowMenuItem | StatusRowButton;
 export type GroupAction = StatusGroupMenuItem | "choose";
-export type PinnedAction = "add-reviewer" | "catch-up" | "ask-changes" | "choose" | "connect-live" | "disconnect" | "open-in-specgit" | "copy-link" | "view-on-github" | "propose";
+export type PinnedAction = "add-reviewer" | "catch-up" | "ask-changes" | "choose" | "connect-live" | "disconnect" | "open-in-specgit" | "copy-link" | "discard" | "view-on-github" | "propose";
 
 export type PanelAction =
   | { type: "row"; id: string; action: RowAction }

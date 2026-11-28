@@ -48,6 +48,8 @@ function ownMenu(doc: StatusDoc, withReview: readonly StatusRowMenuItem[]): read
       return ["open", "show-changes", "discard", ...withReview];
     case "held":
       return ["open", "show-changes", ...(doc.check === "submit" ? (["submit-only"] as const) : []), "discard", ...withReview];
+    case "offline":
+      return ["open", "show-changes", "discard", ...withReview];
     case "deleted":
       return [...(doc.check === "publish" ? (["publish-only"] as const) : []), "discard", ...(doc.hasReview ? (["view-on-github"] as const) : [])];
     default:
@@ -116,14 +118,21 @@ const flashClass = (id: string, ctx: Ctx): string | false => ctx.flash.has(id) &
 
 function Name({ doc, ctx }: { doc: StatusDoc; ctx: Ctx }) {
   const was = doc.renamedFrom ? ctx.tips.bind(`${doc.id}:name`, { picture: "changes", name: doc.name, line: STATUS_TIPS.wasNamed(doc.renamedFrom) }) : {};
-  return (
+  const button = (
     <button type="button" className="sp-name sp-name-link" title={doc.renamedFrom ? undefined : doc.folder ? `${doc.folder}/${doc.name}` : doc.name} {...was} onClick={() => ctx.act({ type: "row", id: doc.id, action: "open" })}>
       {doc.name}
     </button>
   );
+  if (!doc.folder) return button;
+  return (
+    <span className="sp-name-group" title={doc.renamedFrom ? undefined : `${doc.folder}/${doc.name}`}>
+      {button}
+      <span className="sp-folder">{doc.folder}/</span>
+    </span>
+  );
 }
 
-const FIX_BUTTONS: readonly StatusRowButton[] = ["join", "catch-up", "choose"];
+const FIX_BUTTONS: readonly StatusRowButton[] = ["join", "catch-up", "choose", "resolve", "save-now", "resume-sync"];
 
 export function Row({ entry, ctx, lane }: { entry: Entry; ctx: Ctx; lane: Lane }) {
   const doc = entry.item as StatusDoc;
@@ -145,7 +154,7 @@ export function Row({ entry, ctx, lane }: { entry: Entry; ctx: Ctx; lane: Lane }
           {check}
           <Name doc={doc} ctx={ctx} />
           {entry.live ? <LiveWho people={doc.here ?? []} id={doc.id} ctx={ctx} /> : null}
-          {edge}
+          {doc.when || more ? edge : null}
         </div>
         <div className={cx("sp-line sp-line-2", !boxed && "sp-line-flush")}>
           {pill}
@@ -400,6 +409,11 @@ export function GroupCard({ entry, ctx, lane }: { entry: Entry; ctx: Ctx; lane: 
                 {member.name}
               </button>
               {member.deletedHere ? <span className="sp-member-note">{statusClipReason(member.reason ?? STATUS_GROUP_MEMBER_DELETED)}</span> : null}
+              {member.deletedHere && !ctx.readOnly ? (
+                <button type="button" className="sp-btn sp-row-button sp-member-resolve" disabled={buttonsOff(ctx)} onClick={() => ctx.resolveMember?.(group.id, member)}>
+                  {STATUS_ROW_BUTTONS.resolve}
+                </button>
+              ) : null}
               {!ctx.readOnly ? <MoreButton id={memberMenuId(member.id)} name={member.name} ctx={ctx} disabled={buttonsOff(ctx)} open={(anchor) => ctx.memberMenuFor(group.id, member.id, anchor)} /> : null}
             </li>
           ))}

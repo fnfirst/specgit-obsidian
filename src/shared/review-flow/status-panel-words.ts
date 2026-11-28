@@ -1,7 +1,7 @@
 import { anonymousDisplayName } from "./dog-names";
 import { BUSY_WORDS, openCommentsWarning, PUBLISH_ONLY_THIS, SUBMIT_ONLY_THIS } from "./lifecycle-copy";
 
-export const STATUS_PILL_STATES = ["edited", "draft", "in-review", "changes-requested", "ready", "out-of-date", "held", "published", "changed-in-both", "deleted"] as const;
+export const STATUS_PILL_STATES = ["edited", "draft", "in-review", "changes-requested", "ready", "out-of-date", "held", "offline", "published", "changed-in-both", "deleted"] as const;
 export type StatusPillState = (typeof STATUS_PILL_STATES)[number];
 
 export const STATUS_PILL_WORDS: Record<StatusPillState, string> = {
@@ -12,6 +12,7 @@ export const STATUS_PILL_WORDS: Record<StatusPillState, string> = {
   ready: "Ready to publish",
   "out-of-date": "Out of date",
   held: "Held",
+  offline: "Offline",
   published: "Published",
   "changed-in-both": "Changed in both",
   deleted: "Deleted",
@@ -72,6 +73,7 @@ export const STATUS_NO_STEP = {
   changesRequested: { name: "Changes requested", line: "Update it before publishing." },
   outOfDate: { name: "Catch up first", line: "The published version changed." },
   changedInBoth: { name: "Choose what to keep first", line: "It changed here and on GitHub." },
+  offline: { name: "Offline", line: "Working offline on this note only. Resume sync to reconnect." },
   deleted: { name: "Deleted", line: "There's nothing to submit or publish." },
   published: { name: "Published", line: "There are no unpublished changes to send." },
   nothingToSend: { name: "No step right now", line: "There's nothing to submit or publish here." },
@@ -97,7 +99,7 @@ export const STATUS_FOLDS = {
   notHere: { label: "Not in this vault", button: "Copy in" },
   newer: { label: "Newer on GitHub", button: "Bring in" },
   deleted: { label: "Deleted on GitHub", button: "Move to trash" },
-  offered: { label: "Changes you can add", button: "Add" },
+  offered: { label: "Changes you can add", button: "Add", subtitle: "Open before Stay connected turned on." },
 } as const;
 export const statusFoldProgress = (done: number, total: number): string => `Copying ${done} of ${total}…`;
 export const statusShowMore = (count: number): string => `Show ${count} more`;
@@ -124,8 +126,47 @@ export const STATUS_ROW_BUTTONS = {
   choose: "Choose what to keep…",
   "catch-up": "Catch up",
   open: "Open",
+  resolve: "Resolve…",
+  "save-now": "Save now",
+  "resume-sync": "Resume sync",
 } as const;
 export type StatusRowButton = keyof typeof STATUS_ROW_BUTTONS;
+
+export const STATUS_HELD_REASONS = {
+  deletedHereStillOnGitHub: "Deleted here. Still on GitHub.",
+  deletedHereNewerOnGitHub: "Deleted here. Newer on GitHub.",
+  deletedHereReopenedOnGitHub: "Deleted here. Reopened on GitHub.",
+  removedOnGitHub: "Removed on GitHub. Kept here.",
+  closedOnGitHub: "Closed on GitHub. Changes kept here.",
+  notSavedYet: "Not saved yet",
+  changedWhileClosed: "Changed while closed",
+  couldntSave: "Couldn't save",
+  closingDraft: "Closing draft…",
+  workingOffline: "Working offline on this note only.",
+} as const;
+
+export const STATUS_RESOLVE = {
+  missingDraft: {
+    title: (name: string): string => `${name} was deleted here, still on GitHub`,
+    bringBack: "Bring back to vault",
+    deleteEverywhere: "Delete draft everywhere",
+  },
+  groupMember: {
+    title: (name: string): string => `${name} was deleted here, still in group`,
+    bringIn: "Bring into this vault",
+    takeOut: "Take out of this group",
+  },
+  removedOnGitHub: {
+    title: (name: string): string => `${name} was removed on GitHub`,
+    keepCopy: "Keep my copy",
+    moveToTrash: "Move to trash",
+  },
+  closedOnGitHub: {
+    title: (name: string): string => `The review of ${name} was closed on GitHub`,
+    startNewDraft: "Start a new draft",
+    discardLocal: "Discard local changes",
+  },
+} as const;
 
 export const STATUS_ROW_MENU = {
   open: "Open",
@@ -237,6 +278,7 @@ export const STATUS_TIPS = {
   ready: "Approved. Publish when you like.",
   readyUnblocked: "Nothing blocks publishing. Publish when you like.",
   outOfDate: "The published version changed.",
+  offline: "Working offline on this note only.",
   waitingForYou: (logins: readonly string[]): string => `${peopleList(logins)} ${logins.length > 1 ? "are" : "is"} waiting for you.`,
   live: (count: number): string => (count > 1 ? "Are in it now." : "Is in it now."),
   worked: "Has worked on it.",

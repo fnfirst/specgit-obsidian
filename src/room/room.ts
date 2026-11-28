@@ -5,12 +5,13 @@ import { TreeIndex } from "../cursors/tree-index";
 import { RoomUndo } from "../editor/undo";
 import type { DocumentRef } from "../mapping";
 import { AuthError, type AuthErrorCode } from "../auth/errors";
+import type { BridgeReason } from "../auth/token-source";
 import { type Here, type Identity, otherPeople, othersIn, ownPlacesIn, publishIdentity } from "../presence";
 import { obsidianAlsoIn, personClientId } from "../shared/review-flow";
 import { BRIDGE_FIELD, MARKDOWN_ROOT, sessionSeedClaim, TREE_ROOT } from "../protocol";
 import type { RoomSteps } from "../token-source";
-import { BridgeRequests } from "./bridge-requests";
-import { isFresh, refusedBy, showsBridge, watchFreshness } from "./freshness";
+import { type BridgeHint, BridgeRequests } from "./bridge-requests";
+import { isBridgeBehind, isFresh, refusedBy, showsBridge, watchFreshness } from "./freshness";
 import { outdatedRooms, PLUGIN_OUTDATED_BANNER } from "./outdated";
 import { OwnChanges } from "./own-changes";
 import type { OpenTransport, Stop, Transport } from "./transport";
@@ -65,6 +66,7 @@ export class Room {
   private readonly refusedListeners = new Set<(why: "riff" | "schema") => void>();
   private readonly leaving = new Map<number, boolean>();
   private wroteLocally = false;
+  private seenBridgeHint: BridgeHint | null = null;
 
   constructor(
     readonly ref: DocumentRef,
@@ -93,7 +95,7 @@ export class Room {
           throw error;
         },
       );
-    this.bridgeRequests = new BridgeRequests(this.ask);
+    this.bridgeRequests = new BridgeRequests(this.ask, undefined, () => this.refresh());
     publishIdentity(this.awareness, identity);
     this.stopWatchingFreshness = watchFreshness(this.doc, this.awareness, () => this.refresh());
     this.awareness.on("update", this.onAwareness);
@@ -181,6 +183,18 @@ export class Room {
     return this.retryAtMs;
   }
 
+  get bridgeRetryAt(): number | null {
+    return this.bridgeRequests.retryAt;
+  }
+
+  get bridgeReason(): BridgeReason | null {
+    return this.bridgeRequests.reason;
+  }
+
+  get bridgeBehind(): boolean {
+    return isBridgeBehind(this.doc, this.awareness);
+  }
+
   retry(): void {
     if (this.state !== "failed" || this.destroyed || this.ready || this.failedWith === "plugin_outdated" || this.failedWith === "document_deleted") return;
     this.stopWaitingToRetry();
@@ -195,9 +209,9 @@ export class Room {
     void this.connect();
   }
 
-  nudgeBridge(): void {
+  nudgeBridge(force = false): void {
     if (this.destroyed || this.state !== "joining" || this.stopped !== null || this.startOver || this.readOnly) return;
-    this.bridgeRequests.askNow();
+    this.bridgeRequests.askNow(force);
   }
 
   get localEdited(): boolean {
@@ -242,7 +256,11 @@ export class Room {
       const transport = await this.open(this.ref, this.doc, this.awareness);
       if (this.destroyed) return transport.destroy();
       this.transport = transport;
-      this.stopWatchingTransport = transport.subscribe(() => this.refresh());
+      this.consumeBridgeHint(transport);
+      this.stopWatchingTransport = transport.subscribe(() => {
+        this.consumeBridgeHint(transport);
+        this.refresh();
+      });
       this.failedTries = 0;
       this.failedWith = null;
       outdatedRooms.clearRef(this.ref);
@@ -319,10 +337,18 @@ export class Room {
     );
   }
 
+  private consumeBridgeHint(transport: Transport): void {
+    const hint = transport.bridgeHint ?? null;
+    if (hint === this.seenBridgeHint) return;
+    this.seenBridgeHint = hint;
+    if (hint) this.bridgeRequests.seed(hint);
+  }
+
   private dropTransport(): void {
     this.stopWatchingTransport?.();
     this.transport?.destroy();
     this.transport = null;
+    this.seenBridgeHint = null;
     this.stopWatchingTransport = null;
   }
 
@@ -357,14 +383,15 @@ export class Room {
     this.own.sweep();
     const synced = this.transport?.synced ?? false;
     const fresh = isFresh(this.doc, this.awareness);
-    this.bridgeRequests.missing(synced && !fresh && this.stopped === null && !this.startOver && !this.readOnly);
+    const clearHint = (synced && fresh) || this.stopped !== null || this.startOver || this.readOnly;
+    this.bridgeRequests.missing(synced && !fresh && this.stopped === null && !this.startOver && !this.readOnly, clearHint);
     if (!this.ready && synced && fresh) {
       this.ready = true;
       this.present = true;
       this.vouchedText = this.text.toJSON();
       this.recheck();
     } else if (this.ready) this.followBridge(synced, fresh);
-    const seen = `${this.state}/${this.online}/${this.readOnly}/${this.present}/${this.startOver}/${this.stopped}/${this.others}/${this.alsoIn}/${this.retryAtMs}/${this.failedWith ?? ""}`;
+    const seen = `${this.state}/${this.online}/${this.readOnly}/${this.present}/${this.startOver}/${this.stopped}/${this.others}/${this.alsoIn}/${this.retryAtMs}/${this.failedWith ?? ""}/${this.bridgeRetryAt ?? ""}/${this.bridgeReason ?? ""}/${this.bridgeBehind}`;
     if (seen === this.lastSeen) return;
     this.lastSeen = seen;
     this.notify();

@@ -19,6 +19,7 @@ interface Entry {
 export class RoomPool {
   private static readonly activePools = new Set<RoomPool>();
   private readonly entries = new Map<string, Entry>();
+  private readonly retired = new Set<Entry>();
 
   constructor(
     private readonly open: OpenTransport,
@@ -26,6 +27,7 @@ export class RoomPool {
     private readonly closed: (ref: DocumentRef) => void,
     private readonly tokens: Pick<TokenSource, "askForBridge">,
     private readonly now: () => number = Date.now,
+    private readonly isActive?: (ref: DocumentRef) => boolean,
   ) {
     RoomPool.activePools.add(this);
   }
@@ -47,31 +49,41 @@ export class RoomPool {
     return (this.entries.get(keyOf(ref))?.holders ?? 0) > 0;
   }
 
+  get activeCount(): number {
+    let count = 0;
+    for (const entry of this.entries.values()) if (entry.holders > 0) count++;
+    return count;
+  }
+
   drop(ref: DocumentRef): void {
     const key = keyOf(ref);
     const entry = this.entries.get(key);
     if (!entry) return;
-    if (entry.holders <= 0) {
-      if (entry.closing !== null) window.clearTimeout(entry.closing);
+    this.entries.delete(key);
+    if (entry.closing !== null) {
+      window.clearTimeout(entry.closing);
       entry.closing = null;
-      entry.room.destroy();
-      this.entries.delete(key);
-      this.closed(entry.room.ref);
-      return;
     }
     entry.noLinger = true;
+    if (entry.holders <= 0) entry.room.destroy();
+    else this.retired.add(entry);
+    this.closed(entry.room.ref);
   }
 
   acquire(ref: DocumentRef): Room {
     const key = keyOf(ref);
     let entry = this.entries.get(key);
+    if (entry?.noLinger === true) {
+      this.entries.delete(key);
+      this.retired.add(entry);
+      entry = undefined;
+    }
     const existing = entry !== undefined;
     if (!entry) {
       entry = { room: this.newRoom(ref), holders: 0, closing: null, lastTried: this.now() };
       this.entries.set(key, entry);
       this.watch(key, entry);
     }
-    entry.noLinger = false;
     if (entry.closing !== null) {
       window.clearTimeout(entry.closing);
       entry.closing = null;
@@ -86,18 +98,29 @@ export class RoomPool {
     while (current.successor) current = current.successor;
     const key = keyOf(current.ref);
     const entry = this.entries.get(key);
-    if (!entry || entry.room !== current || --entry.holders > 0) return;
-    const close = (): void => {
+    if (entry && entry.room === current) {
+      if (--entry.holders > 0) return;
+      const close = (): void => {
+        current.destroy();
+        if (this.entries.get(key) === entry) this.entries.delete(key);
+        this.closed(room.ref);
+      };
+      if (now || entry.noLinger === true) close();
+      else entry.closing = window.setTimeout(close, LINGER_MS);
+      return;
+    }
+    for (const old of this.retired) {
+      if (old.room !== current) continue;
+      if (--old.holders > 0) return;
+      this.retired.delete(old);
       current.destroy();
-      this.entries.delete(key);
-      this.closed(room.ref);
-    };
-    if (now || entry.noLinger === true) close();
-    else entry.closing = window.setTimeout(close, LINGER_MS);
+      return;
+    }
   }
 
   private newRoom(ref: DocumentRef): Room {
-    return new Room(ref, this.open, this.identity(), (session) => this.tokens.askForBridge(ref, { session }));
+    const ask = this.tokens.askForBridge as (doc: DocumentRef, options?: { session?: string | null; active?: boolean }) => Promise<unknown>;
+    return new Room(ref, this.open, this.identity(), (session) => ask.call(this.tokens, ref, { session, ...(this.isActive?.(ref) ? { active: true } : {}) }));
   }
 
   identityChanged(): void {
@@ -130,7 +153,12 @@ export class RoomPool {
       entry.room.destroy();
       this.closed(entry.room.ref);
     }
+    for (const entry of this.retired) {
+      if (entry.closing !== null) window.clearTimeout(entry.closing);
+      entry.room.destroy();
+    }
     this.entries.clear();
+    this.retired.clear();
   }
 
   private watch(key: string, entry: Entry): void {

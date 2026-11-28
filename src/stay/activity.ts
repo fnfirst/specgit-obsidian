@@ -86,6 +86,20 @@ export class Activity {
     return false;
   }
 
+  isWriting(path: string): boolean {
+    return this.writing(path);
+  }
+
+  lastWrittenSha(path: string): string | undefined {
+    return this.wrote.get(path)?.sha;
+  }
+
+  clearOwnWrite(path: string): void {
+    this.own.delete(path);
+    this.ownAt.delete(path);
+    this.wrote.delete(path);
+  }
+
   notWritten(...paths: string[]): void {
     for (const path of paths) {
       this.own.delete(path);
@@ -100,6 +114,7 @@ export class Activity {
       return;
     }
     this.own.delete(path);
+    this.wrote.delete(path);
     this.last = now;
     this.lastPath.set(path, now);
     if (this.lastPath.size > 64) {
@@ -198,6 +213,53 @@ export class Activity {
 
   flurryDeadline(path: string): number {
     return this.suspectUntil(path) ?? this.now() + this.options.suspectMs;
+  }
+
+  pruneUnchanged(isUnchanged: (path: string) => boolean): void {
+    const now = this.now();
+    const drop = new Set<string>();
+    let droppedHistory = false;
+    for (const event of this.recent) {
+      if (!this.isGit(event.path) && isUnchanged(event.path)) {
+        drop.add(event.path);
+        droppedHistory = true;
+      }
+    }
+    for (const event of this.history) {
+      if (!this.isGit(event.path) && isUnchanged(event.path)) {
+        drop.add(event.path);
+        droppedHistory = true;
+      }
+    }
+    for (const path of this.suspect.keys()) if (!this.isGit(path) && isUnchanged(path)) drop.add(path);
+    if (drop.size === 0) return;
+    this.recent = this.recent.filter((event) => !drop.has(event.path));
+    this.history = this.history.filter((event) => !drop.has(event.path));
+    for (const path of drop) {
+      this.suspect.delete(path);
+      this.lastPath.delete(path);
+    }
+    if (!droppedHistory || now < this.gitEnds) return;
+    let hasFlurryWindow = false;
+    for (let i = 0; i < this.history.length && !hasFlurryWindow; i++) {
+      const start = this.history[i]!.at;
+      const win = new Set<string>();
+      for (let j = i; j < this.history.length && this.history[j]!.at < start + this.options.flurryMs; j++) {
+        win.add(this.history[j]!.path);
+        if (win.size >= this.options.flurry) {
+          hasFlurryWindow = true;
+          break;
+        }
+      }
+    }
+    const slowPaths = new Set(this.history.filter((event) => event.at > now - this.options.slowMs).map((event) => event.path));
+    if (!hasFlurryWindow && slowPaths.size < this.options.slowFiles) {
+      this.flurryEnds = 0;
+      const cutoff = now - Math.max(this.options.gitLookbackMs, this.options.slowMs);
+      for (const [path, at] of [...this.suspect]) {
+        if (!this.isGit(path) && at > cutoff) this.suspect.delete(path);
+      }
+    }
   }
 
   settled(path: string): void {

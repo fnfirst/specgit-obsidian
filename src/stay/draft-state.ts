@@ -37,6 +37,7 @@ export interface FileFacts {
   agreed?: string;
   unchanged: boolean;
   deletedHere: boolean;
+  deletedLocally?: boolean;
   published: boolean;
   publishedMoved: boolean;
 }
@@ -56,7 +57,7 @@ export interface CaseInput {
 export type Case =
   | { kind: "leave"; why: LeftAlone }
   | { kind: "offer" }
-  | { kind: "take" | "settled" | "create" | "send" | "merge" | "meet" | "start" | "catch-up" | "end-own" | "wait" | "none" }
+  | { kind: "take" | "settled" | "create" | "hold-deleted" | "send" | "merge" | "meet" | "start" | "catch-up" | "end-own" | "wait" | "none" }
   | { kind: "settle" | "restore" };
 
 export const isClean = (file: Pick<FileFacts, "sha" | "agreed" | "unchanged">): boolean => (file.agreed !== undefined ? file.sha === file.agreed : file.unchanged);
@@ -65,6 +66,7 @@ export function draftCase({ file, draft, login, policy, leftAlone, ended, unread
   if (leftAlone !== null) return { kind: "leave", why: leftAlone };
   if (!file.present) {
     if (file.deletedHere || !draft || file.published) return { kind: "none" };
+    if (file.deletedLocally === true) return { kind: "hold-deleted" };
     if (!follows(draft, login, undefined, policy)) return { kind: "offer" };
     return unreadable ? { kind: "wait" } : { kind: "create" };
   }

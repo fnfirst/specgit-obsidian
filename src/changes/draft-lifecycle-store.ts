@@ -33,16 +33,23 @@ export interface ClosedDraftGuard {
   at: number;
 }
 
+export interface LocallyDeletedDraft {
+  prNumber: number | null;
+  at: number;
+}
+
 export interface PathDraftLifecycle {
   active?: ActiveDraftLifecycle;
   closed?: ClosedDraftGuard;
   tombstoneAt?: number;
+  locallyDeleted?: LocallyDeletedDraft;
 }
 
 export interface PersistedDraftLifecycle {
   superseded?: Record<string, { target: string; doomed?: DoomedDraftRef | null; recreated?: boolean }>;
   retired?: Record<string, number>;
   tombstones?: Record<string, number>;
+  locallyDeleted?: Record<string, { prNumber?: number | null; at: number }>;
 }
 
 export interface LegacyLifecycleFields {
@@ -113,7 +120,7 @@ export class DraftLifecycleStore {
   private pruneEmpty(path: string): void {
     const record = this.records.get(path);
     if (!record) return;
-    if (record.active === undefined && record.closed === undefined && record.tombstoneAt === undefined) {
+    if (record.active === undefined && record.closed === undefined && record.tombstoneAt === undefined && record.locallyDeleted === undefined) {
       this.records.delete(path);
     }
   }
@@ -150,6 +157,13 @@ export class DraftLifecycleStore {
           this.ensure(path).tombstoneAt = at;
         }
       }
+      for (const [path, entry] of Object.entries((typeof persisted.locallyDeleted === "object" && persisted.locallyDeleted !== null ? persisted.locallyDeleted : {}) as Record<string, unknown>)) {
+        if (path === "" || present.has(path) || typeof entry !== "object" || entry === null) continue;
+        const item = entry as { prNumber?: unknown; at?: unknown };
+        if (typeof item.at !== "number") continue;
+        const prNumber = typeof item.prNumber === "number" && Number.isInteger(item.prNumber) && item.prNumber > 0 ? item.prNumber : null;
+        this.ensure(path).locallyDeleted = { prNumber, at: item.at };
+      }
       capMap(this.records, MAX_LIFECYCLE);
       return;
     }
@@ -180,9 +194,11 @@ export class DraftLifecycleStore {
     const superseded: NonNullable<PersistedDraftLifecycle["superseded"]> = {};
     const retired: NonNullable<PersistedDraftLifecycle["retired"]> = {};
     const tombstones: NonNullable<PersistedDraftLifecycle["tombstones"]> = {};
+    const locallyDeleted: NonNullable<PersistedDraftLifecycle["locallyDeleted"]> = {};
     let hasSuperseded = false;
     let hasRetired = false;
     let hasTombstones = false;
+    let hasLocallyDeleted = false;
     for (const [path, record] of this.records) {
       if (record.active?.kind === "superseded") {
         superseded[path] = {
@@ -199,12 +215,20 @@ export class DraftLifecycleStore {
         tombstones[path] = record.tombstoneAt;
         hasTombstones = true;
       }
+      if (record.locallyDeleted !== undefined) {
+        locallyDeleted[path] = {
+          ...(record.locallyDeleted.prNumber !== null ? { prNumber: record.locallyDeleted.prNumber } : {}),
+          at: record.locallyDeleted.at,
+        };
+        hasLocallyDeleted = true;
+      }
     }
-    if (!hasSuperseded && !hasRetired && !hasTombstones) return undefined;
+    if (!hasSuperseded && !hasRetired && !hasTombstones && !hasLocallyDeleted) return undefined;
     return {
       ...(hasSuperseded ? { superseded } : {}),
       ...(hasRetired ? { retired } : {}),
       ...(hasTombstones ? { tombstones } : {}),
+      ...(hasLocallyDeleted ? { locallyDeleted } : {}),
     };
   }
 
@@ -224,6 +248,7 @@ export class DraftLifecycleStore {
     }
     const dest = this.records.get(newPath);
     if (dest) {
+      delete dest.locallyDeleted;
       if (dest.closed && dest.closed.prNumber === null) delete dest.closed;
       if (!reclaimedCycle && dest.active) {
         if (dest.active.kind === "retired") {
@@ -255,6 +280,10 @@ export class DraftLifecycleStore {
     if (!record) return { changed: false, disarmedLiveDelete: false };
     let changed = false;
     let disarmedLiveDelete = false;
+    if (record.locallyDeleted !== undefined) {
+      delete record.locallyDeleted;
+      changed = true;
+    }
     if (record.closed && record.closed.prNumber === null) {
       delete record.closed;
       changed = true;
@@ -292,15 +321,18 @@ export class DraftLifecycleStore {
     const prev = rec.active;
     if (prev?.kind === "superseded" && !prev.recreated) return false;
     const prevDoomed = prev?.kind === "live-delete" || prev?.kind === "superseded" ? prev.doomed : null;
+    const mergedDoomed = mergeDoomed(prevDoomed, doomed);
+    const now = this.now();
     rec.active = {
       kind: "live-delete",
-      at: prev?.kind === "live-delete" ? prev.at : this.now(),
-      doomed: mergeDoomed(prevDoomed, doomed),
+      at: prev?.kind === "live-delete" ? prev.at : now,
+      doomed: mergedDoomed,
       recreated: false,
       armed: options.armed,
       liveFlushSha: options.liveFlushSha ?? (prev?.kind === "live-delete" ? prev.liveFlushSha : null),
       waitingLiveFlush: false,
     };
+    rec.locallyDeleted = { prNumber: mergedDoomed?.prNumber ?? rec.locallyDeleted?.prNumber ?? null, at: now };
     return true;
   }
 
@@ -317,6 +349,9 @@ export class DraftLifecycleStore {
       return false;
     }
     record.active = { ...record.active, doomed: merged };
+    if (record.locallyDeleted !== undefined && merged?.prNumber != null) {
+      record.locallyDeleted = { ...record.locallyDeleted, prNumber: merged.prNumber };
+    }
     return true;
   }
 
@@ -447,6 +482,10 @@ export class DraftLifecycleStore {
           changed = true;
         }
       }
+      if (record.locallyDeleted !== undefined && present.has(path)) {
+        delete record.locallyDeleted;
+        changed = true;
+      }
       if (record.tombstoneAt !== undefined && now - record.tombstoneAt >= REVIEW_TOMBSTONE_TTL_MS) {
         delete record.tombstoneAt;
         changed = true;
@@ -572,6 +611,32 @@ export class DraftLifecycleStore {
       }
     }
     return out;
+  }
+
+  liveDeleteState(path: string): "armed" | "closing" | null {
+    const active = this.records.get(path)?.active;
+    if (active?.kind !== "live-delete" || active.waitingLiveFlush || active.recreated) return null;
+    return active.armed ? "armed" : "closing";
+  }
+
+  noteLocallyDeleted(path: string, prNumber: number | null = null): boolean {
+    if (path === "") return false;
+    const rec = this.ensure(path);
+    const nextPr = prNumber != null && prNumber > 0 ? prNumber : (rec.locallyDeleted?.prNumber ?? null);
+    rec.locallyDeleted = { prNumber: nextPr, at: this.now() };
+    return true;
+  }
+
+  wasLocallyDeleted(path: string): boolean {
+    return this.records.get(path)?.locallyDeleted !== undefined;
+  }
+
+  clearLocallyDeleted(path: string): boolean {
+    const record = this.records.get(path);
+    if (!record || record.locallyDeleted === undefined) return false;
+    delete record.locallyDeleted;
+    this.pruneEmpty(path);
+    return true;
   }
 
   waitingLiveFlushes(): Map<string, { sha: string; at: number }> {

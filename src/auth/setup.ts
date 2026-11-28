@@ -1,5 +1,6 @@
 import { type App, Notice, type Plugin } from "obsidian";
 import { openExternalUrl } from "../links";
+import { showNoticeWithAction } from "../notices";
 import { randomToken } from "./pkce";
 import type { DocumentRef } from "../mapping";
 import type { AskedStep } from "../token-source";
@@ -11,7 +12,7 @@ import { obsidianTransport } from "./obsidian-transport";
 import { PasteCodeModal } from "./paste-modal";
 import { SpecgitRoomPeople } from "./room-people";
 import { SpecgitAuth, type AuthEvent } from "./session";
-import { AuthStorage } from "./storage";
+import { AuthStorage, type VolatileStore } from "./storage";
 import { SpecgitTokenSource } from "./token-source";
 
 export interface AuthSetup {
@@ -56,12 +57,24 @@ export function canEncryptSecrets(secrets: unknown): boolean {
   }
 }
 
+function volatileSessionStorage(): VolatileStore | null {
+  try {
+    if (typeof window === "undefined") return null;
+    const store = (window as { sessionStorage?: unknown }).sessionStorage as Partial<VolatileStore> | undefined;
+    if (!store || typeof store.getItem !== "function" || typeof store.setItem !== "function" || typeof store.removeItem !== "function") return null;
+    return store as VolatileStore;
+  } catch {
+    return null;
+  }
+}
+
 export function setUpAuth(plugin: Plugin, options: AuthSetupOptions = {}): AuthSetup {
   const server = options.server ?? DEFAULT_SERVER;
   const notify = options.notify ?? ((message) => void new Notice(message));
   const notifyUntilDismissed = options.notifyUntilDismissed ?? ((message) => void new Notice(message, 0));
   const { app, manifest } = plugin;
   const vaultName = app.vault.getName();
+  let notKeptNotified = false;
 
   const auth = new SpecgitAuth({
     server,
@@ -70,7 +83,11 @@ export function setUpAuth(plugin: Plugin, options: AuthSetupOptions = {}): AuthS
     installId: installationId(app),
     storage: new AuthStorage(app.secretStorage, vaultName, server, {
       canEncrypt: () => canEncryptSecrets(app.secretStorage),
-      moved: () => notifyUntilDismissed(SIGN_IN_NOT_KEPT_NOTICE),
+      session: volatileSessionStorage(),
+      moved: () => {
+        notKeptNotified = true;
+        notifyUntilDismissed(SIGN_IN_NOT_KEPT_NOTICE);
+      },
       keepChoice: {
         read: () => app.loadLocalStorage(KEEP_SIGNED_IN_KEY) === "1",
         write: (on) => app.saveLocalStorage(KEEP_SIGNED_IN_KEY, on ? "1" : null),
@@ -94,10 +111,30 @@ export function setUpAuth(plugin: Plugin, options: AuthSetupOptions = {}): AuthS
 
   const heard = (event: AuthEvent): void => {
     switch (event.kind) {
-      case "signed_in":
+      case "signed_in": {
         closeModal();
         notify(`Signed in to ${target}.`);
+        const keeping = auth.keeping();
+        if (keeping !== null && !keeping.kept() && !notKeptNotified) {
+          notKeptNotified = true;
+          if (options.notifyUntilDismissed) {
+            notifyUntilDismissed(SIGN_IN_NOT_KEPT_NOTICE);
+          } else if (typeof createFragment === "function") {
+            showNoticeWithAction(
+              SIGN_IN_NOT_KEPT_NOTICE,
+              "Keep me signed in",
+              () => {
+                keeping.keep(true);
+                notify("You'll stay signed in on this computer.");
+              },
+              true,
+            );
+          } else {
+            notifyUntilDismissed(SIGN_IN_NOT_KEPT_NOTICE);
+          }
+        }
         break;
+      }
       case "declined":
         closeModal();
         notify("Sign-in cancelled. Choose Sign in to try again.");
@@ -114,7 +151,20 @@ export function setUpAuth(plugin: Plugin, options: AuthSetupOptions = {}): AuthS
     }
   };
   plugin.register(auth.onChange(heard));
-  plugin.register(() => void auth.endUnkept());
+  const endOnWindowClose = (): void => {
+    void auth.endUnkept();
+  };
+  const canWatchWindow = typeof window !== "undefined" && typeof window.addEventListener === "function" && typeof window.removeEventListener === "function";
+  if (canWatchWindow) {
+    window.addEventListener("beforeunload", endOnWindowClose);
+    window.addEventListener("pagehide", endOnWindowClose);
+  }
+  plugin.register(() => {
+    if (canWatchWindow) {
+      window.removeEventListener("beforeunload", endOnWindowClose);
+      window.removeEventListener("pagehide", endOnWindowClose);
+    }
+  });
 
   plugin.registerObsidianProtocolHandler(AUTH_ACTION, (params) => auth.handleLink(params));
 

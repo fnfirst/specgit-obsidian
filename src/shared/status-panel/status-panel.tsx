@@ -9,6 +9,7 @@ import {
   STATUS_FAILED,
   STATUS_LABELS,
   STATUS_OFFLINE,
+  STATUS_RESOLVE,
   STATUS_RETRY,
   STATUS_ROW_MENU,
   STATUS_SLOW,
@@ -38,9 +39,10 @@ import { ConfirmDialog, MenuPopover, placeMenu, type OpenMenu } from "./overlays
 import { PINNED_MENU_LABEL, PinnedCard, cardButtons, type CardButton } from "./pinned";
 import { GroupCard, Row, groupMenuItems, groupMenuLabel, isViewOnlyGroupMenuItem, isViewOnlyRowMenuItem, memberMenuId, rowMenuItems, rowMenuLabel } from "./rows";
 import { boxesWait, buttonsOff, cx, runningLabel, type Ctx } from "./shared";
+import { stabilizeEntries, useStableListOrder } from "./stable-order";
 import { SubmitStep } from "./submit-step";
 import { TipCard, safeTipHref, useTips, type TipContent } from "./tips";
-import type { ConfirmQuestion, Lane, PanelAction, PanelHost, PanelMenuItem, PinnedMenuItem, StatusChipKey, StatusNotice, StatusNoun, StatusPanelModel, StatusRowMenuItem } from "./types";
+import type { ConfirmQuestion, Lane, PanelAction, PanelHost, PanelMenuItem, PinnedMenuItem, StatusChipKey, StatusGroupMember, StatusNotice, StatusNoun, StatusPanelModel, StatusRowMenuItem } from "./types";
 
 const NOTICE_MS = 4000;
 const FLASH_MS = 1000;
@@ -61,10 +63,27 @@ export function cardMenuItemsFor(
   const open = layout.pinned;
   if (!open) return [];
   const ownItems = open.menu ?? [];
-  const before = ownItems.filter((item) => item !== "view-on-github").map((item): PanelMenuItem => ({ label: PINNED_MENU_LABEL[item], run: () => callbacks.onPinned(item) }));
-  const after = ownItems.filter((item) => item === "view-on-github").map((item): PanelMenuItem => ({ label: PINNED_MENU_LABEL[item], run: () => callbacks.onPinned(item) }));
+  const before = ownItems
+    .filter((item) => item !== "view-on-github" && item !== "discard")
+    .map((item): PanelMenuItem => ({ label: PINNED_MENU_LABEL[item], run: () => callbacks.onPinned(item) }));
+  const discardOwn: PanelMenuItem[] =
+    !options.readOnly && ownItems.includes("discard")
+      ? [
+          {
+            label: PINNED_MENU_LABEL.discard,
+            ...(options.busy ? { disabled: true } : {}),
+            run: () => {
+              if (options.busy) return;
+              callbacks.onPinned("discard");
+            },
+          },
+        ]
+      : [];
+  const after = ownItems
+    .filter((item) => item === "view-on-github")
+    .map((item): PanelMenuItem => ({ label: PINNED_MENU_LABEL[item], run: () => callbacks.onPinned(item) }));
   const hideList = options.cardOnly || options.singleOpen;
-  if (!hideList && !open.reviewMenu) return [...before, ...after];
+  if (!hideList && !open.reviewMenu) return [...before, ...discardOwn, ...after];
   const ownNames = new Set<string>(ownItems);
   const keepGitHub = options.singleOpen && !options.cardOnly && !open.reviewMenu;
   const buttons = options.readOnly ? [] : cardButtons(open);
@@ -106,7 +125,7 @@ export function cardMenuItemsFor(
         };
       });
   }
-  return [...before, ...derived, ...after];
+  return [...before, ...derived, ...discardOwn, ...after];
 }
 
 function useCoarse(): boolean {
@@ -385,6 +404,25 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
     [act, layout, model.readOnly, noun, off, runStepItem],
   );
 
+  const stableOrder = useStableListOrder(chip);
+  const resolveMember = useCallback(
+    async (group: string, member: StatusGroupMember) => {
+      if (offRef.current) return;
+      const canBringIn = member.bringIn !== false;
+      const choice = await ask({
+        title: STATUS_RESOLVE.groupMember.title(member.name),
+        choices: [
+          ...(canBringIn ? [{ id: "bring-in", label: STATUS_RESOLVE.groupMember.bringIn, primary: true }] : []),
+          { id: "take-out", label: STATUS_RESOLVE.groupMember.takeOut, ...(canBringIn ? {} : { primary: true }) },
+        ],
+      });
+      if (offRef.current) return;
+      if (choice === "bring-in") act({ type: "row", id: member.id, action: "bring-in" });
+      else if (choice === "take-out") act({ type: "take-out", group, id: member.id });
+    },
+    [act, ask],
+  );
+
   const ctx: Ctx = {
     noun,
     readOnly: !!model.readOnly,
@@ -432,6 +470,7 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
       ];
       openMenu(items, anchor, memberMenuId(member));
     },
+    resolveMember: (group, member) => void resolveMember(group, member),
     act,
   };
 
@@ -471,7 +510,10 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
     layout,
     { noun, readOnly: !!model.readOnly, cardOnly, singleOpen, busy: off },
     {
-      onPinned: (action) => act({ type: "pinned", action }),
+      onPinned: (action) => {
+        if (action === "discard" && offRef.current) return;
+        act({ type: "pinned", action });
+      },
       onRow: (id, action) => {
         if (!isViewOnlyRowMenuItem(action)) {
           if (offRef.current) return;
@@ -596,10 +638,11 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
     entry.item.kind === "group" ? <GroupCard key={entry.item.id} entry={entry} ctx={ctx} lane={laneChip} /> : <Row key={entry.item.id} entry={entry} ctx={ctx} lane={laneChip} />;
 
   const rowsOf = (entries: readonly Entry[], key: string, laneChip: Lane) => {
-    const drawn = shownAll.has(key) ? entries : entries.slice(0, DRAW_LIMIT);
-    const rest = entries.length - drawn.length;
+    const ordered = stabilizeEntries(entries, stableOrder.lockedOrder);
+    const drawn = shownAll.has(key) ? ordered : ordered.slice(0, DRAW_LIMIT);
+    const rest = ordered.length - drawn.length;
     return (
-      <ul className="sp-rows">
+      <ul className="sp-rows" {...stableOrder.bind(ordered.map((entry) => entry.item.id))}>
         {drawn.map((entry) => renderEntry(entry, laneChip))}
         {rest > 0 ? (
           <li className="sp-more-row">

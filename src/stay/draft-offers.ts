@@ -76,6 +76,7 @@ export class TeammateOffers {
     if (this.offerNotice?.shown()) {
       this.offerNotice(words);
       this.offerSaid = count;
+      if (count > (this.ctx.state.data.offerTold ?? 0)) this.ctx.state.data.offerTold = count;
       return;
     }
     if (!allowOpen) {
@@ -95,11 +96,13 @@ export class TeammateOffers {
 
   tell(drafts: NonNullable<Looked["drafts"]>): void {
     const everyone = this.ctx.ports.policy() === "everyone";
+    const login = this.ctx.ports.login();
     for (const path of [...this.initialOffered]) {
       const draft = drafts.byPath.get(path);
       const gone = drafts.level && draft?.blob == null;
+      const mineNow = draft !== undefined && sameLogin(draftWriter(draft), login);
       const advanced = everyone && this.initial?.has(path) === true && draft?.blob != null && draft.blob !== this.initial.get(path);
-      if (gone || advanced) this.remove(path);
+      if (gone || mineNow || advanced) this.remove(path);
     }
     this.syncNotice(true);
   }

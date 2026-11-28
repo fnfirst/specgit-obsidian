@@ -18,6 +18,29 @@ export const normalizeFolder = (folder: string): string => folder.trim().replace
 
 export const noteName = (path: string): string => (path.split("/").pop() ?? path).replace(/\.md$/i, "");
 
+const MAX_UNIQUE_NOTE_NAME = 60;
+
+export function uniqueNoteName(path: string, maxLength = MAX_UNIQUE_NOTE_NAME): string {
+  const name = noteName(path);
+  const slash = path.lastIndexOf("/");
+  if (slash <= 0) return name;
+  const folder = path.slice(0, slash);
+  const full = `${folder}/${name}`;
+  if (full.length <= maxLength) return full;
+  const tailBudget = maxLength - name.length - 3;
+  if (tailBudget >= 1) {
+    let split = folder.indexOf("/");
+    while (split !== -1) {
+      const tail = folder.slice(split + 1);
+      if (tail.length <= tailBudget) return `…/${tail}/${name}`;
+      split = folder.indexOf("/", split + 1);
+    }
+    return `…${folder.slice(-tailBudget)}/${name}`;
+  }
+  if (name.length + 2 <= maxLength) return `…/${name}`;
+  return name.length > maxLength ? `${name.slice(0, Math.max(1, maxLength - 1))}…` : name;
+}
+
 export const LISTED_FILE = /\.(md|canvas|base)$/i;
 
 const KIND_OF: Record<string, "note" | "board" | "base"> = { md: "note", canvas: "board", base: "base" };

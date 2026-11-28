@@ -5,7 +5,7 @@ import { ChevronIcon } from "./icons";
 import { buttonsOff, cx, MoreButton, type Ctx } from "./shared";
 import type { StatusFold } from "./types";
 
-const FOLD_WORDS: Record<StatusFold["id"], { label: string; button: string }> = { "not-here": STATUS_FOLDS.notHere, newer: STATUS_FOLDS.newer, deleted: STATUS_FOLDS.deleted, offered: STATUS_FOLDS.offered };
+const FOLD_WORDS: Record<StatusFold["id"], { label: string; button: string; subtitle?: string }> = { "not-here": STATUS_FOLDS.notHere, newer: STATUS_FOLDS.newer, deleted: STATUS_FOLDS.deleted, offered: STATUS_FOLDS.offered };
 
 export const foldOpenId = (fold: StatusFold["id"]): string => `fold:${fold}`;
 
@@ -24,7 +24,10 @@ export function FoldRow({ fold, ctx }: { fold: StatusFold; ctx: Ctx }) {
             <ChevronIcon />
           </button>
         ) : null}
-        <span className="sp-name">{fold.progress ? statusFoldProgress(fold.progress.done, fold.progress.total) : heading}</span>
+        <span className="sp-fold-text">
+          <span className="sp-name">{fold.progress ? statusFoldProgress(fold.progress.done, fold.progress.total) : heading}</span>
+          {!fold.progress && words.subtitle ? <span className="sp-fold-subtitle">{words.subtitle}</span> : null}
+        </span>
         {!ctx.readOnly ? (
           <button type="button" className="sp-btn" disabled={buttonsOff(ctx) || !!fold.progress} onClick={() => ctx.act({ type: "fold", id: fold.id })}>
             {words.button}

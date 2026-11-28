@@ -1,0 +1,442 @@
+import type { EditorView, ViewUpdate } from "@codemirror/view";
+import { fileAttachmentLinks } from "../changes/attachment-links";
+import { DELETED_WORDS } from "../deleted-words";
+import { Budget } from "../disk/diff";
+import { eolOf, toLf } from "../disk/line-endings";
+import { changesBetween, mergeRegions, unpublishedPlaces } from "../disk/merge";
+import { cameInNow, changesIn, conflictsIn, joinedWords, theirsStanding } from "../disk/regions";
+import { type DocumentRef, noteName } from "../mapping";
+import { within } from "../patience";
+import { lineageOf } from "../room/lineage";
+import type { Room } from "../room/room";
+import type { NoteStatus } from "../status";
+import { addedAttachmentLinks, fromRoom, type LocalLinkSink } from "./binding";
+import type { Outcome } from "./join";
+import type { NoteNotices } from "./note-notices";
+import { DRAFT_AUTHOR_PATIENCE_MS, SAID } from "./note-words";
+import type { OwnWrites } from "./own-write";
+import { joiningEditableField, type Phase, phaseField, setJoiningEditable, setPhase } from "./phase";
+import { reconcileRemoteBranch, type RemoteBranchEvent } from "./resume-branch";
+import type { EditorServices } from "./services";
+import { BACKGROUND_RELEASE_MS, isDomVisible } from "./visibility";
+
+export interface BoundSession {
+  readonly boundFrom: string;
+  readonly boundBase: string | null;
+  diskText: string | null;
+  recorded: string | null;
+}
+
+export function notifyDeletedOnSpecgit(services: EditorServices, told: NoteNotices, path: string, text: string, typed: boolean): void {
+  if (told.deletedShown(path)) return;
+  const words = typed ? `${DELETED_WORDS.title}. ${DELETED_WORDS.typed}` : DELETED_WORDS.title;
+  if (!services.notifyActions) return services.notify(words, path);
+  const close = { label: DELETED_WORDS.close, run: () => services.closeNote?.(path) };
+  const copy = {
+    label: DELETED_WORDS.copy,
+    run: () => {
+      const done = (): void => void services.notify(DELETED_WORDS.copyFailed);
+      try {
+        void navigator.clipboard.writeText(text).catch(done);
+      } catch {
+        done();
+      }
+    },
+  };
+  told.deletedRaised(path, services.notifyActions(words, typed ? [copy, close] : [close], path, typed));
+}
+
+export function announceCameIn(
+  services: EditorServices,
+  path: string,
+  ref: DocumentRef | null,
+  before: string,
+  after: string,
+  kept: boolean,
+  git: string | null | undefined,
+  room: string,
+  isCurrent: () => boolean,
+): void {
+  if (services.mainMoved?.(path)) services.notify(SAID.mainMoved);
+  const shown = changesBetween(before, after);
+  if (shown === null) return;
+  const update = services.cameIn(path, shown, cameInNow(changesIn(shown), kept));
+  if (!update || !ref) return;
+  const patience = <T,>(read: Promise<T> | undefined, fallback: T): Promise<T> => within(read ?? Promise.resolve(fallback), DRAFT_AUTHOR_PATIENCE_MS, fallback).catch(() => fallback);
+  void Promise.all([
+    patience(services.draftBy?.(path), null),
+    patience<string | null>(git !== undefined ? Promise.resolve(git) : services.gitCopy(ref).then((copy) => (copy === null ? null : toLf(copy))), null),
+  ]).then(([by, gitText]) => {
+    if (!isCurrent()) return;
+    const split = unpublishedPlaces(shown, gitText, room);
+    if (split !== null) update(joinedWords(split, by, kept));
+  });
+}
+
+export function seedAuthoredLinks(services: EditorServices, path: string, before: string, roomBefore: string, base: string | null, git: string | null | undefined, kept: string): void {
+  const ownLinks = services.ownLinks;
+  if (!ownLinks || path === "") return;
+  const local = fileAttachmentLinks(path, before);
+  if (local.length === 0) return;
+  const inKept = new Set(fileAttachmentLinks(path, kept));
+  const known = new Set(fileAttachmentLinks(path, roomBefore));
+  if (base !== null) for (const link of fileAttachmentLinks(path, base)) known.add(link);
+  if (git !== undefined && git !== null) for (const link of fileAttachmentLinks(path, git)) known.add(link);
+  const stored = services.bases.read(path);
+  if (stored.status === "found") for (const link of fileAttachmentLinks(path, stored.base.text)) known.add(link);
+  const authored = local.filter((link) => inKept.has(link) && !known.has(link));
+  if (authored.length > 0) ownLinks.added(path, authored);
+}
+
+export function resolveFollowerBind(input: {
+  followerText: string;
+  roomText: string;
+  readOnly: boolean;
+  session: BoundSession | null;
+  locallyEdited: boolean;
+  peerOwnWrites: readonly OwnWrites[];
+}): { kind: "follow"; replaced: boolean } | { kind: "merge"; kept: string; base: string } {
+  const { followerText, roomText, readOnly, session, locallyEdited, peerOwnWrites } = input;
+  const knownSnapshot =
+    followerText === roomText ||
+    followerText === session?.boundFrom ||
+    (!locallyEdited &&
+      (followerText === session?.boundBase ||
+        followerText === session?.recorded ||
+        followerText === session?.diskText ||
+        peerOwnWrites.some((writes) => writes.holds(followerText))));
+  if (knownSnapshot) return { kind: "follow", replaced: false };
+  const ancestor = session?.boundBase ?? null;
+  const base = ancestor !== null && (ancestor !== roomText || locallyEdited) ? ancestor : null;
+  const merged = !readOnly && base !== null ? mergeRegions(base, followerText, roomText, new Budget(250)) : null;
+  if (base !== null && merged !== null && conflictsIn(merged) === 0) return { kind: "merge", kept: theirsStanding(merged), base };
+  return { kind: "follow", replaced: true };
+}
+
+export interface LiveRemoteHost {
+  active(): { room: Room; ref: DocumentRef; path: string; text: string; base: string | null; locallyEdited: boolean } | null;
+  takeRemote(room: Room, text: string, notice: string | null): void;
+  applyMerged(room: Room, path: string, ref: DocumentRef, text: string, base: string): void;
+  review(outcome: Extract<Outcome, { kind: "review" }>): void;
+  markBehind(): void;
+  stayReadOnly(): void;
+}
+
+export class LiveRemoteController {
+  private abort: AbortController | null = null;
+  private checking = false;
+
+  constructor(
+    private readonly services: EditorServices,
+    private readonly host: LiveRemoteHost,
+  ) {}
+
+  cancel(): void {
+    this.abort?.abort();
+    this.abort = null;
+    this.checking = false;
+  }
+
+  notified(event: RemoteBranchEvent): void {
+    const cur = this.host.active();
+    if (!cur) return;
+    if (event.path !== undefined && event.path !== cur.path && event.path !== cur.ref.path) return;
+    void this.check();
+  }
+
+  async check(): Promise<void> {
+    const cur = this.host.active();
+    if (!this.services.remoteBranchState || !cur || this.checking) return;
+    this.checking = true;
+    const abort = new AbortController();
+    this.abort?.abort();
+    this.abort = abort;
+    try {
+      const remote = await this.services.remoteBranchState(cur.path, cur.ref, abort.signal);
+      const after = this.host.active();
+      if (abort.signal.aborted || !after || after.room !== cur.room || after.ref !== cur.ref) return;
+      if (!remote) {
+        if (after.room.bridgeBehind) this.host.markBehind();
+        return;
+      }
+      const roomText = toLf(after.room.text.toJSON());
+      const effectiveRemote = after.room.bridgeBehind ? { ...remote, saverBehind: true } : remote;
+      const outcome = reconcileRemoteBranch({
+        editor: toLf(after.text),
+        roomText,
+        base: after.base,
+        remote: effectiveRemote,
+        locallyEdited: after.locallyEdited,
+        readOnly: after.room.readOnly,
+        fromLive: true,
+      });
+      if (outcome.kind === "take-remote") {
+        this.host.takeRemote(after.room, outcome.text, outcome.notifyUpdated ? SAID.updatedOnGithub(noteName(after.path)) : null);
+      } else if (outcome.kind === "merged") {
+        this.host.applyMerged(after.room, after.path, after.ref, outcome.text, outcome.base);
+      } else if (outcome.kind === "review") {
+        this.host.review({ kind: "review", regions: outcome.regions, fromBase: outcome.fromBase, snapshot: outcome.snapshot, base: outcome.base, other: outcome.other });
+      } else if (outcome.kind === "behind") this.host.markBehind();
+      else if (outcome.kind === "apart") this.host.stayReadOnly();
+      else if (after.room.bridgeBehind) this.host.markBehind();
+    } catch {
+      const after = this.host.active();
+      if (!abort.signal.aborted && after && after.room === cur.room && after.ref === cur.ref && after.room.bridgeBehind) this.host.markBehind();
+    } finally {
+      if (this.abort === abort) this.abort = null;
+      this.checking = false;
+    }
+  }
+}
+
+export interface BackgroundParkHost {
+  view: EditorView;
+  path(): string;
+  ref(): DocumentRef | null;
+  hasActiveRoom(): boolean;
+  isLiveOrJoining(): boolean;
+  destroyed(): boolean;
+  hasVisibleSibling(): boolean;
+  onReconnect(): void;
+  onPark(ref: DocumentRef): void;
+}
+
+export class BackgroundParkController {
+  parked = false;
+  hiddenAt = 0;
+  private timer: number | null = null;
+
+  constructor(
+    private readonly services: EditorServices,
+    private readonly host: BackgroundParkHost,
+  ) {}
+
+  isVisible(): boolean {
+    if (!isDomVisible(this.host.view.dom)) return false;
+    return this.services.isVisible?.(this.host.path()) !== false;
+  }
+
+  clear(): void {
+    if (this.timer !== null) window.clearTimeout(this.timer);
+    this.timer = null;
+  }
+
+  reset(): void {
+    this.clear();
+    this.parked = false;
+    this.hiddenAt = 0;
+  }
+
+  changed(): void {
+    if (this.host.destroyed() || !this.host.ref()) return;
+    if (this.isVisible()) {
+      this.clear();
+      this.hiddenAt = 0;
+      if (this.parked) {
+        this.parked = false;
+        this.host.onReconnect();
+      }
+      return;
+    }
+    if (this.hiddenAt === 0) this.hiddenAt = Date.now();
+    if (this.host.hasActiveRoom() && this.host.isLiveOrJoining() && this.timer === null) {
+      this.timer = window.setTimeout(() => this.park(), BACKGROUND_RELEASE_MS);
+    }
+  }
+
+  park(): void {
+    this.clear();
+    const ref = this.host.ref();
+    if (this.host.destroyed() || !ref || !this.host.hasActiveRoom() || this.isVisible()) return;
+    if (this.host.hasVisibleSibling()) return;
+    this.parked = true;
+    this.host.onPark(ref);
+  }
+}
+
+export function createLinkSink(services: EditorServices, currentPath: () => string): LocalLinkSink | undefined {
+  const ownLinks = services.ownLinks;
+  if (!ownLinks) return undefined;
+  return {
+    get path() {
+      return currentPath();
+    },
+    added: (links) => ownLinks.added(currentPath(), links),
+  };
+}
+
+export async function recordEditorBase(input: {
+  services: EditorServices;
+  path: string;
+  room: Room;
+  session: BoundSession | null;
+  stillActive: () => boolean;
+  endsSoon: () => boolean;
+  currentText: () => string;
+}): Promise<void> {
+  const { services, path, room, session, stillActive, endsSoon, currentText } = input;
+  try {
+    const file = await services.vault.read(path);
+    if (!stillActive()) return;
+    if (file !== null && session) session.diskText = toLf(file);
+    const text = currentText();
+    if (file === null || room.name === null || toLf(file) !== text || room.state !== "ready" || !room.online || !room.acknowledged) return;
+    if (endsSoon()) return;
+    services.bases.write(path, { room: room.name, text, eol: eolOf(file), lineage: lineageOf(room.doc) });
+    services.roomAcked?.(path, text);
+    if (session) session.recorded = text;
+  } catch {
+    void 0;
+  }
+}
+
+export function canRefocusView(view: EditorView): boolean {
+  const dom = view.dom;
+  if (!dom.isConnected || dom.offsetParent === null) return false;
+  const leaf = dom.closest(".workspace-leaf");
+  return leaf === null || leaf.classList.contains("mod-active");
+}
+
+export class PhaseFocusController {
+  private restoreFocus = false;
+  private dispatchPending = false;
+  private pendingRefocus = false;
+
+  constructor(private readonly view: EditorView) {}
+
+  clearFocus(): void {
+    this.restoreFocus = false;
+  }
+
+  transition(input: {
+    prevPhase: Phase;
+    prevEditable: boolean;
+    nextPhase: Phase;
+    nextEditable: boolean;
+    mayOnlyRead: boolean;
+    commit: (phase: Phase, editable: boolean) => void;
+    current: () => { phase: Phase; editable: boolean; destroyed: boolean };
+  }): void {
+    const { prevPhase, prevEditable, nextPhase, nextEditable, mayOnlyRead, commit, current } = input;
+    const wasHeldJoining = prevPhase === "joining" && !prevEditable && !mayOnlyRead;
+    if (prevPhase !== nextPhase || prevEditable !== nextEditable) {
+      const checkHold = !wasHeldJoining && nextPhase === "joining" && !nextEditable && !mayOnlyRead;
+      const checkLive = wasHeldJoining && nextPhase === "live";
+      if (checkHold || checkLive) {
+        const doc = this.view.dom.ownerDocument;
+        const active = doc.activeElement;
+        const inBody = active !== null && this.view.contentDOM.contains(active);
+        const canFocusNow = canRefocusView(this.view);
+        const focused = canFocusNow && (inBody || (this.view.hasFocus && (active === null || active === doc.body)));
+        if (checkHold) this.restoreFocus = focused;
+        if (checkLive && canFocusNow && (focused || (this.restoreFocus && (active === null || active === doc.body)))) this.pendingRefocus = true;
+      }
+      if (nextPhase !== "joining") this.restoreFocus = false;
+      commit(nextPhase, nextEditable);
+      if (!this.dispatchPending) {
+        this.dispatchPending = true;
+        void Promise.resolve().then(() => {
+          this.dispatchPending = false;
+          const refocus = this.pendingRefocus;
+          this.pendingRefocus = false;
+          const state = current();
+          if (state.destroyed) return;
+          if (this.view.state.field(phaseField, false) !== state.phase || this.view.state.field(joiningEditableField, false) !== state.editable) {
+            this.view.dispatch({ effects: [setJoiningEditable.of(state.editable), setPhase.of(state.phase)] });
+          }
+          if (refocus && state.phase === "live" && canRefocusView(this.view)) {
+            const currentDoc = this.view.dom.ownerDocument;
+            const activeEl = currentDoc.activeElement;
+            if (activeEl === null || activeEl === currentDoc.body || this.view.contentDOM.contains(activeEl)) this.view.focus();
+          }
+        });
+      }
+    }
+  }
+}
+
+export class LocalHoldTimer {
+  until = 0;
+  private timer: number | null = null;
+
+  arm(ms: number, onFire: () => void): void {
+    this.clear();
+    this.until = Date.now() + ms;
+    this.timer = window.setTimeout(onFire, ms);
+  }
+
+  clear(): void {
+    this.until = 0;
+    if (this.timer !== null) window.clearTimeout(this.timer);
+    this.timer = null;
+  }
+
+  get active(): boolean {
+    return this.until > Date.now();
+  }
+}
+
+export function classifyDocUpdate(
+  update: ViewUpdate,
+  path: string,
+  hasBinding: boolean,
+  ownLinks: EditorServices["ownLinks"],
+): { sawLocal: boolean; sawSet: boolean; sawRoom: boolean } {
+  let sawLocal = false;
+  let sawSet = false;
+  let sawRoom = false;
+  for (const tr of update.transactions) {
+    if (!tr.docChanged) continue;
+    if (tr.annotation(fromRoom) !== undefined) {
+      sawRoom = true;
+      continue;
+    }
+    if (tr.isUserEvent("set")) {
+      sawSet = true;
+      continue;
+    }
+    sawLocal = true;
+    if (!hasBinding && ownLinks && path !== "") {
+      const added = addedAttachmentLinks(path, tr);
+      if (added.length > 0) ownLinks.added(path, added);
+    }
+  }
+  return { sawLocal, sawSet, sawRoom };
+}
+
+export function storedEditorBase(services: EditorServices, path: string): string | null {
+  const stored = services.bases.read(path);
+  return stored.status === "found" ? toLf(stored.base.text) : null;
+}
+
+export function buildNoteStatus(input: {
+  phase: Exclude<Phase, "off">;
+  room: Room | null;
+  paused: boolean;
+  documentDeleted: boolean;
+  behind: boolean;
+  patienceTimedOut: boolean;
+  stayOn: boolean;
+}): NoteStatus {
+  const { phase, room, paused, documentDeleted, behind, patienceTimedOut, stayOn } = input;
+  const why = (): NonNullable<NoteStatus["why"]> => {
+    if (behind || room?.bridgeBehind) return "behind";
+    if (room?.readOnly) return "read-only";
+    if (room?.failureCode === "signed_out") return "revoked";
+    if (room?.bridgeReason === "full") return "full";
+    if (patienceTimedOut && room?.state !== "failed" && room?.problem === null && stayOn) return "timeout";
+    return "unreachable";
+  };
+  return {
+    phase,
+    online: room?.online ?? false,
+    readOnly: room?.readOnly ?? false,
+    others: room?.others ?? 0,
+    ...(room && room.alsoIn !== "" ? { alsoIn: room.alsoIn } : {}),
+    ...(room && room.otherPeople.length ? { here: room.otherPeople } : {}),
+    ...(paused ? { paused: true } : {}),
+    ...(phase === "offline" ? { why: why() } : phase === "locked" && documentDeleted ? { why: "deleted" as const } : {}),
+    ...(phase === "offline" && room?.retryAt != null ? { retryAt: room.retryAt } : {}),
+    ...(phase === "offline" && room?.bridgeRetryAt != null ? { bridgeRetryAt: room.bridgeRetryAt } : {}),
+  };
+}

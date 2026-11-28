@@ -17,3 +17,5 @@ export function trashOption(app: App): TrashOption {
     return "system";
   }
 }
+
+export const deletesForGood = (app: App): boolean => trashOption(app) === "none";

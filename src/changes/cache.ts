@@ -482,6 +482,28 @@ export class FileCache {
     return this.lifecycle.pendingLiveDeletes(readyOnly);
   }
 
+  liveDeleteState(path: string): "armed" | "closing" | null {
+    return this.lifecycle.liveDeleteState(path);
+  }
+
+  noteLocallyDeleted(path: string, prNumber: number | null = null): void {
+    if (this.lifecycle.noteLocallyDeleted(path, prNumber)) {
+      this.dirty = true;
+      this.save();
+    }
+  }
+
+  wasLocallyDeleted(path: string): boolean {
+    return this.lifecycle.wasLocallyDeleted(path);
+  }
+
+  clearLocallyDeleted(path: string): void {
+    if (this.lifecycle.clearLocallyDeleted(path)) {
+      this.dirty = true;
+      this.save();
+    }
+  }
+
   waitingLiveFlushes(): ReadonlyMap<string, { sha: string; at: number }> {
     return this.lifecycle.waitingLiveFlushes();
   }

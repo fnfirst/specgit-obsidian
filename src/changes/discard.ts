@@ -45,7 +45,7 @@ export function discardFiles(asked: readonly ChangeRow[]): ChangeRow[] {
   return out;
 }
 
-const reviewed = (row: ChangeRow): boolean => row.entry !== null;
+const reviewed = (row: ChangeRow): boolean => row.entry !== null || row.review?.reviewBranch != null;
 const withName = (plan: Plan): string => noteName(plan.row.change.path);
 
 export class Discard {
@@ -137,7 +137,7 @@ export class Discard {
     const rows = plans.map((plan) => plan.row);
     const roomedPlans = plans.filter((plan) => plan.roomed);
     const of = (kind: ChangeRow["change"]["kind"]): number => rows.filter((row) => row.change.kind === kind).length;
-    return { edited: of("edited"), renamed: of("renamed"), added: of("new"), deleted: of("deleted"), reviews: rows.filter(reviewed).length, roomed: roomedPlans.length, roomedNew: roomedPlans.filter((plan) => plan.row.change.kind === "new").length, others: roomedPlans.reduce((sum, plan) => sum + this.host.deps.othersHere(plan.row.change.path), 0), grouped: rows.filter((row) => this.host.model.groupOf(row.change.path) !== undefined).length };
+    return { edited: of("edited"), renamed: of("renamed"), added: of("new"), addedReviewed: rows.filter((row) => row.change.kind === "new" && reviewed(row)).length, deleted: of("deleted"), reviews: rows.filter(reviewed).length, roomed: roomedPlans.length, roomedNew: roomedPlans.filter((plan) => plan.row.change.kind === "new").length, others: roomedPlans.reduce((sum, plan) => sum + this.host.deps.othersHere(plan.row.change.path), 0), grouped: rows.filter((row) => this.host.model.groupOf(row.change.path) !== undefined).length };
   }
 
   private async prefetch(plans: readonly Plan[]): Promise<Map<string, { text: string; sha: string }>> {

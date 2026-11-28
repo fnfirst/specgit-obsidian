@@ -25,6 +25,8 @@ import { diskPath } from "./disk/vault";
 import { noteUrl, openExternalUrl } from "./links";
 import { ReadingBars } from "./cursors/reading";
 import { liveEditor } from "./editor/extension";
+import { RemoteBranchTracker } from "./editor/resume-branch";
+import { isPathActiveInWorkspace, isPathVisibleInWorkspace } from "./editor/visibility";
 import { docKey, documentFor, type DocumentRef, fileFor, isRepoName, normalizeFolder, placeOf } from "./mapping";
 import { setUpOnboard } from "./onboard/setup";
 import { setUpPick } from "./pick/setup";
@@ -106,14 +108,24 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
 
     const sockets = new SocketPool();
     let clearChosenOn = (_doc: DocumentRef): void => undefined;
+    const backgroundParked = new Set<string>();
+    const isActiveDoc = (ref: DocumentRef): boolean => {
+      const active = this.app.workspace.getActiveFile()?.path;
+      if (!active || !isPathActiveInWorkspace(this.app, active)) return false;
+      const doc = documentFor(this.config, active);
+      return doc !== null && docKey(doc) === docKey(ref);
+    };
     const rooms = new RoomPool(
-      hocuspocusTransport(sockets, tokens),
+      hocuspocusTransport(sockets, tokens, Date.now, isActiveDoc),
       () => identityFrom(this.config),
       (note) => {
         tokens.leave(note);
+        if (backgroundParked.delete(docKey(note))) return;
         if (this.config.stayConnected && !rooms.hasActive(note)) clearChosenOn(note);
       },
       tokens,
+      Date.now,
+      isActiveDoc,
     );
     const board = new StatusBoard();
     const cameIn = new Board<Shown[]>();
@@ -121,7 +133,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
     let isDeferredLocalNew = (_doc: DocumentRef): boolean => false;
     let isDeferredTeammateDraft = (_doc: DocumentRef): boolean => false;
     const connections = new Connections(
-      (doc) => this.config.stayConnected && !isDeferredLocalNew(doc) && !isDeferredTeammateDraft(doc),
+      (doc) => isSignedIn() && this.config.stayConnected && !isDeferredLocalNew(doc) && !isDeferredTeammateDraft(doc),
       {
         load: () => {
           const stored = this.app.loadLocalStorage(DISCONNECTED_KEY) as unknown;
@@ -176,6 +188,12 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
     let draftBy = (_path: string): Promise<string | null> => Promise.resolve(null);
     let liveJoined = (_path: string): void => undefined;
     let sentBase = (_path: string, _doc: DocumentRef, _since?: number, _signal?: AbortSignal): Promise<string | null> | null => null;
+    let readReviewStatus = (_doc: DocumentRef, _signal?: AbortSignal): Promise<import("./review/review-api").ReviewStatus | null> => Promise.resolve(null);
+    let saveResolvedNote = (_path: string, _doc: DocumentRef, _text: string): Promise<void> => Promise.resolve();
+    const remoteBranch = new RemoteBranchTracker({
+      reviewStatus: (doc, signal) => readReviewStatus(doc, signal),
+      readBranchFile: (doc, branch, signal) => gitCopy.readBranchFile(doc, branch, signal),
+    });
     let deletedOnMain = (_path: string): boolean => false;
     let checkConnected = (): Promise<void> => Promise.resolve();
     let unsent = (): Promise<number | null> => Promise.resolve(null);
@@ -222,6 +240,21 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
         sentBase: (path, doc, since, signal) => sentBase(path, doc, since, signal),
         cameIn: (path, shown, words) => this.tellWhatCameIn(cameIn, path, shown, words),
         gitCopy: (doc, signal) => gitCopy.read(doc, signal),
+        stayOn: () => this.config.stayConnected,
+        signedIn: isSignedIn,
+        isVisible: (path) => isPathVisibleInWorkspace(this.app, path),
+        onVisibilityChange: (listener) => {
+          const active = this.app.workspace.on("active-leaf-change", listener);
+          const layout = this.app.workspace.on("layout-change", listener);
+          return () => {
+            this.app.workspace.offref(active);
+            this.app.workspace.offref(layout);
+          };
+        },
+        onBackgroundPark: (doc) => void backgroundParked.add(docKey(doc)),
+        remoteBranchState: (_path, doc, signal) => remoteBranch.inspect(doc, signal),
+        onRemoteBranchEvent: (listener) => remoteBranch.subscribe(listener),
+        saveResolved: (path, doc, text) => saveResolvedNote(path, doc, text),
         gitBases,
         ownRestarts,
         ownLinks,
@@ -365,12 +398,27 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
       ownLinks,
       githubStatus,
     });
+    readReviewStatus = (doc, signal) => changes.review.status(doc, signal);
+    saveResolvedNote = async (path, doc, text) => {
+      const result = await changes.review.save(doc, text, undefined, { toExistingReview: true });
+      if (!result.ok) throw new Error(result.message);
+      remoteBranch.clearRewritten(doc);
+      this.stay?.conflictResolved(path);
+    };
     comments.env.offline = { is: () => changes.model.offline(), subscribe: (listener) => changes.model.subscribe(listener) };
     events.onEvent((event) => {
       if (event.kind === "threads") comments.hub.heard(event);
       else if (event.kind !== "main" || event.branch === NOTE_BRANCH) changes.live.heard(event);
       if (event.kind === "review" && event.path !== undefined) this.stay?.heardDraft(event.path, event.sha);
       if (event.kind === "review" && event.branch !== undefined && event.push !== true) this.stay?.heardReview(event.branch);
+      if (event.kind === "review") {
+        const vaultPath = event.path !== undefined ? changes.model.vaultPathFor(event.path) : undefined;
+        const doc = vaultPath !== undefined ? documentFor(this.config, vaultPath) : null;
+        remoteBranch.emit(
+          { ...(vaultPath !== undefined ? { path: vaultPath } : {}), ...(event.branch !== undefined ? { branch: event.branch } : {}), ...(event.sha !== undefined ? { sha: event.sha } : {}) },
+          doc,
+        );
+      }
     });
     events.onConnect((reconnected) => {
       comments.hub.catchUp(!reconnected);
@@ -397,9 +445,22 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
       if (this.config.stayDrafts === "mine" && this.config.login === "" && !locallyCreated) return false;
       return changes.model.canTypeWhileJoining(path, locallyCreated);
     };
+    const hasRemoteDraft = (path: string): boolean => {
+      if (changes.model.draftFor(path) !== undefined) return true;
+      const row = changes.model.row(path);
+      return row?.entry != null || row?.review?.reviewBranch != null;
+    };
     isDeferredLocalNew = (doc) => {
       const key = docKey(doc);
       const path = changes.model.vaultPathFor(doc.path);
+      if (isFreshUntitled(this, path)) {
+        deferredNew.set(key, path);
+        return true;
+      }
+      if (hasRemoteDraft(path)) {
+        deferredNew.delete(key);
+        return false;
+      }
       if (isLocalOnlyNew(path)) {
         deferredNew.set(key, path);
         return true;
@@ -457,9 +518,23 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
         if (looked === null) return;
         for (const [key, path] of [...deferredNew]) {
           const current = documentFor(this.config, path);
-          if (!current || docKey(current) !== key || (!isFreshUntitled(this, path) && !looked.files.has(path)) || !isLocalOnlyNew(path)) deferredNew.delete(key);
+          if (!current || docKey(current) !== key || (!isFreshUntitled(this, path) && (!looked.files.has(path) || hasRemoteDraft(path) || !isLocalOnlyNew(path)))) deferredNew.delete(key);
         }
         if (this.config.stayConnected) defaultsChanged();
+      }),
+    );
+    this.register(
+      changes.model.subscribe(() => {
+        const ready = changes.model.state().phase === "ready";
+        let released = false;
+        for (const [key, path] of [...deferredNew]) {
+          const current = documentFor(this.config, path);
+          if (!current || docKey(current) !== key || (!isFreshUntitled(this, path) && (hasRemoteDraft(path) || (ready && !isLocalOnlyNew(path))))) {
+            deferredNew.delete(key);
+            released = true;
+          }
+        }
+        if (released && this.config.stayConnected) defaultsChanged();
       }),
     );
     mainMoved = (path) => changes.model.row(path)?.change.mainMoved === true;
@@ -564,9 +639,17 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
     const turningOn = on && !this.config.stayConnected;
     this.config.stayConnected = on;
     this.config.stayOffered = true;
+    if (turningOn && isRepoName(this.config.repo)) {
+      this.connections?.clearDisconnected(this.config.repo, { notify: false });
+    }
     await this.saveConfig(
       on && isRepoName(this.config.repo) ? { stayPlace: stayPlaceOf(this.config) } : undefined,
-      turningOn && isRepoName(this.config.repo) ? () => this.connections?.clearDisconnected(this.config.repo, { notify: false }) : undefined,
+      () => {
+        if (turningOn && isRepoName(this.config.repo)) {
+          this.connections?.clearDisconnected(this.config.repo, { notify: false });
+        }
+        this.connections?.defaultsChanged();
+      },
     );
   }
 
@@ -622,6 +705,8 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
             resetLocallyCreated(this);
             connections.reset();
             rooms.reset();
+          } else if (this.config.stayConnected) {
+            connections.defaultsChanged();
           }
           rooms.retryFailed(0);
           gitBases.resume();

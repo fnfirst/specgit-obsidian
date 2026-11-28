@@ -1,11 +1,9 @@
 import { gitBlobShaOfText } from "../changes/blob-sha";
-import { groupWrites } from "../changes/burst";
 import { agreedOf, type CacheEntry } from "../changes/cache";
 import type { ChangeRow, Looked } from "../changes/model";
 import { unchangedHere } from "../changes/unchanged-here";
 import { hasBom, stripBom, toLf, withBomAndEol } from "../disk/line-endings";
 import { type DocumentRef, noteName, pathKind } from "../mapping";
-import { GROUP_NOT_ON_WORDS, GROUP_PLAN_WORDS } from "../shared/review-flow";
 import type { Activity } from "./activity";
 import { type Case, draftCase, type Draft, type Ended, type FileFacts, follows, isClean, type LeftAlone, type StayDrafts } from "./draft-state";
 import type { End } from "./ends";
@@ -14,9 +12,12 @@ import type { StayHolds } from "./holds";
 import { NOTE_PHASE_POLICY, TEXTS_PER_PASS as MAIN_TEXTS_PER_PASS } from "./inbound";
 import type { Pace, WriteBudget } from "./limits";
 import { type BlockedNew, changeKey, hasOwnOrAgreedDraft, isEdit, type OutboundInput } from "./outbound";
+import { groupBurstFiles, prepareCanvasBeforeCommit } from "./outbound-helpers";
 import { type StayData, type StayGitMark, type StayState, TYPED_KEPT } from "./state";
 import type { StayPorts } from "./types";
 import { DRAFT_SAID } from "./words";
+
+export { groupBurstFiles };
 
 const BASES_PER_PASS = 10;
 const BASES_BATCHED_PER_PASS = 50;
@@ -469,7 +470,7 @@ export const endedMemoOf = (state: StayState) => ({
   keys: (): string[] => Object.keys(state.data.endedOwn ?? {}),
 });
 
-export const fileFactsOf = (looked: Looked, path: string, isRemoteRoom: (path: string, sha: string) => boolean): FileFacts => {
+export const fileFactsOf = (looked: Looked, path: string, isRemoteRoom: (path: string, sha: string) => boolean, deletedLocally = false): FileFacts => {
   const entry = looked.files.get(path);
   const repoSha = looked.repo.get(path);
   const agreed = entry ? agreedOf(entry) : undefined;
@@ -481,6 +482,7 @@ export const fileFactsOf = (looked: Looked, path: string, isRemoteRoom: (path: s
     ...(agreed !== undefined ? { agreed } : {}),
     unchanged: entry ? unchangedHere(entry) || isRemoteRoom(path, entry.sha) : false,
     deletedHere: looked.deleted.some((gone) => gone.path === path),
+    ...(deletedLocally ? { deletedLocally: true } : {}),
     published: repoSha !== undefined,
     publishedMoved: entry !== undefined && repoSha !== undefined && entry.base !== null && repoSha !== entry.base,
   };
@@ -622,7 +624,11 @@ export const buildEditRules = (env: EditRulesEnv): NonNullable<OutboundInput["ed
   return {
     own: (row) => {
       const entry = looked.files.get(row.change.path);
-      return entry !== undefined && !env.isRemoteRoom(row.change.path, entry.sha) && (agreedOf(entry) === undefined || entry.sha !== agreedOf(entry));
+      if (entry === undefined || env.isRemoteRoom(row.change.path, entry.sha)) return false;
+      if (agreedOf(entry) !== undefined && entry.sha === agreedOf(entry)) return false;
+      const draft = looked.drafts?.byPath.get(row.change.path);
+      if (draft !== undefined && draft.blob !== null && (entry.sha === draft.blob || entry.same === draft.blob)) return false;
+      return true;
     },
     held: (row) => {
       const path = row.change.path;
@@ -634,6 +640,7 @@ export const buildEditRules = (env: EditRulesEnv): NonNullable<OutboundInput["ed
         if (why === "deleted" && data.deletedAt?.[path] !== undefined && draft === undefined && !looked.repo.has(path)) return true;
         const reopened = draft !== undefined && ((draft.by ?? "").toLowerCase() === loginLower || agreedOf(entry) !== undefined);
         if (why === "closedElsewhere" && entry.sha !== looked.repo.get(path) && !reopened) return true;
+        if (why === "removedOnBranch" && (draft === undefined ? entry.sha !== looked.repo.get(path) : draft.blob === null)) return true;
         if (env.isSuspect(path)) return true;
       }
       const conflict = env.conflicts.get(path);
@@ -831,6 +838,11 @@ export const sendPlannedOutbound = async (env: SendPlannedEnv): Promise<{ sent: 
     }
     if (!env.isCurrent()) break;
     env.outboundUnsaved.delete(row.change.path);
+    if (row.change.kind === "edited" && /\.canvas$/i.test(row.change.path)) {
+      const canvasPrep = await prepareCanvasBeforeCommit(row.change.path, row.change.base ?? entry?.base ?? null, ports, activity, env.isCurrent);
+      if (!env.isCurrent()) break;
+      if (canvasPrep === "skip-unchanged") continue;
+    }
     const memberBranch = env.memberBranchOf(row.change.path);
     const { result, writes, deletedAt, retryAfterMs, inVault } = await ports.commit(row, env.isCurrent, {
       ...(edit
@@ -897,41 +909,6 @@ export const sendPlannedOutbound = async (env: SendPlannedEnv): Promise<{ sent: 
     state.save();
   }
   return { sent, gaveUp, unsure };
-};
-
-export const groupBurstFiles = async (
-  looked: Looked,
-  files: readonly ChangeRow[],
-  ports: Pick<StayPorts, "groupsOn" | "groupsLocked" | "notify" | "createGroup" | "lookAgain">,
-  budget: WriteBudget,
-  state: StayState,
-  isOn: () => boolean,
-): Promise<{ grouped: number; left: number }> => {
-  if (!ports.groupsOn()) {
-    ports.notify(GROUP_NOT_ON_WORDS);
-    return { grouped: 0, left: 0 };
-  }
-  if (ports.groupsLocked()) {
-    ports.notify(GROUP_PLAN_WORDS);
-    return { grouped: 0, left: 0 };
-  }
-  if (files.length < 2) {
-    ports.notify(files.length === 1 ? "A group needs two or more files, so this one stays in the Status tab." : "Nothing is waiting to be grouped.");
-    return { grouped: 0, left: files.length };
-  }
-  const cost = groupWrites(files.length, files.reduce((sum, row) => sum + (looked.files.get(row.change.path)?.size ?? 0), 0));
-  const blocked = budget.waitFor(cost);
-  if (blocked > 0) {
-    ports.notify(`GitHub asked specgit to slow down. Try again in ${Math.ceil(blocked / 60_000)} min.`);
-    return { grouped: 0, left: files.length };
-  }
-  const made = await ports.createGroup([...files]);
-  if (made.writes > 0) budget.spend(made.writes);
-  if (made.outcome === "limited") budget.limited(made.retryAfterMs);
-  state.save();
-  if (made.outcome !== "made" || !isOn()) return { grouped: 0, left: files.length };
-  ports.lookAgain();
-  return { grouped: files.length, left: 0 };
 };
 
 export interface CollectDraftEndsInput {

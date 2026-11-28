@@ -44,7 +44,13 @@ export class PublishFlows {
     return this.host.deps;
   }
 
-  private async publishFile(row: ChangeRow, fallback: string, onRefused?: (result: Refused, expectMain: string | null) => Promise<Went | "moved">, inSet = false): Promise<Went> {
+  private async publishFile(
+    row: ChangeRow,
+    fallback: string,
+    onRefused?: (result: Refused, expectMain: string | null) => Promise<Went | "moved">,
+    inSet = false,
+    publishedInPass?: ReadonlySet<string>,
+  ): Promise<Went> {
     for (let attempt = 1; attempt <= MOVED_ATTEMPTS; attempt++) {
       const sent = await this.host.sendUnit(row);
       if ("held" in sent) return { kind: "held" };
@@ -55,7 +61,15 @@ export class PublishFlows {
         const ready = await this.deps.review.share(row.doc);
         if (!ready.ok) return { kind: "failed", message: this.host.refusal(ready, row.doc, fallback) };
       }
-      const result = await this.deps.review.publish(row.doc, false, sent.expectMain);
+      let result = await this.deps.review.publish(row.doc, false, sent.expectMain);
+      for (let depTry = 1; !result.ok && result.code === "missing_dependencies" && publishedInPass && publishedInPass.size > 0 && depTry < MOVED_ATTEMPTS; depTry++) {
+        const missing = Array.isArray(result.body?.dependencies)
+          ? (result.body.dependencies as unknown[]).filter((one): one is string => typeof one === "string")
+          : [];
+        if (missing.length === 0 || !missing.every((dep) => publishedInPass.has(dep))) break;
+        await (this.deps.pause?.(400) ?? new Promise((resolve) => window.setTimeout(resolve, 400)));
+        result = await this.deps.review.publish(row.doc, false, sent.expectMain);
+      }
       if (result.ok) return { kind: "done", body: result.body };
       if (result.code === MAIN_MOVED) continue;
       const went = onRefused ? await onRefused(result, sent.expectMain) : ({ kind: "refused", result } as const);
@@ -79,9 +93,9 @@ export class PublishFlows {
     }
   }
 
-  async forSet(row: ChangeRow): Promise<ItemOutcome | "held" | "unchanged"> {
+  async forSet(row: ChangeRow, publishedInPass?: ReadonlySet<string>): Promise<ItemOutcome | "held" | "unchanged"> {
     const path = row.change.path;
-    const went = await this.publishFile(row, GITHUB_DID_NOT_ACCEPT, undefined, true);
+    const went = await this.publishFile(row, GITHUB_DID_NOT_ACCEPT, undefined, true, publishedInPass);
     switch (went.kind) {
       case "held":
       case "unchanged":

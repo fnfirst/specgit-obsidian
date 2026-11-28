@@ -31,6 +31,7 @@ export interface DiscardCounts {
   edited: number;
   renamed: number;
   added: number;
+  addedReviewed?: number;
   deleted: number;
   reviews: number;
   grouped: number;
@@ -73,7 +74,11 @@ export function discardAsk(counts: DiscardCounts, world: DiscardWorld, left: rea
 }
 
 function oneNote(counts: DiscardCounts, world: DiscardWorld): string {
-  if (counts.added > 0) return `This note isn't in GitHub yet, so it will be ${world.deletesForGood ? "permanently deleted" : "moved to the trash"}.`;
+  if (counts.added > 0) {
+    const how = world.deletesForGood ? "permanently deleted" : "moved to the trash";
+    const hasReview = (counts.addedReviewed ?? counts.reviews) > 0;
+    return hasReview ? `This note isn't published yet, so it will be ${how}.` : `This note isn't in GitHub yet, so it will be ${how}.`;
+  }
   if (counts.deleted > 0) return "This note will be restored from the version in GitHub.";
   if (counts.renamed > 0) return "This note will be moved back to its old name, and your local version will be replaced with the version in GitHub.";
   return "Your local version will be discarded and replaced with the version in GitHub.";

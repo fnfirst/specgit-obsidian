@@ -2,6 +2,7 @@ import { gitBlobShaOfText } from "../changes/blob-sha";
 import type { GuardedVault } from "../disk/guarded-vault";
 import { hasBom, stripBom, withBomAndEol } from "../disk/line-endings";
 import { isHiddenPath } from "../mapping";
+import { sameCanvasText } from "../shared/review-flow/same-canvas";
 import type { Activity } from "./activity";
 import type { StayState } from "./state";
 
@@ -211,6 +212,62 @@ export function rewriteCanvasFileRefsText(raw: string, from: string, to: string)
   const indent = /\n(\t+| +)"/.exec(body)?.[1] ?? (/\r?\n/.test(body.trimEnd()) ? 2 : undefined);
   const trailingNewline = /\r?\n$/.test(body) ? "\n" : "";
   return withBomAndEol(`${JSON.stringify(parsed, null, indent)}${trailingNewline}`, raw);
+}
+
+export function preserveCompactCanvasFormat(baseText: string, currentText: string): string | null {
+  if (baseText === currentText) return null;
+  if (sameCanvasText(baseText, currentText)) return baseText;
+  let baseParsed: unknown;
+  let curParsed: unknown;
+  try {
+    baseParsed = JSON.parse(stripBom(baseText));
+    curParsed = JSON.parse(stripBom(currentText));
+  } catch {
+    return null;
+  }
+  if (typeof baseParsed !== "object" || baseParsed === null || Array.isArray(baseParsed)) return null;
+  if (typeof curParsed !== "object" || curParsed === null || Array.isArray(curParsed)) return null;
+  const baseNodes = (baseParsed as { nodes?: unknown }).nodes;
+  const curNodes = (curParsed as { nodes?: unknown }).nodes;
+  if (!Array.isArray(baseNodes) || !Array.isArray(curNodes) || baseNodes.length !== curNodes.length) return null;
+  const curById = new Map<string, Record<string, unknown>>();
+  for (const node of curNodes) {
+    if (typeof node === "object" && node !== null && !Array.isArray(node)) {
+      const id = (node as Record<string, unknown>).id;
+      if (typeof id === "string" && id !== "") curById.set(id, node as Record<string, unknown>);
+    }
+  }
+  const renames = new Map<string, string>();
+  for (let i = 0; i < baseNodes.length; i++) {
+    const b: unknown = baseNodes[i];
+    if (typeof b !== "object" || b === null || Array.isArray(b)) continue;
+    const baseRec = b as Record<string, unknown>;
+    const id = typeof baseRec.id === "string" && baseRec.id !== "" ? baseRec.id : null;
+    const curNode: unknown = id !== null ? curById.get(id) : curNodes[i];
+    if (typeof curNode !== "object" || curNode === null || Array.isArray(curNode)) continue;
+    const curRec = curNode as Record<string, unknown>;
+    if (baseRec.type === "file" && curRec.type === "file" && typeof baseRec.file === "string" && typeof curRec.file === "string" && baseRec.file !== curRec.file) {
+      const prev = renames.get(baseRec.file);
+      if (prev !== undefined && prev !== curRec.file) return null;
+      renames.set(baseRec.file, curRec.file);
+    }
+  }
+  if (renames.size === 0) return null;
+  let candidate = baseText;
+  const entries = [...renames.entries()];
+  const tokens = entries.map(([, to], idx) => ({ token: `__specgit_canvas_rename_${idx}_${Date.now()}__`, to }));
+  for (let i = 0; i < entries.length; i++) {
+    const next = rewriteCanvasFileRefsText(candidate, entries[i]![0], tokens[i]!.token);
+    if (next === null) return null;
+    candidate = next;
+  }
+  for (const { token, to } of tokens) {
+    const next = rewriteCanvasFileRefsText(candidate, token, to);
+    if (next === null) return null;
+    candidate = next;
+  }
+  if (candidate === currentText || !sameCanvasText(candidate, currentText)) return null;
+  return candidate;
 }
 
 export async function rewriteCanvasFileRefsOnRename(

@@ -1,12 +1,20 @@
-import { noteName } from "../mapping";
+import { uniqueNoteName } from "../mapping";
 import { ACTION_MS, type NoticeHandle } from "../notices";
+import { gitBlobShaOfText } from "./blob-sha";
 import type { CacheEntry } from "./cache";
 import { closeOneDoomedDraft, closeOneRetiredDraft, type CloseDoomedResult, type DraftCloseHooks } from "./draft-lifecycle";
 import type { DoomedDraftRef } from "./draft-lifecycle-store";
 import type { FlowDeps } from "./flow-deps";
-import type { ChangeRow } from "./model";
+import { draftEntry, type ChangeRow } from "./model";
 import type { SentRecord } from "./sent-memory";
 import { closedDraftReviewWords, closingDraftReviewWords, couldntRestoreDraftWords, DELETE_CLOSE_DELAY_MS, UNDO_LABEL } from "./words";
+
+function mergeDoomedRef(prev: DoomedDraftRef | null, next: DoomedDraftRef | null): DoomedDraftRef | null {
+  const prNumber = next?.prNumber != null && next.prNumber > 0 ? next.prNumber : (prev?.prNumber ?? null);
+  const branch = next?.branch != null && next.branch !== "" ? next.branch : (prev?.branch ?? null);
+  const sha = next?.sha != null && next.sha !== "" ? next.sha : (prev?.sha ?? null);
+  return prNumber === null && branch === null && sha === null ? null : { prNumber, branch, sha };
+}
 
 export interface UndoDeleteRecord {
   path: string;
@@ -127,7 +135,7 @@ export class DraftDeleteController {
     }
     const cacheEntry = deps.model.cacheEntry(path);
     const sentRecord = this.host.sentRecord(path);
-    const text = snapshot ?? this.host.snapshotText(path) ?? sentRecord?.text ?? null;
+    const text = snapshot ?? this.host.snapshotText(path) ?? sentRecord?.text ?? deps.liveText?.(path) ?? null;
     this.host.forgetMemory(path);
     if (!this.host.stayOn()) {
       deps.model.noteOfflineOrStayOffDelete(path);
@@ -149,7 +157,7 @@ export class DraftDeleteController {
     };
     this.undos.set(path, record);
 
-    const name = noteName(path);
+    const name = uniqueNoteName(path);
     if (deps.notifyDeleteWithUndo) {
       record.notice = deps.notifyDeleteWithUndo(closingDraftReviewWords(name), UNDO_LABEL, () => void this.undo(path));
     }
@@ -174,10 +182,32 @@ export class DraftDeleteController {
     }
   }
 
-  onLocalCreate(path: string): void {
-    this.suppressedDeletes.delete(path);
-    if (this.restoring.has(path)) return;
+  cancelUndo(path: string): void {
     const record = this.undos.get(path);
+    if (!record) return;
+    record.cancelTimer?.();
+    record.cancelTimer = null;
+    record.notice?.hide();
+    record.notice = null;
+    this.undos.delete(path);
+  }
+
+  onLocalCreate(path: string, fromRename = false): boolean {
+    this.suppressedDeletes.delete(path);
+    if (this.restoring.has(path)) return false;
+    const record = this.undos.get(path);
+    const deps = this.host.deps();
+    if (!fromRename && record && record.phase === "armed") {
+      record.cancelTimer?.();
+      record.cancelTimer = null;
+      record.notice?.hide();
+      record.notice = null;
+      this.undos.delete(path);
+      deps.model.cancelLiveDelete(path);
+      if (record.cacheEntry) deps.model.restoreCacheEntry(path, { ...record.cacheEntry, mtime: 0, at: 0 });
+      if (record.sentRecord) this.host.restoreSentRecord(path, record.sentRecord);
+      return true;
+    }
     if (record) {
       record.cancelTimer?.();
       record.cancelTimer = null;
@@ -185,19 +215,36 @@ export class DraftDeleteController {
       record.notice = null;
       this.undos.delete(path);
     }
-    const deps = this.host.deps();
     const info = deps.model.doomedDraftFor(path);
     if (info?.kind === "live-delete" && this.host.stayOn()) {
       deps.model.disarmLiveDelete(path);
       void this.closeDoomed(path, deps, { allowArmed: true, refreshOnClose: true });
     }
+    return false;
   }
 
   private async runLiveDeleteClose(path: string, deps: FlowDeps): Promise<CloseDoomedResult> {
     const record = this.undos.get(path);
-    if (record) record.phase = "closing";
+    if (record) {
+      record.phase = "closing";
+      const modelDoomed = deps.model.doomedDraftFor(path)?.doomed ?? null;
+      if (modelDoomed) record.doomed = mergeDoomedRef(record.doomed, modelDoomed);
+      if (record.text === null) {
+        const prefetched = await this.resolveRestoreText(path, record, deps);
+        if (prefetched !== null) record.text = prefetched;
+        if (this.undos.get(path) !== record || record.phase !== "closing") {
+          return { outcome: "done", closed: false };
+        }
+      }
+    }
     const linkedSources = [...deps.model.draftRenameSources(path)];
-    const result = await this.closeDoomed(path, deps, { allowArmed: true, refreshOnClose: true });
+    const result = await this.closeDoomed(path, deps, {
+      allowArmed: true,
+      refreshOnClose: true,
+      onDoomed: (discovered) => {
+        if (record) record.doomed = mergeDoomedRef(record.doomed, discovered);
+      },
+    });
     let closedLinked = false;
     if (result.outcome === "done" && !deps.vault.exists(path)) {
       for (const oldPath of linkedSources) {
@@ -207,10 +254,20 @@ export class DraftDeleteController {
       }
     }
     if (this.undos.get(path) === record && record) {
+      const latestDoomed = deps.model.doomedDraftFor(path)?.doomed ?? null;
+      if (latestDoomed) record.doomed = mergeDoomedRef(record.doomed, latestDoomed);
       if (result.outcome === "done") {
         if (result.closed || closedLinked) {
           record.phase = "closed";
-          record.notice?.(closedDraftReviewWords(noteName(path)));
+          const closedWords = closedDraftReviewWords(uniqueNoteName(path));
+          if (record.notice?.reset) {
+            record.notice.reset(closedWords);
+          } else if (record.notice && record.notice.shown()) {
+            record.notice(closedWords);
+          } else if (deps.notifyDeleteWithUndo) {
+            record.notice?.hide();
+            record.notice = deps.notifyDeleteWithUndo(closedWords, UNDO_LABEL, () => void this.undo(path));
+          }
           const schedule = deps.scheduleTimer ?? defaultSchedule;
           record.cancelTimer?.();
           record.cancelTimer = schedule(() => {
@@ -240,7 +297,18 @@ export class DraftDeleteController {
       const fromBlob = await deps.gitBlob(doc, sha).catch(() => null);
       if (fromBlob !== null) return fromBlob;
     }
-    const branch = record.doomed?.branch ?? null;
+    let branch = record.doomed?.branch ?? null;
+    if (branch === null) {
+      const status = await deps.review.status(doc).catch(() => null);
+      if (status?.reviewBranch) {
+        branch = status.reviewBranch;
+        record.doomed = mergeDoomedRef(record.doomed, {
+          prNumber: status.pr && status.pr.number > 0 ? status.pr.number : null,
+          branch: status.reviewBranch,
+          sha: null,
+        });
+      }
+    }
     if (branch !== null) {
       const fromBranch = await deps.branchFile(doc, branch).catch(() => ({ kind: "unreadable" as const }));
       if (fromBranch.kind === "file") return fromBranch.text;
@@ -249,10 +317,11 @@ export class DraftDeleteController {
   }
 
   private async restoreWithoutResave(path: string, record: UndoDeleteRecord, deps: FlowDeps): Promise<boolean> {
+    const name = uniqueNoteName(path);
     const text = await this.resolveRestoreText(path, record, deps);
     if (text === null) {
       deps.model.cancelLiveDelete(path);
-      deps.dialogs.toast(couldntRestoreDraftWords(noteName(path)));
+      deps.dialogs.toast(couldntRestoreDraftWords(name));
       return false;
     }
     this.restoring.add(path);
@@ -265,13 +334,17 @@ export class DraftDeleteController {
         if (record.sentRecord) this.host.restoreSentRecord(path, record.sentRecord);
         deps.model.noteRestoredFromUndo(path);
       }
+    } catch {
+      deps.model.cancelLiveDelete(path);
+      deps.dialogs.toast(couldntRestoreDraftWords(name));
+      return false;
     } finally {
       this.restoring.delete(path);
     }
     if (made === "exists") return false;
     if (made !== "created") {
       deps.model.cancelLiveDelete(path);
-      deps.dialogs.toast(couldntRestoreDraftWords(noteName(path)));
+      deps.dialogs.toast(couldntRestoreDraftWords(name));
       return false;
     }
     await deps.model.refresh();
@@ -281,6 +354,7 @@ export class DraftDeleteController {
         ...(record.cacheEntry.sentCommit !== undefined ? { commit: record.cacheEntry.sentCommit } : {}),
       });
     }
+    deps.openNote?.(path);
     return true;
   }
 
@@ -288,54 +362,80 @@ export class DraftDeleteController {
     const record = this.undos.get(path);
     if (!record) return false;
     const deps = this.host.deps();
+    const name = uniqueNoteName(path);
     record.cancelTimer?.();
     record.cancelTimer = null;
     record.notice?.hide();
     record.notice = null;
     this.undos.delete(path);
 
-    if (record.phase === "armed" || record.phase === "retry") {
-      return this.restoreWithoutResave(path, record, deps);
-    }
-
-    if (record.phase === "closing") {
-      const inFlight = this.closing.get(path);
-      const outcome = inFlight
-        ? await inFlight.catch((): CloseDoomedResult => ({ outcome: "retry", closed: false }))
-        : ({ outcome: "retry", closed: false } as const);
-      if (outcome.outcome === "retry" && !outcome.closed) {
-        return this.restoreWithoutResave(path, record, deps);
-      }
-    }
-
-    const text = await this.resolveRestoreText(path, record, deps);
-    if (text === null) {
-      deps.dialogs.toast(couldntRestoreDraftWords(noteName(path)));
-      return false;
-    }
-    this.restoring.add(path);
-    let made: "created" | "exists" | "failed";
     try {
-      made = await deps.vault.create(path, text);
-      if (made === "created") {
-        deps.model.finishDoomedDraft(path);
-        deps.model.noteRestoredFromUndo(path);
+      if (record.phase === "armed" || record.phase === "retry") {
+        return await this.restoreWithoutResave(path, record, deps);
       }
-    } finally {
-      this.restoring.delete(path);
-    }
-    if (made === "exists") return false;
-    if (made !== "created") {
-      deps.dialogs.toast(couldntRestoreDraftWords(noteName(path)));
+
+      if (record.phase === "closing") {
+        const inFlight = this.closing.get(path);
+        const outcome = inFlight
+          ? await inFlight.catch((): CloseDoomedResult => ({ outcome: "retry", closed: false }))
+          : ({ outcome: "retry", closed: false } as const);
+        if (outcome.outcome === "retry" && !outcome.closed) {
+          return await this.restoreWithoutResave(path, record, deps);
+        }
+      }
+
+      const text = await this.resolveRestoreText(path, record, deps);
+      if (text === null) {
+        deps.dialogs.toast(couldntRestoreDraftWords(name));
+        return false;
+      }
+      this.restoring.add(path);
+      let made: "created" | "exists" | "failed";
+      try {
+        made = await deps.vault.create(path, text);
+        if (made === "created") {
+          deps.model.finishDoomedDraft(path);
+          deps.model.noteRestoredFromUndo(path);
+        }
+      } finally {
+        this.restoring.delete(path);
+      }
+      if (made === "exists") return false;
+      if (made !== "created") {
+        deps.dialogs.toast(couldntRestoreDraftWords(name));
+        return false;
+      }
+      await deps.model.refresh();
+      let row = deps.model.row(path);
+      if (!row) {
+        const doc = deps.documentFor(path);
+        if (doc) {
+          const change = {
+            kind: "new" as const,
+            path,
+            sha: gitBlobShaOfText(text),
+            repoSha: null,
+            mainMoved: false,
+            base: null,
+            baseUnknown: false,
+          };
+          row = { change, doc, review: null, entry: null, unit: draftEntry(change) };
+        }
+      }
+      if (row) await this.host.resaveAfterUndo(row);
+      deps.openNote?.(path);
+      return true;
+    } catch {
+      deps.dialogs.toast(couldntRestoreDraftWords(name));
       return false;
     }
-    await deps.model.refresh();
-    const row = deps.model.row(path);
-    if (row) await this.host.resaveAfterUndo(row);
-    return true;
   }
 
-  closeDoomed(path: string, deps: FlowDeps = this.host.deps(), options: { allowArmed?: boolean; refreshOnClose?: boolean } = {}): Promise<CloseDoomedResult> {
+  closeDoomed(
+    path: string,
+    deps: FlowDeps = this.host.deps(),
+    options: { allowArmed?: boolean; refreshOnClose?: boolean; onDoomed?: (doomed: DoomedDraftRef) => void } = {},
+  ): Promise<CloseDoomedResult> {
     const existing = this.closing.get(path);
     if (existing) return existing;
     const run = closeOneDoomedDraft(path, deps, this.wrappedHooks(), options)

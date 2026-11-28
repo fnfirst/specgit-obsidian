@@ -9,7 +9,7 @@ import type { ChangeRow } from "../changes/model";
 import type { CopyInFile, CopyInResult } from "../changes/copy-in";
 import type { ReviewRequest } from "../editor/services";
 import type { DocumentRef } from "../mapping";
-import type { NotePhase } from "../status";
+import type { NotePhase, NoteStatus } from "../status";
 import type { GitObservation } from "./git-watch";
 import type { StayGitMark } from "./state";
 
@@ -47,7 +47,11 @@ export interface StayPorts {
   activePath?(): string | null;
   documentFor(path: string): DocumentRef | null;
   phaseOf(path: string): NotePhase;
+  statusOf?(path: string): { phase: NotePhase; why?: NoteStatus["why"] } | undefined;
   disconnected(doc: DocumentRef): boolean;
+  wasDeletedLocally?(path: string): boolean;
+  deletesForGood?(): boolean;
+  yieldChunk?(): Promise<void>;
   gitFile(doc: DocumentRef): Promise<MainFile>;
   blobTexts?(files: ReadonlyArray<{ doc: DocumentRef; sha: string }>): Promise<Map<string, string>>;
   reviewOf(doc: DocumentRef): Promise<"open" | "none" | "unknown">;

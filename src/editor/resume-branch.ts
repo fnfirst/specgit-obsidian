@@ -1,0 +1,158 @@
+import type { BranchFile } from "../auth/git-copy";
+import { Budget, withoutFinalBreaks } from "../disk/diff";
+import { toLf } from "../disk/line-endings";
+import { mergeRegions, twoWayRegions } from "../disk/merge";
+import { conflictsIn, type Region, theirsStanding } from "../disk/regions";
+import { type DocumentRef, docKey } from "../mapping";
+
+export interface RemoteReviewStatus {
+  readonly reviewBranch: string | null;
+  readonly saver?: { readonly state: string; readonly reason?: string | null } | null;
+}
+
+const REMOTE_MERGE_MS = 400;
+
+export interface RemoteBranchState {
+  readonly branch: string | null;
+  readonly headSha: string | null;
+  readonly fileSha: string | null;
+  readonly text: string | null;
+  readonly saverBehind: boolean;
+  readonly rewritten: boolean;
+  readonly unreadable?: boolean;
+}
+
+export interface RemoteBranchEvent {
+  readonly path?: string;
+  readonly branch?: string;
+  readonly sha?: string;
+  readonly rewritten?: boolean;
+}
+
+export type RemoteBranchOutcome =
+  | { kind: "none" }
+  | { kind: "behind" }
+  | { kind: "apart" }
+  | { kind: "take-remote"; text: string; notifyUpdated: boolean }
+  | { kind: "merged"; text: string; base: string; remoteBranch: string | null }
+  | {
+      kind: "review";
+      regions: Region[];
+      fromBase: boolean;
+      snapshot: { mine: string; theirs: string };
+      base: string | null;
+      other: "github";
+      remoteBranch: string | null;
+    };
+
+const sameText = (a: string, b: string): boolean => withoutFinalBreaks(a) === withoutFinalBreaks(b);
+
+export function reconcileRemoteBranch(input: {
+  editor: string;
+  roomText: string;
+  base: string | null;
+  remote: RemoteBranchState;
+  locallyEdited: boolean;
+  readOnly: boolean;
+  fromLive?: boolean;
+}): RemoteBranchOutcome {
+  const { editor, roomText, base, remote, locallyEdited, readOnly, fromLive = false } = input;
+  if (remote.unreadable) return remote.saverBehind ? { kind: "behind" } : { kind: "none" };
+  if (fromLive && !remote.rewritten && !remote.saverBehind) return { kind: "none" };
+  const remoteText = remote.text === null ? null : toLf(remote.text);
+  if (remoteText !== null) {
+    const moved = !sameText(remoteText, roomText) || remote.rewritten || (remote.saverBehind && !sameText(editor, remoteText));
+    if (moved) {
+      if (sameText(editor, remoteText)) {
+        if (!sameText(roomText, remoteText)) return { kind: "take-remote", text: remoteText, notifyUpdated: false };
+        return remote.saverBehind ? { kind: "behind" } : { kind: "none" };
+      }
+      const matchesBase = base !== null && sameText(editor, base);
+      const matchesRoom = sameText(editor, roomText) && (base !== null ? sameText(base, roomText) : !remote.saverBehind);
+      const localUnchanged = !locallyEdited && (matchesBase || matchesRoom);
+      if (localUnchanged) {
+        return { kind: "take-remote", text: remoteText, notifyUpdated: remote.rewritten || fromLive };
+      }
+      if (readOnly) return { kind: "apart" };
+      if (remote.rewritten || base === null) {
+        return {
+          kind: "review",
+          regions: twoWayRegions(editor, remoteText, new Budget(REMOTE_MERGE_MS)),
+          fromBase: false,
+          snapshot: { mine: editor, theirs: remoteText },
+          base: null,
+          other: "github",
+          remoteBranch: remote.branch,
+        };
+      }
+      const merged = mergeRegions(base, editor, remoteText, new Budget(REMOTE_MERGE_MS));
+      if (merged !== null && conflictsIn(merged) === 0) {
+        return { kind: "merged", text: theirsStanding(merged), base, remoteBranch: remote.branch };
+      }
+      return {
+        kind: "review",
+        regions: merged ?? twoWayRegions(editor, remoteText, new Budget(REMOTE_MERGE_MS)),
+        fromBase: merged !== null,
+        snapshot: { mine: editor, theirs: remoteText },
+        base: merged !== null ? base : null,
+        other: "github",
+        remoteBranch: remote.branch,
+      };
+    }
+  }
+  return remote.saverBehind ? { kind: "behind" } : { kind: "none" };
+}
+
+export interface RemoteBranchTrackerDeps {
+  reviewStatus(doc: DocumentRef, signal?: AbortSignal): Promise<RemoteReviewStatus | null>;
+  readBranchFile(doc: DocumentRef, branch: string, signal?: AbortSignal): Promise<BranchFile>;
+}
+
+export class RemoteBranchTracker {
+  private readonly known = new Map<string, { branch: string | null; sha: string | null }>();
+  private readonly rewrittenKeys = new Set<string>();
+  private readonly branchToKey = new Map<string, string>();
+  private readonly listeners = new Set<(event: RemoteBranchEvent) => void>();
+
+  constructor(private readonly deps: RemoteBranchTrackerDeps) {}
+
+  subscribe(listener: (event: RemoteBranchEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => void this.listeners.delete(listener);
+  }
+
+  emit(event: RemoteBranchEvent, doc: DocumentRef | null = null): void {
+    const key = doc ? docKey(doc) : event.branch ? (this.branchToKey.get(event.branch) ?? null) : null;
+    if (key && event.rewritten === true) {
+      this.rewrittenKeys.add(key);
+    }
+    for (const listener of [...this.listeners]) listener(event);
+  }
+
+  clearRewritten(doc: DocumentRef): void {
+    this.rewrittenKeys.delete(docKey(doc));
+  }
+
+  async inspect(doc: DocumentRef, signal?: AbortSignal): Promise<RemoteBranchState | null> {
+    if (signal?.aborted) return null;
+    const status = await this.deps.reviewStatus(doc, signal);
+    if (!status || signal?.aborted) return null;
+    const saverBehind = status.saver?.state === "waiting" && status.saver.reason === "behind";
+    const branch = status.reviewBranch;
+    const key = docKey(doc);
+    if (branch === null) {
+      return saverBehind ? { branch: null, headSha: null, fileSha: null, text: null, saverBehind: true, rewritten: false } : null;
+    }
+    this.branchToKey.set(branch, key);
+    const file = await this.deps.readBranchFile(doc, branch, signal);
+    if (signal?.aborted) return null;
+    if (file.kind === "unreadable") {
+      return { branch, headSha: null, fileSha: null, text: null, saverBehind, rewritten: false, unreadable: true };
+    }
+    const text = file.kind === "file" ? file.text : null;
+    const fileSha = file.kind === "file" ? file.sha : null;
+    const rewritten = saverBehind || this.rewrittenKeys.has(key);
+    this.known.set(key, { branch, sha: fileSha });
+    return { branch, headSha: null, fileSha, text, saverBehind, rewritten };
+  }
+}

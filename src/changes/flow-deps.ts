@@ -89,4 +89,6 @@ export interface FlowDeps {
   deleteCloseDelayMs?: number;
   scheduleTimer?: (fn: () => void, ms: number) => () => void;
   notifyDeleteWithUndo?: (message: string, label: string, run: () => void) => NoticeHandle;
+  liveText?: (path: string) => string | null;
+  openNote?: (path: string) => void;
 }

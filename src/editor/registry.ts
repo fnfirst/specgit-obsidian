@@ -28,4 +28,10 @@ export class NoteRegistry<Editor extends object> {
   editorsOf(path: string): readonly Editor[] {
     return this.editors.get(path) ?? [];
   }
+
+  allEditors(): readonly Editor[] {
+    const out: Editor[] = [];
+    for (const open of this.editors.values()) out.push(...open);
+    return out;
+  }
 }

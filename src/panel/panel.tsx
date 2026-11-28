@@ -140,13 +140,21 @@ export function Panel({ model, actions, badges = NO_BADGES, comments }: { model:
 
 const TONES: Record<NoteWord, "quiet" | "live" | "working" | "warn"> = {
   Local: "quiet",
+  Offline: "quiet",
   "Connecting…": "working",
   Live: "live",
   "Reconnecting…": "working",
   "Not live": "warn",
 };
 
+function toneFor(word: NoteWord, status: PanelState["status"]): "quiet" | "live" | "working" | "warn" {
+  if (word === "Not live" && (status?.why === "full" || status?.why === "timeout")) return "quiet";
+  return TONES[word];
+}
+
 function NotLiveWhy({ status, actions, outdated }: { status: PanelState["status"]; actions: PanelActions; outdated?: string | null }) {
+  const bridgeRetryAt = status?.bridgeRetryAt ?? null;
+  const retryAt = bridgeRetryAt !== null && status?.retryAt != null ? Math.max(bridgeRetryAt, status.retryAt) : (bridgeRetryAt ?? status?.retryAt ?? null);
   switch (status?.why) {
     case "read-only":
       return <p class="specgit-hint" data-testid="not-live-why">{NOT_LIVE.readOnly(actions.repo?.() ?? "this repository")}</p>;
@@ -157,12 +165,33 @@ function NotLiveWhy({ status, actions, outdated }: { status: PanelState["status"
           <button type="button" class="specgit-button is-primary" onClick={actions.signIn}>{NOT_LIVE.signIn}</button>
         </>
       );
+    case "full":
+      return (
+        <>
+          <p class="specgit-hint" data-testid="not-live-why">{NOT_LIVE.full}</p>
+          <Retrying at={retryAt} disableUntil={retryAt} tryNow={actions.tryNow} />
+        </>
+      );
+    case "timeout":
+      return (
+        <>
+          <p class="specgit-hint" data-testid="not-live-why">{NOT_LIVE.timeout}</p>
+          <Retrying at={retryAt} disableUntil={bridgeRetryAt} tryNow={actions.tryNow} />
+        </>
+      );
+    case "behind":
+      return (
+        <>
+          <p class="specgit-hint" data-testid="not-live-why">{NOT_LIVE.behind}</p>
+          <Retrying at={retryAt} disableUntil={bridgeRetryAt} tryNow={actions.tryNow} />
+        </>
+      );
     case "unreachable":
       if (outdated) return <p class="specgit-hint" data-testid="not-live-why">{outdated}</p>;
       return (
         <>
           <p class="specgit-hint" data-testid="not-live-why">{NOT_LIVE.unreachable}</p>
-          <Retrying at={status?.retryAt ?? null} tryNow={actions.tryNow} />
+          <Retrying at={retryAt} disableUntil={bridgeRetryAt} tryNow={actions.tryNow} />
         </>
       );
     case "deleted":
@@ -173,20 +202,21 @@ function NotLiveWhy({ status, actions, outdated }: { status: PanelState["status"
   }
 }
 
-function Retrying({ at, tryNow }: { at: number | null; tryNow?: (() => void) | undefined }) {
+function Retrying({ at, disableUntil = null, tryNow }: { at: number | null; disableUntil?: number | null; tryNow?: (() => void) | undefined }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     setNow(Date.now());
-    if (at === null) return;
+    if (at === null && disableUntil === null) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1_000);
     return () => window.clearInterval(timer);
-  }, [at]);
+  }, [at, disableUntil]);
   const seconds = at === null ? 0 : Math.ceil((at - now) / 1_000);
+  const disabled = disableUntil !== null && disableUntil > now;
   return (
     <p class="specgit-hint specgit-retrying" data-testid="not-live-retry" role="status">
       <span>{seconds > 0 ? NOT_LIVE.retryIn(seconds) : NOT_LIVE.trying}</span>
       {tryNow && (
-        <button type="button" class="specgit-retry-now" onClick={tryNow}>
+        <button type="button" class="specgit-retry-now" disabled={disabled} onClick={tryNow}>
           {NOT_LIVE.tryNow}
         </button>
       )}
@@ -205,7 +235,7 @@ function Header({ state, actions }: { state: PanelState; actions: PanelActions }
       bar={
         note && (
           <p class="specgit-state" role="status">
-            <span class={`specgit-dot is-${TONES[word]}`} aria-hidden="true" />
+            <span class={`specgit-dot is-${toneFor(word, status)}`} aria-hidden="true" />
             <span class="specgit-state-word">{word}</span>
           </p>
         )

@@ -87,6 +87,9 @@ export function planOutbound(input: OutboundInput): OutboundPlan {
   const createdAll = input.rows.filter((row) => {
     const { kind } = row.change;
     if ((kind !== "new" && kind !== "renamed") || isEdit(row, input.committed, editCtx)) return false;
+    const entry = input.looked?.files.get(row.change.path);
+    const draft = input.looked?.drafts?.byPath.get(row.change.path);
+    if (entry !== undefined && draft !== undefined && draft.blob !== null && (entry.sha === draft.blob || entry.same === draft.blob)) return false;
     return !isBlockedNew(row.change, editCtx.blockedNew) && input.allowed(row) && input.settling !== true;
   });
   const createdWaits = input.newWait ? createdAll.map((row) => input.newWait!(row)) : createdAll.map(() => 0);

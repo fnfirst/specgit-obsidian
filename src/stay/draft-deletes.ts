@@ -12,6 +12,7 @@ export interface DeleteHost {
   forgetEnded(path: string): void;
   holdDeleted(looked: Looked, path: string, deletedAt: number): boolean;
   noteRemoved(path: string): void;
+  isLiveDeleted?(path: string): boolean;
 }
 
 export class DraftDeletes {
@@ -58,7 +59,7 @@ export class DraftDeletes {
     this.host.settled(path);
     const newlyTold = this.host.holdDeleted(looked, path, deletedAt);
     this.known.set(path, deletedAt);
-    if (newlyTold) this.keptNow.push(noteName(path));
+    if (newlyTold && this.host.isLiveDeleted?.(path) !== true) this.keptNow.push(noteName(path));
   }
 
   forget(path: string): void {
@@ -72,6 +73,7 @@ export class DraftDeletes {
   async flush(looked: Looked): Promise<number> {
     const { ports, state, activity } = this.ctx;
     if (this.toTrash.size === 0) return 0;
+    const permanent = ports.deletesForGood?.() === true;
     for (const path of this.released) if (!this.toTrash.has(path)) this.released.delete(path);
     const asked = [...this.toTrash.keys()].filter((path) => !this.released.has(path));
     let allowed = [...this.toTrash.keys()];
@@ -84,14 +86,15 @@ export class DraftDeletes {
           ports.heldDeletes?.(null);
           ports.lookAgain();
         };
-        const words = heldDeletesWords(asked.length);
+        const words = heldDeletesWords(asked.length, permanent);
         if (ports.aware()) {
           ports.heldDeletes?.({ count: asked.length, move: release });
           ports.notify(words, { label: "Show them", run: () => ports.openStatus?.() }, { lasting: true });
-        } else ports.notify(words, { label: "Move them to the trash", run: release });
+        } else ports.notify(words, { label: permanent ? "Delete them permanently" : "Move them to the trash", run: release });
       }
     }
     const names: string[] = [];
+    let removedCount = 0;
     for (const path of allowed) {
       if (!this.ctx.current()) break;
       const one = this.toTrash.get(path)!;
@@ -114,9 +117,10 @@ export class DraftDeletes {
       data.committed = data.committed.filter((key) => key !== changeKey({ kind: "new", path }) && !key.startsWith(`renamed|${path}|`));
       data.kept = data.kept.filter((one) => one !== path);
       if (data.deletedAt) delete data.deletedAt[path];
-      names.push(one.name);
+      removedCount++;
+      if (this.host.isLiveDeleted?.(path) !== true) names.push(one.name);
     }
-    if (names.length > 0) ports.notify(trashedWords(names));
-    return names.length;
+    if (names.length > 0) ports.notify(trashedWords(names, { permanent }));
+    return removedCount;
   }
 }

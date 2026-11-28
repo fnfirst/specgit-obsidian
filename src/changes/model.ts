@@ -196,7 +196,7 @@ export class ChangesModel {
   private readonly liveSeenPaths = new Set<string>();
   private presentFiles = new Set<string>();
   private stayOnCheck: (() => boolean) | null = null;
-  private onLocalCreateListener: ((path: string) => void) | null = null;
+  private onLocalCreateListener: ((path: string, fromRename?: boolean) => boolean | void) | null = null;
   private isRestoringUndoCheck: ((path: string) => boolean) | null = null;
 
   constructor(private readonly deps: ChangesDeps) {}
@@ -1074,7 +1074,7 @@ export class ChangesModel {
     this.stayOnCheck = fn;
   }
 
-  setOnLocalCreate(fn: (path: string) => void): void {
+  setOnLocalCreate(fn: (path: string, fromRename?: boolean) => boolean | void): void {
     this.onLocalCreateListener = fn;
   }
 
@@ -1148,6 +1148,13 @@ export class ChangesModel {
   noteLocalCreate(path: string): void {
     if (this.isRestoringUndoCheck?.(path) === true) return;
     this.presentFiles.add(path);
+    this.deps.cache.clearLocallyDeleted(path);
+    const armedLiveDelete = this.deps.cache.doomedFor(path);
+    let notified = false;
+    if (armedLiveDelete?.kind === "live-delete" && armedLiveDelete.armed) {
+      notified = true;
+      if (this.onLocalCreateListener?.(path, false) === true) return;
+    }
     const res = this.deps.cache.onLocalCreate(path);
     const hasDoomed = this.deps.cache.doomedFor(path) !== null;
     const wasClosed = this.deps.cache.wasRecentlyAbandonedDraft(path);
@@ -1158,7 +1165,7 @@ export class ChangesModel {
       this.cachedVisibleFlight = null;
       this.set({});
     }
-    this.onLocalCreateListener?.(path);
+    if (!notified) this.onLocalCreateListener?.(path, false);
   }
 
   noteLocalRename(oldPath: string, newPath: string): void {
@@ -1167,6 +1174,7 @@ export class ChangesModel {
     if (oldPath === newPath || oldDoc === null || newDoc === null) return;
     this.presentFiles.delete(oldPath);
     this.presentFiles.add(newPath);
+    this.deps.cache.clearLocallyDeleted(newPath);
     if (this.liveSeenPaths.delete(oldPath)) this.liveSeenPaths.add(newPath);
     const isCycleReclaim = this.deps.cache.draftRenameSources(oldPath).includes(newPath);
     if (!isCycleReclaim) {
@@ -1180,7 +1188,7 @@ export class ChangesModel {
         this.cachedVisibleFlight = null;
         this.set({});
       }
-      this.onLocalCreateListener?.(newPath);
+      this.onLocalCreateListener?.(newPath, true);
     }
     if (this.isNonSupersedableSource(oldPath)) return;
     const cachedOld = this.deps.cache.get(oldPath);
@@ -1280,6 +1288,7 @@ export class ChangesModel {
 
   noteRestoredFromUndo(path: string): void {
     this.presentFiles.add(path);
+    this.deps.cache.clearLocallyDeleted(path);
     this.cachedVisibleFlight = null;
   }
 
@@ -1290,6 +1299,18 @@ export class ChangesModel {
   noteOfflineOrStayOffDelete(path: string): void {
     this.presentFiles.delete(path);
     this.liveSeenPaths.delete(path);
+    if (this.hasRepoFile(path)) return;
+    const cached = this.deps.cache.get(path);
+    const sentPr = cached?.sentTo?.startsWith("pr:") ? Number(cached.sentTo.slice(3)) : NaN;
+    const knownPr = this.statuses.get(path)?.review?.pr?.number ?? null;
+    const doc = this.deps.documentFor(path);
+    const rawEntries = doc ? (this.rawFlight ?? this.flight)?.paths[doc.path] : undefined;
+    const viewer = this.deps.viewerLogin?.() ?? "";
+    const soleFlight = rawEntries?.find((one) => one.isReviewBranch && isSoleViewerDraftEntry(one, viewer));
+    const prNumber = (Number.isInteger(sentPr) && sentPr > 0 ? sentPr : null) ?? soleFlight?.prNumber ?? (knownPr !== null && knownPr > 0 ? knownPr : null);
+    if (prNumber !== null || cached?.sent !== undefined || soleFlight !== undefined || knownPr !== null) {
+      this.deps.cache.noteLocallyDeleted(path, prNumber);
+    }
   }
 
   noteLiveLocalDelete(path: string, armed: boolean): { queued: boolean; doomed: DoomedDraftRef | null } {
@@ -1355,7 +1376,10 @@ export class ChangesModel {
   }
 
   disarmLiveDelete(path: string): void {
-    if (this.deps.cache.disarmLiveDelete(path)) this.cachedVisibleFlight = null;
+    if (this.deps.cache.disarmLiveDelete(path)) {
+      this.cachedVisibleFlight = null;
+      this.set({});
+    }
   }
 
   cancelLiveDelete(path: string): void {
@@ -1389,6 +1413,19 @@ export class ChangesModel {
 
   pendingDraftDeletes(): ReadonlySet<string> {
     return this.deps.cache.draftDeletes(false);
+  }
+
+  liveDeleteState(path: string): "armed" | "closing" | null {
+    if (this.hasRepoFile(path) || (this.stayOnCheck !== null && !this.stayOnCheck())) return null;
+    return this.deps.cache.liveDeleteState(path);
+  }
+
+  wasDeletedLocally(path: string): boolean {
+    return this.deps.cache.wasLocallyDeleted(path);
+  }
+
+  clearLocallyDeleted(path: string): void {
+    this.deps.cache.clearLocallyDeleted(path);
   }
 
   private filterDoomedEntries<T extends Parameters<typeof filterDoomedFlightEntries>[0] extends readonly (infer U)[] | undefined ? U : never>(
@@ -2141,7 +2178,8 @@ export class ChangesModel {
   }
 
   vaultHas(path: string): boolean {
-    return this.awareness.hasFile(path);
+    if (this.deps.vaultHas) return this.deps.vaultHas(path);
+    return this.deps.listFiles().some((file) => file.path === path);
   }
 
   mtimeOf(path: string): number | undefined {

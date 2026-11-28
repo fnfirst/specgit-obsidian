@@ -10,20 +10,22 @@ export interface NoteStatus {
   others: number;
   here?: Here[];
   alsoIn?: string;
-  why?: "read-only" | "revoked" | "unreachable" | "deleted";
+  paused?: boolean;
+  why?: "read-only" | "revoked" | "unreachable" | "deleted" | "full" | "timeout" | "behind";
   retryAt?: number;
+  bridgeRetryAt?: number;
 }
 
 export const isNotLive = (phase: NotePhase): boolean => phase === "offline" || phase === "blocked" || phase === "locked";
 
 export const phaseOf = (status: NoteStatus | null | undefined): NotePhase => status?.phase ?? "local";
 
-export type NoteWord = "Local" | "Connecting…" | "Live" | "Reconnecting…" | "Not live";
+export type NoteWord = "Local" | "Offline" | "Connecting…" | "Live" | "Reconnecting…" | "Not live";
 
-export function wordFor({ phase, online }: NoteStatus): NoteWord {
+export function wordFor({ phase, online, paused }: NoteStatus): NoteWord {
   switch (phase) {
     case "local":
-      return "Local";
+      return paused === true ? "Offline" : "Local";
     case "joining":
       return "Connecting…";
     case "live":
@@ -48,10 +50,12 @@ export function statusText(status: NoteStatus | undefined): string {
   return word === "Live" && status.readOnly ? "Live, read-only" : word;
 }
 
-export function statusTip(status: { phase: NotePhase; online?: boolean; readOnly?: boolean; why?: NoteStatus["why"] }): string {
+export function statusTip(status: { phase: NotePhase; online?: boolean; readOnly?: boolean; paused?: boolean; why?: NoteStatus["why"] }): string {
   switch (status.phase) {
     case "local":
-      return "specgit: this note is Local. Your edits stay in this vault until you connect it.";
+      return status.paused === true
+        ? "specgit: working offline on this note. Your edits stay in this vault until you resume sync."
+        : "specgit: this note is Local. Your edits stay in this vault until you connect it.";
     case "joining":
       return "specgit: connecting this note for live editing.";
     case "live":

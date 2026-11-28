@@ -12,10 +12,17 @@ export interface SignInKeeping {
   keep(on: boolean): void;
 }
 
+export interface VolatileStore {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
 export interface AuthStorageOptions {
   canEncrypt?: () => boolean;
   keepChoice?: { read(): boolean; write(on: boolean): void };
   moved?: () => void;
+  session?: VolatileStore | null;
 }
 
 export interface PendingSignIn {
@@ -47,6 +54,8 @@ export class AuthStorage {
   private readonly serverId: string;
   private readonly pendingId: string;
   private readonly server: string;
+  private readonly sessionRefreshKey: string;
+  private readonly sessionPendingKey: string;
   private memory: string | null = null;
   private pendingMemory: string | null = null;
   private settledOffDisk = false;
@@ -61,6 +70,34 @@ export class AuthStorage {
     this.serverId = secretId("server", vaultName);
     this.pendingId = secretId("pending", vaultName);
     this.server = normalizeServer(server);
+    const serverHash = hashText(this.server);
+    this.sessionRefreshKey = `${this.refreshId}:${serverHash}`;
+    this.sessionPendingKey = `${this.pendingId}:${serverHash}`;
+  }
+
+  private readVolatile(key: string): string | null {
+    try {
+      const value = this.options.session?.getItem(key);
+      return typeof value === "string" && value !== "" ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private writeVolatile(key: string, value: string): void {
+    try {
+      this.options.session?.setItem(key, value);
+    } catch {
+      void 0;
+    }
+  }
+
+  private clearVolatile(key: string): void {
+    try {
+      this.options.session?.removeItem(key);
+    } catch {
+      void 0;
+    }
   }
 
   keptOnDisk(): boolean {
@@ -85,39 +122,53 @@ export class AuthStorage {
   private settle(announce = true, onDisk = this.onDisk()): boolean {
     if (onDisk) {
       this.settledOffDisk = false;
-      if (this.memory !== null) {
-        this.storeToken(this.memory);
+      const volatileToken = this.memory ?? this.readVolatile(this.sessionRefreshKey);
+      if (volatileToken !== null) {
+        this.storeToken(volatileToken);
         this.memory = null;
       }
-      if (this.pendingMemory !== null) {
-        this.secrets.setSecret(this.pendingId, this.pendingMemory);
+      this.clearVolatile(this.sessionRefreshKey);
+      const volatilePending = this.pendingMemory ?? this.readVolatile(this.sessionPendingKey);
+      if (volatilePending !== null) {
+        this.secrets.setSecret(this.pendingId, volatilePending);
         this.pendingMemory = null;
       }
+      this.clearVolatile(this.sessionPendingKey);
       return true;
     }
     if (this.settledOffDisk) return false;
     const stored = this.storedToken();
     const waiting = this.secrets.getSecret(this.pendingId);
-    if (waiting) this.pendingMemory ??= waiting;
+    if (waiting) {
+      this.pendingMemory ??= waiting;
+      this.writeVolatile(this.sessionPendingKey, this.pendingMemory);
+    }
     for (const id of [this.refreshId, this.serverId, this.pendingId]) this.removeSecret(id);
     this.settledOffDisk = true;
     if (stored === null) return false;
     this.memory ??= stored;
+    this.writeVolatile(this.sessionRefreshKey, this.memory);
     if (announce) this.options.moved?.();
     return false;
   }
 
   refreshToken(): string | null {
-    return this.settle() ? this.storedToken() : this.memory;
+    if (this.settle()) return this.storedToken();
+    if (this.memory === null) this.memory = this.readVolatile(this.sessionRefreshKey);
+    return this.memory;
   }
 
   setRefreshToken(token: string): void {
     if (this.settle()) this.storeToken(token);
-    else this.memory = token;
+    else {
+      this.memory = token;
+      this.writeVolatile(this.sessionRefreshKey, token);
+    }
   }
 
   clearRefreshToken(): void {
     this.memory = null;
+    this.clearVolatile(this.sessionRefreshKey);
     this.clearSecret(this.refreshId);
   }
 
@@ -145,7 +196,12 @@ export class AuthStorage {
   }
 
   private stored(): PendingSignIn | null {
-    const stored = this.settle() ? this.secrets.getSecret(this.pendingId) : this.pendingMemory;
+    let stored: string | null;
+    if (this.settle()) stored = this.secrets.getSecret(this.pendingId);
+    else {
+      if (this.pendingMemory === null) this.pendingMemory = this.readVolatile(this.sessionPendingKey);
+      stored = this.pendingMemory;
+    }
     if (!stored) return null;
     try {
       const found = JSON.parse(stored) as Partial<PendingSignIn>;
@@ -157,12 +213,17 @@ export class AuthStorage {
   }
 
   setPending(pending: PendingSignIn): void {
-    if (this.settle()) this.secrets.setSecret(this.pendingId, JSON.stringify(pending));
-    else this.pendingMemory = JSON.stringify(pending);
+    const raw = JSON.stringify(pending);
+    if (this.settle()) this.secrets.setSecret(this.pendingId, raw);
+    else {
+      this.pendingMemory = raw;
+      this.writeVolatile(this.sessionPendingKey, raw);
+    }
   }
 
   clearPending(): void {
     this.pendingMemory = null;
+    this.clearVolatile(this.sessionPendingKey);
     this.clearSecret(this.pendingId);
   }
 

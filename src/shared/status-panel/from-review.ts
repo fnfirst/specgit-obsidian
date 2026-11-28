@@ -65,6 +65,7 @@ export function factsFromDetail(detail: ReviewDetail): ReviewFacts {
 
 export interface PillInput {
   deleted?: boolean;
+  offline?: boolean;
   edited?: boolean;
   changedInBoth?: boolean;
   held?: string | null;
@@ -76,6 +77,7 @@ export interface PillInput {
 export function pillOf(input: PillInput): StatusPillState {
   const facts = input.facts ?? null;
   if (input.deleted) return "deleted";
+  if (input.offline) return "offline";
   if (input.changedInBoth || facts?.mergeableState === "dirty") return "changed-in-both";
   if (input.held != null) return "held";
   if (input.edited) return "edited";
@@ -106,6 +108,7 @@ const withoutViewer = (people: readonly StatusPerson[] | undefined, viewer: stri
 
 export interface DocExtra {
   deleted?: boolean;
+  offline?: boolean;
   edited?: boolean;
   changedInBoth?: boolean;
   held?: string | null;
@@ -141,6 +144,7 @@ export function docItemOf({ entry, branch = null, facts = null, here, viewer, no
   const without = entry.prNumber > 0 && !entry.isDraft ? "in-review" : "draft";
   const state = pillOf({
     deleted: extra.deleted,
+    offline: extra.offline,
     edited: extra.edited,
     changedInBoth: extra.changedInBoth || (known === null && branch?.prMergeableState === "dirty"),
     held: extra.held,
@@ -171,13 +175,14 @@ export function docItemOf({ entry, branch = null, facts = null, here, viewer, no
     known === null && ownedByViewer && !teammate && !asksYou && state === "in-review" && entry.prNumber > 0 && !entry.isDraft && entry.requestedReviewers.length === 0 ? "publish" : undefined;
   const lastCommitAt = branch?.lastCommitAt;
   const changed = lastCommitAt ? Date.parse(lastCommitAt) : extra.changed;
+  const whenIso = lastCommitAt || (extra.changed !== undefined && Number.isFinite(extra.changed) && extra.changed > 0 ? new Date(extra.changed).toISOString() : null);
   return {
     kind: "doc",
     id: entry.path,
     name: titleOf(entry.path),
     ...(extra.renamedFrom ? { renamedFrom: extra.renamedFrom } : {}),
     state,
-    ...(lastCommitAt ? { when: timeAgo(lastCommitAt, now) } : {}),
+    ...(whenIso ? { when: timeAgo(whenIso, now) } : {}),
     ...(changed !== undefined && changed > 0 ? { changed } : {}),
     people: asYous(people, viewer),
     asksYou,

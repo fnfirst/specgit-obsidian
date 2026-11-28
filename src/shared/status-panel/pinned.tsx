@@ -1,4 +1,4 @@
-import { APPROVE_IN_SPECGIT, saverWaitingLine, STATUS_CARD, STATUS_CONTROL_TIPS, STATUS_LABELS, STATUS_PINNED, STATUS_REVIEWER_MARK, STATUS_TIPS, STATUS_VIEW_ONLY, statusApproveLabel, statusHere, statusPeopleHere, statusProposeLabel, statusPublishLabel, statusSubmitLabel } from "../review-flow";
+import { APPROVE_IN_SPECGIT, saverWaitingLine, STATUS_CARD, STATUS_CONTROL_TIPS, STATUS_LABELS, STATUS_PINNED, STATUS_REVIEWER_MARK, STATUS_ROW_MENU, STATUS_TIPS, STATUS_VIEW_ONLY, statusApproveLabel, statusHere, statusPeopleHere, statusProposeLabel, statusPublishLabel, statusSubmitLabel } from "../review-flow";
 import { CheckIcon, DotsIcon } from "./icons";
 import { buttonsOff, cx, Face, othersOf, Pill, runningLabel, type Ctx } from "./shared";
 import type { PinnedMenuItem, StatusPinned } from "./types";
@@ -7,7 +7,7 @@ const RELOAD_WARNINGS = new Set([saverWaitingLine("no_lineage"), saverWaitingLin
 
 export type CardButton = "propose" | "submit" | "approve" | "ask-changes" | "publish";
 
-export const PINNED_MENU_LABEL: Record<PinnedMenuItem, string> = { "open-in-specgit": STATUS_CARD.openInSpecgit, "copy-link": STATUS_CARD.copyLink, "view-on-github": STATUS_CARD.viewOnGitHub };
+export const PINNED_MENU_LABEL: Record<PinnedMenuItem, string> = { "open-in-specgit": STATUS_CARD.openInSpecgit, "copy-link": STATUS_CARD.copyLink, discard: STATUS_ROW_MENU.discard, "view-on-github": STATUS_CARD.viewOnGitHub };
 
 export function cardButtons(pinned: Pick<StatusPinned, "state" | "asksYou" | "canApprove" | "publishable" | "propose" | "approveInSpecgit" | "local" | "nothingToSend">): CardButton[] {
   if (pinned.local) return [];
@@ -128,7 +128,7 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
             {plugin && live ? (
               <button
                 type="button"
-                className={cx("sp-link sp-live-link", !plugin.connected && "sp-live-connect")}
+                className={cx("sp-btn sp-live-btn", !plugin.connected && "sp-live-connect")}
                 disabled={plugin.joining}
                 {...(live.tip ? ctx.tips.bind(`${pinned.id}:live`, live.tip) : {})}
                 onClick={() => {

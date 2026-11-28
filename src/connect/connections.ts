@@ -8,6 +8,7 @@ export interface DisconnectedStore {
 export class Connections {
   private readonly chosen = new Map<string, boolean>();
   private readonly off: Set<string>;
+  private readonly resumed = new Set<string>();
   private readonly listeners = new Set<() => void>();
   private readonly choiceListeners = new Set<() => void>();
 
@@ -28,6 +29,14 @@ export class Connections {
     return this.chosen.get(key) === false || (this.chosen.get(key) === undefined && this.off.has(key));
   }
 
+  isResuming(doc: DocumentRef): boolean {
+    return this.resumed.has(keyOf(doc));
+  }
+
+  consumeResuming(doc: DocumentRef): boolean {
+    return this.resumed.delete(keyOf(doc));
+  }
+
   private keepOff(): void {
     this.store?.save([...this.off]);
   }
@@ -39,9 +48,12 @@ export class Connections {
 
   choose(doc: DocumentRef, on: boolean, lasting = true): void {
     const key = keyOf(doc);
+    const wasDisconnected = this.isDisconnected(doc);
     if (on && this.byDefault(doc)) this.chosen.delete(key);
     else this.chosen.set(key, on);
-    const offChanged = lasting && (on ? this.off.delete(key) : !this.off.has(key) && (this.off.add(key), true));
+    if (on && wasDisconnected) this.resumed.add(key);
+    else if (!on) this.resumed.delete(key);
+    const offChanged = on ? this.off.delete(key) : lasting && !this.off.has(key) && (this.off.add(key), true);
     if (offChanged) this.keepOff();
     this.notifyChoices();
   }
@@ -54,6 +66,7 @@ export class Connections {
     const key = keyOf(from);
     const choice = this.chosen.get(key);
     const wasOff = this.off.delete(key);
+    this.resumed.delete(key);
     if (wasOff) {
       if (to) this.off.add(keyOf(to));
       this.keepOff();
@@ -66,6 +79,7 @@ export class Connections {
   forget(doc: DocumentRef, options?: { deferSave?: boolean }): boolean {
     const key = keyOf(doc);
     this.chosen.delete(key);
+    this.resumed.delete(key);
     if (!this.off.delete(key)) return false;
     if (options?.deferSave !== true) this.keepOff();
     return true;
@@ -88,12 +102,14 @@ export class Connections {
     for (const key of [...this.off]) {
       if (matches(key)) {
         this.off.delete(key);
+        this.resumed.add(key);
         offChanged = true;
       }
     }
     for (const [key, on] of [...this.chosen]) {
       if (!on && matches(key)) {
         this.chosen.delete(key);
+        this.resumed.add(key);
         chosenChanged = true;
       }
     }
@@ -104,6 +120,7 @@ export class Connections {
 
   reset(): void {
     this.chosen.clear();
+    this.resumed.clear();
     this.notifyChoices();
   }
 

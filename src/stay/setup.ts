@@ -6,6 +6,7 @@ import type { Connections } from "../connect/connections";
 import type { BaseStore, LocalState } from "../disk/bases";
 import { withEol } from "../disk/line-endings";
 import { guardedBinaryCreate, guardedVault, watchCanvasEditing } from "../disk/guarded-vault";
+import { deletesForGood } from "../disk/obsidian-config";
 import { guardedBinaryCreateStream, hashVaultBinary, replaceAttachmentStream } from "../disk/vault-binary";
 import type { BlobsAnswer, BranchFile, AttachmentFile, MainFile, RenamedTarget } from "../auth/git-copy";
 import type { ReviewKey } from "../changes/review-key";
@@ -157,6 +158,11 @@ export class TrackedActivity extends Activity {
   override notWritten(...paths: string[]): void {
     for (const path of paths) this.ownUntil.delete(path);
     super.notWritten(...paths);
+  }
+
+  override clearOwnWrite(path: string): void {
+    this.ownUntil.delete(path);
+    super.clearOwnWrite(path);
   }
 
   isOwnWrite(path: string): boolean {
@@ -406,7 +412,11 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     activePath: () => app.workspace?.getActiveFile?.()?.path ?? null,
     documentFor: mapped,
     phaseOf: (path) => deps.status.phaseOf(path),
+    statusOf: (path) => deps.status.get?.(path),
     disconnected: (doc) => deps.connections.isDisconnected(doc),
+    ...(typeof deps.model.wasDeletedLocally === "function" ? { wasDeletedLocally: (path: string) => deps.model.wasDeletedLocally(path) } : {}),
+    deletesForGood: () => deletesForGood(app),
+    yieldChunk: () => new Promise<void>((resolve) => window.setTimeout(resolve, 16)),
     gitFile: deps.gitFile,
     wasDeleted: deps.wasDeleted,
     ...(deps.renamedTo ? { renamedTo: deps.renamedTo } : {}),
@@ -525,6 +535,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     stopOneShots();
   });
   let notLocal = new Set<string>();
+  let seenLiveDeleted = new Set<string>();
   plugin.register(
     deps.status.subscribe(() => {
       engine?.livened();
@@ -537,6 +548,14 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
       const freed = [...notLocal].filter((path) => !now.has(path));
       notLocal = now;
       engine?.freed(freed);
+      const nowDeleted = new Set(
+        deps.status.paths().filter((path) => {
+          const entry = deps.status.get?.(path);
+          return entry?.phase === "locked" && entry.why === "deleted";
+        }),
+      );
+      for (const path of nowDeleted) if (!seenLiveDeleted.has(path)) engine?.liveDeletedOnSpecgit(path);
+      seenLiveDeleted = nowDeleted;
     }),
   );
 
@@ -559,6 +578,17 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     plugin.registerEvent(
       app.vault.on("modify", (file) => {
         if (!isTrackedFile(file)) return;
+        const ownSha = activity.isOwnWrite(file.path) && !activity.isWriting(file.path) ? activity.lastWrittenSha(file.path) : undefined;
+        if (ownSha !== undefined) {
+          void vault.read(file.path).then((text) => {
+            if (unloaded || text === null || gitBlobShaOfText(text) === ownSha) return;
+            activity.clearOwnWrite(file.path);
+            touched(file.path);
+            engine?.panesChanged(file.path);
+            lookAgain();
+          });
+          return;
+        }
         touched(file.path);
         engine?.panesChanged(file.path);
       }),
@@ -568,7 +598,10 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
         if ("children" in file) return;
         const delDoc = mapped(file.path);
         if (delDoc) RoomPool.dropFor(delDoc);
-        if (!isHiddenPath(file.path) && !activity.isOwnWrite(file.path)) deps.flows.noteLocalDelete?.(file.path);
+        if (!isHiddenPath(file.path) && !activity.isOwnWrite(file.path)) {
+          deps.flows.noteLocalDelete?.(file.path);
+          engine?.noteLocalDelete(file.path);
+        }
         if (isTrackedFile(file)) touched(file.path, true);
       }),
     );
@@ -617,6 +650,10 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     on(win, "beforeunload", () => flushAll());
     on(win, "pagehide", () => flushAll());
     watchCanvasEditing(win, on, () => engine?.panesChanged(), hasCanvasLeaf);
+    on(win, "keyup", (event) => {
+      const key = event as KeyboardEvent;
+      if (hasCanvasLeaf() && (key.ctrlKey || key.metaKey) && key.key.toLowerCase() === "z") engine?.panesChanged();
+    });
   });
 
   plugin.registerInterval(window.setInterval(() => void engine?.pollGit(), 1_000));

@@ -53,6 +53,22 @@ interface Answer {
   retryAfterMs?: number;
 }
 
+export type BridgeReason = "full";
+
+export type RoomTokenAnswer = RoomToken & { bridgeWaitSeconds?: number; bridgeReason?: BridgeReason };
+
+export type BridgeAskAnswer = { steps?: RoomSteps; bridgeWaitSeconds?: number; bridgeReason?: BridgeReason };
+
+function bridgeHintFrom(body: Record<string, unknown> | null): { waitSeconds?: number; reason?: BridgeReason } {
+  if (!body) return {};
+  const bridge = typeof body.bridge === "object" && body.bridge !== null ? (body.bridge as { waitSeconds?: unknown; reason?: unknown }) : null;
+  const rawWait = bridge?.waitSeconds ?? body.bridgeWaitSeconds;
+  const waitSeconds = typeof rawWait === "number" && Number.isFinite(rawWait) && rawWait > 0 ? rawWait : undefined;
+  const rawReason = bridge?.reason ?? body.bridgeReason;
+  const reason = rawReason === "full" ? ("full" as const) : undefined;
+  return { ...(waitSeconds === undefined ? {} : { waitSeconds }), ...(reason === undefined ? {} : { reason }) };
+}
+
 export class SpecgitTokenSource implements TokenSource {
   private readonly server: string;
   private readonly joinedAt = new Map<string, number>();
@@ -65,7 +81,7 @@ export class SpecgitTokenSource implements TokenSource {
     return `${doc.repo.toLowerCase()}\n${doc.path}`;
   }
 
-  async roomToken(doc: DocumentRef, options: { session?: string | null } = {}): Promise<RoomToken> {
+  async roomToken(doc: DocumentRef, options: { session?: string | null; active?: boolean } = {}): Promise<RoomTokenAnswer> {
     const [owner, repo, ...rest] = doc.repo.split("/");
     if (!owner || !repo || rest.length > 0) throw new RoomTokenError("unexpected", `"${doc.repo}" isn't a repository name like owner/name.`, 0, null);
     const key = SpecgitTokenSource.keyOf(doc);
@@ -73,28 +89,31 @@ export class SpecgitTokenSource implements TokenSource {
     const joinedAt = this.joinedAt.get(key);
     const asked = (this.options.pendingSteps?.(doc) ?? []).slice(-MOST_STEPS).map(({ id, sent }) => ({ id, sent }));
     const session = joinedAt !== undefined && asked.length > 0 && options.session ? { session: options.session } : {};
-    const body = { provider: GIT_PROVIDER, owner, repo, branch: NOTE_BRANCH, path: doc.path, ...(joinedAt === undefined ? {} : { joinedAt }), ...(asked.length === 0 ? {} : { steps: asked.map((step) => step.id) }), ...session };
+    const body = { provider: GIT_PROVIDER, owner, repo, branch: NOTE_BRANCH, path: doc.path, ...(joinedAt === undefined ? {} : { joinedAt }), ...(asked.length === 0 ? {} : { steps: asked.map((step) => step.id) }), ...session, ...(options.active === true ? { active: true } : {}) };
     const answer = await withBearer(this.options.auth, (token) => this.ask(token, body));
     if (answer.status !== 200) throw this.failure(answer);
     return this.joined(key, answer.body, asked);
   }
 
-  async askForBridge(doc: DocumentRef, options: { session?: string | null } = {}): Promise<{ steps?: RoomSteps; bridgeWaitSeconds?: number }> {
+  async askForBridge(doc: DocumentRef, options: { session?: string | null; active?: boolean } = {}): Promise<BridgeAskAnswer> {
     const [owner, repo, ...rest] = doc.repo.split("/");
     if (!owner || !repo || rest.length > 0) throw new RoomTokenError("unexpected", `"${doc.repo}" isn't a repository name like owner/name.`, 0, null);
     const key = SpecgitTokenSource.keyOf(doc);
     const joinedAt = this.joinedAt.get(key);
     const asked = (this.options.pendingSteps?.(doc) ?? []).slice(-MOST_STEPS).map(({ id, sent }) => ({ id, sent }));
-    const body = { provider: GIT_PROVIDER, owner, repo, branch: NOTE_BRANCH, path: doc.path, ...(joinedAt === undefined ? {} : { joinedAt }), ...(asked.length === 0 ? {} : { steps: asked.map((step) => step.id) }), ...(joinedAt !== undefined && asked.length > 0 && options.session ? { session: options.session } : {}), bridgeAsk: true };
+    const body = { provider: GIT_PROVIDER, owner, repo, branch: NOTE_BRANCH, path: doc.path, ...(joinedAt === undefined ? {} : { joinedAt }), ...(asked.length === 0 ? {} : { steps: asked.map((step) => step.id) }), ...(joinedAt !== undefined && asked.length > 0 && options.session ? { session: options.session } : {}), ...(options.active === true ? { active: true } : {}), bridgeAsk: true };
     const answer = await withBearer(this.options.auth, (token) => this.ask(token, body));
     if (answer.status !== 200) throw this.failure(answer);
-    const said = answer.body?.bridge;
-    const waitS = typeof said === "object" && said !== null ? (said as { waitSeconds?: unknown }).waitSeconds : undefined;
+    const hint = bridgeHintFrom(answer.body);
     const old = typeof answer.body?.token === "string";
-    const seconds = typeof waitS === "number" && waitS > 0 ? waitS : 0;
+    const seconds = hint.waitSeconds ?? 0;
     const wait = old ? Math.max(seconds, OLD_SERVER_WAIT_S) : seconds;
     const failed = answer.body !== null && "steps" in answer.body && answer.body.steps === null;
-    return { ...(asked.length === 0 ? {} : { steps: { asked, said: stepsOf(answer.body?.steps), ...(failed ? { failed: true as const } : {}) } }), ...(wait > 0 ? { bridgeWaitSeconds: wait } : {}) };
+    return {
+      ...(asked.length === 0 ? {} : { steps: { asked, said: stepsOf(answer.body?.steps), ...(failed ? { failed: true as const } : {}) } }),
+      ...(wait > 0 ? { bridgeWaitSeconds: wait } : {}),
+      ...(hint.reason ? { bridgeReason: hint.reason } : {}),
+    };
   }
 
   leave(doc: DocumentRef): void {
@@ -130,7 +149,7 @@ export class SpecgitTokenSource implements TokenSource {
     };
   }
 
-  private joined(key: string, body: Record<string, unknown> | null, asked: readonly AskedStep[]): RoomToken {
+  private joined(key: string, body: Record<string, unknown> | null, asked: readonly AskedStep[]): RoomTokenAnswer {
     const { url, room, token, readOnly, joinedAt, steps } = body ?? {};
     if (typeof url !== "string" || typeof room !== "string" || typeof token !== "string") {
       throw new RoomTokenError("unexpected", "This version of specgit is out of date. Update it in Community plugins.", 200, null);
@@ -141,7 +160,16 @@ export class SpecgitTokenSource implements TokenSource {
     }
     if (typeof joinedAt === "number") this.joinedAt.set(key, joinedAt);
     const failed = body !== null && "steps" in body && steps === null;
-    return { url: safeUrl, room, token, ...(readOnly === true ? { readOnly: true } : {}), ...(asked.length === 0 ? {} : { steps: { asked, said: stepsOf(steps), ...(failed ? { failed: true as const } : {}) } }) };
+    const hint = bridgeHintFrom(body);
+    return {
+      url: safeUrl,
+      room,
+      token,
+      ...(readOnly === true ? { readOnly: true } : {}),
+      ...(asked.length === 0 ? {} : { steps: { asked, said: stepsOf(steps), ...(failed ? { failed: true as const } : {}) } }),
+      ...(hint.waitSeconds === undefined ? {} : { bridgeWaitSeconds: hint.waitSeconds }),
+      ...(hint.reason === undefined ? {} : { bridgeReason: hint.reason }),
+    };
   }
 
   private failure(answer: Answer): RoomTokenError {

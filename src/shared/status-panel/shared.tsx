@@ -3,7 +3,7 @@ import { anonymousDisplayName, STATUS_CONTROL_TIPS, STATUS_LABELS, STATUS_NO_STE
 import { loginsOf, type Checkable } from "./logic";
 import type { Tips, TipContent } from "./tips";
 import { DotsIcon } from "./icons";
-import type { CheckKind, PanelAction, PanelMenuItem, StatusChipKey, StatusDoc, StatusGroup, StatusNoun, StatusPerson, StatusRunning } from "./types";
+import type { CheckKind, PanelAction, PanelMenuItem, StatusChipKey, StatusDoc, StatusGroup, StatusGroupMember, StatusNoun, StatusPerson, StatusRunning } from "./types";
 
 export interface Ctx {
   noun: StatusNoun;
@@ -24,6 +24,7 @@ export interface Ctx {
   tips: Tips;
   menuFor: (id: string, anchor: HTMLElement) => void;
   memberMenuFor: (group: string, member: string, anchor: HTMLElement) => void;
+  resolveMember?: (group: string, member: StatusGroupMember) => void;
   openItems: (items: readonly PanelMenuItem[], anchor: HTMLElement, id: string) => void;
   act: (action: PanelAction) => void;
 }
@@ -49,6 +50,8 @@ export function pillTip(state: StatusPillState, tipPeople: readonly string[] = [
       return { picture: "ladder", lit: null, name, line: reason ?? STATUS_NO_STEP.changedInBoth.line };
     case "held":
       return { picture: "ladder", lit: null, name, line: reason ?? "" };
+    case "offline":
+      return { picture: "ladder", lit: null, name, line: reason ?? STATUS_TIPS.offline };
     case "published":
     case "deleted":
       return null;
@@ -100,6 +103,8 @@ export function noStepTip(item: StatusDoc | StatusGroup): TipContent {
     case "changed-in-both":
     case "held":
       return card({ name: STATUS_NO_STEP.changedInBoth.name, line: item.reason ?? STATUS_NO_STEP.changedInBoth.line });
+    case "offline":
+      return card({ name: STATUS_NO_STEP.offline.name, line: item.reason ?? STATUS_NO_STEP.offline.line });
     case "deleted":
       return card(STATUS_NO_STEP.deleted);
     case "published":
@@ -210,7 +215,7 @@ export function LiveWho({ people, id, ctx }: { people: readonly (string | Status
 
 export function Edge({ when, more, open }: { when?: string; more: ReactNode; open?: boolean }) {
   return (
-    <span className={cx("sp-edge", !more && "sp-edge-no-more", Boolean(more) && open && "sp-edge-open")}>
+    <span className={cx("sp-edge", !when && "sp-edge-no-when", !more && "sp-edge-no-more", Boolean(more) && open && "sp-edge-open")}>
       {when ? <span className="sp-when">{when}</span> : null}
       {more}
     </span>
