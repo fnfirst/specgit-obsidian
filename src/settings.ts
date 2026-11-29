@@ -283,6 +283,10 @@ export class SpecgitSettingTab extends PluginSettingTab {
   }
 
   override display(): void {
+    this.renderLegacy();
+  }
+
+  private renderLegacy(): void {
     this.declarative = false;
     this.mounted = 0;
     this.flush();
@@ -319,7 +323,7 @@ export class SpecgitSettingTab extends PluginSettingTab {
         this.updating = false;
       }
     } else {
-      this.display();
+      this.renderLegacy();
     }
   }
 

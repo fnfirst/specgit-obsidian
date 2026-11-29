@@ -74,21 +74,11 @@ export function showNotice(message: string, lasting = false, key?: string, onDis
   let words: HTMLElement | null = null;
   let dismissed = false;
   const notice: Notice = new Notice(message, lasting ? 0 : durationMs);
-  if (lasting && notice.messageEl?.ownerDocument) {
-    const doc = notice.messageEl.ownerDocument;
-    const body = doc.createElement("span");
-    body.className = "specgit-notice-body";
-    words = doc.createElement("span");
-    words.textContent = message;
-    body.append(words);
-    const button = doc.createElement("button");
-    button.type = "button";
-    button.className = "specgit-notice-link specgit-notice-dismiss";
-    button.textContent = "Dismiss";
-    button.setAttribute("aria-label", "Dismiss");
-    button.addEventListener("click", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
+  if (lasting && notice.messageEl) {
+    notice.messageEl.replaceChildren();
+    const body = notice.messageEl.createSpan({ cls: "specgit-notice-body" });
+    words = body.createSpan({ text: message });
+    appendDismiss(body, () => {
       if (dismissed) return;
       dismissed = true;
       untrackKeyed(key, notice);
@@ -96,8 +86,6 @@ export function showNotice(message: string, lasting = false, key?: string, onDis
       restack();
       onDismiss?.();
     });
-    body.append(button);
-    notice.messageEl.replaceChildren(body);
   }
   trackKeyed(key, notice);
   if (lasting) stack(notice);
