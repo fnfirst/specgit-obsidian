@@ -5,13 +5,14 @@ import { unchangedHere } from "../changes/unchanged-here";
 import { hasBom, stripBom, toLf, withBomAndEol } from "../disk/line-endings";
 import { type DocumentRef, noteName, pathKind } from "../mapping";
 import type { Activity } from "./activity";
-import { type Case, draftCase, type Draft, type Ended, type FileFacts, follows, isClean, type LeftAlone, type StayDrafts } from "./draft-state";
+import { BLANK_CANVAS_MAX_BYTES, BLANK_CANVAS_SHAS, isBlankLocalNew, isBlankLocalUntitled, isBlankUntitledCanvasText, isFreshLocalUntitled, UNTITLED_CANVAS, UNTITLED_NOTE } from "./draft-batch";
+import { type Case, draftCase, draftKey, type Draft, type Ended, type FileFacts, follows, isClean, type LeftAlone, type StayDrafts } from "./draft-state";
 import type { End } from "./ends";
 import { type GitObservation, sameGitMark } from "./git-watch";
 import type { StayHolds } from "./holds";
 import { NOTE_PHASE_POLICY, TEXTS_PER_PASS as MAIN_TEXTS_PER_PASS } from "./inbound";
 import type { Pace, WriteBudget } from "./limits";
-import { type BlockedNew, changeKey, hasOwnOrAgreedDraft, isEdit, type OutboundInput } from "./outbound";
+import { type BlockedNew, changeKey, hasOwnOrAgreedDraft, hasOwnOrAgreedRow, isEdit, type OutboundInput } from "./outbound";
 import { groupBurstFiles, prepareCanvasBeforeCommit } from "./outbound-helpers";
 import { type StayData, type StayGitMark, type StayState, TYPED_KEPT } from "./state";
 import type { StayPorts } from "./types";
@@ -44,56 +45,7 @@ export const fallbackHeardDraft = (looked: Looked, path: string, login: string):
   return { branch: row.review.reviewBranch, blob: "", by: row.review.pr?.authorLogin ?? login, prNumber: row.review.pr?.number ?? null };
 };
 
-export const UNTITLED_NOTE = /(?:^|\/)Untitled(?: \d+)?\.(?:md|canvas|base)$/i;
-export const UNTITLED_CANVAS = /(?:^|\/)Untitled(?: \d+)?\.canvas$/i;
-export const BLANK_CANVAS_MAX_BYTES = 32;
-
-export const isBlankUntitledCanvasText = (text: string): boolean => {
-  const trimmed = stripBom(text).trim();
-  if (trimmed === "" || trimmed === "{}") return true;
-  if (trimmed.length > BLANK_CANVAS_MAX_BYTES) return false;
-  try {
-    const parsed = JSON.parse(trimmed) as unknown;
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
-    const record = parsed as Record<string, unknown>;
-    const keys = Object.keys(record);
-    if (keys.some((key) => key !== "nodes" && key !== "edges")) return false;
-    const nodesOk = record.nodes === undefined || (Array.isArray(record.nodes) && record.nodes.length === 0);
-    const edgesOk = record.edges === undefined || (Array.isArray(record.edges) && record.edges.length === 0);
-    return nodesOk && edgesOk;
-  } catch {
-    return false;
-  }
-};
-
-export const BLANK_CANVAS_SHAS: ReadonlySet<string> = new Set(
-  [
-    "",
-    "{}",
-    "{}\n",
-    "{}\r\n",
-    '{"nodes":[],"edges":[]}',
-    '{"nodes":[],"edges":[]}\n',
-    '{"nodes":[],"edges":[]}\r\n',
-    '{"edges":[],"nodes":[]}',
-    '{"edges":[],"nodes":[]}\n',
-    '{\n  "nodes": [],\n  "edges": []\n}',
-    '{\n\t"nodes": [],\n\t"edges": []\n}',
-  ].map(gitBlobShaOfText),
-);
-
-export const isFreshLocalUntitled = (path: string, entry: Pick<CacheEntry, "base" | "sent"> | undefined): boolean =>
-  entry !== undefined && entry.base === null && entry.sent === undefined && UNTITLED_NOTE.test(path);
-
-export const isBlankLocalUntitled = (
-  path: string,
-  entry: Pick<CacheEntry, "base" | "sent" | "size" | "sha"> | undefined,
-): boolean => {
-  if (!isFreshLocalUntitled(path, entry)) return false;
-  if (entry!.size === 0) return true;
-  if (!UNTITLED_CANVAS.test(path) || entry!.size > BLANK_CANVAS_MAX_BYTES) return false;
-  return BLANK_CANVAS_SHAS.has(entry!.sha);
-};
+export { BLANK_CANVAS_MAX_BYTES, BLANK_CANVAS_SHAS, isBlankLocalNew, isBlankLocalUntitled, isBlankUntitledCanvasText, isFreshLocalUntitled, UNTITLED_CANVAS, UNTITLED_NOTE };
 
 export const inboundActivePaths = (looked: Looked, seen: Readonly<Record<string, string>> | null): Set<string> => {
   const active = new Set<string>();
@@ -253,16 +205,19 @@ export const isSkippableDraftMerge = (
   return kind === "merge" && entry !== undefined && !isEditHeld(path, entry.sha) && cleanMerges.get(path) === `${entry.sha}|${draftBlob ?? ""}`;
 };
 
-export const prioritizeDraftPaths = (paths: Iterable<string>, activePath?: string | null): string[] => {
+export const prioritizeDraftPaths = (paths: Iterable<string>, activePath?: string | null, repo?: ReadonlyMap<string, string>): string[] => {
   const active: string[] = [];
+  const mainStructured: string[] = [];
+  const mainNotes: string[] = [];
   const structured: string[] = [];
   const rest: string[] = [];
   for (const path of paths) {
     if (activePath != null && path === activePath) active.push(path);
+    else if (repo?.has(path)) (pathKind(path) !== "note" ? mainStructured : mainNotes).push(path);
     else if (pathKind(path) !== "note") structured.push(path);
     else rest.push(path);
   }
-  return [...active, ...structured, ...rest];
+  return [...active, ...mainStructured, ...mainNotes, ...structured, ...rest];
 };
 
 export interface AdmitDraftReadsEnv {
@@ -294,7 +249,7 @@ export const admitDraftReads = async (
   const deferred = new Set<string>();
   const seen = new Set<string>();
   let admitted = 0;
-  for (const path of prioritizeDraftPaths(paths, ports.activePath?.() ?? null)) {
+  for (const path of prioritizeDraftPaths(paths, ports.activePath?.() ?? null, looked.repo)) {
     if (skip.has(path)) continue;
     const draft = drafts.byPath.get(path);
     const doc = ports.documentFor(path);
@@ -306,7 +261,7 @@ export const admitDraftReads = async (
     const entry = looked.files.get(path);
     if (isFreshLocalUntitled(path, entry)) continue;
     if (!entry && env.hasCollision(path)) continue;
-    if (entry?.sent !== undefined && !(drafts.asOf !== undefined && drafts.asOf > (entry.sentAt ?? 0) + env.transitMs)) continue;
+    if (entry?.sent !== undefined && !(drafts.level && drafts.asOf !== undefined && drafts.asOf > (entry.sentAt ?? 0) + env.transitMs)) continue;
     const kind = draftCase({ file: env.factsOf(path), draft, login: ports.login(), policy: env.policyFor(path, draft), leftAlone: null, ended: null }).kind;
     const readsDraft = kind === "take" || kind === "create" || kind === "merge" || env.isHeldMeet(kind, path, entry);
     if (!readsDraft || !env.isReady(path) || isSkippableDraftMerge(kind, path, entry, draft.blob, env.isTold, env.isEditHeld, env.cleanMerges)) continue;
@@ -442,8 +397,18 @@ export const pruneStayLists = (looked: Looked, data: StayData, login: string): v
     return true;
   });
   data.committed = data.committed.filter((key) => keys.has(key));
-  data.held = [...new Set(data.held.filter((key) => keys.has(key)))];
-  data.burst = data.burst.filter((key) => keys.has(key));
+  const keepHoldKey = (key: string): boolean => {
+    const row = rowByKey.get(key);
+    if (row === undefined) return false;
+    const why = data.heldWhy?.[row.change.path];
+    if (why === "closedElsewhere" || why === "removedOnBranch" || why === "deleted") return true;
+    if (row.change.kind === "new" || row.change.kind === "renamed") {
+      return !hasOwnOrAgreedRow(row, looked, login) && !((row.review?.pr?.number ?? 0) > 0);
+    }
+    return true;
+  };
+  data.held = [...new Set(data.held.filter(keepHoldKey))];
+  data.burst = data.burst.filter(keepHoldKey);
 };
 
 export const refreshGithubHolds = (
@@ -485,6 +450,7 @@ export const fileFactsOf = (looked: Looked, path: string, isRemoteRoom: (path: s
     ...(deletedLocally ? { deletedLocally: true } : {}),
     published: repoSha !== undefined,
     publishedMoved: entry !== undefined && repoSha !== undefined && entry.base !== null && repoSha !== entry.base,
+    ...(repoSha === undefined && isBlankLocalNew(path, entry) ? { emptyStub: true } : {}),
   };
 };
 
@@ -603,7 +569,7 @@ export const readDraftMergeBase = async (
 
 export interface EditRulesEnv {
   looked: Looked;
-  data: Pick<StayData, "editsHeld" | "heldWhy" | "deletedAt" | "typed">;
+  data: Pick<StayData, "editsHeld" | "heldWhy" | "deletedAt" | "typed" | "closedElsewhereMeta">;
   login: string;
   quitGraceMs: number;
   beganAt: number;
@@ -638,7 +604,17 @@ export const buildEditRules = (env: EditRulesEnv): NonNullable<OutboundInput["ed
         const why = data.heldWhy?.[path];
         const draft = looked.drafts?.byPath.get(path);
         if (why === "deleted" && data.deletedAt?.[path] !== undefined && draft === undefined && !looked.repo.has(path)) return true;
-        const reopened = draft !== undefined && ((draft.by ?? "").toLowerCase() === loginLower || agreedOf(entry) !== undefined);
+        const meta = data.closedElsewhereMeta?.[path];
+        const staleClosed =
+          meta !== undefined &&
+          ((looked.drafts?.asOf !== undefined && looked.drafts.asOf <= meta.at) ||
+            (looked.drafts?.asOf === undefined &&
+              draft !== undefined &&
+              meta.pr !== undefined &&
+              (draftKey(draft) === meta.pr || draft.branch === meta.pr) &&
+              (meta.blob === undefined || draft.blob === meta.blob)));
+        const freshOpen = looked.drafts?.level === true && !staleClosed;
+        const reopened = freshOpen && draft !== undefined && draft.blob !== null && ((draft.by ?? "").toLowerCase() === loginLower || agreedOf(entry) !== undefined);
         if (why === "closedElsewhere" && entry.sha !== looked.repo.get(path) && !reopened) return true;
         if (why === "removedOnBranch" && (draft === undefined ? entry.sha !== looked.repo.get(path) : draft.blob === null)) return true;
         if (env.isSuspect(path)) return true;
@@ -819,7 +795,7 @@ export const sendPlannedOutbound = async (env: SendPlannedEnv): Promise<{ sent: 
   for (const row of env.rows) {
     if (!env.isCurrent() || ports.personBusy()) break;
     const entry = looked.files.get(row.change.path);
-    if (isFreshLocalUntitled(row.change.path, entry) && UNTITLED_CANVAS.test(row.change.path) && (entry?.size ?? 0) <= BLANK_CANVAS_MAX_BYTES) {
+    if (entry !== undefined && entry.base === null && entry.sent === undefined && /\.canvas$/i.test(row.change.path) && entry.size <= BLANK_CANVAS_MAX_BYTES) {
       const canvasText = await ports.vault.read(row.change.path);
       if (!env.isCurrent()) break;
       if (canvasText !== null && isBlankUntitledCanvasText(canvasText)) continue;
@@ -839,7 +815,7 @@ export const sendPlannedOutbound = async (env: SendPlannedEnv): Promise<{ sent: 
     if (!env.isCurrent()) break;
     env.outboundUnsaved.delete(row.change.path);
     if (row.change.kind === "edited" && /\.canvas$/i.test(row.change.path)) {
-      const canvasPrep = await prepareCanvasBeforeCommit(row.change.path, row.change.base ?? entry?.base ?? null, ports, activity, env.isCurrent);
+      const canvasPrep = await prepareCanvasBeforeCommit(row.change.path, row.change.base ?? entry?.base ?? null, ports, activity, env.isCurrent, entry?.sent ?? null);
       if (!env.isCurrent()) break;
       if (canvasPrep === "skip-unchanged") continue;
     }
@@ -923,6 +899,9 @@ export interface CollectDraftEndsInput {
   isReady: (path: string) => boolean;
   known: (sha: string) => string | undefined;
   isCurrent: () => boolean;
+  vanished?: ReadonlySet<string>;
+  heardEnds?: ReadonlySet<string>;
+  knownPrOf?: (path: string) => { number: number; group: boolean } | null;
 }
 
 export const collectDraftEnds = async (input: CollectDraftEndsInput): Promise<{ ends: Map<string, End | "unknown">; endsAsked: Set<string>; endsRetryAfterMs: number | undefined; texts: Map<string, string> }> => {
@@ -931,17 +910,23 @@ export const collectDraftEnds = async (input: CollectDraftEndsInput): Promise<{ 
   const endsAsked = new Set<string>();
   let endsRetryAfterMs: number | undefined = undefined;
   let texts = new Map<string, string>();
-  if (!ports.reviewEnds || !drafts.level) return { ends, endsAsked, endsRetryAfterMs, texts };
+  const hasDirect = (input.vanished?.size ?? 0) > 0 || (input.heardEnds?.size ?? 0) > 0;
+  if (!ports.reviewEnds || (!drafts.level && !hasDirect)) return { ends, endsAsked, endsRetryAfterMs, texts };
   const asked: Array<{ path: string; doc: DocumentRef; number: number; group: boolean }> = [];
   for (const path of paths) {
     if (skip.has(path)) continue;
+    const direct = input.vanished?.has(path) === true || input.heardEnds?.has(path) === true;
+    if (!drafts.level && !direct) continue;
     const entry = looked.files.get(path);
     const doc = ports.documentFor(path);
-    const number = /^(?:pr|group):(\d+)$/.exec(entry?.sentTo ?? "")?.[1];
-    if (!doc || !entry || entry.sent === undefined || number === undefined || drafts.byPath.has(path) || input.endedMemoHas(path) || ports.inGroup(path)) continue;
-    if (ports.now() - (entry.sentAt ?? 0) <= endedAfterMs) continue;
+    const fromSentTo = /^(?:pr|group):(\d+)$/.exec(entry?.sentTo ?? "")?.[1];
+    const fallback = fromSentTo === undefined ? input.knownPrOf?.(path) ?? null : null;
+    const num = fromSentTo !== undefined ? Number(fromSentTo) : fallback?.number;
+    const group = fromSentTo !== undefined ? entry?.sentTo?.startsWith("group:") === true : fallback?.group === true;
+    if (!doc || !entry || (entry.sent === undefined && fallback === null) || num === undefined || drafts.byPath.has(path) || input.endedMemoHas(path) || ports.inGroup(path)) continue;
+    if (!direct && ports.now() - (entry.sentAt ?? 0) <= endedAfterMs) continue;
     const kind = draftCase({ file: input.factsOf(path), draft: null, login: ports.login(), policy: ports.policy(), leftAlone: null, ended: null }).kind;
-    if ((kind === "none" || kind === "wait") && input.isReady(path)) asked.push({ path, doc, number: Number(number), group: entry.sentTo?.startsWith("group:") === true });
+    if ((kind === "none" || kind === "wait" || fallback !== null) && input.isReady(path)) asked.push({ path, doc, number: num, group });
   }
   if (asked.length === 0) return { ends, endsAsked, endsRetryAfterMs, texts };
   const answer = await ports.reviewEnds(asked.map(({ doc, number, group }) => ({ doc, number, ...(group ? { group: true } : {}) })));

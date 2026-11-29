@@ -52,19 +52,33 @@ export function useTips(rootRef: { current: HTMLElement | null }): Tips {
   const id = useId();
   const [open, setOpen] = useState<OpenTip | null>(null);
   const timer = useRef(0);
+  const pending = useRef<{ anchor: HTMLElement; key: string } | null>(null);
 
   const hide = useCallback(() => {
     window.clearTimeout(timer.current);
+    pending.current = null;
     setOpen(null);
   }, []);
   useEffect(() => {
-    if (open && !open.anchor.isConnected) hide();
+    if (open && (!open.anchor.isConnected || open.anchor.getAttribute("data-sp-tip") !== open.key)) hide();
+    if (pending.current && (!pending.current.anchor.isConnected || pending.current.anchor.getAttribute("data-sp-tip") !== pending.current.key)) {
+      window.clearTimeout(timer.current);
+      pending.current = null;
+    }
   });
-  const later = useCallback((ms: number, run: () => void) => {
+  const later = useCallback((ms: number, anchor: HTMLElement, key: string, run: () => void) => {
     window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(run, ms);
+    pending.current = { anchor, key };
+    timer.current = window.setTimeout(() => {
+      pending.current = null;
+      if (!anchor.isConnected || anchor.getAttribute("data-sp-tip") !== key) return;
+      run();
+    }, ms);
   }, []);
-  useEffect(() => () => window.clearTimeout(timer.current), []);
+  useEffect(() => () => {
+    window.clearTimeout(timer.current);
+    pending.current = null;
+  }, []);
 
   const place = useCallback((anchor: HTMLElement, key: string, content: TipContent, pinned: boolean): OpenTip => ({ key, anchor, content, pinned }), []);
 
@@ -96,11 +110,12 @@ export function useTips(rootRef: { current: HTMLElement | null }): Tips {
       onPointerEnter: (event) => {
         if (event.pointerType === "touch") return;
         const anchor = event.currentTarget;
-        later(HOVER_MS, () => setOpen(place(anchor, key, content, false)));
+        later(HOVER_MS, anchor, key, () => setOpen(place(anchor, key, content, false)));
       },
       onPointerLeave: (event) => {
         if (event.pointerType === "touch") return;
         window.clearTimeout(timer.current);
+        pending.current = null;
         setOpen((now) => (now?.pinned ? now : null));
       },
       onPointerDown: () => undefined,
@@ -112,6 +127,7 @@ export function useTips(rootRef: { current: HTMLElement | null }): Tips {
       },
       onBlur: () => {
         window.clearTimeout(timer.current);
+        pending.current = null;
         setOpen((now) => (now?.pinned ? now : null));
       },
     }),
@@ -121,6 +137,7 @@ export function useTips(rootRef: { current: HTMLElement | null }): Tips {
   const toggle = useCallback(
     (anchor: HTMLElement, key: string, content: TipContent) => {
       window.clearTimeout(timer.current);
+      pending.current = null;
       setOpen((now) => (now?.pinned && now.key === key ? null : place(anchor, key, content, true)));
     },
     [place],

@@ -22,9 +22,9 @@ import { rebasedOnto, type TheirReview, type VaultStates, vaultStates } from "./
 import type { PrInfo, SaverStatus } from "../shared/review-flow";
 import { type ReviewKey, reviewKey } from "./review-key";
 import { isAnotherAuthor } from "./review-owner";
-import { isBlankUntitledContent, isLocalOnlyNew as checkLocalOnlyNew, repoLowerSet } from "./local-new";
+import { isBlankUntitledContent, isLocalOnlyNew as checkLocalOnlyNew, isUntitledPath, repoLowerSet } from "./local-new";
 import { RoomPool } from "../room/pool";
-import { bindLookedInboundRename, filterDoomedFlightEntries, hasOtherWriterEntry, hasSoleViewerDraftEntry, inboundRetiredRef, isSoleViewerDraftEntry, sanitizeDoomedReviewStatus } from "./draft-lifecycle";
+import { bindLookedInboundRename, filterDoomedFlightEntries, hasOtherWriterEntry, hasSoleViewerDraftEntry, inboundRetiredRef, isSoleViewerDraftEntry, sanitizeDoomedReviewStatus, type LateRetiredClose } from "./draft-lifecycle";
 
 const utf8Decoder = new TextDecoder("utf-8");
 
@@ -191,12 +191,13 @@ export class ChangesModel {
   private repoFiles: ReadonlyMap<string, string> | null = null;
   private rawFlight: ReturnType<typeof flightOf> = null;
   private cachedVisibleFlight: { raw: ReturnType<typeof flightOf>; stamp: string; value: ReturnType<typeof flightOf> } | null = null;
-  private readonly lateRetiredCloses = new Set<string>();
+  private readonly lateRetiredCloses = new Map<string, DoomedDraftRef>();
   private readonly savingDraftPaths = new Set<string>();
   private readonly liveSeenPaths = new Set<string>();
   private presentFiles = new Set<string>();
   private stayOnCheck: (() => boolean) | null = null;
   private onLocalCreateListener: ((path: string, fromRename?: boolean) => boolean | void) | null = null;
+  private onLocalRenameListener: ((oldPath: string, newPath: string) => void) | null = null;
   private isRestoringUndoCheck: ((path: string) => boolean) | null = null;
 
   constructor(private readonly deps: ChangesDeps) {}
@@ -844,20 +845,53 @@ export class ChangesModel {
     const drafts = this.visibleFlightStamp() !== stampBeforeReconcile ? this.draftsLooked().drafts : initialDrafts;
     this.lateRetiredCloses.clear();
     const closedGuards = cache.lifecycle.closedGuards();
-    for (const [retiredPath] of cache.retiredSources()) {
+    for (const [retiredPath, retired] of cache.retiredSourceEntries()) {
       if (scanned.files.has(retiredPath) || repoFiles.has(retiredPath) || this.isNonSupersedableSource(retiredPath)) continue;
       const retiredDoc = this.deps.documentFor(retiredPath);
       if (!retiredDoc) continue;
       const rawEntries = rawFlight?.paths[retiredDoc.path];
       if (!hasSoleViewerDraftEntry(rawEntries, login)) continue;
       const closed = closedGuards.get(retiredPath);
-      const hasUnclosed = rawEntries?.some(
-        (one) =>
-          one.isReviewBranch &&
-          isSoleViewerDraftEntry(one, login) &&
-          !(closed && matchesClosedDraftGuard(closed, one)),
-      );
-      if (hasUnclosed) this.lateRetiredCloses.add(retiredPath);
+      const retiredDoomed = retired.doomed;
+      if (retiredDoomed === null) continue;
+      let matchedLateFlush = false;
+      const match = rawEntries?.find((one) => {
+        if (!one.isReviewBranch || !isSoleViewerDraftEntry(one, login)) return false;
+        if (closed && matchesClosedDraftGuard(closed, one)) return false;
+        if (retiredDoomed.prNumber === null && retiredDoomed.branch === null) {
+          return retiredDoomed.sha !== null && typeof one.docBlobSha === "string" && one.docBlobSha === retiredDoomed.sha;
+        }
+        if (retiredDoomed.branch !== null && one.branch !== retiredDoomed.branch) return false;
+        const onePr = typeof one.prNumber === "number" && one.prNumber > 0 ? one.prNumber : null;
+        if (retiredDoomed.prNumber !== null) {
+          if (onePr === null) return false;
+          if (onePr !== retiredDoomed.prNumber) {
+            const sameCanonicalLateFlush =
+              retiredDoomed.branch !== null &&
+              one.branch === retiredDoomed.branch &&
+              retiredDoomed.sha !== null &&
+              typeof one.docBlobSha === "string" &&
+              one.docBlobSha === retiredDoomed.sha;
+            if (!sameCanonicalLateFlush) return false;
+            matchedLateFlush = true;
+          }
+        } else if (retiredDoomed.sha !== null && typeof one.docBlobSha === "string" && one.docBlobSha !== "" && one.docBlobSha !== retiredDoomed.sha) {
+          return false;
+        }
+        return true;
+      });
+      if (match) {
+        const matchPr = typeof match.prNumber === "number" && match.prNumber > 0 ? match.prNumber : null;
+        const matchBranch = typeof match.branch === "string" && match.branch !== "" ? match.branch : null;
+        const matchSha = typeof match.docBlobSha === "string" && match.docBlobSha !== "" ? match.docBlobSha : null;
+        const authorLogin = match.prAuthorLogin ?? match.authorLogin ?? retiredDoomed.authorLogin ?? null;
+        this.lateRetiredCloses.set(retiredPath, {
+          prNumber: matchedLateFlush ? matchPr : (retiredDoomed.prNumber ?? matchPr),
+          branch: retiredDoomed.branch ?? matchBranch,
+          sha: retiredDoomed.sha ?? matchSha,
+          ...(authorLogin !== null ? { authorLogin } : {}),
+        });
+      }
     }
     cache.clearForeign([...cache.foreignFiles()].filter(([path, sha]) => scanned.files.get(path)?.sha !== sha).map(([path]) => path));
     cache.save();
@@ -884,7 +918,14 @@ export class ChangesModel {
     const isIgnored = this.deps.isIgnored;
     const leftOut = isIgnored ? (path: string): boolean => !repoFiles.has(path) && (scanned.files.get(path)?.base ?? null) === null && isIgnored(path) : undefined;
     const visibleDeleted = cache.deleted().filter((gone) => !gone.localOnly || this.hasPendingDraftDelete(gone.path));
-    const states = vaultStates({ files: scanned.files, repo: repoFiles, added: repo.added, deleted: visibleDeleted, foreign: cache.foreignFiles(), keptFromMain: (path) => this.deps.deletedOnMain?.(path) === true, theirs, ...(leftOut ? { leftOut } : {}), ...(renamed.size > 0 ? { renamed } : {}) });
+    const overlapBefore = new Map<string, boolean | undefined>();
+    const overlapping = (path: string): boolean | undefined => {
+      const value = this.overlappingOf(path, repoFiles.get(path) ?? null);
+      overlapBefore.set(path, value);
+      return value;
+    };
+    const stateFacts = { files: scanned.files, repo: repoFiles, added: repo.added, deleted: visibleDeleted, foreign: cache.foreignFiles(), keptFromMain: (path: string) => this.deps.deletedOnMain?.(path) === true, theirs, overlapping, ...(leftOut ? { leftOut } : {}), ...(renamed.size > 0 ? { renamed } : {}) };
+    let states = vaultStates(stateFacts);
     this.notHere = states.missing.copy.flatMap((path) => {
       const doc = this.deps.documentFor(path);
       return doc ? [{ path, doc, sha: repoFiles.get(path) ?? null }] : [];
@@ -905,6 +946,16 @@ export class ChangesModel {
     const plannedChanges = blankUntitled.size > 0 ? localChanges(states).filter((change) => !blankUntitled.has(change.path)) : localChanges(states);
     const { rows, limited } = await this.rowsFor(plannedChanges);
     if (this.movedFrom(place)) return;
+    let overlapChanged = false;
+    for (const [path, prev] of overlapBefore) {
+      if (this.overlappingOf(path, repoFiles.get(path) ?? null) !== prev) {
+        overlapChanged = true;
+        break;
+      }
+    }
+    if (overlapChanged) {
+      states = vaultStates({ ...stateFacts, overlapping: (path) => this.overlappingOf(path, repoFiles.get(path) ?? null) });
+    }
     this.states = states;
     this.repoFiles = repoFiles;
     if (limited !== null) {
@@ -954,6 +1005,11 @@ export class ChangesModel {
       if (!entries) continue;
       const draft = draftOf(entries, login, flight.overviews, flight.saves);
       if (!draft) continue;
+      if (draft.removedOnBranch) {
+        const present = this.deps.cache.get(here) !== undefined || this.presentFiles.has(here);
+        const renamedTarget = removals.get(draft.branch)?.get(here);
+        if (!present || typeof renamedTarget === "string") continue;
+      }
       draft.removes = removals.size > 0 ? (removals.get(draft.branch) ?? EMPTY_REMOVALS) : EMPTY_REMOVALS;
       const rawMatch = entries?.find((one) => one.branch === draft.branch && typeof one.renamedFrom === "string" && one.renamedFrom !== "");
       if (rawMatch?.renamedFrom) draft.renamedFrom = vaultPath(rawMatch.renamedFrom);
@@ -1078,6 +1134,10 @@ export class ChangesModel {
     this.onLocalCreateListener = fn;
   }
 
+  setOnLocalRename(fn: (oldPath: string, newPath: string) => void): void {
+    this.onLocalRenameListener = fn;
+  }
+
   setIsRestoringUndo(fn: (path: string) => boolean): void {
     this.isRestoringUndoCheck = fn;
   }
@@ -1159,7 +1219,7 @@ export class ChangesModel {
     const hasDoomed = this.deps.cache.doomedFor(path) !== null;
     const wasClosed = this.deps.cache.wasRecentlyAbandonedDraft(path);
     if (res.changed || hasDoomed || wasClosed) {
-      if (this.deps.cache.get(path)?.sent !== undefined) this.deps.cache.sentAs(path, null);
+      if (this.deps.cache.get(path)?.sent !== undefined || this.deps.cache.getRemoved(path)?.sent !== undefined) this.deps.cache.sentAs(path, null);
       this.statuses.delete(path);
       this.learnedAt.delete(path);
       this.cachedVisibleFlight = null;
@@ -1175,26 +1235,13 @@ export class ChangesModel {
     this.presentFiles.delete(oldPath);
     this.presentFiles.add(newPath);
     this.deps.cache.clearLocallyDeleted(newPath);
-    if (this.liveSeenPaths.delete(oldPath)) this.liveSeenPaths.add(newPath);
+    const oldWasLiveSeen = this.liveSeenPaths.delete(oldPath);
+    if (oldWasLiveSeen) this.liveSeenPaths.add(newPath);
     const isCycleReclaim = this.deps.cache.draftRenameSources(oldPath).includes(newPath);
-    if (!isCycleReclaim) {
-      const destRes = this.deps.cache.onLocalCreate(newPath);
-      const destHasDoomed = this.deps.cache.doomedFor(newPath) !== null;
-      const destWasClosed = this.deps.cache.wasRecentlyAbandonedDraft(newPath);
-      if (destRes.changed || destHasDoomed || destWasClosed) {
-        if (this.deps.cache.get(newPath)?.sent !== undefined) this.deps.cache.sentAs(newPath, null);
-        this.statuses.delete(newPath);
-        this.learnedAt.delete(newPath);
-        this.cachedVisibleFlight = null;
-        this.set({});
-      }
-      this.onLocalCreateListener?.(newPath, true);
-    }
-    if (this.isNonSupersedableSource(oldPath)) return;
+    const nonSupersedableOld = this.isNonSupersedableSource(oldPath);
     const cachedOld = this.deps.cache.get(oldPath);
-    if (cachedOld && cachedOld.base !== null) return;
+    const oldHasBase = Boolean(cachedOld && cachedOld.base !== null);
     const chained = this.deps.cache.draftRenameSources(oldPath);
-    if (chained.some((src) => this.isNonSupersedableSource(src))) return;
     const viewer = this.deps.viewerLogin?.() ?? "";
     const rawEntries = (this.rawFlight ?? this.flight)?.paths[oldDoc.path];
     const flightEntries = this.flight ? this.flight.paths[oldDoc.path] : undefined;
@@ -1216,21 +1263,60 @@ export class ChangesModel {
       knownReview === undefined;
     const wasActiveOrSaving =
       this.deps.isLive?.(oldPath) === true ||
-      this.liveSeenPaths.has(newPath) ||
+      oldWasLiveSeen ||
       RoomPool.hasRoomFor(oldDoc) ||
       this.savingDraftPaths.has(oldPath);
+    const isFreshUntitledRecreate =
+      isUntitledPath(oldPath) &&
+      !nonSupersedableOld &&
+      !oldHasBase &&
+      chained.length === 0 &&
+      !hasOwnFlightDraft &&
+      !hasOwnKnownDraft &&
+      !hasUnlistedOwnSent &&
+      !this.savingDraftPaths.has(oldPath);
+    if (!isCycleReclaim) {
+      const armedLiveDelete = this.deps.cache.doomedFor(newPath);
+      if (isFreshUntitledRecreate && armedLiveDelete?.kind === "live-delete" && armedLiveDelete.armed) {
+        if (this.onLocalCreateListener?.(newPath, false) === true) {
+          this.cachedVisibleFlight = null;
+          this.set({});
+          return;
+        }
+      }
+      const destRes = this.deps.cache.onLocalCreate(newPath);
+      const destHasDoomed = this.deps.cache.doomedFor(newPath) !== null;
+      const destWasClosed = this.deps.cache.wasRecentlyAbandonedDraft(newPath);
+      if (destRes.changed || destHasDoomed || destWasClosed) {
+        if (this.deps.cache.get(newPath)?.sent !== undefined || this.deps.cache.getRemoved(newPath)?.sent !== undefined) this.deps.cache.sentAs(newPath, null);
+        this.statuses.delete(newPath);
+        this.learnedAt.delete(newPath);
+        this.cachedVisibleFlight = null;
+        this.set({});
+      }
+      this.onLocalCreateListener?.(newPath, true);
+    }
+    if (nonSupersedableOld || oldHasBase) return;
+    if (chained.some((src) => this.isNonSupersedableSource(src))) return;
     if (chained.length === 0 && !hasOwnFlightDraft && !hasOwnKnownDraft && !hasUnlistedOwnSent && !wasActiveOrSaving) return;
     const sentPr = cachedOld?.sentTo?.startsWith("pr:") ? Number(cachedOld.sentTo.slice(3)) : NaN;
     const prNumber = (Number.isInteger(sentPr) && sentPr > 0 ? sentPr : null) ?? soleFlight?.prNumber ?? (hasOwnKnownDraft ? (knownPr?.number ?? null) : null);
     const branch = soleFlight?.branch ?? (hasOwnKnownDraft ? (knownReview?.reviewBranch ?? null) : null);
-    const sha = cachedOld?.sent ?? cachedOld?.sha ?? soleFlight?.docBlobSha ?? null;
-    const doomed: DoomedDraftRef | null = prNumber === null && branch === null && sha === null ? null : { prNumber, branch, sha };
+    const inheritedSha =
+      chained.map((src) => this.deps.cache.doomedFor(src)?.doomed?.sha ?? this.deps.cache.getRemoved(src)?.sha ?? null).find((val) => val !== null) ?? null;
+    const sha = cachedOld?.sent ?? cachedOld?.sha ?? soleFlight?.docBlobSha ?? inheritedSha;
+    const authorLogin = soleFlight?.prAuthorLogin ?? soleFlight?.authorLogin ?? (hasOwnKnownDraft ? (knownPr?.authorLogin ?? null) : null);
+    const doomed: DoomedDraftRef | null =
+      prNumber === null && branch === null && sha === null && authorLogin === null
+        ? null
+        : { prNumber, branch, sha, ...(authorLogin !== null ? { authorLogin } : {}) };
     this.deps.cache.recordDraftRename(oldPath, newPath, doomed);
     this.statuses.delete(oldPath);
     this.learnedAt.delete(oldPath);
     this.cachedVisibleFlight = null;
     const filtered = this.current.rows.filter((row) => row.change.path !== oldPath);
     this.set(filtered.length === this.current.rows.length ? {} : { rows: filtered });
+    this.onLocalRenameListener?.(oldPath, newPath);
   }
 
   forgetDraftRenameSource(newPath: string, oldPath: string): void {
@@ -1247,9 +1333,10 @@ export class ChangesModel {
     }
   }
 
-  retireDraftSource(oldPath: string): void {
+  retireDraftSource(oldPath: string, doomed: DoomedDraftRef | null = null): void {
     if (this.hasRepoFile(oldPath)) return;
-    this.deps.cache.retireDraftSource(oldPath);
+    const present = this.deps.vaultHas ? this.deps.vaultHas(oldPath) : this.presentFiles.has(oldPath);
+    this.deps.cache.retireDraftSource(oldPath, doomed, false, present);
     this.cachedVisibleFlight = null;
   }
 
@@ -1507,9 +1594,9 @@ export class ChangesModel {
     });
   }
 
-  takeLateRetiredCloses(): string[] {
+  takeLateRetiredCloses(): LateRetiredClose[] {
     if (this.lateRetiredCloses.size === 0) return [];
-    const list = [...this.lateRetiredCloses];
+    const list = [...this.lateRetiredCloses].map(([path, known]) => ({ path, known }));
     this.lateRetiredCloses.clear();
     return list;
   }
@@ -1519,6 +1606,8 @@ export class ChangesModel {
     const closed = { branch, prNumber };
     if (branch !== null || prNumber !== null) {
       this.deps.cache.noteClosedDraft(path, branch, prNumber);
+    } else {
+      this.deps.cache.noteAbandonedDraft(path);
     }
     const knownReview = this.statuses.get(path)?.review ?? null;
     const matchesKnown =
@@ -1645,7 +1734,9 @@ export class ChangesModel {
         for (const { change, known, light } of run) {
           const detail = details.get(light.number);
           if (!detail) continue;
-          const pr: PrInfo = { ...detail, url: light.url || detail.url, authorLogin: light.authorLogin ?? detail.authorLogin ?? null, ...(light.group ? { group: light.group } : {}) };
+          const prevDirty = known.review?.pr?.number === light.number && known.review.pr.mergeableState === "dirty";
+          const nextMergeable = prevDirty && (detail.mergeableState === undefined || detail.mergeableState === "unknown") ? "dirty" : detail.mergeableState;
+          const pr: PrInfo = { ...detail, ...(nextMergeable === undefined ? {} : { mergeableState: nextMergeable }), url: light.url || detail.url, authorLogin: light.authorLogin ?? detail.authorLogin ?? null, ...(light.group ? { group: light.group } : {}) };
           if (this.isStaleDraftDowngrade(change.path, pr)) {
             const current = this.statuses.get(change.path);
             if (current) this.statuses.set(change.path, { ...current, key: this.keyOf(change) });
@@ -1690,8 +1781,15 @@ export class ChangesModel {
           }
           continue;
         }
-        const draftSig = this.draftSigOf(change.path, review.reviewBranch);
-        this.statuses.set(change.path, { key: this.keyOf(change), at: this.now(), review, mainSha: change.repoSha ?? "", ...(draftSig === undefined ? {} : { draftSig }) });
+        const prevKnownPr = this.statuses.get(change.path)?.review?.pr;
+        const keepDirty =
+          prevKnownPr?.mergeableState === "dirty" &&
+          review.pr != null &&
+          review.pr.number === prevKnownPr.number &&
+          (review.pr.mergeableState === undefined || review.pr.mergeableState === "unknown");
+        const finalReview = keepDirty && review.pr ? { ...review, pr: { ...review.pr, mergeableState: "dirty" as const } } : review;
+        const draftSig = this.draftSigOf(change.path, finalReview.reviewBranch);
+        this.statuses.set(change.path, { key: this.keyOf(change), at: this.now(), review: finalReview, mainSha: change.repoSha ?? "", ...(draftSig === undefined ? {} : { draftSig }) });
       }
     };
     await Promise.all(Array.from({ length: Math.min(ASK_AT_ONCE, changes.length) }, worker));
@@ -1904,13 +2002,23 @@ export class ChangesModel {
       const liveMainDiverged = this.deps.isLive?.(change.path) === true && (change.mainMoved || (change.repoSha !== null && change.baseUnknown));
       const choiceMoved = (this.current.choices.has(change.path) || liveMainDiverged) && light !== null && draftSig !== undefined && known?.draftSig !== draftSig;
       const expiredDirty = was?.mergeableState === "dirty" && known !== undefined && known.light !== true && now - known.at >= DETAIL_TTL_MS;
+      const draftMainMoved = change.mainMoved && light !== null && !light.group && (known === undefined || known.light === true || mainChanged);
       if (known && known.light !== true && !waiting && !needsActiveSaver && !dirtyMoved && !choiceMoved && !mainChanged && was && light && was.number === light.number && was.isDraft === light.isDraft && now - known.at < DETAIL_TTL_MS) {
         const keepSig = draftSig ?? known.draftSig;
         this.statuses.set(change.path, { ...known, key: this.keyOf(change), ...(keepSig === undefined ? {} : { draftSig: keepSig }), review: { reviewBranch: batch.review!.reviewBranch ?? known.review?.reviewBranch ?? null, pr: { ...was, ...(light.group ? { group: light.group, mergeableState: light.mergeableState } : {}) }, ...(known.review?.saver ? { saver: known.review.saver } : {}) } });
         continue;
       }
-      this.statuses.set(change.path, { key: this.keyOf(change), at: now, review: nextReview, light: true, ...(draftSig === undefined ? {} : { draftSig }) });
-      if (batch.needsDetail || waiting || needsActiveSaver || dirtyMoved || choiceMoved || expiredDirty) detailed.push(change);
+      const stickyDirty =
+        was !== null &&
+        was.mergeableState === "dirty" &&
+        nextReview?.pr != null &&
+        nextReview.pr.number === was.number &&
+        nextReview.pr.mergeableState === undefined;
+      const preservedReview: ReviewStatus | null = stickyDirty && nextReview?.pr
+        ? { ...nextReview, pr: { ...nextReview.pr, mergeableState: "dirty" } }
+        : nextReview;
+      this.statuses.set(change.path, { key: this.keyOf(change), at: now, review: preservedReview, light: true, ...(draftSig === undefined ? {} : { draftSig }) });
+      if (batch.needsDetail || waiting || needsActiveSaver || dirtyMoved || choiceMoved || expiredDirty || (mainChanged && light !== null) || draftMainMoved) detailed.push(change);
     }
     return { detailed, verify };
   }
@@ -2124,8 +2232,27 @@ export class ChangesModel {
     return this.toldOf(path).join(" ") || null;
   }
 
+  private overlappingOf(path: string, repoSha: string | null): boolean | undefined {
+    if (this.current.choices.has(path)) return true;
+    const known = this.statuses.get(path);
+    const pr = known?.review?.pr;
+    if (!pr || pr.state === "merged" || pr.state === "closed") return undefined;
+    if (pr.mergeableState === "dirty") return true;
+    if (
+      known?.light !== true &&
+      repoSha !== null &&
+      known?.mainSha === repoSha &&
+      (pr.mergeableState === "clean" || pr.mergeableState === "blocked")
+    ) {
+      return false;
+    }
+    return undefined;
+  }
+
   sentSha(path: string): string | null {
-    return this.deps.cache.get(path)?.sent ?? null;
+    const entry = this.deps.cache.get(path);
+    if (entry !== undefined) return entry.sent ?? null;
+    return this.deps.cache.getRemoved(path)?.sent ?? null;
   }
 
   sentTo(path: string): ReviewKey | null {

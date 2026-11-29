@@ -64,7 +64,7 @@ export function discardTitle(files: number, name: string): string {
 export function discardAsk(counts: DiscardCounts, world: DiscardWorld, left: readonly LeftAlone[] = []): DialogWords {
   const one = counts.edited + counts.renamed + counts.added + counts.deleted === 1;
   const points: Point[] = one ? [] : restOfMany(counts, world);
-  if (counts.roomed > 0) points.push({ icon: ICON.people, text: peopleLine(counts, one) });
+  if (counts.roomed > 0 && counts.others > 0) points.push({ icon: ICON.people, text: peopleLine(counts, one) });
   const closing = counts.reviews - counts.grouped;
   if (closing > 0) points.push({ icon: ICON.review, text: one ? "Its review on GitHub will be closed" : `${plural(closing, "review", "reviews")} on GitHub will be closed` });
   if (counts.grouped > 0) points.push({ icon: ICON.group, text: one ? "It will be removed from its group" : `${plural(counts.grouped, "note", "notes")} will be removed from ${counts.grouped === 1 ? "its group" : "their groups"}` });
@@ -101,11 +101,9 @@ function peopleLine(counts: DiscardCounts, one: boolean): string {
   const what = one ? "this note" : counts.roomed === 1 ? "1 of these notes" : `${counts.roomed} of these notes`;
   if (counts.roomedNew === counts.roomed) {
     const lose = counts.roomed === 1 ? "it" : "them";
-    if (counts.others > 0) return `${plural(counts.others, "other person is", "other people are")} editing ${what} right now, and will lose ${lose} too`;
-    return `Anyone editing ${what} with you will lose ${lose} too`;
+    return `${plural(counts.others, "other person is", "other people are")} editing ${what} right now, and will lose ${lose} too`;
   }
-  if (counts.others > 0) return `${plural(counts.others, "other person is", "other people are")} editing ${what} right now, and will get the GitHub version too`;
-  return `Anyone editing ${what} with you will get the GitHub version too`;
+  return `${plural(counts.others, "other person is", "other people are")} editing ${what} right now, and will get the GitHub version too`;
 }
 
 export const SKIPPED: Record<SkipReason, { why: string; next?: string }> = {

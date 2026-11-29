@@ -1,13 +1,15 @@
 import type { DocumentRef } from "../mapping";
 import { type Bearer, withBearer } from "./bearer";
-import { GIT_PROVIDER, NOTE_BRANCH, normalizeServer, VERSION_HEADER } from "./config";
-import { jsonObject, type Transport } from "./transport";
+import { GIT_PROVIDER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, VERSION_HEADER } from "./config";
+import { jsonObject, parseApiAnswer, type Transport } from "./transport";
+import { PLUGIN_OUTDATED_BANNER } from "../room/outdated";
 
 export interface RoomPeopleOptions {
   server: string;
   version: string;
   auth: Bearer;
   transport: Transport;
+  onOutdated?: (message: string) => void;
 }
 
 export class SpecgitRoomPeople {
@@ -29,7 +31,16 @@ export class SpecgitRoomPeople {
           headers: { Authorization: `Bearer ${token}`, [VERSION_HEADER]: this.options.version },
         }),
       );
-      const people = response.status === 200 ? jsonObject(response.text)?.people : undefined;
+      if (response.status !== 200) {
+        if (response.status === 426 || (response.status >= 400 && response.status < 500)) {
+          const parsed = parseApiAnswer(response.status, response.text);
+          if (response.status === 426 || parsed.code === PLUGIN_OUTDATED_CODE) {
+            this.options.onOutdated?.(parsed.message ?? PLUGIN_OUTDATED_BANNER);
+          }
+        }
+        return null;
+      }
+      const people = jsonObject(response.text)?.people;
       return typeof people === "number" && Number.isInteger(people) && people >= 0 ? people : null;
     } catch {
       return null;

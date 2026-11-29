@@ -59,11 +59,59 @@ export function dismissNotice(key: string): void {
   replaceKeyed(key);
 }
 
-export function showNotice(message: string, lasting = false, key?: string): void {
+function appendDismiss(container: HTMLElement, onClick: () => void): void {
+  container.createEl("button", { text: "Dismiss", cls: "specgit-notice-link specgit-notice-dismiss", attr: { type: "button", "aria-label": "Dismiss" } }, (button) =>
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      onClick();
+    }),
+  );
+}
+
+export function showNotice(message: string, lasting = false, key?: string, onDismiss?: () => void, durationMs?: number): NoticeHandle {
   replaceKeyed(key);
-  const notice = new Notice(message, lasting ? 0 : undefined);
+  let words: HTMLElement | null = null;
+  let dismissed = false;
+  const notice: Notice = new Notice(message, lasting ? 0 : durationMs);
+  if (lasting && notice.messageEl?.ownerDocument) {
+    const doc = notice.messageEl.ownerDocument;
+    const body = doc.createElement("span");
+    body.className = "specgit-notice-body";
+    words = doc.createElement("span");
+    words.textContent = message;
+    body.append(words);
+    const button = doc.createElement("button");
+    button.type = "button";
+    button.className = "specgit-notice-link specgit-notice-dismiss";
+    button.textContent = "Dismiss";
+    button.setAttribute("aria-label", "Dismiss");
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (dismissed) return;
+      dismissed = true;
+      untrackKeyed(key, notice);
+      notice.hide();
+      restack();
+      onDismiss?.();
+    });
+    body.append(button);
+    notice.messageEl.replaceChildren(body);
+  }
   trackKeyed(key, notice);
   if (lasting) stack(notice);
+  const update = ((text: string): void => {
+    if (words) words.textContent = text;
+    else notice.setMessage(text);
+  }) as NoticeHandle;
+  update.hide = () => {
+    untrackKeyed(key, notice);
+    notice.hide();
+    restack();
+  };
+  update.shown = () => notice.messageEl.isConnected;
+  return update;
 }
 
 export function showProgress(message: string): { set(message: string): void; hide(): void } {
@@ -83,7 +131,7 @@ export type NoticeHandle = ((message: string) => void) & {
   reset?(message: string): void;
 };
 
-export function showNoticeWithAction(message: string, label: string, run: () => void, lasting = false, key?: string): NoticeHandle {
+export function showNoticeWithAction(message: string, label: string, run: () => void, lasting = false, key?: string, onDismiss?: () => void): NoticeHandle {
   const duration = lasting ? 0 : ACTION_MS;
   let words: HTMLElement | null = null;
   let current: Notice;
@@ -93,7 +141,16 @@ export function showNoticeWithAction(message: string, label: string, run: () => 
     acted = true;
     untrackKeyed(key, current);
     current.hide();
+    restack();
     run();
+  };
+  const dismiss = (): void => {
+    if (acted) return;
+    acted = true;
+    untrackKeyed(key, current);
+    current.hide();
+    restack();
+    onDismiss?.();
   };
   const create = (text: string): Notice => {
     replaceKeyed(key);
@@ -110,6 +167,7 @@ export function showNoticeWithAction(message: string, label: string, run: () => 
               act();
             }),
           );
+          if (lasting) appendDismiss(body, dismiss);
           return;
         }
         const body = fragment.createSpan({ cls: "specgit-notice-body" });
@@ -121,6 +179,7 @@ export function showNoticeWithAction(message: string, label: string, run: () => 
             act();
           }),
         );
+        if (lasting) appendDismiss(body, dismiss);
       }),
       duration,
     );
@@ -144,8 +203,9 @@ export function showNoticeWithAction(message: string, label: string, run: () => 
   return update;
 }
 
-export function showNoticeWithActions(message: string, actions: ReadonlyArray<{ label: string; run: () => void }>, lasting = true, key?: string): { shown(): boolean; hide(): void } {
+export function showNoticeWithActions(message: string, actions: ReadonlyArray<{ label: string; run: () => void }>, lasting = true, key?: string, onDismiss?: () => void): { shown(): boolean; hide(): void } {
   replaceKeyed(key);
+  let closed = false;
   const notice: Notice = new Notice(
     createFragment((fragment) => {
       const body = fragment.createSpan({ cls: "specgit-notice-body" });
@@ -155,11 +215,24 @@ export function showNoticeWithActions(message: string, actions: ReadonlyArray<{ 
           link.addEventListener("click", (event) => {
             event.preventDefault();
             event.stopPropagation();
+            if (closed) return;
+            closed = true;
             untrackKeyed(key, notice);
             notice.hide();
+            restack();
             action.run();
           }),
         );
+      }
+      if (lasting && !actions.some((action) => /^dismiss$/i.test(action.label))) {
+        appendDismiss(body, () => {
+          if (closed) return;
+          closed = true;
+          untrackKeyed(key, notice);
+          notice.hide();
+          restack();
+          onDismiss?.();
+        });
       }
     }),
     lasting ? 0 : ACTION_MS,

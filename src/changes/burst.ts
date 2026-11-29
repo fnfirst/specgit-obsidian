@@ -1,7 +1,7 @@
 import { BURST_RESEND_CODE, burstBytes, burstWrites, GROUP_UPLOAD_CHUNK_BYTES, GROUP_UPLOAD_MAX_FILES, isBurstUnavailable, type BurstFile, type BurstLeftOut, type BurstLeftWhy } from "../shared/review-flow";
 import type { ChangeRow } from "./model";
 import { ATTACHMENT_REQUEST_BYTES, type NamedAttachment } from "./attachment-send";
-import { isLostAnswerResult, type StepResult } from "../review/review-api";
+import { isLostAnswerResult, reviewIsOpen, type StepResult } from "../review/review-api";
 
 export const BURST_FROM = 20;
 
@@ -27,10 +27,13 @@ export interface BurstPick {
 export function planBurst(rows: readonly ChangeRow[]): { send: BurstPick[]; left: LeftOut[] } {
   const send: BurstPick[] = [];
   const left: LeftOut[] = [];
+  const seen = new Set<string>();
   for (const row of rows) {
+    if (seen.has(row.change.path)) continue;
+    seen.add(row.change.path);
     if (row.change.kind === "deleted") continue;
     if (row.change.kind === "renamed") left.push({ path: row.change.path, why: "rename" });
-    else if (row.review?.reviewBranch || row.review?.pr || row.entry) left.push({ path: row.change.path, why: "review" });
+    else if ((row.review !== null && reviewIsOpen(row.review)) || row.entry !== null) left.push({ path: row.change.path, why: "review" });
     else if (row.change.mainMoved || (row.change.kind !== "new" && row.change.repoSha !== null && row.change.base !== row.change.repoSha)) left.push({ path: row.change.path, why: "main" });
     else send.push({ row, base: row.change.kind === "new" ? null : row.change.base });
   }

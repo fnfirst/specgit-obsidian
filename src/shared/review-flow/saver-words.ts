@@ -39,6 +39,8 @@ export function saverWaitingLine(reason: string | null | undefined): string {
     case "no_lineage":
     case "uncompared":
       return "Paused saving to GitHub. Reload this document to resync.";
+    case "ended":
+      return "This review was closed on GitHub. Your changes stay in this vault.";
     default:
       return "Paused saving to GitHub. Retrying automatically.";
   }

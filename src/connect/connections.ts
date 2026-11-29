@@ -9,6 +9,7 @@ export class Connections {
   private readonly chosen = new Map<string, boolean>();
   private readonly off: Set<string>;
   private readonly resumed = new Set<string>();
+  private readonly seamlessMoved = new Set<string>();
   private readonly listeners = new Set<() => void>();
   private readonly choiceListeners = new Set<() => void>();
 
@@ -27,6 +28,26 @@ export class Connections {
   isDisconnected(doc: DocumentRef): boolean {
     const key = keyOf(doc);
     return this.chosen.get(key) === false || (this.chosen.get(key) === undefined && this.off.has(key));
+  }
+
+  isPausedOffline(doc: DocumentRef, stayOn: boolean): boolean {
+    return stayOn && this.isDisconnected(doc);
+  }
+
+  isSeamlessMoved(doc: DocumentRef): boolean {
+    return this.seamlessMoved.has(keyOf(doc));
+  }
+
+  clearSeamlessMoved(doc: DocumentRef): void {
+    this.seamlessMoved.delete(keyOf(doc));
+  }
+
+  pinOn(docs: Iterable<DocumentRef>): void {
+    for (const doc of docs) {
+      const key = keyOf(doc);
+      if (this.chosen.get(key) === false || this.off.has(key)) continue;
+      this.chosen.set(key, true);
+    }
   }
 
   isResuming(doc: DocumentRef): boolean {
@@ -52,7 +73,10 @@ export class Connections {
     if (on && this.byDefault(doc)) this.chosen.delete(key);
     else this.chosen.set(key, on);
     if (on && wasDisconnected) this.resumed.add(key);
-    else if (!on) this.resumed.delete(key);
+    else if (!on) {
+      this.resumed.delete(key);
+      this.seamlessMoved.delete(key);
+    }
     const offChanged = on ? this.off.delete(key) : lasting && !this.off.has(key) && (this.off.add(key), true);
     if (offChanged) this.keepOff();
     this.notifyChoices();
@@ -62,24 +86,37 @@ export class Connections {
     this.listeners.forEach((listener) => listener());
   }
 
-  move(from: DocumentRef, to: DocumentRef | null): void {
+  move(from: DocumentRef, to: DocumentRef | null, options?: { preserveLive?: boolean }): void {
     const key = keyOf(from);
     const choice = this.chosen.get(key);
     const wasOff = this.off.delete(key);
     this.resumed.delete(key);
+    this.seamlessMoved.delete(key);
     if (wasOff) {
       if (to) this.off.add(keyOf(to));
       this.keepOff();
     }
-    if (choice === undefined) return;
+    if (choice === undefined) {
+      if (!wasOff && options?.preserveLive === true && to && to.repo === from.repo) {
+        const nextKey = keyOf(to);
+        this.chosen.set(nextKey, true);
+        this.seamlessMoved.add(nextKey);
+      }
+      return;
+    }
     this.chosen.delete(key);
-    if (to && (!choice || to.repo === from.repo)) this.chosen.set(keyOf(to), choice);
+    if (to && (!choice || to.repo === from.repo)) {
+      const nextKey = keyOf(to);
+      this.chosen.set(nextKey, choice);
+      if (choice && options?.preserveLive === true) this.seamlessMoved.add(nextKey);
+    }
   }
 
   forget(doc: DocumentRef, options?: { deferSave?: boolean }): boolean {
     const key = keyOf(doc);
     this.chosen.delete(key);
     this.resumed.delete(key);
+    this.seamlessMoved.delete(key);
     if (!this.off.delete(key)) return false;
     if (options?.deferSave !== true) this.keepOff();
     return true;
@@ -91,23 +128,26 @@ export class Connections {
 
   clearChosenOn(doc: DocumentRef): void {
     const key = keyOf(doc);
+    this.seamlessMoved.delete(key);
     if (this.chosen.get(key) === true) this.chosen.delete(key);
   }
 
-  clearDisconnected(repo?: string, options: { notify?: boolean } = {}): void {
+  clearDisconnected(repo?: string, options: { notify?: boolean; includeOffline?: boolean } = {}): void {
     const prefix = repo !== undefined ? `${repo}\0` : null;
     const matches = (key: string): boolean => prefix === null || key.startsWith(prefix);
     let offChanged = false;
     let chosenChanged = false;
-    for (const key of [...this.off]) {
-      if (matches(key)) {
-        this.off.delete(key);
-        this.resumed.add(key);
-        offChanged = true;
+    if (options.includeOffline === true) {
+      for (const key of [...this.off]) {
+        if (matches(key)) {
+          this.off.delete(key);
+          this.resumed.add(key);
+          offChanged = true;
+        }
       }
     }
     for (const [key, on] of [...this.chosen]) {
-      if (!on && matches(key)) {
+      if (!on && matches(key) && (options.includeOffline === true || !this.off.has(key))) {
         this.chosen.delete(key);
         this.resumed.add(key);
         chosenChanged = true;
@@ -121,6 +161,7 @@ export class Connections {
   reset(): void {
     this.chosen.clear();
     this.resumed.clear();
+    this.seamlessMoved.clear();
     this.notifyChoices();
   }
 

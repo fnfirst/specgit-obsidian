@@ -2,11 +2,12 @@ import { type ApiAnswer, splitRepo } from "../api";
 import type { DocumentRef } from "../mapping";
 import { MAX_ATTACHMENT_BYTES, TRY_AGAIN, type VaultPackMeta } from "../shared/review-flow";
 import { type Bearer, withBearer } from "./bearer";
-import { GIT_PROVIDER, NOTE_BRANCH, normalizeServer, VERSION_HEADER } from "./config";
+import { GIT_PROVIDER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, VERSION_HEADER } from "./config";
 import { NETWORK_MESSAGE } from "./errors";
 import type { AttachmentFile } from "./git-copy";
 import { base64Url } from "./pkce";
 import { decodeHeaderPath, parseApiAnswer, retryGet } from "./transport";
+import { PLUGIN_OUTDATED_BANNER } from "../room/outdated";
 
 export type BinaryStepResult<Body = Record<string, unknown>> =
   | { ok: true; body: Body }
@@ -23,6 +24,7 @@ export interface BinaryFetchOptions {
   fetchFn?: BinaryFetchFn;
   pause?: (ms: number) => Promise<void>;
   deadlineMs?: number;
+  onOutdated?: (message: string) => void;
 }
 
 export interface BinaryAttachmentUpload {
@@ -180,6 +182,12 @@ export class SpecgitBinaryFetch {
     });
   }
 
+  private reportOutdated(status: number, code: string | null, message: string | null): void {
+    if (status === 426 || code === PLUGIN_OUTDATED_CODE) {
+      this.options.onOutdated?.(message ?? PLUGIN_OUTDATED_BANNER);
+    }
+  }
+
   async uploadAttachment(input: BinaryAttachmentUpload): Promise<BinaryStepResult> {
     const named = splitRepo(input.note.repo);
     if (!named) return { ok: false, status: 0, code: null, message: TRY_AGAIN, body: null };
@@ -201,6 +209,7 @@ export class SpecgitBinaryFetch {
     try {
       const answer = await this.postBinary(url, { "X-Specgit-Meta": meta }, bodyInit);
       const parsed = parseApiAnswer(answer.status, answer.text);
+      this.reportOutdated(parsed.status, parsed.code, parsed.message);
       if (parsed.status >= 200 && parsed.status < 300) {
         if (!parsed.body) return { ok: false, status: 0, code: "network", message: NETWORK_MESSAGE, body: null };
         return { ok: true, body: parsed.body };
@@ -213,7 +222,9 @@ export class SpecgitBinaryFetch {
 
   async uploadVaultPack(meta: VaultPackMeta, blobs: readonly (Blob | Uint8Array)[]): Promise<ApiAnswer> {
     const answer = await this.postBinary(`${this.server}/api/vault-upload/pack`, {}, encodeVaultPackBody(meta, blobs));
-    return parseApiAnswer(answer.status, answer.text);
+    const parsed = parseApiAnswer(answer.status, answer.text);
+    this.reportOutdated(parsed.status, parsed.code, parsed.message);
+    return parsed;
   }
 
   async downloadAsset(repo: string, params: { branch: string; path: string; embed?: string; ifNoneMatch?: string }): Promise<AttachmentFile> {
@@ -276,6 +287,13 @@ export class SpecgitBinaryFetch {
         clear();
         await cancelBody(res);
         return { kind: "unreadable", outage: true };
+      }
+      if (res.status === 426) {
+        clear();
+        const text = await res.text().catch(() => "");
+        const parsed = parseApiAnswer(426, text);
+        this.reportOutdated(426, parsed.code, parsed.message);
+        return { kind: "unreadable" };
       }
       if (res.status !== 200) {
         clear();

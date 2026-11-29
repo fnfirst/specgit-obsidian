@@ -48,6 +48,7 @@ export interface StayPorts {
   documentFor(path: string): DocumentRef | null;
   phaseOf(path: string): NotePhase;
   statusOf?(path: string): { phase: NotePhase; why?: NoteStatus["why"] } | undefined;
+  isRemoteDeleted?(path: string): boolean;
   disconnected(doc: DocumentRef): boolean;
   wasDeletedLocally?(path: string): boolean;
   deletesForGood?(): boolean;
@@ -74,7 +75,7 @@ export interface StayPorts {
   draftBase?(doc: DocumentRef, branch: string): Promise<DraftBase | null>;
   wasDeleted(doc: DocumentRef): Promise<{ deletedAt: number } | null | "unknown">;
   renamedTo?(doc: DocumentRef): Promise<RenamedTarget | null | "unknown">;
-  reviewEnd(doc: DocumentRef, group?: boolean): Promise<End | "unknown">;
+  reviewEnd(doc: DocumentRef, group?: boolean, knownPr?: number | null): Promise<End | "unknown">;
   reviewEnds?(files: ReadonlyArray<{ doc: DocumentRef; number: number; group?: boolean }>): Promise<ReviewEndsResult>;
   agreed(path: string, agreement: Agreement | null): void;
   agreedAs(path: string, agreed: string): void;
@@ -85,7 +86,7 @@ export interface StayPorts {
   createGroup(rows: ChangeRow[]): Promise<{ outcome: "made" | "limited" | "failed"; writes: number; retryAfterMs?: number }>;
   diagnose(what: string): void;
   aware(): boolean;
-  notify(message: string, action?: { label: string; run: () => void }, options?: { lasting?: boolean }): NoticeHandle | void;
+  notify(message: string, action?: { label: string; run: () => void }, options?: { lasting?: boolean; onDismiss?: () => void; durationMs?: number }): NoticeHandle | void;
   holdsChanged?(): void;
   choice?(path: string, choice: { words: string; label: string; run: () => void } | null): void;
   heldDeletes?(offer: { count: number; move: () => void } | null): void;
@@ -97,6 +98,7 @@ export interface StayPorts {
   openStatus?(): void;
   settleReview(path: string): void;
   lookAgain(): void;
+  wakePromptly?(delayMs?: number): void;
   personBusy(): boolean;
   later(fn: () => void, ms: number): () => void;
   git?: {

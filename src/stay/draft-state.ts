@@ -40,6 +40,7 @@ export interface FileFacts {
   deletedLocally?: boolean;
   published: boolean;
   publishedMoved: boolean;
+  emptyStub?: boolean;
 }
 
 export type Ended = "published" | "discarded";
@@ -80,7 +81,7 @@ export function draftCase({ file, draft, login, policy, leftAlone, ended, unread
     return unmoved ? { kind: "send" } : { kind: "merge" };
   }
   if (file.sent === undefined) {
-    if (clean) return { kind: "none" };
+    if (clean || (!file.published && file.emptyStub === true)) return { kind: "none" };
     return file.publishedMoved ? { kind: "catch-up" } : { kind: "start" };
   }
   if (ended === null) return unreadable ? { kind: "wait" } : { kind: "none" };

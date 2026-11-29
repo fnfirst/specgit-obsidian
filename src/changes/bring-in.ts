@@ -10,6 +10,7 @@ export interface BroughtNewer {
 
 export interface BringInNewerPorts {
   files(): ReadonlyMap<string, VaultFile> | null;
+  isPaused?(path: string): boolean;
   read(path: string): Promise<string | null>;
   bringIn(path: string): Promise<boolean>;
 }
@@ -19,6 +20,7 @@ export async function bringInNewer(ports: BringInNewerPorts): Promise<BroughtNew
   const result: BroughtNewer = { brought: 0, skipped: 0 };
   if (files === null) return result;
   for (const file of [...files.values()]) {
+    if (ports.isPaused?.(file.path)) continue;
     const state = comparedOf(file.state);
     if (!state || state.kind !== "github" || state.change !== "updated" || file.sha === null) continue;
     const text = await ports.read(file.path);

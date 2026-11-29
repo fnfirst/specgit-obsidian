@@ -33,6 +33,8 @@ export interface StayData {
   deletedAt?: Record<string, number>;
   deletedLocally?: Record<string, number>;
   offerTold?: number;
+  offerDismissed?: string[];
+  closedElsewhereMeta?: Record<string, { at: number; pr?: string; blob?: string }>;
   caseHeld?: Record<string, string>;
   attachments?: Record<string, { problems: Array<{ name: string; why: string; server?: true }>; tries: number }>;
   gitMark?: StayGitMark;
@@ -128,6 +130,19 @@ function read(stored: unknown): StayData {
   const deletedLocally = typeof goneLocally === "object" && goneLocally !== null && !Array.isArray(goneLocally) && Object.values(goneLocally).every((at) => typeof at === "number" && Number.isFinite(at)) ? { deletedLocally: goneLocally as Record<string, number> } : {};
   const toldCount = record.offerTold;
   const offerTold = typeof toldCount === "number" && Number.isInteger(toldCount) && toldCount >= 0 ? { offerTold: toldCount } : {};
+  const offerDismissed = isStrings(record.offerDismissed) ? { offerDismissed: record.offerDismissed } : {};
+  const closedRaw = record.closedElsewhereMeta;
+  const isClosedMeta = (one: unknown): boolean =>
+    typeof one === "object" &&
+    one !== null &&
+    typeof (one as { at?: unknown }).at === "number" &&
+    Number.isFinite((one as { at: number }).at) &&
+    ((one as { pr?: unknown }).pr === undefined || typeof (one as { pr?: unknown }).pr === "string") &&
+    ((one as { blob?: unknown }).blob === undefined || typeof (one as { blob?: unknown }).blob === "string");
+  const closedElsewhereMeta =
+    typeof closedRaw === "object" && closedRaw !== null && !Array.isArray(closedRaw) && Object.values(closedRaw).every(isClosedMeta)
+      ? { closedElsewhereMeta: closedRaw as NonNullable<StayData["closedElsewhereMeta"]> }
+      : {};
   const caseMap = record.caseHeld;
   const caseHeld = typeof caseMap === "object" && caseMap !== null && !Array.isArray(caseMap) && Object.values(caseMap).every((sha) => typeof sha === "string") ? { caseHeld: caseMap as Record<string, string> } : {};
   const left = record.attachments;
@@ -139,7 +154,9 @@ function read(stored: unknown): StayData {
   const renamed = record.renameTold;
   const renameTold = typeof renamed === "object" && renamed !== null && !Array.isArray(renamed) && Object.values(renamed).every((at) => typeof at === "number" && Number.isFinite(at)) ? { renameTold: renamed as Record<string, number> } : {};
   const baselinePending = record.baselinePending === true ? { baselinePending: true as const } : {};
-  return { v: 1, baseline: isStrings(record.baseline) ? record.baseline : null, ...baselinePending, seen, guessed: isStrings(record.guessed) ? record.guessed : [], committed: isStrings(record.committed) ? record.committed : [], held: isStrings(record.held) ? record.held : [], kept: isStrings(record.kept) ? record.kept : [], burst: isStrings(record.burst) ? record.burst : [], ...heldShas, ...editsHeld, ...endedOwn, ...typed, ...roomWrote, ...ownBlobs, ...heldWhy, ...flurryUntil, ...deletedAt, ...deletedLocally, ...offerTold, ...caseHeld, ...attachments, ...gitMark, ...renameTold };
+  const out: StayData = { v: 1, baseline: isStrings(record.baseline) ? record.baseline : null, seen, guessed: isStrings(record.guessed) ? record.guessed : [], committed: isStrings(record.committed) ? record.committed : [], held: isStrings(record.held) ? record.held : [], kept: isStrings(record.kept) ? record.kept : [], burst: isStrings(record.burst) ? record.burst : [] };
+  Object.assign(out, baselinePending, heldShas, editsHeld, endedOwn, typed, roomWrote, ownBlobs, heldWhy, flurryUntil, deletedAt, deletedLocally, offerTold, offerDismissed, closedElsewhereMeta, caseHeld, attachments, gitMark, renameTold);
+  return out;
 }
 
 export class StayState {

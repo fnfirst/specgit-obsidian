@@ -81,6 +81,13 @@ export interface EditorServices {
   onVisibilityChange?(listener: () => void): () => void;
   onBackgroundPark?(doc: DocumentRef): void;
   remoteBranchState?(path: string, doc: DocumentRef, signal?: AbortSignal): Promise<RemoteBranchState | null>;
+  clearRemoteRewritten?(doc: DocumentRef): void;
   onRemoteBranchEvent?(listener: (event: RemoteBranchEvent) => void): () => void;
   saveResolved?(path: string, doc: DocumentRef, text: string): Promise<void> | void;
+  writeResolved?(path: string, text: string): Promise<void> | void;
+  hasConflictChoice?(path: string): boolean;
+  onConflictChoice?(listener: () => void): () => void;
+  onDeleted?(path: string, text: string): void;
+  isRemoteDeleted?(path: string, text: string): boolean;
+  isRetiredPublished?(path: string): boolean;
 }

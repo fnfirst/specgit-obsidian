@@ -8,6 +8,9 @@ export const LINGER_MS = 15_000;
 
 export const RETRY_AFTER_MS = 5_000;
 
+const RETIRED_TTL_MS = 10 * 60_000;
+const MAX_RETIRED = 500;
+
 interface Entry {
   room: Room;
   holders: number;
@@ -16,16 +19,21 @@ interface Entry {
   noLinger?: boolean;
 }
 
+type PoolTokens = Pick<TokenSource, "askForBridge"> & {
+  retire?(doc: DocumentRef): void;
+};
+
 export class RoomPool {
   private static readonly activePools = new Set<RoomPool>();
   private readonly entries = new Map<string, Entry>();
   private readonly retired = new Set<Entry>();
+  private readonly retiredPaths = new Map<string, number>();
 
   constructor(
     private readonly open: OpenTransport,
     private readonly identity: () => Identity,
     private readonly closed: (ref: DocumentRef) => void,
-    private readonly tokens: Pick<TokenSource, "askForBridge">,
+    private readonly tokens: PoolTokens,
     private readonly now: () => number = Date.now,
     private readonly isActive?: (ref: DocumentRef) => boolean,
   ) {
@@ -55,8 +63,36 @@ export class RoomPool {
     return count;
   }
 
+  activeRefs(): DocumentRef[] {
+    const active: DocumentRef[] = [];
+    for (const entry of this.entries.values()) if (entry.holders > 0) active.push(entry.room.ref);
+    return active;
+  }
+
+  private rememberRetired(key: string): void {
+    this.retiredPaths.delete(key);
+    this.retiredPaths.set(key, this.now());
+    while (this.retiredPaths.size > MAX_RETIRED) {
+      const oldest = this.retiredPaths.keys().next().value;
+      if (oldest === undefined) break;
+      this.retiredPaths.delete(oldest);
+    }
+  }
+
+  private isRetired(key: string): boolean {
+    const at = this.retiredPaths.get(key);
+    if (at === undefined) return false;
+    if (this.now() - at > RETIRED_TTL_MS) {
+      this.retiredPaths.delete(key);
+      return false;
+    }
+    return true;
+  }
+
   drop(ref: DocumentRef): void {
     const key = keyOf(ref);
+    this.rememberRetired(key);
+    this.tokens.retire?.(ref);
     const entry = this.entries.get(key);
     if (!entry) return;
     this.entries.delete(key);
@@ -68,6 +104,13 @@ export class RoomPool {
     if (entry.holders <= 0) entry.room.destroy();
     else this.retired.add(entry);
     this.closed(entry.room.ref);
+  }
+
+  rejoin(ref: DocumentRef): void {
+    const key = keyOf(ref);
+    const entry = this.entries.get(key);
+    if (!entry) return;
+    this.replace(key, entry, entry.room);
   }
 
   acquire(ref: DocumentRef): Room {
@@ -119,8 +162,16 @@ export class RoomPool {
   }
 
   private newRoom(ref: DocumentRef): Room {
+    const key = keyOf(ref);
+    const create = this.isRetired(key);
     const ask = this.tokens.askForBridge as (doc: DocumentRef, options?: { session?: string | null; active?: boolean }) => Promise<unknown>;
-    return new Room(ref, this.open, this.identity(), (session) => ask.call(this.tokens, ref, { session, ...(this.isActive?.(ref) ? { active: true } : {}) }));
+    return new Room(
+      ref,
+      this.open,
+      this.identity(),
+      (session) => ask.call(this.tokens, ref, { session, ...(this.isActive?.(ref) ? { active: true } : {}) }),
+      create ? { create: true, onCreated: () => this.retiredPaths.delete(key) } : {},
+    );
   }
 
   identityChanged(): void {
@@ -128,16 +179,22 @@ export class RoomPool {
   }
 
   reset(): void {
+    this.retiredPaths.clear();
     for (const [key, entry] of [...this.entries]) this.replace(key, entry, entry.room);
   }
 
   retryFailed(gap = RETRY_AFTER_MS): void {
     const now = this.now();
-    for (const entry of this.entries.values()) {
+    for (const [key, entry] of [...this.entries]) {
       if (now - entry.lastTried < gap) continue;
+      if (entry.room.bridgeBehind && entry.room.stopped === null && !entry.room.startOver) {
+        entry.lastTried = now;
+        this.replace(key, entry, entry.room);
+        continue;
+      }
       if (entry.room.state === "joining") {
         entry.lastTried = now;
-        entry.room.nudgeBridge();
+        entry.room.nudgeBridge(gap === 0);
         continue;
       }
       if (entry.room.state !== "failed" || entry.room.failureCode === "plugin_outdated" || entry.room.failureCode === "document_deleted") continue;
@@ -159,6 +216,7 @@ export class RoomPool {
     }
     this.entries.clear();
     this.retired.clear();
+    this.retiredPaths.clear();
   }
 
   private watch(key: string, entry: Entry): void {

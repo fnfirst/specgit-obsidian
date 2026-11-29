@@ -10,7 +10,7 @@ export class StayNoticeDedupe {
     kind: string,
     message: string,
     action?: { label: string; run: () => void },
-    options?: { lasting?: boolean },
+    options?: { lasting?: boolean; onDismiss?: () => void },
   ): NoticeHandle | null {
     const key = `${path}\0${kind}`;
     const prev = this.active.get(key);

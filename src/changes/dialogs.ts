@@ -147,7 +147,20 @@ class ChoicesModal extends SpecgitModal {
   }
 }
 
-export const askChoices = (app: App, question: ConfirmQuestion): Promise<string> => new Promise((resolve) => new ChoicesModal(app, question, resolve).open());
+export const askChoices = (app: App, question: ConfirmQuestion, signal?: AbortSignal): Promise<string> =>
+  new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve("");
+      return;
+    }
+    const modal = new ChoicesModal(app, question, (id) => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(id);
+    });
+    const onAbort = (): void => modal.close();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    modal.open();
+  });
 
 class ReviewerModal extends SpecgitModal {
   private picked: Reviewer | null = null;

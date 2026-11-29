@@ -41,6 +41,7 @@ export interface GuardedVault {
   exists(path: string): boolean;
   collidesCase?(path: string, excludeFrom?: string): boolean;
   loadedEntries?(): readonly VaultPathEntry[];
+  restoreCompactCanvas?(path: string): Promise<boolean>;
 }
 
 const DISPLAY_ONLY_VIEWS: ReadonlySet<string> = new Set(["backlink", "outgoing-link", "outline", "file-properties", "localgraph"]);
@@ -418,6 +419,7 @@ function syncCanvasView(view: PaneView, syncedText: string): void {
     void 0;
   }
   cancelCanvasSave(view);
+  void Promise.resolve().then(() => cancelCanvasSave(view));
 }
 
 function canvasReferencesPath(view: PaneView, disk: string, targetPath: string): boolean {
@@ -483,6 +485,8 @@ function viewHeld(view: PaneView, disk: string, confirmed: boolean): boolean {
 
 export function guardedVault(app: App): GuardedVault {
   const { vault, workspace, fileManager } = app;
+  const recentCompactCanvas = new Map<string, string>();
+  const isCompactJson = (text: string): boolean => !/\r?\n/.test(stripBom(text).trimEnd());
   const heldInPane = (path: string, disk: string, confirmed = false): boolean => {
     let held = false;
     workspace.iterateAllLeaves((leaf) => {
@@ -543,6 +547,8 @@ export function guardedVault(app: App): GuardedVault {
       if (writtenText !== null && beforeText !== null && /\.canvas$/i.test(path)) {
         const syncedText = writtenText;
         const priorText = beforeText;
+        if (isCompactJson(syncedText)) recentCompactCanvas.set(path, syncedText);
+        else recentCompactCanvas.delete(path);
         if (!sameCanvasText(priorText, syncedText)) {
           workspace.iterateAllLeaves((leaf) => {
             const view = leaf.view as PaneView;
@@ -621,6 +627,41 @@ export function guardedVault(app: App): GuardedVault {
     exists: (path) => vault.getAbstractFileByPath(path) !== null,
     collidesCase: (path, excludeFrom) => hasVaultCaseCollision(vault, path, excludeFrom),
     loadedEntries: () => vaultLoadedEntries(vault),
+    restoreCompactCanvas: async (path) => {
+      if (!/\.canvas$/i.test(path)) return false;
+      const expected = recentCompactCanvas.get(path);
+      if (expected === undefined) return false;
+      const file = fileAt(path);
+      if (!file) {
+        recentCompactCanvas.delete(path);
+        return false;
+      }
+      const current = await readRaw(file);
+      if (current === null || current === expected) return false;
+      if (!sameCanvasText(current, expected)) {
+        recentCompactCanvas.delete(path);
+        return false;
+      }
+      let restored = false;
+      try {
+        await vault.process(file, (disk) => {
+          if (disk === expected || !sameCanvasText(disk, expected)) return disk;
+          restored = true;
+          return expected;
+        });
+      } catch {
+        return false;
+      }
+      if (restored) {
+        workspace.iterateAllLeaves((leaf) => {
+          const view = leaf.view as PaneView;
+          if (view.file?.path !== path || view.getViewType() !== "canvas") return;
+          if ("data" in view && typeof view.data === "string") view.data = expected;
+          cancelCanvasSave(view);
+        });
+      }
+      return restored;
+    },
   };
 }
 

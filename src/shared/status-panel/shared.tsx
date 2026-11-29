@@ -11,6 +11,8 @@ export interface Ctx {
   offline: boolean;
   busy: boolean;
   running: StatusRunning | undefined;
+  savingPaths?: ReadonlySet<string>;
+  ageNow?: number | null;
   chip: StatusChipKey;
   checked: ReadonlySet<string>;
   checkables: ReadonlyMap<string, Checkable>;
@@ -66,7 +68,7 @@ export function Pill({ state, tipPeople, reason, asksYou, autoPublish, approved,
   const word = STATUS_PILL_WORDS[state];
   const tip = pillTip(state, tipPeople, reason, asksYou, autoPublish, approved);
   if (!tip) return <span className={`sp-pill sp-pill-${state}`}>{word}</span>;
-  const key = `${id}:pill`;
+  const key = `${id}:pill:${state}`;
   return (
     <button type="button" className={`sp-pill sp-pill-${state}`} aria-describedby={ctx.tips.open?.key === key ? ctx.tips.id : undefined} {...ctx.tips.bind(key, tip)} onClick={(event) => ctx.tips.toggle(event.currentTarget, key, tip)}>
       {word}
@@ -101,8 +103,9 @@ export function noStepTip(item: StatusDoc | StatusGroup): TipContent {
     case "out-of-date":
       return card(STATUS_NO_STEP.outOfDate);
     case "changed-in-both":
-    case "held":
       return card({ name: STATUS_NO_STEP.changedInBoth.name, line: item.reason ?? STATUS_NO_STEP.changedInBoth.line });
+    case "held":
+      return card({ name: STATUS_NO_STEP.held.name, line: item.reason ?? STATUS_NO_STEP.held.line });
     case "offline":
       return card({ name: STATUS_NO_STEP.offline.name, line: item.reason ?? STATUS_NO_STEP.offline.line });
     case "deleted":
@@ -123,18 +126,19 @@ export function noStepTip(item: StatusDoc | StatusGroup): TipContent {
 
 export function Check({ item, ctx }: { item: StatusDoc | StatusGroup; ctx: Ctx }) {
   const { id, name } = item;
+  const tipKey = `${id}:check:${item.state ?? "none"}:${ctx.kind ?? "none"}`;
   const own = ctx.readOnly ? undefined : ctx.checkables.get(id);
-  if (!own) return ctx.boxes ? <DimBox id={id} name={name} tip={noStepTip(item)} ctx={ctx} /> : null;
-  if (ctx.kind && own.kind !== ctx.kind) return <DimBox id={id} name={name} tip={{ name: STATUS_OTHER_STEP, line: statusOtherStepLine(own.kind, ctx.kind, ctx.checked.size) }} ctx={ctx} />;
+  if (!own) return ctx.boxes ? <DimBox id={id} tipKey={tipKey} name={name} tip={noStepTip(item)} ctx={ctx} /> : null;
+  if (ctx.kind && own.kind !== ctx.kind) return <DimBox id={id} tipKey={tipKey} name={name} tip={{ name: STATUS_OTHER_STEP, line: statusOtherStepLine(own.kind, ctx.kind, ctx.checked.size) }} ctx={ctx} />;
   return (
-    <label className={cx("sp-check-hit", boxesWait(ctx) && "sp-check-wait")} {...ctx.tips.bind(`${id}:check`, STATUS_CONTROL_TIPS.select)} onClick={checkClick(ctx.toggle, id)}>
+    <label className={cx("sp-check-hit", boxesWait(ctx) && "sp-check-wait")} {...ctx.tips.bind(tipKey, STATUS_CONTROL_TIPS.select)} onClick={checkClick(ctx.toggle, id)}>
       <input type="checkbox" className="sp-check" aria-label={STATUS_LABELS.select(name)} aria-disabled={boxesWait(ctx) ? "true" : undefined} checked={ctx.checked.has(id)} onChange={() => undefined} />
     </label>
   );
 }
 
-function DimBox({ id, name, tip, ctx }: { id: string; name: string; tip: TipContent; ctx: Ctx }) {
-  const key = `${id}:check`;
+function DimBox({ id, tipKey, name, tip, ctx }: { id: string; tipKey: string; name: string; tip: TipContent; ctx: Ctx }) {
+  const key = `${tipKey || id}:dim`;
   return (
     <label
       className="sp-check-hit sp-check-dim"

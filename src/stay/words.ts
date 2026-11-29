@@ -24,7 +24,7 @@ export const CHOICE_WORDS = {
 } as const;
 
 export const DRAFT_SAID = {
-  conflict: (name: string): string => `${name} was changed here and somewhere else, in the same place. Nothing was overwritten.`,
+  conflict: (name: string): string => `${name} was changed here and on GitHub, in the same place. Nothing was overwritten.`,
   notApplied: (name: string): string => `${name} changed while you were choosing, so nothing was overwritten. Try again.`,
   discarded: (name: string): string => `The unpublished changes to ${name} were dropped, so it shows the published version again.`,
   offer: (by: string, name: string): string => `${by} has unpublished changes to ${name}.`,
@@ -37,6 +37,7 @@ export const DRAFT_SAID = {
     editedLocally
       ? `${name} was renamed to ${newName} elsewhere, and you changed it here. Both are in Status.`
       : `${name} was renamed to ${newName} elsewhere. Both are in Status.`,
+  renamed: (from: string, to: string): string => (from === to ? `Moved ${to} to match GitHub.` : `Renamed ${from} to ${to}, to match GitHub.`),
   renamedWhileOffline: (newName: string): string => `Renamed to ${newName} on GitHub. Resume sync to update.`,
   renamePendingTarget: (oldName: string, paused = false): string =>
     paused ? `Renamed from ${oldName}. Resume sync to update.` : `Waiting for ${oldName} to finish renaming.`,
@@ -93,6 +94,8 @@ const manyAtOnce = (count: number): string =>
 
 export const STAY_SAID = {
   burst: (count: number) => manyAtOnce(count),
+  burstRemaining: (count: number) =>
+    count === 1 ? "1 file still isn't saved yet. It's in the Status tab." : `${count} files still aren't saved yet. They're in the Status tab.`,
   flurry: (count: number) => manyAtOnce(count),
   atStart: (count: number) => `${count} new or renamed ${count === 1 ? "file was" : "files were"} here when Obsidian opened. ${count === 1 ? "It's" : "They're"} in the Status tab.`,
   taken: (count: number) => `${count === 1 ? "A note was" : `${count} notes were`} removed by another app or a sync. Nothing is deleted from GitHub.`,

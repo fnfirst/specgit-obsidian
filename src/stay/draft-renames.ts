@@ -1,6 +1,6 @@
 import type { RenamedTarget } from "../auth/git-copy";
 import { gitBlobShaOfText } from "../changes/blob-sha";
-import { agreedOf, type CacheEntry } from "../changes/cache";
+import { agreedOf, clearSent, type CacheEntry } from "../changes/cache";
 import type { Looked } from "../changes/model";
 import { unchangedHere } from "../changes/unchanged-here";
 import { type DocumentRef, noteName } from "../mapping";
@@ -109,6 +109,12 @@ const isPublishedBytes = (entry: Pick<CacheEntry, "base">, blob: string | null):
 const isRenamedFrom = (draft: Draft, from: string, to: string): boolean => draft.renamedFrom === from || draft.removes?.get(from) === to;
 const isRemovedBy = (draft: Draft, from: string): boolean => draft.removes?.get(from) === null;
 
+const matchesDraftIdentity = (entry: Pick<CacheEntry, "sentTo">, draft: Pick<Draft, "prNumber" | "inGroup" | "branch">): boolean => {
+  if (entry.sentTo === undefined) return false;
+  const key = draftKey(draft);
+  return (key !== null && entry.sentTo === key) || (draft.branch !== "" && entry.sentTo === `branch:${draft.branch}`);
+};
+
 const isDraftOnly = (looked: Looked, byPath: ReadonlyMap<string, Draft>, from: string, entry: Pick<CacheEntry, "sent">, phase: NotePhase): boolean =>
   !looked.repo.has(from) && !byPath.has(from) && (entry.sent !== undefined || phase === "live");
 
@@ -116,15 +122,17 @@ const isSafeByteOnlyDraftRename = (
   looked: Looked,
   byPath: ReadonlyMap<string, Draft>,
   from: string,
-  entry: Pick<CacheEntry, "sent">,
-  draft: Pick<Draft, "blob" | "by" | "lastBy">,
+  entry: Pick<CacheEntry, "sent" | "sentTo">,
+  draft: Pick<Draft, "blob" | "by" | "lastBy" | "prNumber" | "inGroup" | "branch" | "removes">,
   login: string,
   phase: NotePhase,
-): boolean =>
-  looked.drafts?.level === true &&
-  !isBoilerplateBlob(draft.blob) &&
-  isOwnDraftAuthor(draft, login) &&
-  isDraftOnly(looked, byPath, from, entry, phase);
+): boolean => {
+  if (isBoilerplateBlob(draft.blob) || byPath.has(from) || looked.repo.has(from)) return false;
+  if (draft.removes !== undefined && draft.removes.has(from) && draft.removes.get(from) !== null) return false;
+  if (matchesDraftIdentity(entry, draft)) return true;
+  if (!looked.drafts?.level || !isOwnDraftAuthor(draft, login)) return false;
+  return isDraftOnly(looked, byPath, from, entry, phase);
+};
 
 const bytesMatch = (entry: Pick<CacheEntry, "sha" | "sent" | "base">, blob: string | null): boolean =>
   blob !== null && blob !== EMPTY_BLOB && (entry.sha === blob || entry.sent === blob || isPublishedBytes(entry, blob));
@@ -179,7 +187,7 @@ export interface RenameHost {
   forgetEnded(path: string): void;
   noteRenamed(from: string, to: string): void;
   noteRemoved(path: string): void;
-  readonly awaiting: Map<string, { sent: string; to: string | null; agreed?: string }>;
+  readonly awaiting: Map<string, { sent: string; to: string | null; agreed?: string; preSha?: string }>;
 }
 
 export class DraftRenames {
@@ -291,18 +299,23 @@ export class DraftRenames {
     allTargets: ReadonlyArray<string>,
     outPaths: ReadonlySet<string>,
     asked: Map<string, RenamedTarget | null | "unknown">,
-  ): Promise<[string, CacheEntry] | null> {
+    waitedBefore: boolean,
+  ): Promise<[string, CacheEntry] | "wait" | null> {
     const { ports } = this.ctx;
+    let waited = waitedBefore;
     for (let i = startAt; i < candidates.length; i++) {
       const { from, entry, fromDoc } = candidates[i]!;
       if (from === to || outPaths.has(from) || fromDoc.repo !== toDoc.repo) continue;
       if (entry.sent === undefined && ports.phaseOf(from) !== "live") continue;
       const moved = await this.probeRenamedTo(from, entry, fromDoc, targetKey, allTargets, asked);
       if (!this.ctx.current()) return null;
-      if (moved === "wait") continue;
+      if (moved === "wait") {
+        waited = true;
+        continue;
+      }
       if (moved !== null && moved.path === toDoc.path) return [from, entry];
     }
-    return null;
+    return waited ? "wait" : null;
   }
 
   private findByRenamedTo(
@@ -314,35 +327,44 @@ export class DraftRenames {
     allTargets: () => ReadonlyArray<string>,
     outPaths: ReadonlySet<string>,
     asked: Map<string, RenamedTarget | null | "unknown">,
-  ): [string, CacheEntry] | null | Promise<[string, CacheEntry] | null> {
+  ): [string, CacheEntry] | "wait" | null | Promise<[string, CacheEntry] | "wait" | null> {
     const { ports } = this.ctx;
     if (!ports.renamedTo || !looked.drafts?.level || !follows(draft, ports.login(), undefined, ports.policy())) return null;
     const targetKey = targetKeyOf(to, draft);
+    let waited = false;
     for (let i = 0; i < candidates.length; i++) {
       const { from, entry, fromDoc, state } = candidates[i]!;
       if (from === to || outPaths.has(from) || fromDoc.repo !== toDoc.repo) continue;
       if (entry.sent === undefined && ports.phaseOf(from) !== "live") continue;
       const cached = this.cachedRename(from, state, targetKey, asked);
       if (cached.hit) {
-        if (cached.value !== "wait" && cached.value !== null && cached.value.path === toDoc.path) return [from, entry];
+        if (cached.value === "wait") {
+          waited = true;
+          continue;
+        }
+        if (cached.value !== null && cached.value.path === toDoc.path) return [from, entry];
         continue;
       }
-      return this.findByRenamedToAsync(candidates, i, to, toDoc, targetKey, allTargets(), outPaths, asked);
+      return this.findByRenamedToAsync(candidates, i, to, toDoc, targetKey, allTargets(), outPaths, asked, waited);
     }
-    return null;
+    return waited ? "wait" : null;
   }
 
   private isRenameCandidateFollows(looked: Looked, byPath: ReadonlyMap<string, Draft>, to: string, draft: Draft, from: string, entry: CacheEntry): boolean {
     const { ports } = this.ctx;
     if (from === to || ports.inGroup(from) || ports.documentFor(from) === null || this.host.caseCollision(to, from)) return false;
     const known = this.knownRenames.get(from);
-    if (known !== undefined && ports.documentFor(to)?.path !== known.path) return false;
+    if (known !== undefined) return ports.documentFor(to)?.path === known.path;
     if (isRenamedFrom(draft, from, to)) return true;
     if (isRemovedBy(draft, from)) return draft.blob === null || bytesMatch(entry, draft.blob);
-    if (draft.blob !== null && isBoilerplateBlob(draft.blob)) return false;
-    if (entry.sent !== undefined && !byPath.has(from)) return true;
-    if (isSafeByteOnlyDraftRename(looked, byPath, from, entry, draft, ports.login(), ports.phaseOf(from))) return true;
-    return draft.blob !== null && isOwnDraftAuthor(draft, ports.login()) && entry.sent === draft.blob;
+    if (matchesDraftIdentity(entry, draft) && !byPath.has(from)) return true;
+    if (draft.blob === null) return looked.drafts?.level === true && isOwnDraftAuthor(draft, ports.login()) && entry.sent !== undefined && !byPath.has(from);
+    if (isBoilerplateBlob(draft.blob)) return false;
+    if (bytesMatch(entry, draft.blob)) {
+      if (isSafeByteOnlyDraftRename(looked, byPath, from, entry, draft, ports.login(), ports.phaseOf(from))) return true;
+      if (draft.removes === undefined && looked.drafts?.level === true && looked.repo.has(from) && !byPath.has(from)) return true;
+    }
+    return false;
   }
 
   private isRenameCandidate(looked: Looked, byPath: ReadonlyMap<string, Draft>, to: string, draft: Draft, from: string, entry: CacheEntry): boolean {
@@ -367,7 +389,10 @@ export class DraftRenames {
       ports.notify(DRAFT_SAID.renameKept(noteName(from), noteName(to), editedLocally));
     }
     if (!byPath.has(from)) {
-      if (entry.sent !== undefined) ports.agreed(from, null);
+      if (entry.sent !== undefined) {
+        ports.agreed(from, null);
+        clearSent(entry);
+      }
       this.ctx.clearOwnBlobs?.(from);
       this.host.forgetEnded(from);
       this.host.holdRenamedKept(looked, from);
@@ -557,16 +582,22 @@ export class DraftRenames {
           : undefined);
       if (!found && draft.blob !== EMPTY_BLOB && !isBoilerplateBlob(draft.blob) && follows(draft, ports.login(), undefined, ports.policy())) {
         const nlCandidates: Array<[string, CacheEntry]> = [];
+        const nlSeen = new Set<string>();
+        const pushNl = (pair: [string, CacheEntry]): void => {
+          if (nlSeen.has(pair[0]) || !eligible(pair)) return;
+          nlSeen.add(pair[0]);
+          nlCandidates.push(pair);
+        };
         if (draft.removes) {
           for (const [removedFrom, mappedTo] of draft.removes) {
             if (mappedTo !== null) continue;
             const e = looked.files.get(removedFrom);
-            if (e && eligible([removedFrom, e])) nlCandidates.push([removedFrom, e]);
+            if (e) pushNl([removedFrom, e]);
           }
         }
         for (const pair of getUnlistedHoldCandidates()) {
-          if (eligible(pair) && isSafeByteOnlyDraftRename(looked, byPath, pair[0], pair[1], draft, ports.login(), ports.phaseOf(pair[0]))) {
-            nlCandidates.push(pair);
+          if (isSafeByteOnlyDraftRename(looked, byPath, pair[0], pair[1], draft, ports.login(), ports.phaseOf(pair[0]))) {
+            pushNl(pair);
           }
         }
         for (const [candFrom, candEntry] of nlCandidates) {
@@ -581,6 +612,7 @@ export class DraftRenames {
           }
         }
       }
+      let probeWaited = false;
       if (!found && ports.renamedTo && looked.drafts?.level) {
         const toDoc = ports.documentFor(to);
         if (toDoc) {
@@ -589,12 +621,25 @@ export class DraftRenames {
             const resolved = this.findByRenamedTo(looked, candidates, to, toDoc, draft, unmatchedTargets, out.paths, askedRenames);
             const matched = resolved instanceof Promise ? await resolved : resolved;
             if (!this.ctx.current()) break;
-            if (matched !== null) found = matched;
+            if (matched === "wait") probeWaited = true;
+            else if (matched !== null) found = matched;
           }
         }
       }
       if (!found) {
-        hold();
+        if (probeWaited && this.holding(to)) {
+          out.paths.add(to);
+          let firstFrom = "";
+          for (const [cand, res] of askedRenames) {
+            if (res === "unknown") {
+              if (firstFrom === "") firstFrom = cand;
+              if (!byPath.has(cand)) out.heldFrom.add(cand);
+            }
+          }
+          pendingTargets.set(to, { from: firstFrom, paused: false });
+        } else {
+          hold();
+        }
         continue;
       }
       const [from, entry] = found;
@@ -706,8 +751,16 @@ export class DraftRenames {
       this.host.forgetEnded(from);
       this.host.settled(from);
       const awaitingSent = exactBlob ? draft.blob : (entry.sent ?? entry.base ?? entry.sha);
-      this.host.awaiting.set(to, { sent: awaitingSent, to: draftKey(draft), agreed: finalSha });
-      const updatedCanvases = await rewriteCanvasFileRefsOnRename(ports.vault, activity, state, ports.now(), from, to);
+      const agreement = { sent: awaitingSent, to: draftKey(draft), agreed: finalSha };
+      ports.agreed(to, agreement);
+      this.host.awaiting.set(to, { ...agreement, ...(finalSha !== entry.sha ? { preSha: entry.sha } : {}) });
+      const updatedCanvases = await rewriteCanvasFileRefsOnRename(ports.vault, activity, state, ports.now(), from, to, (canvasPath) => {
+        const pending = looked.drafts?.byPath.get(canvasPath);
+        if (!pending || pending.blob === null) return false;
+        const cur = looked.files.get(canvasPath);
+        return cur === undefined || (cur.sha !== pending.blob && cur.same !== pending.blob);
+      });
+      if (from !== to) ports.notify(DRAFT_SAID.renamed(noteName(from), noteName(to)));
       out.paths.add(from);
       out.paths.add(to);
       out.changed += 1 + updatedCanvases;
@@ -794,7 +847,7 @@ export class DraftRenames {
       }
       if (!looked.repo.has(from)) ports.forgetDelete(from);
       this.host.noteRemoved(from);
-      const updatedCanvases = await rewriteCanvasFileRefsOnRename(ports.vault, activity, this.ctx.state, ports.now(), from, to);
+      const updatedCanvases = await rewriteCanvasFileRefsOnRename(ports.vault, activity, this.ctx.state, ports.now(), from, to, (canvasPath) => looked.drafts?.byPath.has(canvasPath) === true);
       ports.agreed(from, null);
       this.ctx.clearOwnBlobs?.(from);
       this.host.forgetEnded(from);

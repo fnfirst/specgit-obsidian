@@ -4,19 +4,19 @@ import { BUSY_WORDS, openCommentsWarning, PUBLISH_ONLY_THIS, SUBMIT_ONLY_THIS } 
 export const STATUS_PILL_STATES = ["edited", "draft", "in-review", "changes-requested", "ready", "out-of-date", "held", "offline", "published", "changed-in-both", "deleted"] as const;
 export type StatusPillState = (typeof STATUS_PILL_STATES)[number];
 
-export const STATUS_PILL_WORDS: Record<StatusPillState, string> = {
+export const STATUS_PILL_WORDS = {
   edited: "Edited",
   draft: "Draft",
   "in-review": "In review",
   "changes-requested": "Changes requested",
   ready: "Ready to publish",
   "out-of-date": "Out of date",
-  held: "Held",
+  held: "Needs attention",
   offline: "Offline",
   published: "Published",
   "changed-in-both": "Changed in both",
   deleted: "Deleted",
-};
+} as const satisfies Record<StatusPillState, string>;
 
 export type StatusNoun = "document" | "note";
 
@@ -73,6 +73,7 @@ export const STATUS_NO_STEP = {
   changesRequested: { name: "Changes requested", line: "Update it before publishing." },
   outOfDate: { name: "Catch up first", line: "The published version changed." },
   changedInBoth: { name: "Choose what to keep first", line: "It changed here and on GitHub." },
+  held: { name: "Save or resolve first", line: "Save or resolve it before submitting." },
   offline: { name: "Offline", line: "Working offline on this note only. Resume sync to reconnect." },
   deleted: { name: "Deleted", line: "There's nothing to submit or publish." },
   published: { name: "Published", line: "There are no unpublished changes to send." },
@@ -96,7 +97,7 @@ export const statusPeopleHere = (count: number): string => `${count} ${count ===
 
 export const statusFoldRow = (heading: string, count: number): string => `${heading} · ${count}`;
 export const STATUS_FOLDS = {
-  notHere: { label: "Not in this vault", button: "Copy in" },
+  notHere: { label: "Not in this vault", button: "Bring into this vault" },
   newer: { label: "Newer on GitHub", button: "Bring in" },
   deleted: { label: "Deleted on GitHub", button: "Move to trash" },
   offered: { label: "Changes you can add", button: "Add", subtitle: "Open before Stay connected turned on." },
@@ -142,19 +143,31 @@ export const STATUS_HELD_REASONS = {
   changedWhileClosed: "Changed while closed",
   couldntSave: "Couldn't save",
   closingDraft: "Closing draft…",
+  copyingToVault: "Copying to this vault…",
   workingOffline: "Working offline on this note only.",
+  workingOfflineNewerOnGitHub: "Working offline. GitHub has newer changes. Resume sync to choose.",
+  workingOfflinePublishedChanged: "Working offline. Published version changed on GitHub. Resume sync to update.",
 } as const;
 
 export const STATUS_RESOLVE = {
+  cancel: "Cancel",
   missingDraft: {
     title: (name: string): string => `${name} was deleted here, still on GitHub`,
     bringBack: "Bring back to vault",
     deleteEverywhere: "Delete draft everywhere",
+    deleteConfirm: "This closes the draft review and removes its draft copy on GitHub. You can still restore it from the closed review on GitHub.",
+  },
+  missingReview: {
+    title: (name: string): string => `${name} was deleted here, still on GitHub`,
+    bringBack: "Bring back to vault",
+    stopReview: "Stop the review",
+    stopConfirm: "This closes the review on GitHub. You can still restore it from the closed review on GitHub.",
   },
   groupMember: {
     title: (name: string): string => `${name} was deleted here, still in group`,
     bringIn: "Bring into this vault",
     takeOut: "Take out of this group",
+    takeOutConfirm: "Taking this note out removes it from the group review on GitHub without a separate draft.",
   },
   removedOnGitHub: {
     title: (name: string): string => `${name} was removed on GitHub`,
@@ -214,8 +227,9 @@ export const statusSubmitLabel = (count: number, openOne: boolean, noun: StatusN
 export const statusPublishLabel = (count: number, openOne: boolean, noun: StatusNoun): string => (count === 1 && openOne ? "Publish…" : `Publish ${counted(count, noun)}…`);
 export const statusApproveLabel = (count: number, openOne: boolean, noun: StatusNoun): string => (count === 1 && openOne ? "Approve" : `Approve ${counted(count, noun)}…`);
 export const statusProposeLabel = (upstream: string): string => `Propose to ${upstream}`;
-export type StatusRunning = "submit" | "approve" | "publish" | "propose";
-export const STATUS_RUNNING: Record<StatusRunning, string> = { submit: BUSY_WORDS.submit, approve: BUSY_WORDS.approve, publish: BUSY_WORDS.publish, propose: "Proposing…" };
+export type StatusRunning = "submit" | "approve" | "publish" | "propose" | "save-held";
+export const STATUS_RUNNING: Record<StatusRunning, string> = { submit: BUSY_WORDS.submit, approve: BUSY_WORDS.approve, publish: BUSY_WORDS.publish, propose: "Proposing…", "save-held": "Saving…" };
+export const statusHydrating = (count: number, noun: StatusNoun): string => `Copying ${counted(count, noun)} to this vault…`;
 export const STATUS_VIEW_ONLY = "View only";
 export const statusDiscard = (count: number, noun: StatusNoun): string => `Discard changes to ${counted(count, noun)}…`;
 
@@ -297,6 +311,7 @@ export const STATUS_CONTROL_TIPS = {
   select: { name: "Select", line: "Check notes to act on them together." },
   more: { name: "More", line: "Other things you can do with this note." },
   workOffline: { name: "Work offline", line: "Pause live editing and auto-sync for this note only. Your other notes stay connected." },
+  disconnect: { name: "Disconnect", line: "Disconnect this note from live editing." },
   resumeSync: { name: "Resume sync", line: "Reconnect this note and merge any changes with GitHub." },
 } as const;
 

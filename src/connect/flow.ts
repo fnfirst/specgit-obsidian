@@ -10,12 +10,14 @@ export interface FlowDeps {
   connections: Connections;
   status: StatusBoard;
   signedIn(): boolean;
+  stayConnected?: () => boolean;
   ensureOpen(path: string): Promise<void>;
   notify(message: string): void;
   noteUrl(doc: DocumentRef): string;
   openUrl(url: string): void;
   copyText(text: string): Promise<void>;
   disconnected?(): void;
+  applyPendingOfflineRename?: (path: string) => Promise<string | null>;
   choose: Dialogs["choose"];
   hasUnsentEdits(path: string): boolean;
 }
@@ -41,12 +43,25 @@ export class NoteFlows {
   constructor(private readonly deps: FlowDeps) {}
 
   async connect(path: string): Promise<Ended> {
-    const place = this.deps.placeOf(path);
+    let target = path;
+    const initial = this.deps.placeOf(target);
+    if (initial.kind !== "note") return this.refuse(placeWords(initial, this.deps.linked()));
+    if (!this.deps.signedIn()) return this.refuse(SAID.signedOut);
+    if (this.deps.status.phaseOf(target) === "live") return "live";
+    if (this.deps.applyPendingOfflineRename) {
+      const movedTo = await this.deps.applyPendingOfflineRename(target);
+      if (movedTo !== null && movedTo !== target) {
+        const movedPlace = this.deps.placeOf(movedTo);
+        if (movedPlace.kind !== "note") return this.refuse(placeWords(movedPlace, this.deps.linked()));
+        this.deps.connections.move(initial.doc, movedPlace.doc);
+        target = movedTo;
+      }
+    }
+    const place = this.deps.placeOf(target);
     if (place.kind !== "note") return this.refuse(placeWords(place, this.deps.linked()));
     const { doc } = place;
-    if (!this.deps.signedIn()) return this.refuse(SAID.signedOut);
-    if (this.deps.status.phaseOf(path) === "live") return "live";
-    await this.deps.ensureOpen(path);
+    if (this.deps.status.phaseOf(target) === "live") return "live";
+    await this.deps.ensureOpen(target);
     return new Promise<Ended>((resolve) => {
       const end = (ended: Ended): void => {
         stopStatus();
@@ -55,7 +70,7 @@ export class NoteFlows {
         resolve(ended);
       };
       const settle = (): void => {
-        const phase = this.deps.status.phaseOf(path);
+        const phase = this.deps.status.phaseOf(target);
         if (phase === "live") end("live");
         else if (!this.deps.connections.wants(doc)) end("withdrawn");
         else if (isNotLive(phase)) end("failed");
@@ -63,7 +78,7 @@ export class NoteFlows {
       const stopStatus = this.deps.status.subscribe(settle);
       const stopChoice = this.deps.connections.subscribe(settle);
       const timer = window.setTimeout(() => {
-        if (this.deps.status.phaseOf(path) === "local") end("failed");
+        if (this.deps.status.phaseOf(target) === "local") end("failed");
       }, NOT_STARTED_MS);
       this.deps.connections.choose(doc, true);
     });
@@ -72,7 +87,7 @@ export class NoteFlows {
   disconnect(path: string): void {
     const place = this.deps.placeOf(path);
     if (place.kind !== "note") return;
-    this.deps.connections.choose(place.doc, false);
+    this.deps.connections.choose(place.doc, false, this.deps.stayConnected ? this.deps.stayConnected() : true);
     this.deps.disconnected?.();
   }
 

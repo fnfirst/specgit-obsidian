@@ -3,7 +3,7 @@ import { agreedOf, clearSent, type CacheEntry } from "../changes/cache";
 import { matchedBase } from "../changes/merge-base";
 import { unchangedHere } from "../changes/unchanged-here";
 import type { Looked } from "../changes/model";
-import type { BranchFile, MainFile } from "../auth/git-copy";
+import type { MainFile } from "../auth/git-copy";
 import { Budget } from "../disk/diff";
 import { follows } from "./draft-state";
 import { changesBetween } from "../disk/merge";
@@ -12,9 +12,10 @@ import { stripBom, toLf, withBomAndEol } from "../disk/line-endings";
 import { buildReviewRequest, mergeFile } from "../disk/structured-merge";
 import type { ReviewPayload } from "../editor/services";
 import { CasePathIndex, casePathKey, type DocumentRef, noteName } from "../mapping";
-import type { NotePhase } from "../status";
+import { ACTION_MS } from "../notices";
 import type { Activity } from "./activity";
 import { rewriteCanvasFileRefsOnRename } from "./canvas-rename";
+import { BRANCH_READ_CONCURRENCY, heldDeletesWords, NOTE_PHASE_POLICY, type NotePhasePolicy, prefetchBranchDrafts, READS_PER_PASS, trashedWords } from "./draft-batch";
 import { notifyChoiceWithDedupe } from "./draft-hydrate";
 import { caseCollisionWords, StayHolds, vaultCaseIndex } from "./holds";
 import { BURST_FILES } from "./limits";
@@ -26,60 +27,7 @@ import type { StayState } from "./state";
 import type { StayPorts } from "./types";
 import { BackoffWaits, WakeClock } from "./wait";
 
-export interface NotePhasePolicy {
-  readonly hasLiveRoom: boolean;
-  readonly blocksInbound: boolean;
-  readonly blocksInboundAllowLive: boolean;
-  readonly allowsStayOutbound: boolean;
-}
-
-export const NOTE_PHASE_POLICY: Readonly<Record<NotePhase, NotePhasePolicy>> = {
-  local: { hasLiveRoom: false, blocksInbound: false, blocksInboundAllowLive: false, allowsStayOutbound: true },
-  joining: { hasLiveRoom: false, blocksInbound: true, blocksInboundAllowLive: true, allowsStayOutbound: false },
-  live: { hasLiveRoom: true, blocksInbound: true, blocksInboundAllowLive: false, allowsStayOutbound: false },
-  offline: { hasLiveRoom: false, blocksInbound: false, blocksInboundAllowLive: false, allowsStayOutbound: true },
-  blocked: { hasLiveRoom: false, blocksInbound: false, blocksInboundAllowLive: false, allowsStayOutbound: false },
-  locked: { hasLiveRoom: false, blocksInbound: false, blocksInboundAllowLive: false, allowsStayOutbound: false },
-};
-
-export const READS_PER_PASS = 40;
-export const BRANCH_READ_CONCURRENCY = 5;
-
-export async function prefetchBranchDrafts(
-  items: ReadonlyArray<{ path: string; doc: DocumentRef; branch: string }>,
-  read: (doc: DocumentRef, branch: string) => Promise<BranchFile>,
-  isCurrent: () => boolean,
-  concurrency = BRANCH_READ_CONCURRENCY,
-): Promise<Map<string, BranchFile>> {
-  const out = new Map<string, BranchFile>();
-  if (items.length === 0) return out;
-  let cursor = 0;
-  const worker = async (): Promise<void> => {
-    while (isCurrent()) {
-      const i = cursor++;
-      if (i >= items.length) return;
-      const item = items[i]!;
-      try {
-        const file = await read(item.doc, item.branch);
-        if (isCurrent()) out.set(item.path, file);
-      } catch {
-        void 0;
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
-  return out;
-}
-
-export const trashedWords = (names: readonly string[], options?: { permanent?: boolean; source?: "github" | "specgit" }): string => {
-  const one = names.length === 1;
-  const target = one ? names[0]! : `${names.length} notes`;
-  const where = options?.source === "specgit" ? "specgit.com" : "GitHub";
-  const action = options?.permanent === true ? `Permanently deleted ${target}.` : `Moved ${target} to the trash.`;
-  return `${action} ${one ? "It was" : "They were"} deleted on ${where}.`;
-};
-export const heldDeletesWords = (count: number, permanent = false): string =>
-  `${count} notes were deleted on GitHub at once, so none was ${permanent ? "permanently deleted" : "moved to the trash"}.`;
+export { BRANCH_READ_CONCURRENCY, heldDeletesWords, NOTE_PHASE_POLICY, type NotePhasePolicy, prefetchBranchDrafts, READS_PER_PASS, trashedWords };
 export const TEXTS_PER_PASS = 200;
 export const FIRST_WAIT_MS = 20_000;
 export const MAX_WAIT_MS = 5 * 60_000;
@@ -126,6 +74,7 @@ interface Said {
   created: string[];
   moved: Array<{ from: string; to: string }>;
   trashed: string[];
+  trashedSpecgit: string[];
   came: Array<{ name: string; shown: Shown[] }>;
 }
 
@@ -228,7 +177,7 @@ export class Inbound {
     this.looked = looked;
     this.caseIndex = vaultCaseIndex(looked, this.ctx.ports.vault);
     this.holds.pruneCaseCollisions(looked, this.caseIndex);
-    const said: Said = { updated: [], merged: [], created: [], moved: [], trashed: [], came: [] };
+    const said: Said = { updated: [], merged: [], created: [], moved: [], trashed: [], trashedSpecgit: [], came: [] };
     const rawAdded = [...looked.repo].filter(([path, sha]) => seen[path] !== sha);
     const added: Array<[string, string]> = [];
     for (const [path, sha] of rawAdded) {
@@ -312,7 +261,7 @@ export class Inbound {
     this.tellStuck();
     state.save();
     if (!silent) this.tell(said);
-    return { changed: said.updated.length + said.merged.length + said.created.length + said.moved.length + said.trashed.length, rescan: this.rescan, more: this.cut, wake: this.wake.value() };
+    return { changed: said.updated.length + said.merged.length + said.created.length + said.moved.length + said.trashed.length + said.trashedSpecgit.length, rescan: this.rescan, more: this.cut, wake: this.wake.value() };
   }
 
   async bringIn(looked: Looked, path: string): Promise<boolean> {
@@ -323,7 +272,7 @@ export class Inbound {
     this.caseIndex = vaultCaseIndex(looked, this.ctx.ports.vault);
     this.reads = 0;
     this.waiting.delete(path);
-    const said: Said = { updated: [], merged: [], created: [], moved: [], trashed: [], came: [] };
+    const said: Said = { updated: [], merged: [], created: [], moved: [], trashed: [], trashedSpecgit: [], came: [] };
     await this.guarded(path, sha, () => this.add(looked, path, sha, said, true));
     this.ctx.state.save();
     return said.updated.length > 0;
@@ -416,12 +365,23 @@ export class Inbound {
     else if (said.moved.length > 1) parts.push(`Renamed ${said.moved.length} notes`);
     const matched = parts.length ? [`${parts.join(". ")}, to match GitHub.`] : [];
     const permanent = this.ctx.ports.deletesForGood?.() === true;
-    const trashed = said.trashed.length ? [trashedWords(said.trashed, { permanent })] : [];
+    const trashed = [
+      ...(said.trashed.length ? [trashedWords(said.trashed, { permanent })] : []),
+      ...(said.trashedSpecgit.length ? [trashedWords(said.trashedSpecgit, { permanent: true, source: "specgit" })] : []),
+    ];
     if (matched.length + trashed.length === 0) return;
     const message = [...matched, ...trashed].join(" ");
     const { ports } = this.ctx;
-    if (ports.seeChanges && said.came.length) ports.notify(message, { label: "See changes", run: () => ports.seeChanges?.(said.came.flatMap(({ name, shown }) => (said.came.length > 1 ? [{ kind: "heading" as const, text: name }, ...shown] : shown))) });
-    else ports.notify(message);
+    const permanentDeleted = (permanent && said.trashed.length > 0) || said.trashedSpecgit.length > 0;
+    const hasTrashed = said.trashed.length > 0 || said.trashedSpecgit.length > 0;
+    const noticeOptions = permanentDeleted ? { lasting: true } : hasTrashed ? { durationMs: ACTION_MS } : undefined;
+    if (ports.seeChanges && said.came.length) {
+      ports.notify(
+        message,
+        { label: "See changes", run: () => ports.seeChanges?.(said.came.flatMap(({ name, shown }) => (said.came.length > 1 ? [{ kind: "heading" as const, text: name }, ...shown] : shown))) },
+        noticeOptions,
+      );
+    } else ports.notify(message, undefined, noticeOptions);
   }
 
   private isCleanDraftForMain(looked: Looked, path: string): boolean {
@@ -450,6 +410,10 @@ export class Inbound {
       if (this.isUnchanged(path, entry)) continue;
       here.add(path);
       if (this.cues.get(path)?.sha !== sha) this.cues.set(path, { sha, since: now, told: false });
+      const row = looked.rows.find((one) => one.change.path === path);
+      if (this.ctx.ports.phaseOf(path) === "live" && row?.review?.pr?.mergeableState === "dirty") {
+        this.announceLiveConflict(path, sha);
+      }
     }
     for (const path of [...this.cues.keys()]) if (!here.has(path)) this.cues.delete(path);
     for (const path of [...this.choices]) if (!here.has(path)) this.dropChoice(path);
@@ -457,8 +421,16 @@ export class Inbound {
 
   private readonly choices = new Set<string>();
 
+  private announceLiveConflict(path: string, sha: string): void {
+    if (this.declined.get(path) === sha || this.announced.get(path) === sha || this.reviewTold.get(path) === sha || this.deciding.has(path)) return;
+    this.announced.set(path, sha);
+    const cue = this.cues.get(path);
+    if (cue) cue.told = true;
+    this.askChoice(path, CHOICE_WORDS.main, CHOICE_WORDS.choose, () => this.settleNow(path, sha), `${noteName(path)} changed in both your vault and GitHub. Choose what to keep.`);
+  }
+
   private askChoice(path: string, words: string, label: string, run: () => void, notice: string, plain: string = notice): void {
-    if (this.ctx.ports.aware()) this.choices.add(path);
+    this.choices.add(path);
     notifyChoiceWithDedupe({ ports: this.ctx.ports, ...(this.ctx.notices ? { notices: this.ctx.notices } : {}), path, kind: "inbound-choice", words, label, run, notice, plain });
   }
 
@@ -490,7 +462,7 @@ export class Inbound {
     this.settleReason.delete(path);
     this.opening.add(path);
     void (async () => {
-      const said: Said = { updated: [], merged: [], created: [], moved: [], trashed: [], came: [] };
+      const said: Said = { updated: [], merged: [], created: [], moved: [], trashed: [], trashedSpecgit: [], came: [] };
       this.reads = 0;
       await this.guarded(path, sha, () => this.add(looked, path, sha, said));
       this.tell(said);
@@ -498,9 +470,11 @@ export class Inbound {
       this.ctx.ports.lookAgain();
       const why = this.settleReason.get(path);
       this.settleReason.delete(path);
-      const didWrite = said.updated.length + said.merged.length + said.created.length + said.moved.length + said.trashed.length > 0;
-      if (why === "blocked") this.ctx.ports.notify(CHOOSE_BLOCKED);
-      else if (why === "matched") this.ctx.ports.notify(CHOOSE_MATCHED);
+      const didWrite = said.updated.length + said.merged.length + said.created.length + said.moved.length + said.trashed.length + said.trashedSpecgit.length > 0;
+      if (why === "blocked") {
+        this.announced.set(path, sha);
+        this.ctx.ports.notify(CHOOSE_BLOCKED);
+      } else if (why === "matched") this.ctx.ports.notify(CHOOSE_MATCHED);
       else if (why !== "review") {
         if (this.ctx.state.data.seen?.[path] !== sha && !this.deciding.has(path) && !this.declined.has(path)) {
           this.ctx.ports.notify(`specgit couldn't merge ${noteName(path)} with the changes on GitHub just now. It stays in the Status tab, where you can catch it up.`);
@@ -554,6 +528,17 @@ export class Inbound {
     return drafts?.level && !this.ctx.ports.inGroup(path) ? (drafts.byPath.has(path) ? "open" : "none") : this.readReview(doc);
   }
 
+  private async freeForMove(path: string, doc: DocumentRef, sha: string): Promise<boolean> {
+    const { ports } = this.ctx;
+    const why = NOTE_PHASE_POLICY[ports.phaseOf(path)].blocksInboundAllowLive ? "live" : (await ports.vault.hasUnsavedText(path)) ? "typing" : null;
+    if (why !== null) {
+      if (why === "typing") this.deferredUnsaved.add(path);
+      return this.notFree(path, sha);
+    }
+    this.deferredUnsaved.delete(path);
+    return (await this.openReview(path, doc)) === "none" ? true : this.notFree(path, sha);
+  }
+
   private async free(path: string, doc: DocumentRef, sha: string): Promise<boolean> {
     const { ports } = this.ctx;
     const why = NOTE_PHASE_POLICY[ports.phaseOf(path)].blocksInbound ? "live" : (await ports.vault.hasUnsavedText(path)) ? "typing" : null;
@@ -569,6 +554,9 @@ export class Inbound {
           this.ctx.ports.settleReview(path);
           return false;
         }
+      }
+      if (!this.opening.has(path) && why === "live" && ports.phaseOf(path) === "live") {
+        await this.checkLiveOverlap(path, doc, sha);
       }
       if (this.opening.has(path)) this.settleReason.set(path, "blocked");
       if (why === "typing") this.deferredUnsaved.add(path);
@@ -586,6 +574,27 @@ export class Inbound {
       this.tellReview(path, sha);
     }
     return this.notFree(path, sha);
+  }
+
+  private async checkLiveOverlap(path: string, doc: DocumentRef, sha: string): Promise<void> {
+    const looked = this.looked;
+    if (!looked || this.announced.get(path) === sha || this.declined.get(path) === sha || this.reviewTold.get(path) === sha || this.deciding.has(path)) return;
+    const entry = looked.files.get(path);
+    const seen = this.ctx.state.data.seen?.[path];
+    if (!entry || entry.sha === sha || entry.sha === seen || this.isUnchanged(path, entry)) return;
+    const row = looked.rows.find((one) => one.change.path === path);
+    if (row?.review?.pr?.mergeableState === "clean" || this.isCleanDraftForMain(looked, path)) return;
+    if (row?.review?.pr?.mergeableState === "dirty") return this.announceLiveConflict(path, sha);
+    const base = this.ctx.ports.baseText(path, entry.base);
+    if (base === null) return;
+    const mine = await this.ctx.ports.vault.read(path);
+    if (!this.ctx.current() || mine === null) return;
+    const batched = this.texts.get(sha);
+    const mainText = batched ?? (await this.readMain(doc).then((m) => (m.kind === "file" ? m.text : null)));
+    if (!this.ctx.current() || mainText === null || mainText === undefined) return;
+    if (mergeFile(path, stripBom(base), stripBom(toLf(mine)), stripBom(toLf(mainText)), new Budget(400)).kind === "conflict") {
+      this.announceLiveConflict(path, sha);
+    }
   }
 
   private async readReview(doc: DocumentRef): ReturnType<StayPorts["reviewOf"]> {
@@ -860,7 +869,7 @@ export class Inbound {
     }
     this.holds.clearPausedRename(move.from);
     if (this.caseIndex.collision(move.to, move.from) !== null) return this.holdCaseCollision(move.to, move.sha, move.from);
-    if (NOTE_PHASE_POLICY[ports.phaseOf(move.to)].blocksInbound || !(await this.free(move.from, from, move.sha))) return this.wait(move.from, move.sha);
+    if (NOTE_PHASE_POLICY[ports.phaseOf(move.to)].blocksInbound || !(await this.freeForMove(move.from, from, move.sha))) return this.wait(move.from, move.sha);
     await yieldQuiet(this.ctx);
     const mirror = this.looked?.repo;
     if (!mirror || mirror.has(move.from) || mirror.get(move.to) !== move.sha || !this.ctx.current()) return this.wait(move.from, move.sha);
@@ -891,7 +900,12 @@ export class Inbound {
     }
     this.keepAsBase(move.to, to, { kind: "file", text: baseText, sha: move.sha });
     void finalText;
-    await rewriteCanvasFileRefsOnRename(ports.vault, activity, this.ctx.state, ports.now(), move.from, move.to);
+    await rewriteCanvasFileRefsOnRename(ports.vault, activity, this.ctx.state, ports.now(), move.from, move.to, (canvasPath) => {
+      const pending = this.looked?.drafts?.byPath.get(canvasPath);
+      if (!pending || pending.blob === null) return false;
+      const cur = this.looked?.files.get(canvasPath);
+      return cur === undefined || (cur.sha !== pending.blob && cur.same !== pending.blob);
+    });
     this.caseIndex.removeFile(move.from, (dir) => ports.vault.exists(dir));
     this.caseIndex.add(move.to);
     if (move.from !== move.to) ports.forgetDelete(move.from);
@@ -947,5 +961,6 @@ export class Inbound {
     ports.forgetDelete(path);
     this.settled(path, null);
     if (!liveDeleted) said.trashed.push(noteName(path));
+    else if (ports.deletesForGood?.() === true) said.trashedSpecgit.push(noteName(path));
   }
 }

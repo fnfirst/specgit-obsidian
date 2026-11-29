@@ -56,6 +56,7 @@ export type Outcome =
   | { kind: "block"; why: string }
   | { kind: "lock"; why: string }
   | { kind: "apart"; why: string }
+  | { kind: "retire" }
   | { kind: "behind" }
   | { kind: "review"; regions: Region[]; fromBase: boolean; snapshot: Snapshot; base: string | null; other?: ReviewSide }
   | { kind: "bind"; text: string; notice: string | null; kept: boolean; base: string | null; git?: string | null; remoteSynced?: boolean };
@@ -83,11 +84,18 @@ export class Join {
   private checkRemote = false;
   private remote: RemoteBranchState | null | undefined = undefined;
   private remoteAbort: AbortController | null = null;
+  private resolved: { text: string; base: string | null } | null = null;
 
   constructor(
     private readonly services: EditorServices,
     private readonly host: JoinHost,
   ) {}
+
+  resolveWith(text: string, base: string | null): void {
+    this.resolved = { text: toLf(text), base: base === null ? null : toLf(base) };
+    this.checkRemote = false;
+    this.cancelRemote();
+  }
 
   enterJoining(editableText: string | null): void {
     this.joiningFrom = editableText === null ? null : toLf(editableText);
@@ -132,6 +140,7 @@ export class Join {
     this.either = null;
     this.joiningFrom = null;
     this.checkRemote = false;
+    this.resolved = null;
     this.cancelGit();
     this.cancelSent();
     this.cancelRemote();
@@ -144,6 +153,7 @@ export class Join {
   leave(): void {
     this.joiningFrom = null;
     this.checkRemote = false;
+    this.resolved = null;
     this.cancelGit();
     this.cancelSent();
     this.cancelRemote();
@@ -155,6 +165,7 @@ export class Join {
     this.letOutWith = null;
     this.joiningFrom = null;
     this.checkRemote = false;
+    this.resolved = null;
     this.cancelGit();
     this.cancelSent();
     this.cancelRemote();
@@ -162,6 +173,15 @@ export class Join {
 
   meet(editor: string, room: Room): Outcome {
     if (this.settling) return WAIT;
+    if (this.resolved !== null) {
+      if (room.bridgeBehind) return WAIT;
+      const pending = this.resolved;
+      if (withoutFinalBreaks(editor) === withoutFinalBreaks(pending.text)) {
+        return { kind: "bind", text: pending.text, notice: null, kept: false, base: pending.base };
+      }
+      this.resolved = null;
+      this.apart = { base: pending.text, startedOver: false, fromGit: false };
+    }
     const apart = this.apartFrom(room);
     if (apart === "unreadable") return { kind: "lock", why: SAID.locked };
     const roomText = toLf(room.text.toJSON());
@@ -236,6 +256,21 @@ export class Join {
       if (this.git === null) safeApart = { base: roomText, startedOver: false, fromGit: false };
     }
     const effective: Apart = this.sent !== null && this.sent !== undefined ? { base: this.sent, startedOver: false, fromGit: false } : safeApart;
+    if (
+      effective.startedOver &&
+      !room.readOnly &&
+      roomIsUnwritten(roomText, editor) &&
+      effective.base !== null &&
+      withoutFinalBreaks(editor) === withoutFinalBreaks(effective.base) &&
+      this.services.isRetiredPublished?.(this.host.path()) === true
+    ) {
+      if (this.git === undefined) {
+        const recording = this.services.gitBases.underway(this.host.path());
+        void (recording ? this.settle(() => recording) : this.askGit());
+        return WAIT;
+      }
+      if (this.git === null) return { kind: "retire" };
+    }
     const needsRemote = this.checkRemote || room.bridgeBehind;
     if (needsRemote) {
       if (this.services.remoteBranchState !== undefined) {
@@ -313,18 +348,24 @@ export class Join {
       case "review":
         return { kind: "review", regions: joined.regions, fromBase: joined.fromBase, snapshot: { mine: editor, theirs: roomText }, base: joined.fromBase ? effective.base : null };
       case "text": {
+        const sameBody = withoutFinalBreaks(editor) === withoutFinalBreaks(roomText);
+        const finalText = !room.readOnly && editor !== "" && sameBody ? editor : joined.text;
         const base =
           effective.base ??
-          (withoutFinalBreaks(editor) === withoutFinalBreaks(roomText)
-            ? roomText
+          (sameBody
+            ? finalText
             : !roomIsUnwritten(roomText, editor) && this.git != null && withoutFinalBreaks(editor) === withoutFinalBreaks(this.git)
               ? this.git
               : null);
+        const kept =
+          effective.base !== null &&
+          withoutFinalBreaks(editor) !== withoutFinalBreaks(effective.base) &&
+          withoutFinalBreaks(finalText) !== withoutFinalBreaks(roomText);
         return {
           kind: "bind",
-          text: joined.text,
-          notice: effective.startedOver && joined.text !== roomText ? SAID.startedOver : null,
-          kept: effective.base !== null && withoutFinalBreaks(editor) !== withoutFinalBreaks(effective.base) && joined.text !== roomText,
+          text: finalText,
+          notice: effective.startedOver && kept ? SAID.startedOver : null,
+          kept,
           base,
           ...(this.git !== undefined ? { git: this.git } : {}),
         };

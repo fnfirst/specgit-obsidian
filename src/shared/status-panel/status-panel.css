@@ -886,6 +886,10 @@ button.sp-pill {
 .sp-notice {
   background: var(--sp-bg-raised);
 }
+.sp-hydrating {
+  background: var(--sp-bg-raised);
+  color: var(--sp-muted);
+}
 .sp-state {
   display: flex;
   flex-direction: column;
@@ -908,6 +912,10 @@ button.sp-pill {
   align-items: center;
   gap: 8px;
   padding: var(--sp-row-gap) 0;
+}
+.sp-fold-line > .sp-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .sp-fold-text {
   display: flex;

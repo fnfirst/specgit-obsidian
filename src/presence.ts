@@ -1,6 +1,6 @@
 import type { Awareness } from "y-protocols/awareness";
 import { ACTOR_FIELD, BRIDGE_FIELD, LOGIN_FIELD, OBSIDIAN_ACTOR } from "./protocol";
-import { drawableAvatar, type OwnPlaces, ownPlaces, type RoomPerson, roomPerson } from "./shared/review-flow";
+import { drawableAvatar, faceInitials, nameInObsidian, type OwnPlaces, ownPlaces, type RoomPerson, roomPerson } from "./shared/review-flow";
 
 export interface Identity {
   name: string;
@@ -39,7 +39,18 @@ export function othersIn(awareness: Awareness): number {
 }
 
 export function otherPeople(awareness: Awareness): Here[] {
-  return [...othersOf(awareness).values()].filter((person) => person.gaveName).map((person) => ({ name: person.label, login: person.login, initials: person.initials, picture: person.picture }));
+  return [...othersOf(awareness).values()]
+    .filter((person) => person.gaveName || person.login !== null)
+    .map((person) => {
+      if (person.gaveName) return { name: person.label, login: person.login, initials: person.initials, picture: person.picture };
+      const fallback = person.login!;
+      return {
+        name: person.inObsidian ? nameInObsidian(fallback) : fallback,
+        login: person.login,
+        initials: faceInitials(fallback),
+        picture: person.picture,
+      };
+    });
 }
 
 export interface Here {

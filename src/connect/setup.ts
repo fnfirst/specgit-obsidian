@@ -8,6 +8,7 @@ import type { DocumentRef, Place } from "../mapping";
 import { showNotice } from "../notices";
 import type { OnboardingWatch, PanelComments } from "../panel/panel";
 import { type PanelHandle, setUpPanel } from "../panel/setup";
+import type { CopyInProgressState } from "../pick/flow";
 import { showChanges } from "../review/modals";
 import type { PollSignals } from "../shared/review-flow";
 import type { StatusBoard } from "../status";
@@ -38,8 +39,11 @@ export interface ConnectDeps {
   hasUnsentEdits: (path: string) => boolean;
   comments: PanelComments;
   disconnected?: () => void;
+  applyPendingOfflineRename?: (path: string) => Promise<string | null>;
   tryNow?: () => void;
   signals?: PollSignals;
+  unkeptSessionEnded?: () => boolean;
+  copyingIn?: () => CopyInProgressState | null;
 }
 
 export async function ensureOpen(plugin: Plugin, path: string): Promise<void> {
@@ -59,18 +63,35 @@ export function setUpConnect(plugin: Plugin, deps: ConnectDeps): PanelHandle {
     connections: deps.connections,
     status: deps.status,
     signedIn: deps.signedIn,
+    stayConnected: deps.stayConnected,
     ensureOpen: (path) => ensureOpen(plugin, path),
     notify: showNotice,
     noteUrl: (doc) => noteUrl(deps.server(), doc),
     openUrl: (url) => void openExternalUrl(url, deps.server()),
     copyText: (text) => navigator.clipboard.writeText(text),
     disconnected: deps.disconnected,
+    ...(deps.applyPendingOfflineRename ? { applyPendingOfflineRename: deps.applyPendingOfflineRename } : {}),
     choose: (options) => deps.dialogs.choose(options),
     hasUnsentEdits: deps.hasUnsentEdits,
   });
+  const panelDeps = {
+    activeNote: noteOpen,
+    placeOf: deps.placeOf,
+    status: deps.status,
+    cameIn: deps.cameIn,
+    signedIn: deps.signedIn,
+    mapped: deps.mapped,
+    repo: deps.repo,
+    folder: deps.folder,
+    stayConnected: deps.stayConnected,
+    peopleIn: deps.peopleIn,
+    ...(deps.signals ? { signals: deps.signals } : {}),
+    ...(deps.unkeptSessionEnded ? { unkeptSessionEnded: deps.unkeptSessionEnded } : {}),
+    ...(deps.copyingIn ? { copyingIn: deps.copyingIn } : {}),
+  };
   const panel = setUpPanel(
     plugin,
-    { activeNote: noteOpen, placeOf: deps.placeOf, status: deps.status, cameIn: deps.cameIn, signedIn: deps.signedIn, mapped: deps.mapped, repo: deps.repo, folder: deps.folder, stayConnected: deps.stayConnected, peopleIn: deps.peopleIn, ...(deps.signals ? { signals: deps.signals } : {}) },
+    panelDeps,
     {
       connect: (path) => void flows.connect(path),
       disconnect: (path) => flows.disconnect(path),

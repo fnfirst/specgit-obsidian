@@ -214,6 +214,8 @@ export function rewriteCanvasFileRefsText(raw: string, from: string, to: string)
   return withBomAndEol(`${JSON.stringify(parsed, null, indent)}${trailingNewline}`, raw);
 }
 
+export const isCompactJsonText = (text: string): boolean => !/\r?\n/.test(stripBom(text).trimEnd());
+
 export function preserveCompactCanvasFormat(baseText: string, currentText: string): string | null {
   if (baseText === currentText) return null;
   if (sameCanvasText(baseText, currentText)) return baseText;
@@ -227,9 +229,15 @@ export function preserveCompactCanvasFormat(baseText: string, currentText: strin
   }
   if (typeof baseParsed !== "object" || baseParsed === null || Array.isArray(baseParsed)) return null;
   if (typeof curParsed !== "object" || curParsed === null || Array.isArray(curParsed)) return null;
+  const compactFallback = (): string | null => {
+    if (!isCompactJsonText(baseText) || isCompactJsonText(currentText)) return null;
+    const trailingNewline = /\r?\n$/.test(stripBom(baseText)) ? "\n" : "";
+    const compacted = withBomAndEol(`${JSON.stringify(curParsed)}${trailingNewline}`, baseText);
+    return compacted !== currentText && sameCanvasText(compacted, currentText) ? compacted : null;
+  };
   const baseNodes = (baseParsed as { nodes?: unknown }).nodes;
   const curNodes = (curParsed as { nodes?: unknown }).nodes;
-  if (!Array.isArray(baseNodes) || !Array.isArray(curNodes) || baseNodes.length !== curNodes.length) return null;
+  if (!Array.isArray(baseNodes) || !Array.isArray(curNodes) || baseNodes.length !== curNodes.length) return compactFallback();
   const curById = new Map<string, Record<string, unknown>>();
   for (const node of curNodes) {
     if (typeof node === "object" && node !== null && !Array.isArray(node)) {
@@ -248,25 +256,25 @@ export function preserveCompactCanvasFormat(baseText: string, currentText: strin
     const curRec = curNode as Record<string, unknown>;
     if (baseRec.type === "file" && curRec.type === "file" && typeof baseRec.file === "string" && typeof curRec.file === "string" && baseRec.file !== curRec.file) {
       const prev = renames.get(baseRec.file);
-      if (prev !== undefined && prev !== curRec.file) return null;
+      if (prev !== undefined && prev !== curRec.file) return compactFallback();
       renames.set(baseRec.file, curRec.file);
     }
   }
-  if (renames.size === 0) return null;
+  if (renames.size === 0) return compactFallback();
   let candidate = baseText;
   const entries = [...renames.entries()];
   const tokens = entries.map(([, to], idx) => ({ token: `__specgit_canvas_rename_${idx}_${Date.now()}__`, to }));
   for (let i = 0; i < entries.length; i++) {
     const next = rewriteCanvasFileRefsText(candidate, entries[i]![0], tokens[i]!.token);
-    if (next === null) return null;
+    if (next === null) return compactFallback();
     candidate = next;
   }
   for (const { token, to } of tokens) {
     const next = rewriteCanvasFileRefsText(candidate, token, to);
-    if (next === null) return null;
+    if (next === null) return compactFallback();
     candidate = next;
   }
-  if (candidate === currentText || !sameCanvasText(candidate, currentText)) return null;
+  if (candidate === currentText || !sameCanvasText(candidate, currentText)) return compactFallback();
   return candidate;
 }
 
@@ -277,12 +285,13 @@ export async function rewriteCanvasFileRefsOnRename(
   now: number,
   from: string,
   to: string,
+  skipPath?: (path: string) => boolean,
 ): Promise<number> {
   if (from === to) return 0;
   const entries = vault.loadedEntries?.() ?? [];
   let updated = 0;
   for (const entry of entries) {
-    if (entry.folder || !/\.canvas$/i.test(entry.path) || isHiddenPath(entry.path)) continue;
+    if (entry.folder || !/\.canvas$/i.test(entry.path) || isHiddenPath(entry.path) || skipPath?.(entry.path) === true) continue;
     const before = await vault.read(entry.path);
     if (before === null || rewriteCanvasFileRefsText(before, from, to) === null) continue;
     let writtenText: string | null = null;

@@ -15,6 +15,16 @@ import { STAY_SAID } from "./words";
 
 export const HEARD_AWAITING_WAITS_MS = [1_500, 3_000, 6_000, 12_000] as const;
 
+export function cancelAndClearMap<K>(map: Map<K, () => void>): void {
+  for (const cancel of map.values()) cancel();
+  map.clear();
+}
+
+export function clearTimerMap<K>(map: Map<K, { cancel: () => void }>): void {
+  for (const entry of map.values()) entry.cancel();
+  map.clear();
+}
+
 export function isUnchangedForFlurry(looked: Looked, path: string, seen: Readonly<Record<string, string>> | null): boolean {
   const entry = looked.files.get(path);
   if (entry === undefined) return false;
@@ -66,9 +76,10 @@ export async function prepareCanvasBeforeCommit(
   ports: Pick<StayPorts, "baseText" | "vault" | "lookAgain">,
   activity: Activity,
   isCurrent: () => boolean,
+  sentSha?: string | null,
 ): Promise<"proceed" | "skip-unchanged"> {
-  if (!/\.canvas$/i.test(path) || baseSha === null) return "proceed";
-  const baseText = ports.baseText(path, baseSha);
+  if (!/\.canvas$/i.test(path)) return "proceed";
+  const baseText = (baseSha !== null ? ports.baseText(path, baseSha) : null) ?? (sentSha ? ports.baseText(path, sentSha) : null);
   if (baseText === null) return "proceed";
   const currentText = await ports.vault.read(path);
   if (currentText === null || !isCurrent()) return "proceed";
@@ -88,31 +99,36 @@ export async function prepareCanvasBeforeCommit(
 }
 
 export function syncBurstNoticeHandle(
-  looked: Looked,
+  looked: Looked | null,
   data: StayData,
   burstPaths: Set<string>,
   notice: NoticeHandle | null,
+  removedPath?: string,
 ): NoticeHandle | null {
   if (burstPaths.size === 0 && notice === null) return null;
-  const heldNewPaths = new Set<string>();
-  const burstKeys = new Set(data.burst);
-  for (const row of looked.rows) {
-    if (row.change.kind !== "new" && row.change.kind !== "renamed") continue;
-    const key = changeKey(row.change);
-    if (burstKeys.has(key) || data.held.includes(key)) heldNewPaths.add(row.change.path);
-  }
-  for (const path of [...burstPaths]) {
-    const entry = looked.files.get(path);
-    const draft = looked.drafts?.byPath.get(path);
-    const hasSyncedDraft =
-      entry !== undefined &&
-      draft !== undefined &&
-      draft.blob !== null &&
-      (entry.sha === draft.blob || entry.same === draft.blob || agreedOf(entry) === entry.sha);
-    const stillHeld =
-      !hasSyncedDraft &&
-      (heldNewPaths.has(path) || (data.editsHeld?.[path] !== undefined && data.heldWhy?.[path] === "flurry"));
-    if (!stillHeld) burstPaths.delete(path);
+  const before = burstPaths.size;
+  if (removedPath !== undefined) burstPaths.delete(removedPath);
+  if (looked !== null) {
+    const heldNewPaths = new Set<string>();
+    const burstKeys = new Set(data.burst);
+    for (const row of looked.rows) {
+      if (row.change.kind !== "new" && row.change.kind !== "renamed") continue;
+      const key = changeKey(row.change);
+      if (burstKeys.has(key) || data.held.includes(key)) heldNewPaths.add(row.change.path);
+    }
+    for (const path of [...burstPaths]) {
+      const entry = looked.files.get(path);
+      const draft = looked.drafts?.byPath.get(path);
+      const hasSyncedDraft =
+        entry !== undefined &&
+        draft !== undefined &&
+        draft.blob !== null &&
+        (entry.sha === draft.blob || entry.same === draft.blob || agreedOf(entry) === entry.sha);
+      const stillHeld =
+        !hasSyncedDraft &&
+        (heldNewPaths.has(path) || (data.editsHeld?.[path] !== undefined && data.heldWhy?.[path] === "flurry"));
+      if (!stillHeld) burstPaths.delete(path);
+    }
   }
   if (notice === null) return null;
   if (burstPaths.size === 0) {
@@ -120,7 +136,7 @@ export function syncBurstNoticeHandle(
     return null;
   }
   if (!notice.shown()) return null;
-  notice(STAY_SAID.burst(burstPaths.size));
+  if (burstPaths.size < before) notice(STAY_SAID.burstRemaining(burstPaths.size));
   return notice;
 }
 
@@ -270,14 +286,18 @@ export function notifyOutboundRecorded(input: {
   if (recorded.closedEdits > 0) ports.notify(STAY_SAID.editsClosed(recorded.closedEdits), { label: "Show them", run: () => ports.openStatus?.() }, { lasting: true });
   if (recorded.atStartNew > 0) ports.notify(STAY_SAID.atStart(recorded.atStartNew));
   if (recorded.arrived > 0) {
-    const words = plan.burst === null ? STAY_SAID.flurry(recorded.arrived) : STAY_SAID.burst(plan.burst);
     const action = groupable >= 2 && ports.groupsOn() && !ports.groupsLocked() ? { label: STATUS_BAR.group, run: input.groupHeld } : undefined;
     if (plan.burst !== null) {
-      if (burstNotice?.shown()) burstNotice.hide();
       for (const item of plan.hold) if (!item.atStart) burstPaths.add(item.path);
+      const count = burstPaths.size > 0 ? burstPaths.size : plan.burst;
+      const words = STAY_SAID.burst(count);
+      if (burstNotice?.shown()) burstNotice.hide();
       burstNotice = ports.notify(words, action, { lasting: true }) ?? null;
+    } else if (burstNotice?.shown()) {
+      for (const item of plan.hold) if (!item.atStart) burstPaths.add(item.path);
+      burstNotice(STAY_SAID.burst(burstPaths.size));
     } else {
-      ports.notify(words, action);
+      ports.notify(STAY_SAID.flurry(recorded.arrived), action);
     }
   }
   return burstNotice;

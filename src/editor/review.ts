@@ -71,6 +71,6 @@ export class Review {
       this.snapshot = { mine, theirs };
       return { regions: [{ kind: "same", text: again.text }] };
     }
-    return { error: again.kind === "wait" || again.kind === "behind" ? NOT_READY : again.why };
+    return { error: again.kind === "wait" || again.kind === "behind" || again.kind === "retire" ? NOT_READY : again.why };
   }
 }

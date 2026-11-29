@@ -1,5 +1,6 @@
 import type { Looked } from "../changes/model";
 import { type DocumentRef, noteName } from "../mapping";
+import { ACTION_MS } from "../notices";
 import type { DraftContext } from "./draft-inbound";
 import { heldDeletesWords, trashedWords } from "./inbound";
 import { BURST_FILES } from "./limits";
@@ -118,9 +119,15 @@ export class DraftDeletes {
       data.kept = data.kept.filter((one) => one !== path);
       if (data.deletedAt) delete data.deletedAt[path];
       removedCount++;
-      if (this.host.isLiveDeleted?.(path) !== true) names.push(one.name);
+      if (permanent || this.host.isLiveDeleted?.(path) !== true) names.push(one.name);
     }
-    if (names.length > 0) ports.notify(trashedWords(names, { permanent }));
+    if (names.length > 0) {
+      ports.notify(
+        trashedWords(names, { permanent, ...(permanent ? { source: "specgit" as const } : {}) }),
+        undefined,
+        permanent ? { lasting: true } : { durationMs: ACTION_MS },
+      );
+    }
     return removedCount;
   }
 }

@@ -11,6 +11,7 @@ export interface LiveEventsDeps {
   onWake(cb: () => void): () => void;
   later(run: () => void, ms: number): () => void;
   random?(): number;
+  wakePromptly?(delayMs?: number): void;
 }
 
 export const WAIT_S = 25;
@@ -150,12 +151,17 @@ export class LiveEvents {
         const reconnected = this.hadEvents;
         this.hadEvents = true;
         this.connects.forEach((listener) => listener(reconnected));
+        this.deps.wakePromptly?.();
       }
       this.hadEvents = true;
+      let shouldWake = false;
       for (const raw of body.events) {
         const event = readLiveEvent(raw);
-        if (event) this.events.forEach((listener) => listener(event));
+        if (!event) continue;
+        if (event.kind === "review" || event.kind === "main") shouldWake = true;
+        this.events.forEach((listener) => listener(event));
       }
+      if (shouldWake) this.deps.wakePromptly?.();
       const early = MIN_ASK_GAP_MS - (Date.now() - startedAt);
       if (early > 0) await this.sleep(early, generation);
     }

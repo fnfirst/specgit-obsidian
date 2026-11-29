@@ -6,11 +6,13 @@ import {
   STATUS_LABELS,
   STATUS_ROW_BUTTONS,
   STATUS_ROW_MENU,
+  STATUS_RUNNING,
   STATUS_TIPS,
   statusClipReason,
   statusGroupCount,
   statusGroupMembersDeleted,
   statusShowMore,
+  timeAgo,
   type StatusGroupMenuItem,
   type StatusRowMenuItem,
 } from "../review-flow";
@@ -103,12 +105,13 @@ export const isViewOnlyRowMenuItem = (item: StatusRowMenuItem): boolean => VIEW_
 export const isViewOnlyGroupMenuItem = (item: StatusGroupMenuItem): boolean => item === "view-on-github";
 
 export function RowButton({ button, id, ctx, group, ending }: { button: StatusRowButton; id: string; ctx: Ctx; group?: boolean; ending?: boolean }) {
-  const label = STATUS_ROW_BUTTONS[button];
+  const saving = button === "save-now" && ctx.savingPaths?.has(id) === true;
+  const label = saving ? STATUS_RUNNING["save-held"] : STATUS_ROW_BUTTONS[button];
   const tip = button === "join" ? { picture: "join" as const, name: label, line: STATUS_TIPS.join } : null;
-  const key = `${id}:button`;
+  const key = `${id}:button:${button}`;
   const stops = group === true && ending === true && button === "choose";
   return (
-    <button type="button" className="sp-btn sp-row-button" disabled={stops ? ctx.offline : buttonsOff(ctx)} {...(tip ? ctx.tips.bind(key, tip) : {})} onClick={() => ctx.act(group && button === "choose" ? { type: "group", id, action: "choose" } : { type: "row", id, action: button })}>
+    <button type="button" className="sp-btn sp-row-button" disabled={saving || (stops ? ctx.offline : buttonsOff(ctx))} {...(tip ? ctx.tips.bind(key, tip) : {})} onClick={() => ctx.act(group && button === "choose" ? { type: "group", id, action: "choose" } : { type: "row", id, action: button })}>
       {label}
     </button>
   );
@@ -138,7 +141,8 @@ export function Row({ entry, ctx, lane }: { entry: Entry; ctx: Ctx; lane: Lane }
   const doc = entry.item as StatusDoc;
   const menu = rowMenuItems(doc, ctx);
   const more = menuIsWorthDrawing(menu) ? <MoreButton id={doc.id} name={doc.name} ctx={ctx} /> : null;
-  const edge = <Edge when={doc.when} more={more} open={ctx.openMenuId === doc.id} />;
+  const when = ctx.ageNow != null && doc.changed ? timeAgo(new Date(doc.changed).toISOString(), ctx.ageNow) : doc.when;
+  const edge = <Edge when={when} more={more} open={ctx.openMenuId === doc.id} />;
   const fix = !ctx.readOnly && doc.button && FIX_BUTTONS.includes(doc.button) ? doc.button : null;
   const button = fix ? <RowButton button={fix} id={doc.id} ctx={ctx} /> : null;
   const check = <Check item={doc} ctx={ctx} />;
@@ -392,7 +396,7 @@ export function GroupCard({ entry, ctx, lane }: { entry: Entry; ctx: Ctx; lane: 
               <Pill state={group.state} tipPeople={group.tipPeople} reason={group.reason} autoPublish={group.autoPublish} approved={group.approved} id={group.id} ctx={ctx} />
             </span>
           )}
-          <Edge when={group.when} more={groupMore} open={ctx.openMenuId === group.id} />
+          <Edge when={ctx.ageNow != null && group.changed ? timeAgo(new Date(group.changed).toISOString(), ctx.ageNow) : group.when} more={groupMore} open={ctx.openMenuId === group.id} />
         </div>
         {hasSecondLine ? (
           <div className={cx("sp-line sp-line-2", !boxed && "sp-line-flush")}>

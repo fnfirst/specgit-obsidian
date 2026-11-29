@@ -15,7 +15,7 @@ export interface TheirReview {
 export type Compared =
   | { kind: "same" }
   | { kind: "layout" }
-  | { kind: "here"; change: "edited" | "new" | "deleted" }
+  | { kind: "here"; change: "edited" | "new" | "deleted"; mainMoved?: true }
   | { kind: "here"; change: "renamed"; from: string }
   | { kind: "github"; change: "updated" | "new" | "deleted" }
   | { kind: "github"; change: "moved"; to: string }
@@ -32,6 +32,7 @@ interface OnBoth {
   vault: Held;
   repoSha: string;
   foreign?: string;
+  overlapping?: boolean;
 }
 
 interface OnlyHere {
@@ -56,13 +57,15 @@ export type FileFacts = (OnBoth | OnlyHere | OnlyOnGitHub) & {
   leftOut?: boolean;
 };
 
-function onBoth({ vault, repoSha, foreign }: OnBoth): Compared | LeftOut {
+function onBoth({ vault, repoSha, foreign, overlapping }: OnBoth): Compared | LeftOut {
   if (vault.sha === repoSha) return { kind: "same" };
   if (vault.base === null && foreign === vault.sha) return { kind: "leftOut", why: "foreign" };
   if (vault.same === repoSha) return { kind: "layout" };
   if (vault.base === null) return { kind: "both", here: "edited", github: "edited", baseUnknown: true };
   if (unchangedHere(vault)) return { kind: "github", change: "updated" };
-  return vault.base === repoSha ? { kind: "here", change: "edited" } : { kind: "both", here: "edited", github: "edited", baseUnknown: false };
+  if (vault.base === repoSha) return { kind: "here", change: "edited" };
+  if (overlapping === false) return { kind: "here", change: "edited", mainMoved: true };
+  return { kind: "both", here: "edited", github: "edited", baseUnknown: false };
 }
 
 function onlyHere({ vault, foreign, renamedFrom, movedTo, keptFromMain }: OnlyHere): Compared | LeftOut {
@@ -126,6 +129,7 @@ export interface LookFacts {
   theirs?: ReadonlyMap<string, TheirReview>;
   live?: (path: string) => boolean;
   leftOut?: (path: string) => boolean;
+  overlapping?: (path: string) => boolean | undefined;
 }
 
 export interface VaultStates {
@@ -192,7 +196,8 @@ export function vaultStates(looked: LookFacts): VaultStates {
     const repoSha = repo.get(path);
     const foreign = looked.foreign?.get(path);
     const explicit = explicitFrom.get(path);
-    const state = stateOf(path, repoSha !== undefined ? { vault, repoSha, foreign } : { vault, repoSha: null, foreign, renamedFrom: explicit ?? sources.peek(vault.sha), movedTo: arrivals.peek(vault.sha), keptFromMain: looked.keptFromMain?.(path) });
+    const overlapping = repoSha !== undefined ? looked.overlapping?.(path) : undefined;
+    const state = stateOf(path, repoSha !== undefined ? { vault, repoSha, foreign, ...(overlapping === undefined ? {} : { overlapping }) } : { vault, repoSha: null, foreign, renamedFrom: explicit ?? sources.peek(vault.sha), movedTo: arrivals.peek(vault.sha), keptFromMain: looked.keptFromMain?.(path) });
     const file = comparedOf(state);
     if (file?.kind === "here" && file.change === "renamed") {
       if (explicit === undefined) sources.take(vault.sha);

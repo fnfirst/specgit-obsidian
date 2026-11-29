@@ -22,6 +22,9 @@ export type DetailsResult =
 export interface ReviewStatus {
   reviewBranch: string | null;
   pr: PrInfo | null;
+  pending?: boolean;
+  ended?: "discarded" | "merged";
+  prClosed?: boolean;
   saver?: SaverStatus;
 }
 
@@ -64,8 +67,9 @@ function parseSaverStatus(raw: unknown): SaverStatus | undefined {
 export const factsOf = (detail: PrDetail): ReviewFacts => factsFromDetail(detail);
 
 export const reviewIsOpen = (status: ReviewStatus): boolean => {
-  const state = status.pr?.state;
-  return state !== "merged" && state !== "closed" && (status.reviewBranch !== null || status.pr !== null);
+  if (status.ended === "discarded" || status.ended === "merged" || status.prClosed === true) return false;
+  if (status.pr !== null) return status.pr.state !== "merged" && status.pr.state !== "closed";
+  return status.reviewBranch !== null && status.pending !== true;
 };
 
 export type GroupsRead = (
@@ -167,7 +171,15 @@ export class ReviewApi {
       if (answer.status !== 200 || !answer.body) return null;
       const reviewBranch = typeof answer.body.reviewBranch === "string" ? answer.body.reviewBranch : null;
       const saver = parseSaverStatus(answer.body.saver);
-      return { reviewBranch, pr: (answer.body.pr as PrInfo | null | undefined) ?? null, ...(saver ? { saver } : {}) };
+      const ended = answer.body.ended === "discarded" || answer.body.ended === "merged" ? answer.body.ended : undefined;
+      return {
+        reviewBranch,
+        pr: (answer.body.pr as PrInfo | null | undefined) ?? null,
+        ...(answer.body.pending === true ? { pending: true } : {}),
+        ...(ended ? { ended } : {}),
+        ...(answer.body.prClosed === true ? { prClosed: true } : {}),
+        ...(saver ? { saver } : {}),
+      };
     } catch {
       return null;
     }

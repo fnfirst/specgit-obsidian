@@ -9,7 +9,7 @@ import { showNotice, showNoticeWithAction } from "../notices";
 import { bringForward, openDialogs } from "../brand/modal";
 import { PublicRepoConfirmModal } from "../brand/public-repo-modal";
 import { FolderConfirmModal, FolderSuggestModal } from "./folder-modals";
-import { type PickedRepo, type PickerUi, type RepoInfo, RepoPicker } from "./flow";
+import { type CopyInProgressState, type PickedRepo, type PickerUi, type RepoInfo, RepoPicker } from "./flow";
 import { readRepoList } from "./repo-list";
 import { RepoSuggestModal } from "./repo-modal";
 import type { CopyInFile } from "../changes/copy-in";
@@ -28,6 +28,7 @@ export interface PickDeps {
   apply: (mapping: { repo: string; folder: string }, options?: { fromLink?: boolean }) => Promise<void>;
   unsent: () => Promise<number | null>;
   copyIn: (files: readonly CopyInFile[], skipped?: readonly string[]) => Promise<void>;
+  onCopyProgress?: (progress: CopyInProgressState | null) => void;
   listing?: (repo: string) => Promise<{ commit: string | null; files: ReadonlyMap<string, string> } | null>;
   onboard?: () => void;
 }
@@ -119,6 +120,7 @@ export function setUpPick(plugin: Plugin, deps: PickDeps): RepoPicker {
     vaultPaths: () => app.vault.getFiles().map((file) => file.path),
     unsent: deps.unsent,
     copyIn: deps.copyIn,
+    ...(deps.onCopyProgress ? { onCopyProgress: deps.onCopyProgress } : {}),
     ...(deps.listing ? { listing: deps.listing } : {}),
     signedIn: deps.signedIn,
     signIn: deps.signIn,

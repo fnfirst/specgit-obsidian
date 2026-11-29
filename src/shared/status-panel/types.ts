@@ -191,6 +191,8 @@ export interface StatusPanelModel {
   rateLimited?: string | null;
   busy?: boolean;
   running?: StatusRunning;
+  hydratingCount?: number;
+  savingPaths?: ReadonlySet<string>;
   groupsOff?: boolean;
   cardOnly?: boolean;
   grouping?: {
@@ -228,6 +230,6 @@ export interface PanelHost {
   noun: StatusNoun;
   touch?: boolean;
   openMenu?: (items: readonly PanelMenuItem[], anchor: HTMLElement) => void;
-  confirm?: (question: ConfirmQuestion) => Promise<string>;
+  confirm?: (question: ConfirmQuestion, signal?: AbortSignal) => Promise<string>;
   openUrl?: (url: string) => void;
 }

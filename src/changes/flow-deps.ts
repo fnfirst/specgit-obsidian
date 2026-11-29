@@ -59,6 +59,7 @@ export interface FlowDeps {
   deletesForGood(): boolean;
   gitCopy(doc: DocumentRef): Promise<string | null>;
   gitFile(doc: DocumentRef): Promise<MainFile>;
+  renamedTo?(doc: DocumentRef): Promise<{ path: string } | null | "unknown">;
   gitBlobs?(repo: string, commit: string | null, files: ReadonlyArray<{ sha: string; path: string }>, byBlob?: boolean): Promise<BlobsAnswer>;
   branchFile(doc: DocumentRef, branch: string): Promise<BranchFile>;
   baseText(path: string): string | null;
@@ -91,4 +92,6 @@ export interface FlowDeps {
   notifyDeleteWithUndo?: (message: string, label: string, run: () => void) => NoticeHandle;
   liveText?: (path: string) => string | null;
   openNote?: (path: string) => void;
+  onSavedHeld?: (path: string) => void;
+  isPausedOffline?: (path: string) => boolean;
 }

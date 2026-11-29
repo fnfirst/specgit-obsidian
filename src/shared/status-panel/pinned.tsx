@@ -22,18 +22,18 @@ export function cardButtons(pinned: Pick<StatusPinned, "state" | "asksYou" | "ca
   return [];
 }
 
-function liveControl(plugin: NonNullable<StatusPinned["plugin"]>): { label: string; tip: { name: string; line: string } | null } {
-  if (plugin.joining) return { label: STATUS_CARD.connecting, tip: null };
+function liveControl(plugin: NonNullable<StatusPinned["plugin"]>): { action: "joining" | "work-offline" | "resume-sync" | "disconnect" | "connect"; label: string; tip: { name: string; line: string } | null } {
+  if (plugin.joining) return { action: "joining", label: STATUS_CARD.connecting, tip: null };
   const action = plugin.action ?? (plugin.connected ? "disconnect" : "connect");
   switch (action) {
     case "work-offline":
-      return { label: STATUS_CARD.workOffline, tip: STATUS_CONTROL_TIPS.workOffline };
+      return { action, label: STATUS_CARD.workOffline, tip: STATUS_CONTROL_TIPS.workOffline };
     case "resume-sync":
-      return { label: STATUS_CARD.resumeSync, tip: STATUS_CONTROL_TIPS.resumeSync };
+      return { action, label: STATUS_CARD.resumeSync, tip: STATUS_CONTROL_TIPS.resumeSync };
     case "disconnect":
-      return { label: STATUS_CARD.disconnect, tip: null };
+      return { action, label: STATUS_CARD.disconnect, tip: STATUS_CONTROL_TIPS.disconnect };
     case "connect":
-      return { label: STATUS_CARD.connect, tip: null };
+      return { action, label: STATUS_CARD.connect, tip: null };
   }
 }
 
@@ -130,10 +130,10 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
                 type="button"
                 className={cx("sp-btn sp-live-btn", !plugin.connected && "sp-live-connect")}
                 disabled={plugin.joining}
-                {...(live.tip ? ctx.tips.bind(`${pinned.id}:live`, live.tip) : {})}
+                {...(live.tip ? ctx.tips.bind(`${pinned.id}:live:${pinned.state}:${live.action}`, live.tip) : {})}
                 onClick={() => {
                   ctx.tips.hide();
-                  ctx.act({ type: "pinned", action: plugin.connected ? "disconnect" : "connect-live" });
+                  ctx.act({ type: "pinned", action: live.action === "disconnect" || live.action === "work-offline" ? "disconnect" : "connect-live" });
                 }}
               >
                 {live.label}

@@ -27,7 +27,7 @@ export function changeOf(file: VaultFile): LocalChange | null {
     case "here":
       if (state.change === "new") return added();
       if (state.change === "renamed") return { kind: "renamed", path, from: state.from, sha, repoSha: null, mainMoved: false, baseUnknown: false, base: null };
-      return changed(state.change, false);
+      return changed(state.change, state.mainMoved === true);
     case "github":
       if (state.change === "deleted" || state.change === "moved") return added(state.change);
       return null;

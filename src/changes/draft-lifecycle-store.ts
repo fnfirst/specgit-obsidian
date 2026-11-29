@@ -12,6 +12,7 @@ export interface DoomedDraftRef {
   prNumber: number | null;
   branch: string | null;
   sha: string | null;
+  authorLogin?: string | null;
 }
 
 export type ActiveDraftLifecycle =
@@ -47,7 +48,7 @@ export interface PathDraftLifecycle {
 
 export interface PersistedDraftLifecycle {
   superseded?: Record<string, { target: string; doomed?: DoomedDraftRef | null; recreated?: boolean }>;
-  retired?: Record<string, number>;
+  retired?: Record<string, number | { at: number; doomed?: DoomedDraftRef | null }>;
   tombstones?: Record<string, number>;
   locallyDeleted?: Record<string, { prNumber?: number | null; at: number }>;
 }
@@ -77,18 +78,24 @@ function capMap<K, V>(map: Map<K, V>, max: number): void {
 
 function parseDoomed(raw: unknown): DoomedDraftRef | null {
   if (typeof raw !== "object" || raw === null) return null;
-  const item = raw as { prNumber?: unknown; branch?: unknown; sha?: unknown };
+  const item = raw as { prNumber?: unknown; branch?: unknown; sha?: unknown; authorLogin?: unknown };
   const prNumber = typeof item.prNumber === "number" && Number.isInteger(item.prNumber) && item.prNumber > 0 ? item.prNumber : null;
   const branch = typeof item.branch === "string" && item.branch !== "" ? item.branch : null;
   const sha = typeof item.sha === "string" && item.sha !== "" ? item.sha : null;
-  return prNumber === null && branch === null && sha === null ? null : { prNumber, branch, sha };
+  const authorLogin = typeof item.authorLogin === "string" && item.authorLogin !== "" ? item.authorLogin : null;
+  return prNumber === null && branch === null && sha === null && authorLogin === null
+    ? null
+    : { prNumber, branch, sha, ...(authorLogin !== null ? { authorLogin } : {}) };
 }
 
 function mergeDoomed(prev: DoomedDraftRef | null | undefined, next: DoomedDraftRef | null | undefined): DoomedDraftRef | null {
   const prNumber = next?.prNumber != null && next.prNumber > 0 ? next.prNumber : (prev?.prNumber ?? null);
   const branch = next?.branch != null && next.branch !== "" ? next.branch : (prev?.branch ?? null);
   const sha = next?.sha != null && next.sha !== "" ? next.sha : (prev?.sha ?? null);
-  return prNumber === null && branch === null && sha === null ? null : { prNumber, branch, sha };
+  const authorLogin = next?.authorLogin != null && next.authorLogin !== "" ? next.authorLogin : (prev?.authorLogin ?? null);
+  return prNumber === null && branch === null && sha === null && authorLogin === null
+    ? null
+    : { prNumber, branch, sha, ...(authorLogin !== null ? { authorLogin } : {}) };
 }
 
 export function matchesClosedDraftGuard(
@@ -146,10 +153,17 @@ export class DraftLifecycleStore {
         if (recreated && doomed === null) continue;
         this.ensure(path).active = { kind: "superseded", target: item.target, doomed, recreated };
       }
-      for (const [path, at] of Object.entries((typeof persisted.retired === "object" && persisted.retired !== null ? persisted.retired : {}) as Record<string, unknown>)) {
-        if (typeof at === "number" && path !== "" && !present.has(path) && now - at < RETIRED_DRAFT_TTL_MS) {
+      for (const [path, entry] of Object.entries((typeof persisted.retired === "object" && persisted.retired !== null ? persisted.retired : {}) as Record<string, unknown>)) {
+        const at =
+          typeof entry === "number"
+            ? entry
+            : typeof entry === "object" && entry !== null && typeof (entry as { at?: unknown }).at === "number"
+              ? (entry as { at: number }).at
+              : null;
+        const doomed = typeof entry === "object" && entry !== null ? parseDoomed((entry as { doomed?: unknown }).doomed) : null;
+        if (at !== null && path !== "" && !present.has(path) && now - at < RETIRED_DRAFT_TTL_MS) {
           const rec = this.ensure(path);
-          if (!rec.active) rec.active = { kind: "retired", at };
+          if (!rec.active) rec.active = { kind: "retired", at, ...(doomed ? { doomed } : {}) };
         }
       }
       for (const [path, at] of Object.entries((typeof persisted.tombstones === "object" && persisted.tombstones !== null ? persisted.tombstones : {}) as Record<string, unknown>)) {
@@ -208,7 +222,7 @@ export class DraftLifecycleStore {
         };
         hasSuperseded = true;
       } else if (record.active?.kind === "retired" && !record.active.inbound && now - record.active.at < RETIRED_DRAFT_TTL_MS) {
-        retired[path] = record.active.at;
+        retired[path] = record.active.doomed ? { at: record.active.at, doomed: record.active.doomed } : record.active.at;
         hasRetired = true;
       }
       if (record.tombstoneAt !== undefined && now - record.tombstoneAt < REVIEW_TOMBSTONE_TTL_MS) {
@@ -394,7 +408,12 @@ export class DraftLifecycleStore {
     if (path === "") return false;
     if (isPresent) return this.clearActive(path);
     const rec = this.ensure(path);
-    rec.active = { kind: "retired", at: this.now(), ...(doomed ? { doomed } : {}), ...(inbound ? { inbound: true } : {}) };
+    const prevDoomed =
+      rec.active?.kind === "superseded" || rec.active?.kind === "live-delete" || rec.active?.kind === "retired"
+        ? (rec.active.doomed ?? null)
+        : null;
+    const mergedDoomed = mergeDoomed(prevDoomed, doomed);
+    rec.active = { kind: "retired", at: this.now(), ...(mergedDoomed ? { doomed: mergedDoomed } : {}), ...(inbound ? { inbound: true } : {}) };
     return true;
   }
 
@@ -576,6 +595,16 @@ export class DraftLifecycleStore {
     const out = new Map<string, number>();
     for (const [path, record] of this.records) {
       if (record.active?.kind === "retired" && !record.active.inbound) out.set(path, record.active.at);
+    }
+    return out;
+  }
+
+  retiredSourceEntries(): Map<string, { at: number; doomed: DoomedDraftRef | null }> {
+    const out = new Map<string, { at: number; doomed: DoomedDraftRef | null }>();
+    for (const [path, record] of this.records) {
+      if (record.active?.kind === "retired" && !record.active.inbound) {
+        out.set(path, { at: record.active.at, doomed: record.active.doomed ?? null });
+      }
     }
     return out;
   }

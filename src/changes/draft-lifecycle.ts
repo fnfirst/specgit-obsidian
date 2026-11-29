@@ -16,6 +16,11 @@ export interface CloseDoomedResult {
   closed: boolean;
 }
 
+export interface LateRetiredClose {
+  path: string;
+  known: DoomedDraftRef;
+}
+
 const lookedInboundRename = new WeakMap<object, (from: string, to: string) => void>();
 
 export function bindLookedInboundRename(looked: object, onRename: (from: string, to: string) => void): void {
@@ -163,6 +168,7 @@ export function filterDoomedFlightEntries<
   if (active.kind === "live-delete") {
     if (!stayOn) return entries;
     if (!present) {
+      if (!active.recreated) return entries;
       const foreign = entries.filter((one) => !isSoleViewerDraftEntry(one, login));
       return foreign.length === entries.length ? entries : foreign.length > 0 ? foreign : undefined;
     }
@@ -242,7 +248,7 @@ export async function closeOneRetiredDraft(
   oldPath: string,
   deps: FlowDeps,
   hooks: DraftCloseHooks,
-  known?: { prNumber?: number | null; branch?: string | null; authorLogin?: string | null },
+  known?: { prNumber?: number | null; branch?: string | null; authorLogin?: string | null; fromSave?: boolean },
 ): Promise<boolean> {
   if (deps.vault.exists(oldPath) || (await deps.readText(oldPath)) !== null || deps.model.hasRepoFile(oldPath)) return true;
   const oldDoc = deps.documentFor(oldPath);
@@ -260,7 +266,7 @@ export async function closeOneRetiredDraft(
   const knownAuthorVerified = viewer === "" ? knownAuthor === null : knownAuthor !== null && !isAnotherAuthor(knownAuthor, viewer);
   let reviewBranch: string | null = knownBranch;
   let prNum: number | null = knownPr;
-  if (knownPr !== null && knownAuthorVerified) {
+  if (known?.fromSave === true && knownPr !== null && knownAuthorVerified) {
     if ((knownBranch !== null && isGroupBranch(knownBranch)) || deps.model.hasOtherWriterInDraft(oldPath, knownPr)) {
       return true;
     }
@@ -268,7 +274,10 @@ export async function closeOneRetiredDraft(
     const status = await deps.review.status(oldDoc);
     if (status === null) return false;
     if (reviewIsOpen(status) && status.reviewBranch) {
-      prNum = status.pr && status.pr.number > 0 ? status.pr.number : null;
+      const statusPr = status.pr && status.pr.number > 0 ? status.pr.number : null;
+      if (knownPr !== null && statusPr !== knownPr) return true;
+      if (knownBranch !== null && status.reviewBranch !== knownBranch) return true;
+      prNum = statusPr;
       const soleOwn =
         !isGroupBranch(status.reviewBranch) &&
         !status.pr?.group &&
@@ -277,7 +286,7 @@ export async function closeOneRetiredDraft(
         !deps.model.hasOtherWriterInDraft(oldPath, prNum);
       if (!soleOwn) return true;
       reviewBranch = status.reviewBranch;
-    } else if (knownBranch === null || !knownAuthorVerified || isGroupBranch(knownBranch) || deps.model.hasOtherWriterInDraft(oldPath, null)) {
+    } else if (knownPr !== null || knownBranch === null || !knownAuthorVerified || isGroupBranch(knownBranch) || deps.model.hasOtherWriterInDraft(oldPath, null)) {
       return true;
     }
   }
@@ -348,14 +357,14 @@ export async function closeOneDoomedDraft(
   if (activeInfo.kind === "live-delete" && activeInfo.armed && options.allowArmed !== true) {
     return { outcome: "done", closed: false };
   }
-  if (deps.vault.exists(path) && deps.model.isSavingDraft(path)) return { outcome: "retry", closed: false };
+  if (deps.model.isSavingDraft(path)) return { outcome: "retry", closed: false };
   if (!reviewIsOpen(status) || !status.reviewBranch) {
     if (!isNewerRecreatedSave(null)) {
       hooks.forgetMemory(path);
       deps.model.learnSent(path, null);
     }
     if (activeInfo.kind === "superseded") {
-      if (!deps.vault.exists(path)) deps.model.retireDraftSource(path);
+      if (!deps.vault.exists(path)) deps.model.retireDraftSource(path, activeInfo.doomed);
       else deps.model.finishDoomedDraft(path);
       return { outcome: "done", closed: false };
     }
@@ -408,7 +417,12 @@ export async function closeOneDoomedDraft(
   }
   const expectPr = statusPrNum ?? undefined;
   const closedKey = expectPr !== undefined ? `pr:${expectPr}` : null;
-  const discovered: DoomedDraftRef = { prNumber: statusPrNum, branch: status.reviewBranch, sha: beforeSentSha };
+  const discovered: DoomedDraftRef = {
+    prNumber: statusPrNum,
+    branch: status.reviewBranch,
+    sha: beforeSentSha,
+    ...(status.pr?.authorLogin ? { authorLogin: status.pr.authorLogin } : {}),
+  };
   deps.model.updateDoomedDraft(path, discovered);
   options.onDoomed?.(discovered);
   let resolveAbandon!: (abandonedOk: boolean) => void;
@@ -444,7 +458,7 @@ export async function closeOneDoomedDraft(
   deps.model.clearInFlightPath(path, status.reviewBranch, expectPr ?? null);
   deps.model.change({ kind: "gone", prNumbers: expectPr !== undefined ? [expectPr] : [], paths: existsNow ? [] : [doc.path], groupIds: [] });
   if (activeInfo.kind === "superseded" && !existsNow) {
-    deps.model.retireDraftSource(path);
+    deps.model.retireDraftSource(path, discovered);
   } else {
     deps.model.finishDoomedDraft(path);
     if (!existsNow) deps.model.settledDelete(path);

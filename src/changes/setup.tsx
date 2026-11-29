@@ -59,6 +59,7 @@ export interface ChangesSetup {
   bases: BaseStore;
   gitCopy: (doc: DocumentRef) => Promise<string | null>;
   gitFile: (doc: DocumentRef) => Promise<MainFile>;
+  renamedTo?: (doc: DocumentRef) => Promise<{ path: string } | null | "unknown">;
   gitBlobs?: (repo: string, commit: string | null, files: ReadonlyArray<{ sha: string; path: string }>, byBlob?: boolean) => Promise<BlobsAnswer>;
   branchFile: (doc: DocumentRef, branch: string) => Promise<BranchFile>;
   gitBlob: (doc: DocumentRef, sha: string, signal?: AbortSignal) => Promise<string | null>;
@@ -87,6 +88,12 @@ export interface ChangesSetup {
   bringFor?: (path: string, text: string) => Promise<void>;
   attachmentProblems?: (path: string, problems: ReadonlyArray<{ name: string; why: string }>) => void;
   heldWhy?: (path: string) => string | null;
+  hydratingDraftsCount?: () => number;
+  wasEverInVault?: (path: string) => boolean;
+  isRetiredRenameSource?: (path: string) => boolean;
+  isPendingInboundRenameTarget?: (path: string) => boolean;
+  isRemoteDeleted?: (path: string) => boolean;
+  onSavedHeld?: (path: string) => void;
   join?: (path: string) => void;
   addToMyNote?: (path: string) => void;
   offered?: () => readonly string[];
@@ -343,6 +350,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     deletesForGood: () => trashOption(app) === "none",
     gitCopy: deps.gitCopy,
     gitFile: deps.gitFile,
+    ...(deps.renamedTo ? { renamedTo: deps.renamedTo } : {}),
     ...(deps.gitBlobs ? { gitBlobs: deps.gitBlobs } : {}),
     branchFile: deps.branchFile,
     gitBlob: deps.gitBlob,
@@ -395,6 +403,8 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     ...(deps.deletedAt ? { deletedAt: deps.deletedAt } : {}),
     ...(deps.restored ? { restored: deps.restored } : {}),
     ...(deps.conflictResolved ? { conflictResolved: deps.conflictResolved } : {}),
+    ...(deps.onSavedHeld ? { onSavedHeld: deps.onSavedHeld } : {}),
+    ...(deps.isPaused ? { isPausedOffline: deps.isPaused } : {}),
   });
   const actions = {
     openNote: (path: string, event?: MouseEvent | KeyboardEvent) => openNote(app, path, event),
@@ -430,6 +440,17 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     bringInNewer: () => deps.bringInNewer?.() ?? Promise.resolve(),
     bringInDraft: (path) => deps.bringInDraft?.(path) ?? Promise.resolve({ kind: "none" as const }),
     inVault: (path) => app.vault.getFileByPath(path) !== null,
+    ...(deps.hydratingDraftsCount ? { hydratingDraftsCount: deps.hydratingDraftsCount } : {}),
+    wasEverInVault: (path) =>
+      deps.wasEverInVault
+        ? deps.wasEverInVault(path)
+        : app.vault.getFileByPath(path) !== null ||
+          placed().cache.get(path) !== undefined ||
+          model.wasDeletedLocally(path) ||
+          deps.bases.read(path).status !== "none",
+    ...(deps.isRetiredRenameSource ? { isRetiredRenameSource: deps.isRetiredRenameSource } : {}),
+    ...(deps.isPendingInboundRenameTarget ? { isPendingInboundRenameTarget: deps.isPendingInboundRenameTarget } : {}),
+    ...(deps.isRemoteDeleted ? { isRemoteDeleted: deps.isRemoteDeleted } : {}),
     isLive: (path) => deps.isLive(path),
     ...(deps.stayOn ? { stayOn: deps.stayOn } : {}),
     ...(deps.isPaused ? { isPaused: deps.isPaused } : {}),

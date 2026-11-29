@@ -1,10 +1,11 @@
 import { type App, Notice, type Plugin } from "obsidian";
+import { hashText } from "../hash";
 import { openExternalUrl } from "../links";
 import { showNoticeWithAction } from "../notices";
 import { randomToken } from "./pkce";
 import type { DocumentRef } from "../mapping";
 import type { AskedStep } from "../token-source";
-import { AUTH_ACTION, DEFAULT_SERVER, isDefaultServer, serverHost } from "./config";
+import { AUTH_ACTION, DEFAULT_SERVER, isDefaultServer, normalizeServer, serverHost } from "./config";
 import { SpecgitBinaryFetch } from "./binary-fetch";
 import { SIGNED_OUT_MESSAGE } from "./errors";
 import { SpecgitGitCopy } from "./git-copy";
@@ -22,6 +23,7 @@ export interface AuthSetup {
   roomPeople: SpecgitRoomPeople;
   binary: SpecgitBinaryFetch;
   signIn: (options?: { install?: boolean }) => Promise<void>;
+  unkeptSessionEnded: () => boolean;
 }
 
 export interface AuthSetupOptions {
@@ -30,10 +32,13 @@ export interface AuthSetupOptions {
   notifyUntilDismissed?: (message: string) => void;
   pendingSteps?: (doc: DocumentRef) => readonly AskedStep[];
   confirmServer?: (host: string) => Promise<boolean>;
+  onOutdated?: (message: string) => void;
 }
 
 export const SIGN_IN_NOT_KEPT_NOTICE =
   "You'll sign in each time Obsidian opens. To stay signed in, turn on Keep me signed in on this computer in settings.";
+
+export const UNKEPT_SESSION_ENDED_KEY = "specgit-unkept-session-ended";
 
 const INSTALL_ID_KEY = "specgit-install-id";
 
@@ -74,7 +79,37 @@ export function setUpAuth(plugin: Plugin, options: AuthSetupOptions = {}): AuthS
   const notifyUntilDismissed = options.notifyUntilDismissed ?? ((message) => void new Notice(message, 0));
   const { app, manifest } = plugin;
   const vaultName = app.vault.getName();
+  const sessionStore = volatileSessionStorage();
+  const notKeptKey = `specgit-not-kept-notified:${hashText(`${vaultName}\0${normalizeServer(server)}`)}`;
   let notKeptNotified = false;
+  const wasNotKeptNotified = (): boolean => {
+    if (notKeptNotified) return true;
+    try {
+      return sessionStore?.getItem(notKeptKey) === "1";
+    } catch {
+      return false;
+    }
+  };
+  const markNotKeptNotified = (): void => {
+    notKeptNotified = true;
+    try {
+      sessionStore?.setItem(notKeptKey, "1");
+    } catch {
+      void 0;
+    }
+  };
+  const clearNotKeptNotified = (): void => {
+    notKeptNotified = false;
+    try {
+      sessionStore?.removeItem(notKeptKey);
+    } catch {
+      void 0;
+    }
+  };
+  const markUnkeptSession = (ended: boolean): void => {
+    app.saveLocalStorage(UNKEPT_SESSION_ENDED_KEY, ended ? "1" : null);
+  };
+  let notifyNotKept = (): void => undefined;
 
   const auth = new SpecgitAuth({
     server,
@@ -83,23 +118,76 @@ export function setUpAuth(plugin: Plugin, options: AuthSetupOptions = {}): AuthS
     installId: installationId(app),
     storage: new AuthStorage(app.secretStorage, vaultName, server, {
       canEncrypt: () => canEncryptSecrets(app.secretStorage),
-      session: volatileSessionStorage(),
+      session: sessionStore,
       moved: () => {
-        notKeptNotified = true;
-        notifyUntilDismissed(SIGN_IN_NOT_KEPT_NOTICE);
+        markUnkeptSession(true);
+        notifyNotKept();
       },
       keepChoice: {
         read: () => app.loadLocalStorage(KEEP_SIGNED_IN_KEY) === "1",
-        write: (on) => app.saveLocalStorage(KEEP_SIGNED_IN_KEY, on ? "1" : null),
+        write: (on) => {
+          app.saveLocalStorage(KEEP_SIGNED_IN_KEY, on ? "1" : null);
+          if (on) {
+            markUnkeptSession(false);
+            clearNotKeptNotified();
+          } else if (auth.isSignedIn()) {
+            markUnkeptSession(true);
+          }
+        },
       },
     }),
     transport: obsidianTransport,
     openBrowser: (url) => void openExternalUrl(url, server),
   });
-  const tokens = new SpecgitTokenSource({ server, version: manifest.version, auth, transport: obsidianTransport, ...(options.pendingSteps ? { pendingSteps: options.pendingSteps } : {}) });
-  const binary = new SpecgitBinaryFetch({ server, version: manifest.version, auth });
-  const gitCopy = new SpecgitGitCopy({ server, version: manifest.version, auth, transport: obsidianTransport, binaryFetch: binary });
-  const roomPeople = new SpecgitRoomPeople({ server, version: manifest.version, auth, transport: obsidianTransport });
+  notifyNotKept = (): void => {
+    if (wasNotKeptNotified()) return;
+    markNotKeptNotified();
+    const keeping = auth.keeping();
+    if (options.notifyUntilDismissed) {
+      notifyUntilDismissed(SIGN_IN_NOT_KEPT_NOTICE);
+    } else if (keeping !== null && typeof createFragment === "function") {
+      showNoticeWithAction(
+        SIGN_IN_NOT_KEPT_NOTICE,
+        "Keep me signed in",
+        () => {
+          keeping.keep(true);
+          notify("You'll stay signed in on this computer.");
+        },
+        true,
+      );
+    } else {
+      notifyUntilDismissed(SIGN_IN_NOT_KEPT_NOTICE);
+    }
+  };
+  const tokens = new SpecgitTokenSource({
+    server,
+    version: manifest.version,
+    auth,
+    transport: obsidianTransport,
+    ...(options.pendingSteps ? { pendingSteps: options.pendingSteps } : {}),
+    ...(options.onOutdated ? { onOutdated: options.onOutdated } : {}),
+  });
+  const binary = new SpecgitBinaryFetch({
+    server,
+    version: manifest.version,
+    auth,
+    ...(options.onOutdated ? { onOutdated: options.onOutdated } : {}),
+  });
+  const gitCopy = new SpecgitGitCopy({
+    server,
+    version: manifest.version,
+    auth,
+    transport: obsidianTransport,
+    binaryFetch: binary,
+    ...(options.onOutdated ? { onOutdated: options.onOutdated } : {}),
+  });
+  const roomPeople = new SpecgitRoomPeople({
+    server,
+    version: manifest.version,
+    auth,
+    transport: obsidianTransport,
+    ...(options.onOutdated ? { onOutdated: options.onOutdated } : {}),
+  });
 
   let modal: PasteCodeModal | null = null;
   const closeModal = () => {
@@ -115,23 +203,11 @@ export function setUpAuth(plugin: Plugin, options: AuthSetupOptions = {}): AuthS
         closeModal();
         notify(`Signed in to ${target}.`);
         const keeping = auth.keeping();
-        if (keeping !== null && !keeping.kept() && !notKeptNotified) {
-          notKeptNotified = true;
-          if (options.notifyUntilDismissed) {
-            notifyUntilDismissed(SIGN_IN_NOT_KEPT_NOTICE);
-          } else if (typeof createFragment === "function") {
-            showNoticeWithAction(
-              SIGN_IN_NOT_KEPT_NOTICE,
-              "Keep me signed in",
-              () => {
-                keeping.keep(true);
-                notify("You'll stay signed in on this computer.");
-              },
-              true,
-            );
-          } else {
-            notifyUntilDismissed(SIGN_IN_NOT_KEPT_NOTICE);
-          }
+        if (keeping !== null && !keeping.kept()) {
+          markUnkeptSession(true);
+          notifyNotKept();
+        } else {
+          markUnkeptSession(false);
         }
         break;
       }
@@ -144,14 +220,18 @@ export function setUpAuth(plugin: Plugin, options: AuthSetupOptions = {}): AuthS
         notify(event.error.message);
         break;
       case "signed_out":
+        clearNotKeptNotified();
+        if (event.reason === "chosen") markUnkeptSession(false);
         notify(event.reason === "chosen" ? `Signed out of ${target}.` : SIGNED_OUT_MESSAGE);
         break;
       case "started":
+      case "keeping_changed":
         break;
     }
   };
   plugin.register(auth.onChange(heard));
   const endOnWindowClose = (): void => {
+    clearNotKeptNotified();
     void auth.endUnkept();
   };
   const canWatchWindow = typeof window !== "undefined" && typeof window.addEventListener === "function" && typeof window.removeEventListener === "function";
@@ -180,14 +260,20 @@ export function setUpAuth(plugin: Plugin, options: AuthSetupOptions = {}): AuthS
     modal.open();
   };
 
-  return { auth, tokens, gitCopy, roomPeople, binary, signIn };
+  const unkeptSessionEnded = (): boolean => !auth.isSignedIn() && app.loadLocalStorage(UNKEPT_SESSION_ENDED_KEY) === "1";
+
+  return { auth, tokens, gitCopy, roomPeople, binary, signIn, unkeptSessionEnded };
 }
 
 export function addAuthCommands(plugin: Plugin, setup: Pick<AuthSetup, "auth" | "signIn">): void {
   plugin.addCommand({
     id: "sign-in",
     name: "Sign in",
-    callback: () => void setup.signIn(),
+    checkCallback: (checking) => {
+      if (setup.auth.isSignedIn()) return false;
+      if (!checking) void setup.signIn();
+      return true;
+    },
   });
   plugin.addCommand({
     id: "sign-out",

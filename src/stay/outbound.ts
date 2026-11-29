@@ -87,6 +87,7 @@ export function planOutbound(input: OutboundInput): OutboundPlan {
   const createdAll = input.rows.filter((row) => {
     const { kind } = row.change;
     if ((kind !== "new" && kind !== "renamed") || isEdit(row, input.committed, editCtx)) return false;
+    if (row.change.onGitHub === "moved" || row.change.onGitHub === "deleted") return false;
     const entry = input.looked?.files.get(row.change.path);
     const draft = input.looked?.drafts?.byPath.get(row.change.path);
     if (entry !== undefined && draft !== undefined && draft.blob !== null && (entry.sha === draft.blob || entry.same === draft.blob)) return false;

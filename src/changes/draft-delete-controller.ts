@@ -2,18 +2,21 @@ import { uniqueNoteName } from "../mapping";
 import { ACTION_MS, type NoticeHandle } from "../notices";
 import { gitBlobShaOfText } from "./blob-sha";
 import type { CacheEntry } from "./cache";
-import { closeOneDoomedDraft, closeOneRetiredDraft, type CloseDoomedResult, type DraftCloseHooks } from "./draft-lifecycle";
+import { closeOneDoomedDraft, closeOneRetiredDraft, type CloseDoomedResult, type DraftCloseHooks, type LateRetiredClose } from "./draft-lifecycle";
 import type { DoomedDraftRef } from "./draft-lifecycle-store";
 import type { FlowDeps } from "./flow-deps";
 import { draftEntry, type ChangeRow } from "./model";
 import type { SentRecord } from "./sent-memory";
-import { closedDraftReviewWords, closingDraftReviewWords, couldntRestoreDraftWords, DELETE_CLOSE_DELAY_MS, UNDO_LABEL } from "./words";
+import { closedDraftReviewWords, closingDraftReviewWords, couldntRestoreDraftWords, DELETE_CLOSE_DELAY_MS, deletedDraftRenamedOnGithubWords, UNDO_LABEL } from "./words";
 
 function mergeDoomedRef(prev: DoomedDraftRef | null, next: DoomedDraftRef | null): DoomedDraftRef | null {
   const prNumber = next?.prNumber != null && next.prNumber > 0 ? next.prNumber : (prev?.prNumber ?? null);
   const branch = next?.branch != null && next.branch !== "" ? next.branch : (prev?.branch ?? null);
   const sha = next?.sha != null && next.sha !== "" ? next.sha : (prev?.sha ?? null);
-  return prNumber === null && branch === null && sha === null ? null : { prNumber, branch, sha };
+  const authorLogin = next?.authorLogin != null && next.authorLogin !== "" ? next.authorLogin : (prev?.authorLogin ?? null);
+  return prNumber === null && branch === null && sha === null && authorLogin === null
+    ? null
+    : { prNumber, branch, sha, ...(authorLogin !== null ? { authorLogin } : {}) };
 }
 
 export interface UndoDeleteRecord {
@@ -30,6 +33,7 @@ export interface UndoDeleteRecord {
 export interface DraftDeleteHost {
   deps(): FlowDeps;
   stayOn(): boolean;
+  isPausedOffline?(path: string): boolean;
   hooks(): DraftCloseHooks;
   snapshotText(path: string): string | null;
   sentRecord(path: string): SentRecord | null;
@@ -137,7 +141,7 @@ export class DraftDeleteController {
     const sentRecord = this.host.sentRecord(path);
     const text = snapshot ?? this.host.snapshotText(path) ?? sentRecord?.text ?? deps.liveText?.(path) ?? null;
     this.host.forgetMemory(path);
-    if (!this.host.stayOn()) {
+    if (!this.host.stayOn() || this.host.isPausedOffline?.(path) === true) {
       deps.model.noteOfflineOrStayOffDelete(path);
       return;
     }
@@ -192,6 +196,14 @@ export class DraftDeleteController {
     this.undos.delete(path);
   }
 
+  recordArmedSave(path: string, sent: string, sentTo: string | null): void {
+    const record = this.undos.get(path);
+    if (!record || record.phase !== "armed") return;
+    record.cacheEntry = record.cacheEntry
+      ? { ...record.cacheEntry, sent, agreed: sent, ...(sentTo !== null ? { sentTo } : {}) }
+      : { mtime: 0, size: 0, sha: sent, at: 0, base: null, sent, agreed: sent, ...(sentTo !== null ? { sentTo } : {}) };
+  }
+
   onLocalCreate(path: string, fromRename = false): boolean {
     this.suppressedDeletes.delete(path);
     if (this.restoring.has(path)) return false;
@@ -223,6 +235,37 @@ export class DraftDeleteController {
     return false;
   }
 
+  private async findRenamedDraftTarget(path: string, record: UndoDeleteRecord | undefined, deps: FlowDeps): Promise<string | null> {
+    const doc = deps.documentFor(path);
+    if (!doc) return null;
+    const doomed = record?.doomed ?? deps.model.doomedDraftFor(path)?.doomed ?? null;
+    const knownPr = doomed?.prNumber ?? null;
+    const knownBranch = doomed?.branch ?? null;
+    const groups = await deps.review.groups(doc.repo).catch(() => null);
+    const paths = groups && groups.kind !== "unknown" && groups.kind !== "rate_limited" ? groups.paths : deps.model.flightAnswer()?.paths;
+    if (paths) {
+      for (const [repoPath, entries] of Object.entries(paths)) {
+        if (repoPath === doc.path) continue;
+        const matched = entries.some((one) => {
+          if (!one.isReviewBranch || one.changedStatus === "removed") return false;
+          if (knownPr !== null && one.prNumber === knownPr) return true;
+          if (knownBranch !== null && one.branch === knownBranch) return true;
+          return (
+            one.renamedFrom === doc.path &&
+            (knownPr === null || one.prNumber === undefined || one.prNumber === knownPr) &&
+            (knownBranch === null || one.branch === knownBranch)
+          );
+        });
+        if (matched) return deps.model.vaultPathFor(repoPath);
+      }
+    }
+    const moved = deps.renamedTo ? await deps.renamedTo(doc).catch(() => null) : null;
+    if (moved && moved !== "unknown" && moved.path !== doc.path) {
+      return deps.model.vaultPathFor(moved.path);
+    }
+    return null;
+  }
+
   private async runLiveDeleteClose(path: string, deps: FlowDeps): Promise<CloseDoomedResult> {
     const record = this.undos.get(path);
     if (record) {
@@ -236,6 +279,19 @@ export class DraftDeleteController {
           return { outcome: "done", closed: false };
         }
       }
+    }
+    const renamedTarget = await this.findRenamedDraftTarget(path, record, deps);
+    if (renamedTarget !== null) {
+      deps.model.cancelLiveDelete(path);
+      if (record && this.undos.get(path) === record) {
+        record.cancelTimer?.();
+        record.cancelTimer = null;
+        record.notice?.hide();
+        record.notice = null;
+        this.undos.delete(path);
+      }
+      deps.dialogs.toast(deletedDraftRenamedOnGithubWords(uniqueNoteName(path), uniqueNoteName(renamedTarget)));
+      return { outcome: "done", closed: false };
     }
     const linkedSources = [...deps.model.draftRenameSources(path)];
     const result = await this.closeDoomed(path, deps, {
@@ -483,12 +539,12 @@ export class DraftDeleteController {
     }
   }
 
-  async closeLateRetired(paths: readonly string[]): Promise<void> {
-    if (this.closingRetired || paths.length === 0) return;
+  async closeLateRetired(entries: readonly LateRetiredClose[]): Promise<void> {
+    if (this.closingRetired || entries.length === 0) return;
     this.closingRetired = true;
     try {
-      for (const oldPath of paths) {
-        await closeOneRetiredDraft(oldPath, this.host.deps(), this.wrappedHooks());
+      for (const { path: oldPath, known } of entries) {
+        await closeOneRetiredDraft(oldPath, this.host.deps(), this.wrappedHooks(), known);
       }
     } finally {
       this.closingRetired = false;

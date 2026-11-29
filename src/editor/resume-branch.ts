@@ -129,6 +129,10 @@ export class RemoteBranchTracker {
     for (const listener of [...this.listeners]) listener(event);
   }
 
+  knownSha(doc: DocumentRef): string | null {
+    return this.known.get(docKey(doc))?.sha ?? null;
+  }
+
   clearRewritten(doc: DocumentRef): void {
     this.rewrittenKeys.delete(docKey(doc));
   }

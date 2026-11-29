@@ -67,13 +67,18 @@ export class Room {
   private readonly leaving = new Map<number, boolean>();
   private wroteLocally = false;
   private seenBridgeHint: BridgeHint | null = null;
+  private createOnConnect: boolean;
+  private readonly onCreated?: () => void;
 
   constructor(
     readonly ref: DocumentRef,
     private readonly open: OpenTransport,
     identity: Identity,
     askForBridge: (session: string | null) => Promise<unknown>,
+    options: { create?: boolean; onCreated?: () => void } = {},
   ) {
+    this.createOnConnect = options.create === true;
+    this.onCreated = options.onCreated;
     this.ask = () =>
       askForBridge(sessionSeedClaim(this.doc)).then(
         (answer) => {
@@ -210,7 +215,7 @@ export class Room {
   }
 
   nudgeBridge(force = false): void {
-    if (this.destroyed || this.state !== "joining" || this.stopped !== null || this.startOver || this.readOnly) return;
+    if (this.destroyed || (this.state !== "joining" && !this.bridgeBehind) || this.stopped !== null || this.startOver || this.readOnly) return;
     this.bridgeRequests.askNow(force);
   }
 
@@ -253,7 +258,14 @@ export class Room {
 
   private async connect(): Promise<void> {
     try {
-      const transport = await this.open(this.ref, this.doc, this.awareness);
+      const creating = this.createOnConnect;
+      const transport = creating
+        ? await this.open(this.ref, this.doc, this.awareness, { create: true })
+        : await this.open(this.ref, this.doc, this.awareness);
+      if (creating) {
+        this.createOnConnect = false;
+        this.onCreated?.();
+      }
       if (this.destroyed) return transport.destroy();
       this.transport = transport;
       this.consumeBridgeHint(transport);

@@ -23,4 +23,5 @@ export const SAID = {
   followerReplaced: "Another pane had different text while connecting, so it now matches the live note.",
   changedInBoth: (name: string): string => `${name} changed in both your vault and GitHub. Choose what to keep.`,
   updatedOnGithub: (name: string): string => `${name} was updated on GitHub.`,
+  capEvicted: (name: string): string => `${name} paused live sync because 10 live notes are already open.`,
 };

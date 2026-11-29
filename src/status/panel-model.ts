@@ -1,6 +1,7 @@
 import { draftWorkItems, GROUP_BRANCH_PREFIX, GROUP_PRO_ONLY, inFlightEntries, isGroupBranch, isSomeoneElses, sameLogin, saverWaitingLine, STATUS_GROUP_MEMBER_DELETED, STATUS_HELD_REASONS, type ChangeSetEntry, type GithubStatusSnapshot, type InFlightBranch, type InFlightResponse, type PrInfo, type SaverStatus } from "../shared/review-flow";
 import {
   asksYouOf,
+  disambiguateDocTitles,
   docItemOf,
   groupItemOf,
   itemsFromInFlight,
@@ -28,7 +29,18 @@ import { withViewerSavePaths } from "../changes/batch-reviews";
 import { type DocumentRef, noteName, pathKind } from "../mapping";
 import { placeUnder } from "../changes/vault-state";
 import { phaseOf, type NoteStatus } from "../status";
-import { classifyLocalHold, isOfflineHold, missingDraftReasonOf, offlineReasonOf, type HeldResolveKind, type LiveDeletePhase } from "./held-rows";
+import {
+  classifyLocalHold,
+  isOfflineHold,
+  isOfflineRenamePendingTarget,
+  missingDraftReasonOf,
+  offlineCardReasonOf,
+  offlineReasonOf,
+  offlineRenamedFromOf,
+  offlineRenamedTargetOf,
+  type HeldResolveKind,
+  type LiveDeletePhase,
+} from "./held-rows";
 
 export const groupId = (id: string): string => `g:${id}`;
 
@@ -56,6 +68,11 @@ export interface PanelInput {
   isPublished?: (path: string) => boolean;
   liveDeleteState?: (path: string) => LiveDeletePhase;
   wasDeletedLocally?: (path: string) => boolean;
+  hydratingDraftsCount?: number;
+  wasEverInVault?: (path: string) => boolean;
+  isRetiredRenameSource?: (path: string) => boolean;
+  isPendingInboundRenameTarget?: (path: string) => boolean;
+  isRemoteDeleted?: (path: string) => boolean;
   isDraftNewer?: (path: string) => boolean;
   repoShaOf?: (path: string) => string | null;
   stay?: boolean;
@@ -64,7 +81,7 @@ export interface PanelInput {
   mtimeOf?: (path: string) => number | undefined;
   linked: string;
   plansUrl: string;
-  active?: { path: string; status: NoteStatus | null; behind: boolean; people?: number | null; saver?: SaverStatus | null; liveCapable?: boolean } | null;
+  active?: { path: string; status: NoteStatus | null; behind: boolean; people?: number | null; saver?: SaverStatus | null; liveCapable?: boolean; outdated?: boolean } | null;
   showChanges: boolean;
   checked: readonly string[];
   notice: StatusNotice | null;
@@ -102,7 +119,8 @@ export function factsFromPr(pr: PrInfo | null | undefined): ReviewFacts | null {
   return {
     isDraft: pr.isDraft || pr.state === "draft",
     state: pr.state === "merged" || pr.state === "closed" ? pr.state : "open",
-    mergeableState: pr.mergeableState ?? null,
+    ...(pr.mergeable === undefined ? {} : { mergeable: pr.mergeable }),
+    mergeableState: pr.mergeable === false ? "dirty" : (pr.mergeableState ?? null),
     reviewDecision: pr.reviewPolicy?.reviewDecision ?? null,
     requestedReviewers: asked,
     authorLogin: pr.authorLogin ?? null,
@@ -166,6 +184,11 @@ export type VaultPanelInput = Pick<
   | "isPaused"
   | "liveDeleteState"
   | "wasDeletedLocally"
+  | "hydratingDraftsCount"
+  | "wasEverInVault"
+  | "isRetiredRenameSource"
+  | "isPendingInboundRenameTarget"
+  | "isRemoteDeleted"
   | "isDraftNewer"
   | "repoShaOf"
   | "openComments"
@@ -183,6 +206,10 @@ export type ActivePanelInput = Pick<
   | "holdOf"
   | "isLive"
   | "draftsKnown"
+  | "hydratingDraftsCount"
+  | "isPendingInboundRenameTarget"
+  | "isRemoteDeleted"
+  | "isDraftNewer"
   | "isPublished"
   | "liveDeleteState"
   | "stay"
@@ -220,6 +247,7 @@ export interface VaultPanelBase {
   readonly factsOf: (number: number, pr?: PrInfo | null, path?: string, learnedPr?: PrInfo | null) => ReviewFacts | null;
   readonly drawDoc: (path: string, from: Drawn, holdOverride?: string | null) => StatusDoc;
   readonly fromChange: (row: ChangeRow, behind?: boolean) => Drawn;
+  readonly isPublishedChanged: (path: string) => boolean;
 }
 
 export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
@@ -272,6 +300,8 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
   const pausedById = new Map<string, boolean>();
   for (const row of state.rows) if (!rowByPath.has(row.change.path)) rowByPath.set(row.change.path, row);
 
+  const isPublishedChanged = (path: string): boolean =>
+    input.newer.includes(path) || input.both.has(path) || rowByPath.get(path)?.change.mainMoved === true;
   const folderOf = (path: string): { folder?: string } => {
     const { folder } = placeUnder(input.linked, path);
     return folder === "" ? {} : { folder };
@@ -283,26 +313,44 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
       const { check: _c, button: _b, bringIn: _bi, ...rest } = item;
       return { ...rest, state: "deleted", reason: STATUS_HELD_REASONS.closingDraft };
     }
+    if (input.isRemoteDeleted?.(path) === true) {
+      const { check: _c, button: _b, bringIn: _bi, ...rest } = item;
+      return { ...rest, state: "deleted" };
+    }
     const paused = input.isPaused?.(path) === true || isOfflineHold(rawHold);
-    pausedById.set(path, paused);
+    if (paused) pausedById.set(path, true);
     if (paused) {
+      const publishedChanged = isPublishedChanged(path);
+      const isNewer = input.isDraftNewer?.(path) === true;
       const { check: _c, ...rest } = item;
-      return { ...rest, state: "offline", reason: offlineReasonOf(rawHold), button: "resume-sync" };
+      return { ...rest, state: "offline", reason: offlineReasonOf(rawHold, isNewer, publishedChanged), button: "resume-sync" };
     }
     if (state.choices.has(path) && item.state !== "deleted") {
       const { check: _c, ...rest } = item;
       return { ...rest, state: "changed-in-both", button: "choose" };
     }
     if (!inVault) {
+      const isMissingOwnReview =
+        !item.teammate &&
+        !item.asksYou &&
+        item.hasReview &&
+        (item.state === "ready" || item.state === "in-review" || item.state === "changes-requested" || item.state === "out-of-date");
       const isMissingOwnDraft =
         !item.teammate &&
         !item.asksYou &&
         (item.state === "draft" || item.state === "held") &&
         (item.hasReview || rawHold !== null || input.wasDeletedLocally?.(path) === true);
       const isReopenedHold = rawHold !== null && /reopened/i.test(rawHold);
-      if (isMissingOwnDraft || isReopenedHold) {
+      if (isMissingOwnReview || isMissingOwnDraft || isReopenedHold) {
+        const deletedLocally = input.wasDeletedLocally?.(path) === true;
+        const everInVault = input.wasEverInVault ? input.wasEverInVault(path) : true;
+        const pendingInboundRename = input.isPendingInboundRenameTarget?.(path) === true;
+        if ((!deletedLocally && !everInVault) || pendingInboundRename) {
+          const { check: _c, button: _b, bringIn: _bi, ...rest } = item;
+          return { ...rest, state: "held", reason: STATUS_HELD_REASONS.copyingToVault };
+        }
         const isNewer = input.isDraftNewer?.(path) === true || input.newer.includes(path);
-        resolves.set(path, "missing-draft");
+        resolves.set(path, isMissingOwnReview && !isReopenedHold ? "missing-review" : "missing-draft");
         const { check: _c, ...rest } = item;
         return { ...rest, state: "held", reason: missingDraftReasonOf(rawHold, isNewer), button: "resolve", bringIn: true };
       }
@@ -383,11 +431,22 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
       },
     };
   };
-  const docs: StatusDoc[] = state.loose.map((row) => {
+  const docs: StatusDoc[] = state.loose.flatMap((row) => {
+    if (input.isRetiredRenameSource?.(row.change.path) === true) return [];
     loosePaths.add(row.change.path);
     looseByPath.set(row.change.path, row);
-    return drawn(row.change.path, fromChange(row));
+    return [drawn(row.change.path, fromChange(row))];
   });
+  const offlineRenameSources = new Set<string>();
+  const offlineRenameTargetNames = new Set<string>();
+  for (const doc of docs) {
+    if (doc.state !== "offline") continue;
+    const target = offlineRenamedTargetOf(holdById.get(doc.id) ?? null);
+    if (target !== null) {
+      offlineRenameSources.add(doc.id);
+      offlineRenameTargetNames.add(target);
+    }
+  }
 
   const groupByPath = new Map<string, ChangeRow>();
   const groupItemByPath = new Map<string, StatusGroup>();
@@ -432,6 +491,34 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
     return [finalGroup];
   });
 
+  const emittedOfflineSources = new Set<string>(offlineRenameSources);
+  const resolvePausedRenameSource = (targetPath: string, renamedFrom: string | undefined, listedHold: string | null): string | null => {
+    const candidates: string[] = [];
+    const linked = input.linked.replace(/^\/+|\/+$/g, "");
+    if (renamedFrom) {
+      candidates.push(renamedFrom);
+      if (linked) {
+        if (renamedFrom.startsWith(`${linked}/`)) candidates.push(renamedFrom.slice(linked.length + 1));
+        else candidates.push(`${linked}/${renamedFrom}`);
+      }
+    }
+    const oldName = offlineRenamedFromOf(listedHold);
+    if (oldName) {
+      const slash = targetPath.lastIndexOf("/");
+      const dir = slash >= 0 ? targetPath.slice(0, slash + 1) : "";
+      const base = slash >= 0 ? targetPath.slice(slash + 1) : targetPath;
+      const dot = base.lastIndexOf(".");
+      const ext = dot > 0 ? base.slice(dot) : "";
+      if (ext && !oldName.endsWith(ext)) candidates.push(`${dir}${oldName}${ext}`);
+      candidates.push(`${dir}${oldName}`);
+    }
+    for (const candidate of candidates) {
+      if (input.vaultHas(candidate) && (input.isPaused?.(candidate) === true || isOfflineHold(input.holdOf(candidate)))) {
+        return candidate;
+      }
+    }
+    return null;
+  };
   const named = new Set<string>([...docs.map((one) => one.id), ...groupByPath.keys()]);
   const listed: StatusItem[] = flight
     ? itemsFromInFlight({
@@ -448,8 +535,43 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
         },
       }).flatMap((item): StatusItem[] => {
         if (item.kind === "group") return [];
+        if (input.isRetiredRenameSource?.(item.id) === true) return [];
         const branch = branches.get(item.id) ?? null;
         if (branch?.changedStatus === "unchanged") return [];
+        const inVault = input.vaultHas(item.id);
+        const listedHold = holdById.get(item.id) ?? null;
+        if (!inVault) {
+          const pausedSource = resolvePausedRenameSource(item.id, branch?.renamedFrom, listedHold);
+          if (pausedSource !== null) {
+            if (loosePaths.has(pausedSource) || emittedOfflineSources.has(pausedSource)) return [];
+            emittedOfflineSources.add(pausedSource);
+            const sourceHold = input.holdOf(pausedSource);
+            holdById.set(pausedSource, sourceHold);
+            pausedById.set(pausedSource, true);
+            const sourcePublishedChanged = isPublishedChanged(pausedSource);
+            const sourceNewer = input.isDraftNewer?.(pausedSource) === true;
+            const sourceEntry = flight.paths[item.id]?.find((one) => one.prUrl);
+            if (sourceEntry?.prUrl) urls.set(pausedSource, sourceEntry.prUrl);
+            const { check: _c, bringIn: _bi, ...rest } = item;
+            return [
+              {
+                ...rest,
+                id: pausedSource,
+                name: noteName(pausedSource),
+                ...folderOf(pausedSource),
+                state: "offline",
+                reason: offlineReasonOf(sourceHold, sourceNewer, sourcePublishedChanged),
+                button: "resume-sync",
+              },
+            ];
+          }
+        }
+        if (
+          (branch?.renamedFrom !== undefined && offlineRenameSources.has(branch.renamedFrom)) ||
+          (offlineRenameTargetNames.has(noteName(item.id)) && (!inVault || isOfflineRenamePendingTarget(listedHold)))
+        ) {
+          return [];
+        }
         if (pathKind(item.id) === "board") {
           const repoSha = input.repoShaOf?.(item.id) ?? null;
           if (repoSha !== null && branch?.docBlobSha != null && branch.docBlobSha === repoSha) return [];
@@ -457,15 +579,40 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
         const entry = flight.paths[item.id]?.find((one) => one.prUrl);
         if (entry?.prUrl) urls.set(item.id, entry.prUrl);
         const listedItem: StatusDoc = { ...item, ...folderOf(item.id) };
-        const inVault = input.vaultHas(item.id);
-        const decorated = applyDecorations(item.id, listedItem, holdById.get(item.id) ?? null, inVault);
+        const decorated = applyDecorations(item.id, listedItem, listedHold, inVault);
         if (inVault) return [decorated];
-        if (decorated.state === "deleted" || decorated.state === "offline" || decorated.button === "resolve") return [decorated];
+        if (decorated.state === "deleted" || decorated.state === "offline" || decorated.button === "resolve" || decorated.reason === STATUS_HELD_REASONS.copyingToVault) return [decorated];
         const { check, ...rest } = decorated;
         return [{ ...(check === "submit" ? rest : decorated), bringIn: true }];
       })
     : [];
-  const items: StatusItem[] = [...listed, ...docs, ...groups];
+  const emittedIds = new Set<string>([...named, ...listed.flatMap((one) => (one.kind === "doc" ? [one.id] : []))]);
+  const offlineNewer: StatusDoc[] = [];
+  const visibleNewer: string[] = [];
+  for (const path of input.newer) {
+    const rawHold = input.holdOf(path);
+    const paused = input.isPaused?.(path) === true || isOfflineHold(rawHold);
+    if (!paused) {
+      visibleNewer.push(path);
+      continue;
+    }
+    if (emittedIds.has(path)) continue;
+    emittedIds.add(path);
+    holdById.set(path, rawHold);
+    pausedById.set(path, true);
+    offlineNewer.push({
+      kind: "doc",
+      id: path,
+      name: noteName(path),
+      ...folderOf(path),
+      people: [],
+      state: "offline",
+      hasReview: false,
+      reason: offlineReasonOf(rawHold, input.isDraftNewer?.(path) === true, true),
+      button: "resume-sync",
+    });
+  }
+  const items: StatusItem[] = disambiguateDocTitles([...listed, ...docs, ...offlineNewer, ...groups]);
   const docIndexById = new Map<string, number>();
   const joinCandidates: Array<{ index: number; raw: StatusDoc }> = [];
   for (let index = 0; index < items.length; index++) {
@@ -487,10 +634,10 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
   }
 
   const copying = state.copying;
-  const newerItems = input.newer.map((path) => ({ id: path, name: noteName(path), ...folderOf(path) }));
+  const newerItems = visibleNewer.map((path) => ({ id: path, name: noteName(path), ...folderOf(path) }));
   const folds: StatusFold[] = [
     copying ? { id: "not-here" as const, count: copying.total - copying.done, progress: { done: copying.done, total: copying.total } } : { id: "not-here" as const, count: state.missing },
-    { id: "newer" as const, count: input.newer.length, ...(newerItems.length > 0 ? { items: newerItems } : {}) },
+    { id: "newer" as const, count: visibleNewer.length, ...(newerItems.length > 0 ? { items: newerItems } : {}) },
     { id: "deleted" as const, count: input.heldDeletes },
     { id: "offered" as const, count: input.offered },
   ].filter((fold) => fold.count > 0 || (fold.id === "not-here" && copying !== null));
@@ -498,7 +645,7 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
   return {
     items,
     listedCount: listed.length,
-    docsCount: docs.length,
+    docsCount: docs.length + offlineNewer.length,
     folds,
     units: { rows, members, urls, resolves },
     loosePaths,
@@ -515,6 +662,7 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
     factsOf,
     drawDoc,
     fromChange,
+    isPublishedChanged,
   };
 }
 
@@ -584,6 +732,10 @@ export function panelModelFromVault(base: VaultPanelBase, input: ActivePanelInpu
     }
   }
 
+  if (shifted || activeReplaced) {
+    items = disambiguateDocTitles(items);
+  }
+
   let ownDoc: StatusDoc | undefined;
   if (openPath !== null) {
     const at = shifted ? items.findIndex((one) => one.kind === "doc" && one.id === openPath) : base.docIndexById.get(openPath);
@@ -592,16 +744,25 @@ export function panelModelFromVault(base: VaultPanelBase, input: ActivePanelInpu
 
   const offline = state.phase === "offline";
   const waitingForDrafts = state.phase === "ready" && input.draftsKnown === false;
-  const pinned = active && !waitingForDrafts ? pinnedOf(input, active, activeHold, ownDoc, base.rowByPath, base.groupByPath, base.groupItemByPath, base.factsOf, units.rows) : null;
+  const pinned = active && !waitingForDrafts ? pinnedOf(input, active, activeHold, ownDoc, base.rowByPath, base.groupByPath, base.groupItemByPath, base.factsOf, units.rows, base.isPublishedChanged) : null;
   const repo = input.repo?.trim() ?? "";
   const scope = !repo ? undefined : openPath !== null && pathKind(openPath) === "board" ? ({ kind: "board" } as const) : ({ kind: "repo", repo } as const);
   const running = state.doing?.kind;
+  const savingPaths =
+    state.busy &&
+    state.doing &&
+    (state.doing.kind === "save-held" || state.doing.words === "Saving…") &&
+    state.doing.paths.length > 0
+      ? new Set(state.doing.paths)
+      : undefined;
   const model: StatusPanelModel = {
     ...(state.phase === "loading" || state.phase === "signed-out" || waitingForDrafts ? { loading: true } : {}),
     ...(offline ? { offline: true } : {}),
     ...(offline && items.length === 0 && !pinned ? { loadFailed: true } : {}),
     ...(state.busy ? { busy: true } : {}),
     ...(running ? { running } : {}),
+    ...((input.hydratingDraftsCount ?? 0) > 0 ? { hydratingCount: input.hydratingDraftsCount } : {}),
+    ...(savingPaths ? { savingPaths } : {}),
     ...(state.groupsLocked ? { grouping: { reason: GROUP_PRO_ONLY.reason, link: { label: GROUP_PRO_ONLY.upgrade, href: input.plansUrl } } } : {}),
     ...(!state.groupsOn && !state.groupsLocked ? { groupsOff: true } : {}),
     ...(input.readOnly ? { readOnly: true } : {}),
@@ -642,6 +803,7 @@ function pinnedOf(
   groupItemByPath: ReadonlyMap<string, StatusGroup>,
   factsOf: (number: number, pr?: PrInfo | null, path?: string, learnedPr?: PrInfo | null) => ReviewFacts | null,
   rows: ReadonlyMap<string, ChangeRow>,
+  isPublishedChanged: (path: string) => boolean,
 ): StatusPinned {
   const { path, status } = active;
   const { state } = input;
@@ -660,7 +822,7 @@ function pinnedOf(
   const liveCapable = active.liveCapable !== false;
   const here = liveCapable ? hereOf(status) : [];
   const phase = liveCapable ? phaseOf(status) : "local";
-  const remoteDeleted = (status as { phase?: string } | null)?.phase === "deleted" || status?.why === "deleted";
+  const remoteDeleted = (status as { phase?: string } | null)?.phase === "deleted" || status?.why === "deleted" || input.isRemoteDeleted?.(path) === true;
   const liveDel = input.liveDeleteState?.(path) ?? null;
   const closingDelete = liveDel === "armed" || liveDel === "closing";
   const author = entry?.authorLogin ?? facts?.authorLogin ?? null;
@@ -669,7 +831,6 @@ function pinnedOf(
   const canApprove = submitted && entry !== null && facts?.state === "open" && !isMine && !asksYouOf(entry, facts, input.viewer);
   const comments = input.openComments(path);
   const saver = active.saver ?? row?.review?.saver ?? memberRow?.review?.saver ?? null;
-  const warning = saver?.state === "waiting" ? saverWaitingLine(saver.reason) : null;
   const paused = input.isPaused?.(path) === true || isOfflineHold(hold);
   const published = input.isPublished ? input.isPublished(path) : true;
   const heldWithoutOwn = own === undefined && !state.choices.has(path) && !groupedBehind && hold !== null;
@@ -685,29 +846,40 @@ function pinnedOf(
           : "in-review"
       : groupItem.state
     : undefined;
+  const choosing = status?.choosing === true;
   const resolvedState: StatusPillState = remoteDeleted || closingDelete
     ? "deleted"
-    : paused
-      ? "offline"
-      : state.choices.has(path)
-        ? "changed-in-both"
-        : own?.state
-          ? own.state
-          : groupedBehind
-            ? "out-of-date"
-            : hold !== null
-              ? "held"
-              : groupMemberState
-                ? groupMemberState
-                : !published
-                  ? saver?.state === "saved"
-                    ? "draft"
-                    : "edited"
-                  : "published";
+    : choosing
+      ? "changed-in-both"
+      : paused
+        ? "offline"
+        : state.choices.has(path)
+          ? "changed-in-both"
+          : own?.state
+            ? own.state
+            : groupedBehind
+              ? "out-of-date"
+              : hold !== null
+                ? "held"
+                : groupMemberState
+                  ? groupMemberState
+                  : !published
+                    ? saver?.state === "saved"
+                      ? "draft"
+                      : "edited"
+                    : "published";
+  const rawWarning = saver?.state === "waiting" ? saverWaitingLine(saver.reason) : null;
+  const suppressGenericWarning =
+    rawWarning !== null &&
+    rawWarning === saverWaitingLine(null) &&
+    (paused || phase === "offline" || (phase === "live" && resolvedState === "draft") || input.isPendingInboundRenameTarget?.(path) === true);
+  const suppressBehindWarning = resolvedState === "changed-in-both" && saver?.state === "waiting" && saver.reason === "behind";
+  const warning = suppressGenericWarning || suppressBehindWarning ? null : rawWarning;
+  const outdated = active.outdated === true;
   const reason = closingDelete
     ? STATUS_HELD_REASONS.closingDraft
     : paused
-      ? offlineReasonOf(hold)
+      ? offlineCardReasonOf(hold, input.isDraftNewer?.(path) === true, isPublishedChanged(path))
       : (own?.reason ?? (heldWithoutOwn ? (classifyLocalHold(hold)?.reason ?? hold) : undefined));
   const hasLocalChanges =
     !remoteDeleted &&
@@ -718,27 +890,27 @@ function pinnedOf(
   const canDiscard = !input.readOnly && !remoteDeleted && !closingDelete && !isTeammate && hasLocalChanges && hasDiscardTarget;
   const menu: PinnedMenuItem[] = canDiscard ? ["open-in-specgit", "copy-link", "discard"] : ["open-in-specgit", "copy-link"];
   const pinnedCheckValue =
-    remoteDeleted || closingDelete || paused || state.choices.has(path)
+    outdated || remoteDeleted || closingDelete || paused || state.choices.has(path)
       ? undefined
       : (own?.check ?? (!groupedBehind ? groupItem?.check : undefined));
-  const nothingToSend = remoteDeleted || closingDelete || (own?.teammate && !own.hasChanges) || (own === undefined && groupItem?.teammate && memberRow === null);
+  const nothingToSend = outdated || remoteDeleted || closingDelete || (own?.teammate && !own.hasChanges) || (own === undefined && groupItem?.teammate && memberRow === null);
   const pluginAction: PluginLiveAction | undefined =
     phase === "joining"
       ? undefined
       : phase === "live"
-        ? "work-offline"
+        ? input.stay === false
+          ? "disconnect"
+          : "work-offline"
         : !input.stay
           ? paused
             ? "resume-sync"
             : undefined
-          : phase !== "local"
-            ? "disconnect"
-            : paused
-              ? "resume-sync"
-              : "connect";
+          : paused
+            ? "resume-sync"
+            : "connect";
   return {
     id: path,
-    name: noteName(path),
+    name: own && own.name.includes(".") ? own.name : noteName(path),
     state: resolvedState,
     ...(own?.when ? { when: own.when } : {}),
     ...(own?.changed === undefined ? {} : { changed: own.changed }),
@@ -767,10 +939,10 @@ function pinnedOf(
     ...(warning ? { warning } : {}),
     ...(own?.views ? { views: own.views } : {}),
     menu,
-    ...(liveCapable
+    ...(liveCapable && !outdated && !choosing && !remoteDeleted
       ? {
           plugin: {
-            connected: phase !== "local",
+            connected: phase === "live" || phase === "joining",
             joining: phase === "joining",
             ...(pluginAction ? { action: pluginAction } : {}),
             ...(phase === "local" && (active.people ?? 0) > 0 ? { people: active.people! } : {}),

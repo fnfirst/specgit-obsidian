@@ -39,7 +39,7 @@ export function roomIsUnwritten(room: string, editor: string): boolean {
 export function reconcile(meeting: Meeting, budget: Budget): Joined {
   const joined = decide(meeting, budget);
   if (meeting.source === "git" || !meeting.readOnly || joined.kind === "needs-git") return joined;
-  return joined.kind === "text" && joined.text === meeting.room ? joined : { kind: "apart" };
+  return joined.kind === "text" && withoutFinalBreaks(joined.text) === withoutFinalBreaks(meeting.room) ? joined : { kind: "apart" };
 }
 
 function againstGit(merged: string, { editor, room, base, baseIsGit, git }: Pick<RoomMeeting, "editor" | "room" | "base" | "baseIsGit" | "git">, budget: Budget): Joined {
@@ -52,7 +52,7 @@ function againstGit(merged: string, { editor, room, base, baseIsGit, git }: Pick
 
 function decide(meeting: Meeting, budget: Budget): Joined {
   const { editor, room, base } = meeting;
-  if (editor === room || withoutFinalBreaks(editor) === withoutFinalBreaks(room)) return text(room);
+  if (editor === room || withoutFinalBreaks(editor) === withoutFinalBreaks(room)) return text(editor);
   if (meeting.source === "git") {
     if (base !== null) {
       const regions = mergeRegions(base, editor, room, budget);

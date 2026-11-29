@@ -2,8 +2,9 @@ import type { DocumentRef } from "../mapping";
 import { BLOB_CACHE_MAX, BlobCache } from "../changes/same-text";
 import { type Bearer, withBearer } from "./bearer";
 import { formatIfNoneMatch, parseEtagSha, type SpecgitBinaryFetch } from "./binary-fetch";
-import { GIT_PROVIDER, NOTE_BRANCH, normalizeServer, VERSION_HEADER } from "./config";
-import { decodeHeaderPath, headerOf, jsonObject, type Transport } from "./transport";
+import { GIT_PROVIDER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, VERSION_HEADER } from "./config";
+import { decodeHeaderPath, headerOf, jsonObject, parseApiAnswer, type Transport } from "./transport";
+import { PLUGIN_OUTDATED_BANNER } from "../room/outdated";
 
 export interface GitCopyOptions {
   server: string;
@@ -11,6 +12,7 @@ export interface GitCopyOptions {
   auth: Bearer;
   transport: Transport;
   binaryFetch?: Pick<SpecgitBinaryFetch, "downloadAsset">;
+  onOutdated?: (message: string) => void;
 }
 
 export type MainFile =
@@ -45,6 +47,14 @@ export class SpecgitGitCopy {
     this.server = normalizeServer(options.server);
   }
 
+  private checkOutdated(status: number, text: string): void {
+    if (status !== 426 && (status < 400 || status >= 500)) return;
+    const parsed = parseApiAnswer(status, text);
+    if (status === 426 || parsed.code === PLUGIN_OUTDATED_CODE) {
+      this.options.onOutdated?.(parsed.message ?? PLUGIN_OUTDATED_BANNER);
+    }
+  }
+
   private async content(doc: DocumentRef, which: Record<string, string>, signal?: AbortSignal): Promise<Record<string, unknown> | null> {
     return (await this.contentOrOutage(doc, which, signal)).body;
   }
@@ -67,6 +77,7 @@ export class SpecgitGitCopy {
         signal,
       );
       if (response.status === 200) return { body: jsonObject(response.text), outage: false };
+      this.checkOutdated(response.status, response.text);
       return { body: null, outage: response.status === 429 || response.status >= 500 };
     } catch {
       return { body: null, outage: true };
@@ -132,6 +143,7 @@ export class SpecgitGitCopy {
         }),
       );
       if (response.status === 429 || response.status >= 500) return { kind: "outage" };
+      if (response.status !== 200) this.checkOutdated(response.status, response.text);
       const body = response.status === 200 ? jsonObject(response.text) : null;
       if (!body || !Array.isArray(body.files)) return { kind: "missing" };
       const read = new Map<string, BlobRead>();
@@ -163,6 +175,7 @@ export class SpecgitGitCopy {
         }),
       );
       if (response.status === 429 || response.status >= 500) return { kind: "outage" };
+      if (response.status !== 200) this.checkOutdated(response.status, response.text);
       const body = response.status === 200 ? jsonObject(response.text) : null;
       if (!body || !Array.isArray(body.files)) return { kind: "missing" };
       const files = new Map<string, boolean>();
@@ -206,6 +219,7 @@ export class SpecgitGitCopy {
         return { kind: "bytes", bytes: response.bytes, ...(found === undefined ? {} : { path: found }), ...(sha === undefined ? {} : { sha }) };
       }
       if (response.status === 404) return { kind: "absent" };
+      this.checkOutdated(response.status, response.text);
       return response.status === 429 || response.status >= 500 ? { kind: "unreadable", outage: true } : { kind: "unreadable" };
     } catch {
       return { kind: "unreadable", outage: true };

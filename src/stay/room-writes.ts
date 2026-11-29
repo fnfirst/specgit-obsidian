@@ -8,9 +8,17 @@ import type { StayState } from "./state";
 
 export const roomShas = (text: string): string[] => {
   const lf = toLf(text);
-  const lfSha = gitBlobShaOfText(lf);
-  const crlfSha = gitBlobShaOfText(lf.replace(/\n/g, "\r\n"));
-  return crlfSha === lfSha ? [lfSha] : [lfSha, crlfSha];
+  const trimmed = lf.replace(/\n+$/, "");
+  const variants = new Set<string>([lf, lf.replace(/\n/g, "\r\n")]);
+  if (trimmed !== "") {
+    for (const one of [trimmed, `${trimmed}\n`, `${trimmed}\n\n`]) {
+      variants.add(one);
+      variants.add(one.replace(/\n/g, "\r\n"));
+    }
+  }
+  const shas = new Set<string>();
+  for (const variant of variants) shas.add(gitBlobShaOfText(variant));
+  return [...shas];
 };
 
 export class RoomWrites {
@@ -73,11 +81,11 @@ export class RoomWrites {
       if (phaseOf(path) !== "local") continue;
       const entry = looked.files.get(path);
       const repoSha = looked.repo.get(path);
-      const matchesRemote = entry !== undefined && shas.includes(entry.sha);
+      const matchesRemote = entry !== undefined && (shas.includes(entry.sha) || (entry.same !== undefined && shas.includes(entry.same)));
       const clear =
         !entry ||
         agreedOf(entry) === entry.sha ||
-        (matchesRemote && entry.sha === repoSha) ||
+        (matchesRemote && entry.sha === repoSha && entry.base === repoSha) ||
         (!matchesRemote && entry.sha !== entry.base && entry.sha !== repoSha);
       if (!clear) continue;
       delete wrote[path];

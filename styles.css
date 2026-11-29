@@ -3230,6 +3230,10 @@ button.specgit-button.is-warning:hover:not(:disabled) {
 .sp-theme-obsidian .sp-notice {
   background: var(--sp-bg-raised);
 }
+.sp-theme-obsidian .sp-hydrating {
+  background: var(--sp-bg-raised);
+  color: var(--sp-muted);
+}
 .sp-theme-obsidian .sp-state {
   display: flex;
   flex-direction: column;
@@ -3252,6 +3256,10 @@ button.specgit-button.is-warning:hover:not(:disabled) {
   align-items: center;
   gap: 8px;
   padding: var(--sp-row-gap) 0;
+}
+.sp-theme-obsidian .sp-fold-line > .sp-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .sp-theme-obsidian .sp-fold-text {
   display: flex;

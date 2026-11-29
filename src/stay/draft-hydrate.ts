@@ -12,7 +12,8 @@ import type { Activity } from "./activity";
 import { rewriteCanvasFileRefsOnRename } from "./canvas-rename";
 import type { DraftDeletes } from "./draft-deletes";
 import type { DraftRenames } from "./draft-renames";
-import { type Draft, draftKey, draftWriter, type Ended, isClean } from "./draft-state";
+import type { End } from "./ends";
+import { type Case, draftCase, type Draft, draftKey, draftWriter, type Ended, isClean } from "./draft-state";
 import type { StayHolds } from "./holds";
 import { NOTE_PHASE_POLICY } from "./inbound";
 import type { StayNoticeDedupe } from "./notice-dedupe";
@@ -166,7 +167,7 @@ export async function resolvePausedRenameConflict(input: {
   notices?.hide(from, "paused-rename-conflict");
   ports.choice?.(from, null);
   state.data.committed.push(changeKey({ kind: "new", path: to }), changeKey({ kind: "renamed", path: to, from }));
-  await rewriteCanvasFileRefsOnRename(ports.vault, activity, state, ports.now(), from, to);
+  await rewriteCanvasFileRefsOnRename(ports.vault, activity, state, ports.now(), from, to, (canvasPath) => looked.drafts?.byPath.has(canvasPath) === true);
   const holdsDraft = stripBom(toLf(nextText)) === stripBom(toLf(there.text));
   input.onRenamed(from, to, there.sha, holdsDraft ? gitBlobShaOfText(nextText) : undefined, draft);
   state.save();
@@ -538,6 +539,173 @@ export async function syncDraftAttachments(input: {
   if (until !== null) input.onWakeUntil(until, now);
 }
 
+export interface AwaitingRecord {
+  sent: string;
+  to: string | null;
+  agreed?: string;
+  preSha?: string;
+}
+
+export function applyAwaitingRecords(
+  looked: Looked,
+  awaiting: Map<string, AwaitingRecord>,
+  ports: Pick<StayPorts, "agreed">,
+): number {
+  let kept = 0;
+  for (const [path, record] of [...awaiting]) {
+    const entry = looked.files.get(path);
+    if (!entry) continue;
+    if (record.agreed !== undefined && entry.sha !== record.agreed) {
+      if (record.preSha !== undefined && entry.sha === record.preSha) continue;
+      awaiting.delete(path);
+      const partial = { sent: record.sent, to: record.to };
+      ports.agreed(path, partial);
+      Object.assign(entry, { sent: record.sent, ...(record.to === null ? {} : { sentTo: record.to }) });
+      kept++;
+      continue;
+    }
+    awaiting.delete(path);
+    ports.agreed(path, record);
+    Object.assign(entry, { sent: record.sent, ...(record.agreed !== undefined ? { agreed: record.agreed } : {}), ...(record.to === null ? {} : { sentTo: record.to }) });
+    kept++;
+  }
+  return kept;
+}
+
+export interface SeenDraftEntry {
+  prNumber: number | null;
+  branch: string;
+  group: boolean;
+  blob: string | null;
+  wasLive: boolean;
+}
+
+export function collectBranchPaths(
+  branch: string,
+  looked: Looked | null,
+  seenDrafts: ReadonlyMap<string, SeenDraftEntry>,
+): string[] {
+  const out = new Set<string>();
+  if (looked?.drafts) for (const [p, d] of looked.drafts.byPath) if (d.branch === branch) out.add(p);
+  for (const [p, s] of seenDrafts) if (s.branch === branch) out.add(p);
+  if (looked) for (const [p, e] of looked.files) if (e.sentTo === `branch:${branch}`) out.add(p);
+  return [...out];
+}
+
+export function countPendingHydration(input: {
+  remaining: number;
+  looked: Looked | null;
+  ports: Pick<StayPorts, "documentFor" | "vault" | "login">;
+  isRetired: (path: string) => boolean;
+  isDeletedLocally: (path: string) => boolean;
+  isCaseHeld: (path: string) => boolean;
+  policyFor: (path: string, draft: Pick<Draft, "blob">) => import("./draft-state").StayDrafts;
+  follows: typeof import("./draft-state").follows;
+}): number {
+  if (input.remaining > 0) return input.remaining;
+  const drafts = input.looked?.drafts;
+  if (!drafts) return 0;
+  let count = 0;
+  for (const [path, draft] of drafts.byPath) {
+    if (draft.blob === null || input.ports.documentFor(path) === null || input.ports.vault.exists(path) || input.looked!.repo.has(path)) continue;
+    if (input.isRetired(path) || input.isDeletedLocally(path) || input.isCaseHeld(path) || input.looked!.deleted.some((g) => g.path === path)) continue;
+    if (input.follows(draft, input.ports.login(), undefined, input.policyFor(path, draft))) count++;
+  }
+  return count;
+}
+
+export async function checkDraftEnded(input: {
+  path: string;
+  doc: DocumentRef;
+  looked: Looked;
+  entry: CacheEntry | undefined;
+  seen: SeenDraftEntry | undefined;
+  phase: import("../status").NotePhase;
+  inboundWillHandle: boolean;
+  baseInput: Parameters<typeof draftCase>[0];
+  ports: StayPorts;
+  holds: StayHolds;
+  notices?: StayNoticeDedupe;
+  renames: DraftRenames;
+  ends: ReadonlyMap<string, End | "unknown">;
+  endsAsked: ReadonlySet<string>;
+  endsRetryAfterMs: number | undefined;
+  seenDrafts: Map<string, SeenDraftEntry>;
+  heardEndPaths: Set<string>;
+  branchRemovedChecked: Map<string, { tag: string; result: "present" | "removed" }>;
+  endedMemo: { set(path: string, one: { sent: string; ended: Ended; base?: string | null }): void };
+  isCurrent: () => boolean;
+  ready: (spend: boolean) => boolean;
+  spendRead: () => void;
+  wait: () => void;
+  waitEnd: (retryAfterMs?: number) => void;
+  settled: () => void;
+  noteOwnBlob?: (path: string, sha: string) => void;
+  keepClosed: (looked: Looked, path: string, unnamed: boolean, closedMeta?: { pr?: string; blob?: string }) => boolean;
+}): Promise<{ done: true; changed: boolean } | { done: false; ended: Ended; answer: Case }> {
+  const { path, doc, looked, entry, seen, phase, ports } = input;
+  if (entry && input.renames.moving(looked, path, entry)) {
+    input.waitEnd();
+    return { done: true, changed: false };
+  }
+  const together = input.ends.get(path);
+  if (!input.ready(together === undefined && !input.endsAsked.has(path))) return { done: true, changed: false };
+  if (together === undefined && !input.endsAsked.has(path)) input.spendRead();
+  const knownPr = Number(/^(?:pr|group):(\d+)$/.exec(entry?.sentTo ?? "")?.[1] ?? "") || seen?.prNumber || null;
+  const end = together ?? (input.endsAsked.has(path) ? "unknown" : await ports.reviewEnd(doc, entry?.sentTo?.startsWith("group:") === true || seen?.group === true, knownPr));
+  if (!input.isCurrent()) return { done: true, changed: false };
+  if (end === "removed-on-branch") {
+    input.seenDrafts.delete(path);
+    input.heardEndPaths.delete(path);
+    notifyRemovedOnBranch({ path, looked, ports, holds: input.holds, ...(input.notices ? { notices: input.notices } : {}), settled: input.settled });
+    return { done: true, changed: false };
+  }
+  if (end === "open" && seen !== undefined && seen.prNumber !== null && !ports.disconnected(doc)) {
+    const fakeDraft: Draft = { branch: seen.branch, blob: null, by: null, prNumber: seen.prNumber };
+    const removed = await handleRemovedOnBranchCheck({ path, doc, draft: fakeDraft, looked, ports, holds: input.holds, ...(input.notices ? { notices: input.notices } : {}), checked: input.branchRemovedChecked, isCurrent: input.isCurrent, ready: () => input.ready(true), spendRead: input.spendRead, wait: input.wait, settled: input.settled });
+    if (removed) {
+      input.seenDrafts.delete(path);
+      input.heardEndPaths.delete(path);
+      return { done: true, changed: false };
+    }
+  }
+  if (end === "unknown" || end === "open") {
+    input.waitEnd(end === "unknown" && input.endsAsked.has(path) ? input.endsRetryAfterMs : undefined);
+    return { done: true, changed: false };
+  }
+  input.seenDrafts.delete(path);
+  input.heardEndPaths.delete(path);
+  if (end === "closed" || end === "closedUnnamed" || ((phase === "live" || entry?.sent === undefined) && (end === "discarded" || end === "none"))) {
+    const closedMeta = { ...(seen?.prNumber != null ? { pr: `${seen.group ? "group" : "pr"}:${seen.prNumber}` } : seen?.branch ? { pr: seen.branch } : {}), ...(seen?.blob ? { blob: seen.blob } : {}) };
+    return { done: true, changed: input.keepClosed(looked, path, true, closedMeta) };
+  }
+  const ended: Ended = end === "published" ? "published" : "discarded";
+  const answer = draftCase({ ...input.baseInput, ended });
+  if (answer.kind === "end-own" && entry?.sent !== undefined) {
+    if (input.inboundWillHandle && ended === "published" && entry.sent === looked.repo.get(path)) input.noteOwnBlob?.(path, entry.sent);
+    input.endedMemo.set(path, { sent: entry.sent, ended, base: entry.base });
+    ports.agreed(path, null);
+  }
+  return { done: false, ended, answer };
+}
+
+export function notifyRemovedOnBranch(input: {
+  path: string;
+  looked: Looked;
+  ports: StayPorts;
+  holds: StayHolds;
+  notices?: StayNoticeDedupe;
+  settled: () => void;
+}): void {
+  if (input.holds.holdRemovedOnBranch(input.looked, input.path)) {
+    const msg = DRAFT_SAID.removedOnBranch(noteName(input.path));
+    const action = { label: DRAFT_SAID.closedElsewhereButton, run: () => input.ports.openStatus?.() };
+    if (input.notices) input.notices.show(input.ports, input.path, "removed-on-branch", msg, action, { lasting: true });
+    else input.ports.notify(msg, action, { lasting: true });
+  }
+  input.settled();
+}
+
 export async function handleRemovedOnBranchCheck(input: {
   path: string;
   doc: DocumentRef;
@@ -556,12 +724,91 @@ export async function handleRemovedOnBranchCheck(input: {
   const removedState = await checkBranchFileRemoved(input);
   if (!input.isCurrent()) return true;
   if (removedState !== "removed") return false;
-  if (input.holds.holdRemovedOnBranch(input.looked, input.path)) {
-    const msg = DRAFT_SAID.removedOnBranch(noteName(input.path));
-    const action = { label: DRAFT_SAID.closedElsewhereButton, run: () => input.ports.openStatus?.() };
-    if (input.notices) input.notices.show(input.ports, input.path, "removed-on-branch", msg, action, { lasting: true });
-    else input.ports.notify(msg, action, { lasting: true });
-  }
-  input.settled();
+  notifyRemovedOnBranch(input);
   return true;
+}
+
+export function pruneDraftPassMaps(input: {
+  looked: Looked;
+  drafts: NonNullable<Looked["drafts"]>;
+  now: number;
+  retiredTtlMs: number;
+  retiredInboundSources: Map<string, import("./draft-renames").RetiredInboundSource>;
+  isFreshAtRetired: (retired: import("./draft-renames").RetiredInboundSource, draft: Draft | undefined) => boolean;
+  pausedRenameConflicts: Map<string, { to: string; draft: Draft }>;
+  clearPausedRenameConflict: (from: string) => void;
+  reopenedTold: Map<string, string>;
+  holds: StayHolds;
+  notices?: StayNoticeDedupe;
+  ports: StayPorts;
+  noticed: Set<string>;
+  endedMemoHas: (path: string) => boolean;
+  clearConflict: (path: string) => void;
+}): void {
+  const { looked, drafts, now } = input;
+  for (const [src, retired] of [...input.retiredInboundSources]) {
+    if (looked.files.has(src) || looked.repo.has(src) || now - retired.at >= input.retiredTtlMs || input.isFreshAtRetired(retired, drafts.byPath.get(src))) {
+      input.retiredInboundSources.delete(src);
+    }
+  }
+  for (const [from, pending] of [...input.pausedRenameConflicts]) {
+    if (!looked.files.has(from) || !drafts.byPath.has(pending.to)) input.clearPausedRenameConflict(from);
+  }
+  if (drafts.level) {
+    for (const path of [...input.reopenedTold.keys()]) {
+      if (!drafts.byPath.has(path)) {
+        input.reopenedTold.delete(path);
+        input.holds.clearReopenedDeleted(path);
+        input.notices?.hide(path, "reopened-deleted");
+        input.ports.choice?.(path, null);
+      }
+    }
+  }
+  for (const path of [...input.noticed]) {
+    if (!looked.files.has(path) || (drafts.level && !drafts.byPath.has(path) && !input.endedMemoHas(path))) input.clearConflict(path);
+  }
+}
+
+export function pruneStaleDraftKeys(input: {
+  paths: ReadonlySet<string>;
+  heldFrom: ReadonlySet<string>;
+  maps: Array<Map<string, unknown>>;
+  deferredUnsaved: Set<string>;
+  unsaved: Map<string, unknown>;
+  clearUnsaved: (path: string) => void;
+}): void {
+  for (const map of input.maps) {
+    for (const path of [...map.keys()]) if (!input.paths.has(path)) map.delete(path);
+  }
+  for (const path of [...input.deferredUnsaved]) if (!input.paths.has(path) && !input.heldFrom.has(path)) input.clearUnsaved(path);
+  for (const path of [...input.unsaved.keys()]) if (!input.paths.has(path) && !input.heldFrom.has(path)) input.unsaved.delete(path);
+}
+
+export async function draftLeftAlone(input: {
+  looked: Looked;
+  path: string;
+  ports: StayPorts;
+  activity: Activity;
+  policyTable: Record<import("../status").NotePhase, { blocksInbound: boolean; blocksInboundAllowLive: boolean }>;
+  recentMs: number;
+  wakeAt: (ms: number) => void;
+  options?: { allowLive?: boolean; transientOnly?: boolean; quietWake?: boolean };
+}): Promise<import("./draft-state").LeftAlone | null> {
+  const { looked, path, ports, activity, options } = input;
+  if (options?.transientOnly !== true) {
+    const doc = ports.documentFor(path);
+    if (doc && ports.disconnected(doc)) return "disconnected";
+    const policy = input.policyTable[ports.phaseOf(path)];
+    if (options?.allowLive === true ? policy.blocksInboundAllowLive : policy.blocksInbound) return "live";
+  }
+  if (activity.isSuspect(path) || activity.isGit(path)) return "tool";
+  const entry = looked.files.get(path);
+  if (entry) {
+    const age = ports.now() - entry.mtime;
+    if (age < input.recentMs) {
+      if (!options?.quietWake) input.wakeAt(input.recentMs - age);
+      return "recent";
+    }
+  }
+  return entry && (await ports.vault.hasUnsavedText(path)) ? "unsaved" : null;
 }

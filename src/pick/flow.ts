@@ -27,6 +27,12 @@ export interface PickerUi {
   bringForward(): boolean;
 }
 
+export interface CopyInProgressState {
+  repo: string;
+  done: number;
+  total: number;
+}
+
 export interface PickerDeps {
   ui: PickerUi;
   settings(): { repo: string; folder: string };
@@ -36,6 +42,7 @@ export interface PickerDeps {
   vaultPaths(): string[];
   unsent(): Promise<number | null>;
   copyIn(files: readonly CopyInFile[], skipped?: readonly string[]): Promise<void>;
+  onCopyProgress?(progress: CopyInProgressState | null): void;
   signedIn(): boolean;
   signIn(): Promise<void>;
   notify(message: string): void;
@@ -60,8 +67,12 @@ export class RepoPicker {
       if (!isRepoName(repo)) return this.deps.notify(CHOOSE_A_REPOSITORY_FIRST);
       const settled = await this.folderFor(repo, this.deps.repoInfo(repo));
       if (settled === null) return;
-      await this.offerCopy(repo, settled);
-      await this.deps.apply({ repo, folder: settled.folder });
+      try {
+        await this.offerCopy(repo, settled);
+        await this.deps.apply({ repo, folder: settled.folder });
+      } finally {
+        this.deps.onCopyProgress?.(null);
+      }
     });
   }
 
@@ -106,9 +117,13 @@ export class RepoPicker {
     const settled = await this.folderFor(repo, prefetched ?? this.deps.repoInfo(repo));
     if (settled === null) return;
     if (!confirmedPublic && settled.isPrivate === false && !(await this.deps.ui.confirmPublic(repo))) return;
-    await this.offerCopy(repo, settled);
-    if (options?.fromLink) await this.deps.apply({ repo, folder: settled.folder }, { fromLink: true });
-    else await this.deps.apply({ repo, folder: settled.folder });
+    try {
+      await this.offerCopy(repo, settled);
+      if (options?.fromLink) await this.deps.apply({ repo, folder: settled.folder }, { fromLink: true });
+      else await this.deps.apply({ repo, folder: settled.folder });
+    } finally {
+      this.deps.onCopyProgress?.(null);
+    }
     this.deps.notify(linked(repo));
   }
 
@@ -141,6 +156,8 @@ export class RepoPicker {
     const every = (await this.deps.listing?.(repo).catch(() => null))?.files.keys() ?? settled.files;
     const leftOut = leftOutKinds([...every].filter((path) => !held.has((settled.folder === "" ? path : `${settled.folder}/${path}`).toLowerCase())));
     if (missing.length === 0 || !(await this.deps.ui.confirmCopyIn({ repo, count: missing.length, hidden, leftOut }))) return;
+    this.deps.onCopyProgress?.({ repo, done: 0, total: missing.length });
     await this.deps.copyIn(missing.map((path) => ({ path: settled.folder === "" ? path : `${settled.folder}/${path}`, doc: { repo, path } })), skipped);
+    this.deps.onCopyProgress?.({ repo, done: missing.length, total: missing.length });
   }
 }

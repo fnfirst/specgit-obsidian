@@ -60,6 +60,7 @@ interface FreshEntry {
   path: string;
   place: string | null;
   opened?: boolean;
+  fromFreshUntitled?: boolean;
 }
 
 interface PluginLocalTracker {
@@ -158,7 +159,7 @@ function recordFresh(tracker: PluginLocalTracker, path: string): void {
   tracker.fresh.set(lower, { path, place });
 }
 
-function recordLocallyCreated(tracker: PluginLocalTracker, path: string): void {
+function recordLocallyCreated(tracker: PluginLocalTracker, path: string, fromFreshUntitled = false): void {
   const lower = path.toLowerCase();
   tracker.locallyCreatedByLower.delete(lower);
   while (tracker.locallyCreatedByLower.size >= MAX_LOCALLY_CREATED) {
@@ -167,7 +168,7 @@ function recordLocallyCreated(tracker: PluginLocalTracker, path: string): void {
     tracker.locallyCreatedByLower.delete(oldestKey);
   }
   const place = tracker.model ? tracker.model.placeNow() : null;
-  tracker.locallyCreatedByLower.set(lower, { path, place });
+  tracker.locallyCreatedByLower.set(lower, { path, place, ...(fromFreshUntitled ? { fromFreshUntitled: true } : {}) });
 }
 
 function deleteLocallyCreated(tracker: PluginLocalTracker, path: string): void {
@@ -188,6 +189,14 @@ function resetTrackerCreated(tracker: PluginLocalTracker): void {
 function trackedFreshEntry(lower: string, currentPlace: string): FreshEntry | null {
   for (const tracker of activeTrackers) {
     const recorded = tracker.fresh.get(lower);
+    if (recorded !== undefined && (recorded.place === currentPlace || recorded.place === null)) return recorded;
+  }
+  return null;
+}
+
+function trackedLocallyCreatedEntry(lower: string, currentPlace: string): FreshEntry | null {
+  for (const tracker of activeTrackers) {
+    const recorded = tracker.locallyCreatedByLower.get(lower);
     if (recorded !== undefined && (recorded.place === currentPlace || recorded.place === null)) return recorded;
   }
   return null;
@@ -573,7 +582,9 @@ export function trackFreshLocalNotes(plugin: Plugin): void {
       }
       const oldLower = oldPath.toLowerCase();
       const recorded = tracker.fresh.get(oldLower);
+      const prevLocallyCreated = tracker.locallyCreatedByLower.get(oldLower);
       const hadLocallyCreated = hasLocallyCreated(tracker, oldPath) || recorded !== undefined;
+      const fromFreshUntitled = recorded !== undefined || (hadLocallyCreated && prevLocallyCreated?.fromFreshUntitled === true);
       deleteLocallyCreated(tracker, oldPath);
       if (
         hadLocallyCreated &&
@@ -582,7 +593,7 @@ export function trackFreshLocalNotes(plugin: Plugin): void {
         tracker.model?.hasForeignDraft?.(file.path) !== true &&
         tracker.model?.hasUnagreedRemoteDraft?.(file.path) !== true
       ) {
-        recordLocallyCreated(tracker, file.path);
+        recordLocallyCreated(tracker, file.path, fromFreshUntitled);
       }
       if (recorded === undefined) {
         if (hadLocallyCreated && isUntitledPath(oldPath)) {
@@ -602,7 +613,9 @@ export function trackFreshLocalNotes(plugin: Plugin): void {
       tracker.quietUntil = Math.max(tracker.quietUntil, now + UNTITLED_RENAME_QUIET_MS);
       armQuietTimer();
       tracker.fresh.delete(oldLower);
-      tracker.fresh.set(file.path.toLowerCase(), { path: file.path, place: recorded.place, opened: true });
+      if (isUntitledPath(file.path)) {
+        tracker.fresh.set(file.path.toLowerCase(), { path: file.path, place: recorded.place, opened: true });
+      }
     }),
   );
   keep(
@@ -671,10 +684,15 @@ export function bindLocalNewModel(plugin: Plugin, model: LocalNewModel): void {
       if (looked !== null) {
         const place = model.placeNow();
         for (const [lower, entry] of [...tracker.fresh]) {
-          if ((entry.place !== null && entry.place !== place) || !model.isLocalOnlyNew(entry.path)) tracker.fresh.delete(lower);
+          if ((entry.place !== null && entry.place !== place) || !isUntitledPath(entry.path) || !model.isLocalOnlyNew(entry.path)) tracker.fresh.delete(lower);
         }
         for (const [, entry] of [...tracker.locallyCreatedByLower]) {
-          if ((entry.place !== null && entry.place !== place) || model.hasRepoFile?.(entry.path) === true || model.hasForeignDraft?.(entry.path) === true) {
+          if (
+            (entry.place !== null && entry.place !== place) ||
+            model.hasRepoFile?.(entry.path) === true ||
+            model.hasForeignDraft?.(entry.path) === true ||
+            !model.isLocalOnlyNew(entry.path)
+          ) {
             deleteLocallyCreated(tracker, entry.path);
           }
         }
@@ -937,5 +955,5 @@ export function isLocalOnlyNew(input: LocalNewInput): boolean {
     }
   }
   if (place !== null && phase === "ready" && states !== null && repoFiles !== null && flight !== null) return true;
-  return fresh !== null;
+  return fresh !== null || (!isUntitledPath(path) && trackedLocallyCreatedEntry(lower, currentPlace)?.fromFreshUntitled === true);
 }

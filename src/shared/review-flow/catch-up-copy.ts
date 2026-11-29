@@ -35,7 +35,7 @@ export const CATCH_UP = {
   confirm: {
     title: "Catch up this review?",
     description:
-      "The published changes are added to your review. Reviewers may be asked to look again. Nothing in your review is removed.",
+      "The published changes are added to your review. Your local edits stay. Reviewers may be asked to look again.",
     confirmLabel: "Catch up",
   },
   failed: "Couldn't catch up with the published version",

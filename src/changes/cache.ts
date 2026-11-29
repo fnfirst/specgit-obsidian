@@ -1,6 +1,7 @@
 import type { LocalState } from "../disk/bases";
+import { stripBom, toLf } from "../disk/line-endings";
 import { hashText } from "../hash";
-import { gitBlobSha } from "./blob-sha";
+import { gitBlobSha, gitBlobShaOfText } from "./blob-sha";
 import {
   DraftLifecycleStore,
   DraftTextSnapshots,
@@ -19,6 +20,7 @@ export interface CacheEntry {
   mtime: number;
   size: number;
   sha: string;
+  lfSha?: string;
   at: number;
   base: string | null;
   sent?: string;
@@ -42,6 +44,7 @@ export interface Gone {
   path: string;
   sha: string;
   base: string | null;
+  sent?: string;
   localOnly?: true;
 }
 
@@ -88,8 +91,20 @@ export const clearSent = (entry: CacheEntry): void => {
   delete entry.sentAt;
 };
 
+const normalizedLfSha = (bytes: ArrayBuffer, sha: string): string | undefined => {
+  const view = new Uint8Array(bytes);
+  const hasBom = view.length >= 3 && view[0] === 0xef && view[1] === 0xbb && view[2] === 0xbf;
+  let hasCr = false;
+  if (!hasBom) {
+    for (let i = 0; i < view.length; i++) if (view[i] === 0x0d) { hasCr = true; break; }
+  }
+  if (!hasBom && !hasCr) return undefined;
+  const lfSha = gitBlobShaOfText(stripBom(toLf(utf8Decoder.decode(view))));
+  return lfSha !== sha ? lfSha : undefined;
+};
+
 const withMeta = (
-  core: Pick<CacheEntry, "mtime" | "size" | "sha" | "at">,
+  core: Pick<CacheEntry, "mtime" | "size" | "sha" | "at" | "lfSha">,
   base: string | null,
   from: CacheEntry | undefined,
 ): CacheEntry => ({
@@ -106,7 +121,7 @@ export const agreedOf = (entry: Pick<CacheEntry, "sha" | "sent" | "agreed">): st
 const isEntry = (value: unknown): value is CacheEntry => {
   if (typeof value !== "object" || value === null) return false;
   const entry = value as Record<string, unknown>;
-  return typeof entry.mtime === "number" && typeof entry.size === "number" && typeof entry.sha === "string" && typeof entry.at === "number" && (entry.base === null || typeof entry.base === "string") && (entry.sent === undefined || typeof entry.sent === "string") && (entry.sentTo === undefined || typeof entry.sentTo === "string") && (entry.agreed === undefined || typeof entry.agreed === "string") && (entry.sentCommit === undefined || typeof entry.sentCommit === "string") && (entry.sentAt === undefined || typeof entry.sentAt === "number") && (entry.same === undefined || typeof entry.same === "string") && (entry.sameBy === undefined || entry.sameBy === "server") && (entry.differs === undefined || typeof entry.differs === "string") && (entry.localOnly === undefined || entry.localOnly === true);
+  return typeof entry.mtime === "number" && typeof entry.size === "number" && typeof entry.sha === "string" && (entry.lfSha === undefined || typeof entry.lfSha === "string") && typeof entry.at === "number" && (entry.base === null || typeof entry.base === "string") && (entry.sent === undefined || typeof entry.sent === "string") && (entry.sentTo === undefined || typeof entry.sentTo === "string") && (entry.agreed === undefined || typeof entry.agreed === "string") && (entry.sentCommit === undefined || typeof entry.sentCommit === "string") && (entry.sentAt === undefined || typeof entry.sentAt === "number") && (entry.same === undefined || typeof entry.same === "string") && (entry.sameBy === undefined || entry.sameBy === "server") && (entry.differs === undefined || typeof entry.differs === "string") && (entry.localOnly === undefined || entry.localOnly === true);
 };
 
 export class FileCache {
@@ -118,6 +133,8 @@ export class FileCache {
   private readonly copied = new Map<string, { sha: string; at: number }>();
   private readonly activeScans = new Set<Set<string>>();
   private readonly activeRenameTargets = new Set<Set<string>>();
+  private restoreGen = 0;
+  private readonly restoredAtGen = new Map<string, number>();
   private dirty = false;
   private pendingSave: (() => void) | null = null;
 
@@ -155,6 +172,7 @@ export class FileCache {
             path: candidate.path,
             sha: candidate.sha,
             base: candidate.base ?? null,
+            ...(typeof candidate.sent === "string" && candidate.sent !== "" ? { sent: candidate.sent } : {}),
             ...(candidate.localOnly === true ? { localOnly: true as const } : {}),
           });
         }
@@ -199,7 +217,14 @@ export class FileCache {
     return this.entries.get(path);
   }
 
+  getRemoved(path: string): Gone | undefined {
+    return this.removed.get(path);
+  }
+
   restoreEntry(path: string, entry: CacheEntry): void {
+    this.restoreGen += 1;
+    this.restoredAtGen.set(path, this.restoreGen);
+    for (const scanDropped of this.activeScans) scanDropped.delete(path);
     this.entries.set(path, { ...entry });
     this.removed.delete(path);
     this.dirty = true;
@@ -239,6 +264,7 @@ export class FileCache {
     pause: () => Promise<void> = () => new Promise((resolve) => window.setTimeout(resolve, 0)),
     clock: () => number = () => performance.now(),
   ): Promise<Scanned> {
+    const startGen = this.restoreGen;
     const scanDropped = new Set<string>();
     const scanRenamedTargets = new Set<string>();
     const next = new Map<string, CacheEntry>();
@@ -275,7 +301,8 @@ export class FileCache {
           this.copied.delete(file.path);
           const base = before?.base ?? this.removed.get(file.path)?.base ?? (written === sha ? sha : null);
           if (base === null) this.snapshots.remember(file.path, utf8Decoder.decode(bytes));
-          next.set(file.path, withMeta({ mtime: file.mtime, size: file.size, sha, at: this.now() }, base, before));
+          const lfSha = normalizedLfSha(bytes, sha);
+          next.set(file.path, withMeta({ mtime: file.mtime, size: file.size, sha, ...(lfSha !== undefined ? { lfSha } : {}), at: this.now() }, base, before));
           this.removed.delete(file.path);
           if (clock() - sliceStart >= SLICE_MS && at < stale.length) {
             await pause();
@@ -293,14 +320,27 @@ export class FileCache {
         if (!entry) continue;
         const live = this.entries.get(file.path);
         if (live && (live.base !== entry.base || live.sent !== entry.sent || live.sentTo !== entry.sentTo || live.agreed !== entry.agreed || live.sentCommit !== entry.sentCommit || live.sentAt !== entry.sentAt || live.localOnly !== entry.localOnly || (live.sha === entry.sha && (live.same !== entry.same || live.sameBy !== entry.sameBy || live.differs !== entry.differs)))) {
-          files.set(file.path, withMeta({ mtime: entry.mtime, size: entry.size, sha: entry.sha, at: entry.at }, live.base, live));
+          files.set(file.path, withMeta({ mtime: entry.mtime, size: entry.size, sha: entry.sha, ...(entry.lfSha !== undefined ? { lfSha: entry.lfSha } : {}), at: entry.at }, live.base, live));
         } else files.set(file.path, entry);
+      }
+      for (const [path, gen] of this.restoredAtGen) {
+        if (gen <= startGen || present.has(path)) continue;
+        const live = this.entries.get(path);
+        if (!live) continue;
+        files.set(path, live);
+        present.add(path);
       }
       const gone: Gone[] = [];
       for (const [path, entry] of this.entries) {
         if (present.has(path) || scanDropped.has(path)) continue;
         const isLocalOnly = entry.localOnly === true && entry.base === null && entry.sent === undefined;
-        const lost: Gone = { path, sha: entry.sha, base: entry.base, ...(isLocalOnly ? { localOnly: true as const } : {}) };
+        const lost: Gone = {
+          path,
+          sha: entry.sha,
+          base: entry.base,
+          ...(entry.sent !== undefined ? { sent: entry.sent } : {}),
+          ...(isLocalOnly ? { localOnly: true as const } : {}),
+        };
         this.removed.delete(path);
         this.removed.set(path, lost);
         gone.push(lost);
@@ -326,6 +366,7 @@ export class FileCache {
     } finally {
       this.activeScans.delete(scanDropped);
       this.activeRenameTargets.delete(scanRenamedTargets);
+      if (this.activeScans.size === 0) this.restoredAtGen.clear();
     }
   }
 
@@ -421,8 +462,8 @@ export class FileCache {
     return this.lifecycle.supersededTargets();
   }
 
-  retireDraftSource(oldPath: string, doomed: DoomedDraftRef | null = null, inbound = false): void {
-    if (this.lifecycle.retireSource(oldPath, this.entries.has(oldPath), doomed, inbound)) {
+  retireDraftSource(oldPath: string, doomed: DoomedDraftRef | null = null, inbound = false, isPresent = this.entries.has(oldPath)): void {
+    if (this.lifecycle.retireSource(oldPath, isPresent, doomed, inbound)) {
       if (!inbound) {
         this.dirty = true;
         this.save();
@@ -432,6 +473,10 @@ export class FileCache {
 
   retiredSources(): ReadonlyMap<string, number> {
     return this.lifecycle.retiredSources();
+  }
+
+  retiredSourceEntries(): ReadonlyMap<string, { at: number; doomed: DoomedDraftRef | null }> {
+    return this.lifecycle.retiredSourceEntries();
   }
 
   noteClosedDraft(path: string, branch: string | null, prNumber: number | null): void {
@@ -570,6 +615,14 @@ export class FileCache {
 
   sentAs(path: string, sha: string | null, to: string | null = null, agreement: { agreed?: string; commit?: string; at?: number } = {}): void {
     if (sha !== null && this.lifecycle.onSent(path, to)) this.dirty = true;
+    if (sha === null) {
+      const gone = this.removed.get(path);
+      if (gone?.sent !== undefined) {
+        const { sent: _removedSent, ...restGone } = gone;
+        this.removed.set(path, restGone);
+        this.dirty = true;
+      }
+    }
     const entry = this.entries.get(path);
     const next: Pick<CacheEntry, "sent" | "sentTo" | "agreed" | "sentCommit" | "sentAt"> =
       sha === null ? {} : { sent: sha, ...(to === null ? {} : { sentTo: to }), ...(agreement.agreed === undefined ? {} : { agreed: agreement.agreed }), ...(agreement.commit === undefined ? {} : { sentCommit: agreement.commit }), ...(agreement.at === undefined ? {} : { sentAt: agreement.at }) };

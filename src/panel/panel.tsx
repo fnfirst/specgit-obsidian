@@ -3,12 +3,12 @@ import { useEffect, useId, useRef, useState } from "preact/hooks";
 import { CommentsTab, type CommentsTabEnv } from "../comments/tab";
 import { EmptyState, Icon, Mark, Wordmark } from "../brand/parts";
 import { Tip, useTipOpen, useTipTouch } from "../brand/tip";
-import { STATUS_CONTROL_TIPS } from "../shared/review-flow";
+import { STATUS_CONTROL_TIPS, statusWho } from "../shared/review-flow";
 import type { OnboardState } from "../onboard/flow";
-import { ChooseRepository, OnboardProgress, type OnboardActions, Welcome } from "./states";
+import { ChooseRepository, CopyInProgress, OnboardProgress, type OnboardActions, Welcome } from "./states";
 import { StayControl } from "./stay-control";
 import { cameInWords } from "../disk/regions";
-import { isNotLive, type NoteWord, phaseOf, wordFor } from "../status";
+import { CHANGED_IN_BOTH_WORD, isNotLive, type NoteWord, phaseOf, statusTip, wordFor } from "../status";
 import { FILE_WORDS, outsideFolderWords } from "../pick/words";
 import type { PanelModel, PanelState, TabId } from "./model";
 import { NEVER, useWatch } from "./use-watch";
@@ -100,14 +100,16 @@ export function Panel({ model, actions, badges = NO_BADGES, comments }: { model:
   if (!state.signedIn || !state.mapped) {
     return (
       <div class="specgit-panel">
-        <Top repo={state.signedIn ? state.repo : ""}>{note && <p class="specgit-state-note" title={note.name}>{note.name}</p>}</Top>
+        <Top repo={state.signedIn ? (state.copyingIn?.repo || state.repo) : ""}>{note && <p class="specgit-state-note" title={note.name}>{note.name}</p>}</Top>
         <div class="specgit-panel-body">
           {onboarding.kind === "running" ? (
             <OnboardProgress phase={onboarding.phase} done={onboarding.done} total={onboarding.total} show={actions.onboard} />
+          ) : state.signedIn && state.copyingIn ? (
+            <CopyInProgress done={state.copyingIn.done} total={state.copyingIn.total} />
           ) : state.signedIn ? (
             <ChooseRepository chooseRepository={actions.chooseRepository} onboarding={onboarding} actions={actions} />
           ) : (
-            <Welcome signIn={actions.signIn} mapped={state.mapped} onboarding={onboarding} actions={actions} />
+            <Welcome signIn={actions.signIn} mapped={state.mapped} onboarding={onboarding} actions={actions} unkeptSessionEnded={state.unkeptSessionEnded} />
           )}
         </div>
       </div>
@@ -142,6 +144,7 @@ const TONES: Record<NoteWord, "quiet" | "live" | "working" | "warn"> = {
   Local: "quiet",
   Offline: "quiet",
   "Connecting…": "working",
+  [CHANGED_IN_BOTH_WORD]: "warn",
   Live: "live",
   "Reconnecting…": "working",
   "Not live": "warn",
@@ -198,7 +201,7 @@ function NotLiveWhy({ status, actions, outdated }: { status: PanelState["status"
       return <p class="specgit-hint" data-testid="not-live-why">{NOT_LIVE.deleted}</p>;
     default:
       if (outdated) return <p class="specgit-hint" data-testid="not-live-why">{outdated}</p>;
-      return <p class="specgit-hint">Disconnect, then Connect Live to try again.</p>;
+      return <p class="specgit-hint">This note couldn't connect live. Try again in a moment.</p>;
   }
 }
 
@@ -224,6 +227,41 @@ function Retrying({ at, disableUntil = null, tryNow }: { at: number | null; disa
   );
 }
 
+function StatePill({ word, status }: { word: NoteWord; status: PanelState["status"] }) {
+  const [open, setOpen] = useTipOpen();
+  const touch = useTipTouch(setOpen);
+  const pill = useRef<HTMLParagraphElement>(null);
+  const tipId = useId();
+  const tip = statusTip(status ?? { phase: "local" });
+  useEffect(() => {
+    setOpen(false);
+  }, [word, tip, setOpen]);
+  return (
+    <>
+      <p
+        ref={pill}
+        class="specgit-state"
+        role="status"
+        tabIndex={0}
+        aria-describedby={open ? tipId : undefined}
+        onPointerEnter={(event: PointerEvent) => event.pointerType !== "touch" && setOpen(true)}
+        onPointerLeave={(event: PointerEvent) => event.pointerType !== "touch" && setOpen(false)}
+        onFocus={(event: FocusEvent) => (event.currentTarget as HTMLElement).matches(":focus-visible") && setOpen(true)}
+        onBlur={() => setOpen(false)}
+        {...touch.handlers}
+      >
+        <span class={`specgit-dot is-${toneFor(word, status)}`} aria-hidden="true" />
+        <span class="specgit-state-word">{word}</span>
+      </p>
+      {open && pill.current && (
+        <Tip id={tipId} anchor={pill.current} testId="header-state-tip">
+          <span>{tip}</span>
+        </Tip>
+      )}
+    </>
+  );
+}
+
 function Header({ state, actions }: { state: PanelState; actions: PanelActions }) {
   const { note, status } = state;
   const word = status ? wordFor(status) : "Local";
@@ -232,14 +270,7 @@ function Header({ state, actions }: { state: PanelState; actions: PanelActions }
     <Top
       repo={state.repo}
       tools={<StayControl on={state.stay} set={actions.setStayConnected} />}
-      bar={
-        note && (
-          <p class="specgit-state" role="status">
-            <span class={`specgit-dot is-${toneFor(word, status)}`} aria-hidden="true" />
-            <span class="specgit-state-word">{word}</span>
-          </p>
-        )
-      }
+      bar={note && <StatePill word={word} status={status} />}
     >
       {note ? noteLines(state, actions, outdated) : state.file ? <FileBlock file={state.file} actions={actions} /> : <NoNote elsewhere={state.elsewhere} repo={state.repo} folder={state.folder} />}
     </Top>
@@ -283,10 +314,21 @@ function NoNote({ elsewhere, repo, folder }: { elsewhere: PanelState["elsewhere"
 
 function noteLines(state: PanelState, actions: PanelActions, outdated: string | null): ComponentChildren {
   const phase = phaseOf(state.status);
+  const choosingBehind = state.status?.choosing === true && state.status?.why === "behind";
   const readOnly = phase === "live" && state.status?.readOnly === true;
-  if (!isNotLive(phase) && !readOnly) return null;
+  const teammates =
+    phase === "live"
+      ? (state.status?.here ?? []).map((one) => one.login || one.name).filter((name): name is string => Boolean(name && name.trim() !== ""))
+      : [];
+  if (!isNotLive(phase) && !choosingBehind && !readOnly && teammates.length === 0) return null;
   return (
     <>
+      {teammates.length > 0 && (
+        <p class="specgit-hint specgit-here" data-testid="header-here" role="status">
+          Editing with {statusWho(teammates)}
+        </p>
+      )}
+      {choosingBehind && <p class="specgit-hint" data-testid="not-live-why">{NOT_LIVE.behind}</p>}
       {isNotLive(phase) && <NotLiveWhy status={state.status} actions={actions} outdated={outdated} />}
       {readOnly && <p class="specgit-hint">You can read this note live but not change it.</p>}
     </>

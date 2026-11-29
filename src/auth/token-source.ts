@@ -15,9 +15,13 @@ export interface TokenSourceOptions {
   auth: Bearer;
   transport: Transport;
   pendingSteps?: (doc: DocumentRef) => readonly AskedStep[];
+  onOutdated?: (message: string) => void;
+  now?: () => number;
 }
 
 const MOST_STEPS = 16;
+const RETIRED_TTL_MS = 10 * 60_000;
+const MAX_RETIRED = 500;
 
 export class RoomTokenError extends AuthError {
   constructor(
@@ -72,24 +76,50 @@ function bridgeHintFrom(body: Record<string, unknown> | null): { waitSeconds?: n
 export class SpecgitTokenSource implements TokenSource {
   private readonly server: string;
   private readonly joinedAt = new Map<string, number>();
+  private readonly retiredPaths = new Map<string, number>();
+  private readonly now: () => number;
 
   constructor(private readonly options: TokenSourceOptions) {
     this.server = normalizeServer(options.server);
+    this.now = options.now ?? Date.now;
   }
 
   private static keyOf(doc: DocumentRef): string {
     return `${doc.repo.toLowerCase()}\n${doc.path}`;
   }
 
-  async roomToken(doc: DocumentRef, options: { session?: string | null; active?: boolean } = {}): Promise<RoomTokenAnswer> {
+  retire(doc: DocumentRef): void {
+    const key = SpecgitTokenSource.keyOf(doc);
+    this.joinedAt.delete(key);
+    this.retiredPaths.delete(key);
+    this.retiredPaths.set(key, this.now());
+    while (this.retiredPaths.size > MAX_RETIRED) {
+      const oldest = this.retiredPaths.keys().next().value;
+      if (oldest === undefined) break;
+      this.retiredPaths.delete(oldest);
+    }
+  }
+
+  private isRetired(key: string): boolean {
+    const at = this.retiredPaths.get(key);
+    if (at === undefined) return false;
+    if (this.now() - at > RETIRED_TTL_MS) {
+      this.retiredPaths.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  async roomToken(doc: DocumentRef, options: { session?: string | null; active?: boolean; create?: boolean } = {}): Promise<RoomTokenAnswer> {
     const [owner, repo, ...rest] = doc.repo.split("/");
     if (!owner || !repo || rest.length > 0) throw new RoomTokenError("unexpected", `"${doc.repo}" isn't a repository name like owner/name.`, 0, null);
     const key = SpecgitTokenSource.keyOf(doc);
 
     const joinedAt = this.joinedAt.get(key);
+    const create = joinedAt === undefined && (options.create === true || this.isRetired(key));
     const asked = (this.options.pendingSteps?.(doc) ?? []).slice(-MOST_STEPS).map(({ id, sent }) => ({ id, sent }));
     const session = joinedAt !== undefined && asked.length > 0 && options.session ? { session: options.session } : {};
-    const body = { provider: GIT_PROVIDER, owner, repo, branch: NOTE_BRANCH, path: doc.path, ...(joinedAt === undefined ? {} : { joinedAt }), ...(asked.length === 0 ? {} : { steps: asked.map((step) => step.id) }), ...session, ...(options.active === true ? { active: true } : {}) };
+    const body = { provider: GIT_PROVIDER, owner, repo, branch: NOTE_BRANCH, path: doc.path, ...(joinedAt === undefined ? {} : { joinedAt }), ...(create ? { create: true } : {}), ...(asked.length === 0 ? {} : { steps: asked.map((step) => step.id) }), ...session, ...(options.active === true ? { active: true } : {}) };
     const answer = await withBearer(this.options.auth, (token) => this.ask(token, body));
     if (answer.status !== 200) throw this.failure(answer);
     return this.joined(key, answer.body, asked);
@@ -159,6 +189,7 @@ export class SpecgitTokenSource implements TokenSource {
       throw new RoomTokenError("unexpected", "specgit couldn't connect that note live just now.", 200, null);
     }
     if (typeof joinedAt === "number") this.joinedAt.set(key, joinedAt);
+    this.retiredPaths.delete(key);
     const failed = body !== null && "steps" in body && steps === null;
     const hint = bridgeHintFrom(body);
     return {
@@ -174,7 +205,9 @@ export class SpecgitTokenSource implements TokenSource {
 
   private failure(answer: Answer): RoomTokenError {
     if (answer.reason === PLUGIN_OUTDATED_CODE || answer.status === 426) {
-      return new RoomTokenError("plugin_outdated", answer.message ?? "This version of specgit is out of date. Update it in Community plugins.", answer.status, answer.reason);
+      const message = answer.message ?? "This version of specgit is out of date. Update it in Community plugins.";
+      this.options.onOutdated?.(message);
+      return new RoomTokenError("plugin_outdated", message, answer.status, answer.reason);
     }
     if (answer.reason === DOCUMENT_DELETED_CODE) {
       const at = answer.body?.deletedAt;

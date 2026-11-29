@@ -16,7 +16,8 @@ export type AuthEvent =
   | { kind: "signed_in"; over: boolean }
   | { kind: "signed_out"; reason: "chosen" | "refused" }
   | { kind: "declined" }
-  | { kind: "failed"; error: AuthError };
+  | { kind: "failed"; error: AuthError }
+  | { kind: "keeping_changed"; on: boolean };
 
 export interface Profile {
   login: string;
@@ -77,7 +78,15 @@ export class SpecgitAuth {
   }
 
   keeping(): SignInKeeping | null {
-    return this.options.storage.keeping();
+    const inner = this.options.storage.keeping();
+    if (inner === null) return null;
+    return {
+      kept: () => inner.kept(),
+      keep: (on) => {
+        inner.keep(on);
+        this.emit({ kind: "keeping_changed", on });
+      },
+    };
   }
 
   isSignedIn(): boolean {

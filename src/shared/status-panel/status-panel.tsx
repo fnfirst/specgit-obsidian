@@ -24,6 +24,7 @@ import {
   githubStatusTone,
   statusBulkResult,
   statusDiscard,
+  statusHydrating,
   statusScopeHeading,
   statusShowMore,
   statusApproveLabel,
@@ -46,6 +47,7 @@ import type { ConfirmQuestion, Lane, PanelAction, PanelHost, PanelMenuItem, Pinn
 
 const NOTICE_MS = 4000;
 const FLASH_MS = 1000;
+const AGE_TICK_MS = 60_000;
 
 const laneWord = (lane: Exclude<Lane, "none">): string => STATUS_CHIPS[lane];
 const GROUP_CARD_ITEMS: readonly StatusGroupMenuItem[] = ["add-reviewer", "move-back", "stop-review"];
@@ -196,6 +198,11 @@ function Skeleton({ model, host }: { model: StatusPanelModel; host: PanelHost })
   return (
     <div className="sp-root" aria-busy="true" data-testid="sp-panel">
       <GithubStatusBand status={model.githubStatus} host={host} />
+      {(model.hydratingCount ?? 0) > 0 ? (
+        <div className="sp-band sp-hydrating" role="status" aria-live="polite" data-testid="sp-hydrating">
+          {statusHydrating(model.hydratingCount!, host.noun)}
+        </div>
+      ) : null}
       <div className="sp-list">
         <SkeletonRows />
       </div>
@@ -233,7 +240,12 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
   const [dialog, setDialog] = useState<{ question: ConfirmQuestion; resolve: (id: string) => void } | null>(null);
   const [shutFor, setShutFor] = useState<StatusNotice | null>(null);
   const [flash, setFlash] = useState<ReadonlySet<string>>(() => new Set(model.start?.flash ?? []));
+  const [ageNow, setAgeNow] = useState<number | null>(null);
   const flashHeld = (model.start?.flash?.length ?? 0) > 0;
+  useEffect(() => {
+    const timer = window.setInterval(() => setAgeNow(Date.now()), AGE_TICK_MS);
+    return () => window.clearInterval(timer);
+  }, []);
   const lastChecked = useRef<string | null>(null);
   const previousLanes = useRef<ReadonlyMap<string, Lane> | null>(null);
 
@@ -429,6 +441,8 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
     offline: !!model.offline,
     busy: !!model.busy,
     running: model.running,
+    ...(model.savingPaths ? { savingPaths: model.savingPaths } : {}),
+    ...(ageNow !== null ? { ageNow } : {}),
     chip,
     checked,
     checkables,
@@ -545,7 +559,9 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
       if (anchor) anchor.click();
     }
     if (start.tip && root) {
-      const anchor = root.querySelector<HTMLElement>(`[data-sp-tip="${start.tip}"]`);
+      const anchor =
+        root.querySelector<HTMLElement>(`[data-sp-tip="${start.tip}"]`) ??
+        root.querySelector<HTMLElement>(`[data-sp-tip^="${start.tip}:"]`);
       if (anchor && start.tip.endsWith(":faces")) {
         const logins = loginsOf(layout.entries.find((entry) => `${entry.item.id}:faces` === start.tip)?.item.here);
         tips.openAt(anchor, start.tip, { picture: "join", name: logins.join(", "), line: STATUS_TIPS.live(logins.length) });
@@ -698,7 +714,8 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
 
   const quiet = !hideList && checked.size > 0;
   const hasOpenRow = !hideList && !model.loading && !model.loadFailed && layout.all.some((entry) => entry.open && entry.item.kind === "doc");
-  const card = layout.pinned ? <PinnedCard pinned={layout.pinned} ctx={ctx} quiet={quiet} hasMore={cardMenu.length > 0} showReason={!hasOpenRow} onButton={onCardButton} onMore={onCardMore} /> : null;
+  const showCardReason = !hasOpenRow || layout.pinned?.state === "offline";
+  const card = layout.pinned ? <PinnedCard pinned={layout.pinned} ctx={ctx} quiet={quiet} hasMore={cardMenu.length > 0} showReason={showCardReason} onButton={onCardButton} onMore={onCardMore} /> : null;
   const scopeHeading = layout.pinned && (layout.all.length > 0 || layout.live.length > 0) ? statusScopeHeading(model.scope) : null;
   const failed = (
     <div className="sp-state">
@@ -722,6 +739,11 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
       {!model.offline && model.rateLimited ? (
         <div className="sp-band sp-offline" role="status" data-testid="sp-rate-limited">
           {model.rateLimited}
+        </div>
+      ) : null}
+      {(model.hydratingCount ?? 0) > 0 ? (
+        <div className="sp-band sp-hydrating" role="status" aria-live="polite" data-testid="sp-hydrating">
+          {statusHydrating(model.hydratingCount!, noun)}
         </div>
       ) : null}
       {notice ? (

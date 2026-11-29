@@ -238,6 +238,7 @@ export class SpecgitSettingTab extends PluginSettingTab {
   private declarative = false;
   private mounted = 0;
   private updating = false;
+  private togglingKeeping = false;
 
   constructor(
     app: App,
@@ -300,7 +301,9 @@ export class SpecgitSettingTab extends PluginSettingTab {
 
   private attach(): void {
     this.openedWith ??= this.host.config.repo;
-    this.stopWatching ??= this.account.onChange(() => this.redraw());
+    this.stopWatching ??= this.account.onChange(() => {
+      if (!this.togglingKeeping) this.redraw();
+    });
     this.stopWatchingSaves ??= this.host.onSaved?.(() => {
       if (this.typing === 0) this.redraw();
     }) ?? null;
@@ -348,7 +351,8 @@ export class SpecgitSettingTab extends PluginSettingTab {
     const signedIn = this.account.signedIn();
     const stayReady = signedIn && isRepoName(this.host.config.repo);
     const stay = this.host.config.stayConnected;
-    return `${STAY.what} ${STAY.whileOpen}${stay || stayReady ? "" : ` ${signedIn ? "Choose a repository first." : "Sign in first."}`}`;
+    const missing = !signedIn ? " Sign in first." : stay || stayReady ? "" : " Choose a repository first.";
+    return `${STAY.what} ${STAY.whileOpen}${missing}`;
   }
 
   private drawBrand(parent: HTMLElement): void {
@@ -437,7 +441,12 @@ export class SpecgitSettingTab extends PluginSettingTab {
           if (keeping === null) return;
           setting.addToggle((toggle) =>
             toggle.setValue(keeping.kept()).onChange((on) => {
-              keeping.keep(on);
+              this.togglingKeeping = true;
+              try {
+                keeping.keep(on);
+              } finally {
+                this.togglingKeeping = false;
+              }
               this.redraw();
             }),
           );
@@ -479,13 +488,14 @@ export class SpecgitSettingTab extends PluginSettingTab {
           name: STAY.name,
           desc: this.stayDesc(),
           render: (setting) => {
-            const stayReady = this.account.signedIn() && isRepoName(this.host.config.repo);
+            const signedIn = this.account.signedIn();
+            const stayReady = signedIn && isRepoName(this.host.config.repo);
             const stay = this.host.config.stayConnected;
             setting.setDesc(this.stayDesc());
             setting.addToggle((toggle) =>
               toggle
-                .setValue(stay)
-                .setDisabled(!stay && !stayReady)
+                .setValue(signedIn && stay)
+                .setDisabled(!signedIn || (!stay && !stayReady))
                 .onChange(async (value) => {
                   await this.host.setStayConnected(value);
                   this.redraw();
@@ -496,7 +506,7 @@ export class SpecgitSettingTab extends PluginSettingTab {
         {
           name: STAY_DRAFTS_WORDS.name,
           desc: STAY_DRAFTS_WORDS.description,
-          visible: () => this.host.config.stayConnected,
+          visible: () => this.account.signedIn() && this.host.config.stayConnected,
           render: (setting) => {
             setting.addDropdown((dropdown) =>
               dropdown

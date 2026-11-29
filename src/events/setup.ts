@@ -7,6 +7,7 @@ export interface EventsSetup {
   api: SpecgitApi;
   repo: () => string;
   signedIn: () => boolean;
+  wakePromptly?: (delayMs?: number) => void;
 }
 
 export function setUpEvents(plugin: Plugin, deps: EventsSetup): LiveEvents {
@@ -15,6 +16,7 @@ export function setUpEvents(plugin: Plugin, deps: EventsSetup): LiveEvents {
     repo: deps.repo,
     signedIn: deps.signedIn,
     hidden: appHidden,
+    ...(deps.wakePromptly ? { wakePromptly: deps.wakePromptly } : {}),
     onWake: (wake) =>
       watchWindows(plugin, (win, on) => {
         on(win.document, "visibilitychange", () => {

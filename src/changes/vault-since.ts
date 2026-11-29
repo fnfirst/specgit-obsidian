@@ -13,6 +13,7 @@ export type SinceView = "yours" | "mine" | "github" | "difference";
 export function viewsOf(compared: Compared): SinceView[] {
   switch (compared.kind) {
     case "here":
+      if (compared.change === "edited" && compared.mainMoved) return ["mine", "github"];
       return compared.change === "edited" || compared.change === "new" ? ["yours"] : [];
     case "github":
       return compared.change === "updated" ? ["github"] : [];

@@ -2,6 +2,7 @@ import { Decoration, type DecorationSet, type EditorView, type PluginValue, type
 import { editorInfoField } from "obsidian";
 import { CaretLayer, type PeerCaret, redrawCarets } from "../cursors/carets";
 import { onLines } from "../cursors/reading";
+import { withoutFinalBreaks } from "../disk/diff";
 import { type Eol, toLf } from "../disk/line-endings";
 import { type DocumentRef, docKey, noteName } from "../mapping";
 import { holdsLineage, lineageOf } from "../room/lineage";
@@ -10,26 +11,11 @@ import { joinFailedWords } from "../status";
 import type { Room } from "../room/room";
 import type { RoomSteps } from "../token-source";
 import type { Stop } from "../room/transport";
-import { Binding } from "./binding";
+import { Binding, ROOM_CHANGE } from "./binding";
 import { DELETED_WORDS } from "../deleted-words";
 import { Join, type Outcome, TOO_LARGE_MESSAGE } from "./join";
 import { isNoteEditor } from "./kind";
-import {
-  announceCameIn,
-  BackgroundParkController,
-  type BoundSession,
-  buildNoteStatus,
-  classifyDocUpdate,
-  createLinkSink,
-  LiveRemoteController,
-  LocalHoldTimer,
-  notifyDeletedOnSpecgit,
-  PhaseFocusController,
-  recordEditorBase,
-  resolveFollowerBind,
-  seedAuthoredLinks,
-  storedEditorBase,
-} from "./note-editor-helpers";
+import { announceCameIn, BackgroundParkController, type BoundSession, buildNoteStatus, classifyDocUpdate, createLinkSink, LiveRemoteController, LocalHoldTimer, notifyDeletedOnSpecgit, PhaseFocusController, recordEditorBase, resolveFollowerBind, seedAuthoredLinks, storedEditorBase } from "./note-editor-helpers";
 import { JOIN_PATIENCE_MS, LOCAL_FALLBACK_MS, MAX_REBINDS, SAID } from "./note-words";
 import { OwnWrites } from "./own-write";
 import { NoteNotices } from "./note-notices";
@@ -78,14 +64,18 @@ export class NoteEditor implements PluginValue {
   private baseOpened = false;
   private readonly localHold = new LocalHoldTimer();
   private localFallback = false;
+  private reconnectingFromFallback = false;
   private pausedFromLive = false;
   private patienceTimedOut = false;
   private behind = false;
   private resolvingRemote = false;
+  private choosing: "none" | "live" | "github" = "none";
   private lastReportedPaused = false;
+  private lastReportedConflictChoice = false;
   private readonly phaseFocus: PhaseFocusController;
   private readonly background: BackgroundParkController;
   private readonly liveRemote: LiveRemoteController;
+  private readonly renameBases = new Map<string, { text: string; at: number }>();
 
   get notePath(): string { return this.path; }
   get hasRoom(): boolean { return this.room !== null; }
@@ -122,7 +112,7 @@ export class NoteEditor implements PluginValue {
       isLiveOrJoining: () => this.phase !== "off" && this.phase !== "local",
       destroyed: () => this.destroyed,
       hasVisibleSibling: () => this.registry.editorsOf(this.path).some((editor) => editor !== this && editor.isEditorVisible()),
-      onReconnect: () => this.matchChoice(),
+      onReconnect: () => this.matchChoice(true),
       onPark: (ref) => (this.services.onBackgroundPark?.(ref), this.dropRoom(true), this.moveTo("local")),
     });
     this.liveRemote = new LiveRemoteController(services, {
@@ -136,8 +126,8 @@ export class NoteEditor implements PluginValue {
       takeRemote: (room, text, notice) => (this.unbind(), this.applyRemoteResolution(room, text, notice, text, true)),
       applyMerged: (room, path, ref, text, base) => {
         this.unbind();
-        this.applyRemoteResolution(room, text, null, base, false);
-        this.saveRemoteResolution(room, path, ref, text, base);
+        const applied = this.applyRemoteResolution(room, text, null, base, false);
+        this.saveRemoteResolution(room, path, ref, applied, base);
       },
       review: (outcome) => (this.unbind(), void this.chooseWhatToKeep(outcome)),
       markBehind: () => this.markBehind(),
@@ -200,6 +190,7 @@ export class NoteEditor implements PluginValue {
   }
 
   private switchLeafFile(nextFile: { path: string } | null, doc: EditorView["state"]["doc"]): void {
+    this.renameBases.clear();
     this.leave();
     this.resetDocument();
     this.ownWrites = new OwnWrites(this.view);
@@ -266,6 +257,9 @@ export class NoteEditor implements PluginValue {
     if (stopChoice) this.watching.push(stopChoice);
     if (this.services.onVisibilityChange) this.watching.push(this.services.onVisibilityChange(() => this.background.changed()));
     if (this.services.onRemoteBranchEvent) this.watching.push(this.services.onRemoteBranchEvent((event) => this.liveRemote.notified(event)));
+    if (this.services.onConflictChoice) {
+      this.watching.push(this.services.onConflictChoice(() => !this.destroyed && this.phase !== "off" && (this.services.hasConflictChoice?.(this.path) === true) !== this.lastReportedConflictChoice && this.report()));
+    }
     const ref = this.services.documentFor(this.path);
     if (ref) this.enter(ref);
   }
@@ -274,6 +268,11 @@ export class NoteEditor implements PluginValue {
     this.ref = ref;
     this.baseOpened = false;
     this.registry.add(this.path, this);
+    if (this.services.isRemoteDeleted?.(this.path, this.view.state.doc.toString()) === true) {
+      this.markDeleted();
+      this.moveTo("locked");
+      return;
+    }
     if (seamless && this.showsItsNote() && this.services.signedIn?.() !== false) {
       this.openGitBase(ref);
       this.connect(ref);
@@ -289,7 +288,7 @@ export class NoteEditor implements PluginValue {
     this.services.gitBases.opened(this.path, ref);
   }
 
-  private matchChoice(): void {
+  private matchChoice(wokeFromPark = false): void {
     const { ref } = this;
     if (this.destroyed || !ref) return;
     const shown = this.showsItsNote();
@@ -305,9 +304,11 @@ export class NoteEditor implements PluginValue {
     this.openGitBase(ref);
     const wanted = this.services.connections.wants(ref);
     if (wanted && this.phase === "local") {
+      let wakingFromPark = wokeFromPark;
       if (this.background.parked) {
         if (!this.isEditorVisible()) return;
         this.background.parked = false;
+        wakingFromPark = true;
       } else if (!this.isEditorVisible() && !this.services.rooms.hasActive(ref) && this.services.rooms.activeCount >= PRESSURE_ROOM_THRESHOLD) {
         this.background.parked = true;
         this.background.hiddenAt = Date.now();
@@ -315,14 +316,14 @@ export class NoteEditor implements PluginValue {
       }
       const fallbackSibling = this.registry.editorsOf(this.path).some((editor) => editor !== this && editor.localFallback);
       if (this.localFallback || fallbackSibling || this.localHold.active) return;
+      const reconnecting = wakingFromPark || this.reconnectingFromFallback;
+      this.reconnectingFromFallback = false;
       this.clearLocalHold();
-      this.connect(ref);
+      this.connect(ref, { reconnecting });
     } else if (!wanted && (this.phase !== "local" || this.room !== null) && this.phase !== "off") {
       this.clearLocalHold();
       this.disconnect();
-    } else if (this.phase === "local") {
-      this.report();
-    }
+    } else if (this.phase === "local") this.report();
   }
 
   private showsItsNote(): boolean {
@@ -331,17 +332,15 @@ export class NoteEditor implements PluginValue {
     return info.file === this.file;
   }
 
-  private connect(ref: DocumentRef): void {
+  private connect(ref: DocumentRef, options: { reconnecting?: boolean } = {}): void {
     if (this.services.signedIn?.() === false) return;
     this.background.reset();
     this.patienceTimedOut = false;
     this.behind = false;
     this.announce = true;
     if (this.services.connections.consumeResuming(ref)) this.join.expectResume();
-    if (!this.services.rooms.hasActive(ref) && this.services.rooms.activeCount >= PRESSURE_ROOM_THRESHOLD) {
-      evictHiddenEditors(this.registry.allEditors(), this.path, () => this.services.rooms.activeCount);
-    }
-    const editable = this.leads() && (this.services.canTypeWhileJoining?.(this.path) ?? this.services.isLocalOnlyNew?.(this.path)) === true;
+    if (!this.services.rooms.hasActive(ref) && this.services.rooms.activeCount >= PRESSURE_ROOM_THRESHOLD) evictHiddenEditors(this.registry.allEditors(), this.path, () => this.services.rooms.activeCount);
+    const editable = this.leads() && !this.mayOnlyRead && (options.reconnecting === true || (this.services.canTypeWhileJoining?.(this.path) ?? this.services.isLocalOnlyNew?.(this.path)) === true);
     this.join.enterJoining(editable ? this.view.state.doc.toString() : null);
     this.joinRoom(this.services.rooms.acquire(ref));
     this.waitForRoom();
@@ -352,11 +351,8 @@ export class NoteEditor implements PluginValue {
 
   private resetRuntime(): void {
     this.clearLocalHold();
-    this.localFallback = false;
-    this.pausedFromLive = false;
-    this.patienceTimedOut = false;
-    this.behind = false;
-    this.resolvingRemote = false;
+    this.localFallback = this.reconnectingFromFallback = this.pausedFromLive = this.patienceTimedOut = this.behind = this.resolvingRemote = false;
+    this.choosing = "none";
   }
 
   private clearReadOnly(): void {
@@ -450,10 +446,10 @@ export class NoteEditor implements PluginValue {
       this.behind = false;
       if (room.state === "ready" && room.bindable) later(() => this.meet());
     }
-    if (this.phase === "joining" && room.bridgeReason === "full" && !room.bindable) {
+    if ((this.phase === "joining" || this.pausedFromLive) && room.bridgeReason === "full" && !room.bindable) {
       const freed = evictHiddenEditors(this.registry.allEditors(), this.path, () => this.services.rooms.activeCount, 0);
       if (freed > 0 && room.state === "joining") room.nudgeBridge(true);
-      else this.giveUp(false);
+      else { if (this.pausedFromLive && this.leads()) this.services.notify(SAID.capEvicted(noteName(this.path)), this.path); this.pausedFromLive = false; this.giveUp(false); }
     }
     if (room.state === "ready" && !this.behind) later(() => this.meet());
     else if (room.state === "failed") {
@@ -485,29 +481,20 @@ export class NoteEditor implements PluginValue {
   private deletedOnSpecgit(): void {
     const text = this.view.state.doc.toString();
     const typed = this.takenText !== null && text !== this.takenText;
+    this.services.onDeleted?.(this.path, text);
     for (const editor of this.registry.editorsOf(this.path)) editor.markDeleted();
     this.holdAll("locked");
     notifyDeletedOnSpecgit(this.services, this.told, this.path, text, typed);
   }
-
   private markDeleted(): void {
     if (this.documentDeleted) return;
     this.documentDeleted = true;
-    later(() => {
-      if (!this.destroyed) this.view.dispatch({ effects: setDeleted.of(true) });
-    });
+    later(() => { if (!this.destroyed) this.view.dispatch({ effects: setDeleted.of(true) }); });
   }
-
   tryTyping(): void {
-    if (this.documentDeleted && this.phase === "locked") {
-      if (this.told.typingDue(this.path, Date.now())) this.services.notify(DELETED_WORDS.typing);
-      return;
-    }
-    if (this.phase === "joining" && !this.joiningEditable && !this.mayOnlyRead) {
-      if (this.told.typingDue(this.path, Date.now())) this.services.notify(SAID.joining);
-    }
+    if (this.documentDeleted && this.phase === "locked") { if (this.told.typingDue(this.path, Date.now())) this.services.notify(DELETED_WORDS.typing); return; }
+    if (this.phase === "joining" && !this.joiningEditable && !this.mayOnlyRead && this.told.typingDue(this.path, Date.now())) this.services.notify(SAID.joining);
   }
-
   private meet(): void {
     if (this.destroyed || !this.room || !this.showsItsNote()) return;
     if (!this.room.bridgeHere) return this.pause();
@@ -516,10 +503,12 @@ export class NoteEditor implements PluginValue {
 
   private follow(next: Room): void {
     const wasFallback = this.localFallback;
+    const wasLive = this.phase === "live";
+    this.review.withdraw();
     this.resetRuntime();
     const key = this.ref ? docKey(this.ref) : null;
     const agreed = this.binding && this.room ? (this.room.vouched ?? "") : null;
-    const keepEditable = this.phase === "joining" && this.joiningEditable && agreed === null && this.leads() && (this.services.canTypeWhileJoining?.(this.path) ?? this.services.isLocalOnlyNew?.(this.path)) === true;
+    const keepEditable = this.leads() && !this.mayOnlyRead && !next.readOnly && (wasLive || (this.phase === "joining" && this.joiningEditable && agreed === null && (this.services.canTypeWhileJoining?.(this.path) ?? this.services.isLocalOnlyNew?.(this.path)) === true));
     if (agreed !== null && agreed !== "" && this.path !== "") this.services.roomAcked?.(this.path, agreed, true);
     this.takenText = this.room ? (this.room.vouched ?? this.room.text.toJSON()) : null;
     const leaving = this.room?.steps ?? null;
@@ -528,6 +517,7 @@ export class NoteEditor implements PluginValue {
     this.unbind();
     this.stops.splice(0).forEach((stop) => stop());
     this.carets?.destroy();
+    if (keepEditable) this.join.enterJoining(this.view.state.doc.toString());
     this.joinRoom(next);
     this.waitForRoom();
     this.moveTo("joining", keepEditable);
@@ -543,7 +533,7 @@ export class NoteEditor implements PluginValue {
     if (this.binding && this.room) {
       this.join.cutOff(this.room.vouched ?? "", false);
       this.unbind();
-      if (this.leads()) this.services.notify(SAID.paused);
+      if (this.leads() && this.view.hasFocus) this.services.notify(SAID.paused);
     }
     this.moveTo("joining");
     this.waitForRoom();
@@ -585,11 +575,14 @@ export class NoteEditor implements PluginValue {
     const editors = this.registry.editorsOf(this.path);
     const targets = editors.length > 0 ? editors : [this];
     for (const editor of targets) {
-      if (editor.localFallback) editor.exitLocalFallback();
-      else if (deadRoom !== null && editor.room === deadRoom) {
+      if (editor.localFallback) {
+        editor.exitLocalFallback();
+        editor.reconnectingFromFallback = true;
+      } else if (deadRoom !== null && editor.room === deadRoom) {
         editor.clearLocalHold();
         editor.pausedFromLive = false;
         editor.dropRoom(true);
+        editor.reconnectingFromFallback = true;
         if (!editor.left && editor.phase !== "off" && editor.phase !== "local") editor.moveTo("local");
       } else editor.clearLocalHold();
     }
@@ -613,6 +606,7 @@ export class NoteEditor implements PluginValue {
 
   private giveUp(timedOut = false): void {
     if (this.phase !== "joining") return;
+    if (timedOut && this.room?.state === "joining" && this.room.bridgeReason === null) this.room.nudgeBridge(false);
     this.patienceTimedOut = timedOut;
     this.join.letOut(this.view.state.doc.toString());
     this.moveTo("offline");
@@ -620,7 +614,7 @@ export class NoteEditor implements PluginValue {
     if (this.services.signedIn?.() === false || this.room?.failureCode === "signed_out") return;
     const problem = this.room?.problem;
     if (problem) this.services.notify(joinFailedWords(problem), this.path);
-    else if (this.room?.state === "ready") this.services.notify(SAID.stillPaused, this.path);
+    else if (this.room?.state === "ready" && this.room.bridgeReason !== "full") this.services.notify(SAID.stillPaused, this.path);
   }
 
   private bindIfReady(): void {
@@ -639,6 +633,8 @@ export class NoteEditor implements PluginValue {
         return this.block(outcome.why);
       case "apart":
         return this.stayLocal(outcome.why);
+      case "retire":
+        this.clearPatience(); this.dropRoom(true); this.moveTo("local"); return;
       case "review":
         return void this.chooseWhatToKeep(outcome);
       case "bind":
@@ -660,7 +656,7 @@ export class NoteEditor implements PluginValue {
     const before = this.view.state.doc.toString();
     const roomBefore = toLf(room.text.toJSON());
     const peers = this.registry.editorsOf(this.path);
-    const pushedLocal = !fromRemote && !room.readOnly && toLf(text) !== roomBefore;
+    const pushedLocal = !fromRemote && !room.readOnly && withoutFinalBreaks(toLf(text)) !== withoutFinalBreaks(roomBefore);
     if (!fromRemote && (this.locallyEdited || peers.some((editor) => editor.locallyEdited) || pushedLocal || this.services.hasLocalEdit?.(this.path, before) === true)) {
       room.markLocalEdit();
     }
@@ -674,9 +670,12 @@ export class NoteEditor implements PluginValue {
     seedAuthoredLinks(this.services, this.path, before, roomBefore, base, git, text);
     const binding = Binding.bind(this.view, room, () => later(() => this.lost(binding)), text, createLinkSink(this.services, () => this.path), this.filePath || this.path, this.preferredEol());
     this.binding = binding;
+    const written = toLf(this.view.state.doc.toString());
     if (room.localEdited) this.services.roomWrote?.(this.path, null);
-    else if (toLf(before) !== toLf(text)) this.services.roomWrote?.(this.path, toLf(text));
+    else if (toLf(before) !== written) this.services.roomWrote?.(this.path, written);
     this.join.bound();
+    if (this.ref) this.renameBases.delete(docKey(this.ref));
+    for (const [key, entry] of this.renameBases) if (Date.now() - entry.at > 60_000) this.renameBases.delete(key);
     if (this.answered !== null) this.services.ownRestarts.settle(this.answered.key, this.answered.steps, true);
     this.answered = null;
     this.moveTo("live");
@@ -699,17 +698,23 @@ export class NoteEditor implements PluginValue {
       editor.clearLocalHold();
       editor.localFallback = false;
     }
+    this.choosing = outcome.other === "github" ? "github" : "live";
     this.setAll("joining");
     for (const editor of this.registry.editorsOf(this.path)) editor.clearPatience();
     if (outcome.other === "github") this.services.notify(SAID.changedInBoth(noteName(this.path)), this.path);
-    const verdict = await this.review.ask(outcome);
+    let verdict: Awaited<ReturnType<Review["ask"]>>;
+    try {
+      verdict = await this.review.ask(outcome);
+    } finally {
+      this.choosing = "none";
+    }
     const room = this.room;
-    if (verdict === "withdrawn" || !room) return;
+    if (verdict === "withdrawn" || !room) return this.report();
     if (verdict === "closed") return this.stayLocal(SAID.declined);
     if (outcome.other === "github" && this.ref) {
       this.behind = false;
-      this.applyRemoteResolution(room, verdict.applied, null, outcome.base, false);
-      this.saveRemoteResolution(room, this.path, this.ref, verdict.applied, outcome.base);
+      const applied = this.applyRemoteResolution(room, verdict.applied, null, outcome.base, false);
+      this.saveRemoteResolution(room, this.path, this.ref, applied, outcome.base);
       return;
     }
     this.bindTo(room, verdict.applied, null, false, undefined, outcome.base);
@@ -723,7 +728,11 @@ export class NoteEditor implements PluginValue {
         this.resolvingRemote = false;
         if (this.destroyed || this.room !== room) return;
         if (room.bindable && !room.bridgeBehind && !this.binding) this.bindTo(room, text, null, false, undefined, base, false);
-        else if (!room.bindable) room.nudgeBridge();
+        else if (!this.binding) {
+          this.join.resolveWith(text, base);
+          if (room.bridgeBehind) this.services.rooms.rejoin(ref);
+          else { this.waitForRoom(); room.nudgeBridge(true); }
+        }
       })
       .catch(() => {
         this.resolvingRemote = false;
@@ -731,14 +740,22 @@ export class NoteEditor implements PluginValue {
       });
   }
 
-  private applyRemoteResolution(room: Room, text: string, notice: string | null, base: string | null, fromRemote: boolean): void {
-    if (room.bindable && (!room.bridgeBehind || fromRemote || !this.services.saveResolved)) return this.bindTo(room, text, notice, false, undefined, base, fromRemote);
+  private applyRemoteResolution(room: Room, text: string, notice: string | null, base: string | null, fromRemote: boolean): string {
+    if (room.bindable && (!room.bridgeBehind || fromRemote || !this.services.saveResolved)) {
+      this.bindTo(room, text, notice, false, undefined, base, fromRemote);
+      const actual = toLf(this.view.state.doc.toString());
+      if (this.path !== "") void Promise.resolve(this.services.writeResolved?.(this.path, actual)).catch(() => undefined);
+      return actual;
+    }
     const cur = this.view.state.doc.toString();
-    if (cur !== text) this.view.dispatch({ userEvent: "set", changes: { from: 0, to: cur.length, insert: text } });
+    if (cur !== text) this.view.dispatch({ changes: { from: 0, to: cur.length, insert: text }, annotations: ROOM_CHANGE });
+    const actual = toLf(this.view.state.doc.toString());
+    if (this.path !== "") void Promise.resolve(this.services.writeResolved?.(this.path, actual)).catch(() => undefined);
     if (notice !== null) this.services.notify(notice);
     this.behind = false;
     this.moveTo("joining");
     this.waitForRoom();
+    return actual;
   }
 
   private markBehind(): void {
@@ -908,10 +925,16 @@ export class NoteEditor implements PluginValue {
     }
     const old = this.ref;
     const wasLive = this.phase === "live" || this.phase === "joining";
+    const priorBase = this.binding !== null && this.phase === "live" && this.room ? this.room.text.toJSON() : (this.session?.recorded ?? this.room?.vouched ?? this.session?.boundBase ?? this.takenText);
+    const now = Date.now();
+    if (old && priorBase !== null) { this.renameBases.set(docKey(old), { text: toLf(priorBase), at: now }); if (this.renameBases.size > 8) this.renameBases.delete(this.renameBases.keys().next().value!); }
     this.leave(true);
     if (old) RoomPool.dropFor(old);
     this.resetDocument();
-    if (old) this.services.connections.move(old, next);
+    const remembered = next ? this.renameBases.get(docKey(next)) : undefined;
+    if (next && remembered !== undefined) { this.renameBases.delete(docKey(next)); if (now - remembered.at <= 60_000) this.join.cutOff(remembered.text, false); }
+    if (old) this.services.connections.move(old, next, { preserveLive: wasLive });
+    if (from !== to && next !== null) this.services.bases.move(from, to);
     if (from !== to) this.services.ownLinks?.moved(from, to);
     this.path = to;
     this.syncFilePath();
@@ -919,34 +942,23 @@ export class NoteEditor implements PluginValue {
     const seamless = wasLive && next !== null && old !== null && next.repo === old.repo && this.services.stayOn?.() === true && !this.services.connections.isDisconnected(next);
     if (next) this.enter(next, seamless);
   }
-
   private resetDocument(): void {
     this.resetRuntime();
-    this.baseOpened = false;
-    this.locallyEdited = false;
-    this.takenText = null;
-    this.refusedTold = false;
+    this.baseOpened = this.locallyEdited = this.refusedTold = false;
+    this.takenText = this.answered = null;
     this.join.forget();
-    this.answered = null;
     if (!this.mayOnlyRead && !this.documentDeleted) return;
     const clearReader = this.mayOnlyRead;
     const clearDeleted = this.documentDeleted;
-    this.mayOnlyRead = false;
-    this.documentDeleted = false;
-    later(() => {
-      if (this.destroyed) return;
-      this.view.dispatch({ effects: [...(clearReader ? [setReader.of(this.mayOnlyRead)] : []), ...(clearDeleted ? [setDeleted.of(this.documentDeleted)] : [])] });
-    });
+    this.mayOnlyRead = this.documentDeleted = false;
+    later(() => { if (!this.destroyed) this.view.dispatch({ effects: [...(clearReader ? [setReader.of(false)] : []), ...(clearDeleted ? [setDeleted.of(false)] : [])] }); });
   }
-
   private deleted(path: string): void {
     if (path !== this.path) return;
+    this.renameBases.clear();
     const old = this.ref;
     this.leave(true);
-    if (old) {
-      RoomPool.dropFor(old);
-      this.services.connections.forget(old);
-    }
+    if (old) { RoomPool.dropFor(old); this.services.connections.forget(old); }
     this.services.ownLinks?.forget(path);
     this.moveTo("off");
   }
@@ -974,7 +986,9 @@ export class NoteEditor implements PluginValue {
   private report(): void {
     if (this.phase === "off") return;
     const paused = this.isPausedOffline();
+    const conflictChoice = this.services.hasConflictChoice?.(this.path) === true;
     this.lastReportedPaused = paused;
-    this.services.report(this.path, buildNoteStatus({ phase: this.phase, room: this.localFallback ? null : this.room, paused, documentDeleted: this.documentDeleted, behind: this.behind, patienceTimedOut: this.patienceTimedOut, stayOn: this.services.stayOn?.() === true }));
+    this.lastReportedConflictChoice = conflictChoice;
+    this.services.report(this.path, buildNoteStatus({ phase: this.phase, room: this.localFallback ? null : this.room, paused, choosing: this.choosing !== "none", choosingBehind: this.choosing === "github", documentDeleted: this.documentDeleted, behind: this.behind, suppressBehind: conflictChoice, patienceTimedOut: this.patienceTimedOut, stayOn: this.services.stayOn?.() === true }));
   }
 }

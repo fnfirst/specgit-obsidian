@@ -10,6 +10,7 @@ import type { Reviewer } from "../review/review-api";
 import { sameLogin } from "../shared/review-flow";
 import { comparedOf, type VaultFile } from "../changes/vault-state";
 import { noteName } from "../mapping";
+import { staleClosedReviewWords } from "../changes/words";
 import { classifyLocalHold, type HeldResolveKind } from "./held-rows";
 import type { Units } from "./panel-model";
 import { groupId } from "./panel-model";
@@ -22,7 +23,6 @@ export type StatusFlows = Pick<
   | "abandon"
   | "abandonGroup"
   | "discard"
-  | "publish"
   | "submit"
   | "approve"
   | "askForChanges"
@@ -38,6 +38,7 @@ export type StatusFlows = Pick<
   | "preview"
   | "settleFromMain"
 > & {
+  publish: (...args: Parameters<ChangesFlows["publish"]>) => Promise<unknown>;
   closeHeldDraft?: (path: string) => Promise<boolean>;
   startNewDraftAfterClose?: (path: string) => Promise<boolean>;
   saveHeldNow?: (path: string) => Promise<boolean>;
@@ -66,12 +67,15 @@ export interface StatusPorts {
   bringInNewer: () => Promise<unknown>;
   bringInDraft: (path: string) => Promise<BroughtDraft>;
   showSince: (path: string, on: boolean) => void;
-  ask: (question: ConfirmQuestion) => Promise<string>;
+  ask: (question: ConfirmQuestion, signal?: AbortSignal) => Promise<string>;
+  subscribe?: (listener: () => void) => () => void;
+  isReviewOpen?: (path: string, group?: string) => boolean;
   confirmCatchUp: (row: ChangeRow, preview: CatchUpPreview | null) => Promise<boolean>;
   editGroup: (id: string | null) => void;
   setReviewers: (next: (was: readonly StatusReviewer[]) => readonly StatusReviewer[]) => void;
   setNotice: (notice: StatusNotice | null) => void;
-  done: (step: "submit" | "publish", id: string) => boolean;
+  snapshotPublished?: () => ReadonlySet<string>;
+  done: (step: "submit" | "publish", id: string, publishedBefore?: ReadonlySet<string>) => boolean;
   refresh: () => Promise<void>;
   busy: () => boolean;
   toast: (title: string, description?: string) => void;
@@ -92,21 +96,72 @@ function actionRowsOf(ports: StatusPorts, units: Units, ids: readonly string[]):
   return [];
 }
 
+async function askWhileOpen(
+  ports: StatusPorts,
+  question: ConfirmQuestion,
+  target: { path: string; group?: string; name?: string },
+): Promise<string> {
+  if (!ports.subscribe || !ports.isReviewOpen) return ports.ask(question);
+  const label = target.name ?? noteName(target.path);
+  if (!ports.isReviewOpen(target.path, target.group)) {
+    ports.toast(staleClosedReviewWords(label));
+    return "";
+  }
+  const abort = new AbortController();
+  let stale = false;
+  const stop = ports.subscribe(() => {
+    if (stale || ports.isReviewOpen!(target.path, target.group)) return;
+    stale = true;
+    stop();
+    abort.abort();
+  });
+  try {
+    const picked = await ports.ask(question, abort.signal);
+    if (stale) {
+      ports.toast(staleClosedReviewWords(label));
+      return "";
+    }
+    return picked;
+  } finally {
+    stop();
+  }
+}
+
 async function resolveHeldRow(ports: StatusPorts, path: string, kind: HeldResolveKind, row: ChangeRow | undefined): Promise<void> {
   const name = noteName(path);
   const { flows } = ports;
-  if (kind === "missing-draft") {
-    const picked = await ports.ask({
-      title: STATUS_RESOLVE.missingDraft.title(name),
-      choices: [
-        { id: "bring-back", label: STATUS_RESOLVE.missingDraft.bringBack, primary: true },
-        { id: "delete-everywhere", label: STATUS_RESOLVE.missingDraft.deleteEverywhere },
-      ],
-    });
+  if (kind === "missing-draft" || kind === "missing-review") {
+    const isReview = kind === "missing-review";
+    const closeId = isReview ? "stop-review" : "delete-everywhere";
+    const closeLabel = isReview ? STATUS_RESOLVE.missingReview.stopReview : STATUS_RESOLVE.missingDraft.deleteEverywhere;
+    const closeConfirm = isReview ? STATUS_RESOLVE.missingReview.stopConfirm : STATUS_RESOLVE.missingDraft.deleteConfirm;
+    const picked = await askWhileOpen(
+      ports,
+      {
+        title: (isReview ? STATUS_RESOLVE.missingReview : STATUS_RESOLVE.missingDraft).title(name),
+        choices: [
+          { id: "bring-back", label: (isReview ? STATUS_RESOLVE.missingReview : STATUS_RESOLVE.missingDraft).bringBack, primary: true },
+          { id: closeId, label: closeLabel },
+        ],
+      },
+      { path, name },
+    );
     if (picked === "bring-back") {
       const brought = await ports.bringInDraft(path);
       if (brought.kind !== "brought" && brought.kind !== "exists") ports.toast(ports.notBrought);
-    } else if (picked === "delete-everywhere") {
+    } else if (picked === closeId) {
+      const confirmed = await askWhileOpen(
+        ports,
+        {
+          title: closeConfirm,
+          choices: [
+            { id: closeId, label: closeLabel, primary: true },
+            { id: "cancel", label: STATUS_RESOLVE.cancel },
+          ],
+        },
+        { path, name },
+      );
+      if (confirmed !== closeId) return;
       if (flows.closeHeldDraft) await flows.closeHeldDraft(path);
       else if (row) await flows.abandon([row]);
     }
@@ -168,11 +223,17 @@ function noticeOf(did: NonNullable<StatusNotice["did"]>, results: ReadonlyArray<
 
 const keyOf = (row: ChangeRow): string => (row.group ? groupId(row.group.id) : row.change.path);
 
+function isCancelledResult(value: unknown): boolean {
+  return value === false || (typeof value === "object" && value !== null && (value as { cancelled?: unknown }).cancelled === true);
+}
+
 async function bulk(ports: StatusPorts, rows: readonly ChangeRow[], step: "submit" | "publish", run: () => Promise<unknown>): Promise<void> {
-  await run();
+  const before = step === "publish" ? ports.snapshotPublished?.() : undefined;
+  const result = await run();
+  if (isCancelledResult(result)) return;
   if (rows.length < 2) return;
   const did = step === "submit" ? "submitted" : "published";
-  ports.setNotice(noticeOf(did, rows.map((row) => ({ id: keyOf(row), ok: ports.done(step, keyOf(row)) }))));
+  ports.setNotice(noticeOf(did, rows.map((row) => ({ id: keyOf(row), ok: ports.done(step, keyOf(row), before) }))));
 }
 
 async function chooseForGroup(ports: StatusPorts, card: ChangeRow): Promise<void> {
@@ -369,7 +430,22 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
       return flows.discard(rowsOf(units, action.ids));
     case "take-out": {
       const card = units.rows.get(action.group);
-      return card ? void (await flows.takeOut(card, action.id)) : undefined;
+      if (!card) return undefined;
+      if (!ports.inVault(action.id)) {
+        const confirmed = await askWhileOpen(
+          ports,
+          {
+            title: STATUS_RESOLVE.groupMember.takeOutConfirm,
+            choices: [
+              { id: "take-out", label: STATUS_RESOLVE.groupMember.takeOut, primary: true },
+              { id: "cancel", label: STATUS_RESOLVE.cancel },
+            ],
+          },
+          { path: action.id, group: action.group },
+        );
+        if (confirmed !== "take-out") return undefined;
+      }
+      return void (await flows.takeOut(card, action.id));
     }
     case "group-together": {
       const made = await flows.createGroup(groupableRows(rowsOf(units, action.ids)));

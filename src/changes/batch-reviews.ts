@@ -57,18 +57,55 @@ export function teammateReview(entries: readonly InFlightBranch[] | undefined, l
   return { by: reviewAuthor(entry)!, branch: entry.branch, prNumber: entry.prNumber ?? null, prUrl: entry.prUrl ?? null, draft: prOf(entry)?.isDraft ?? true };
 }
 
-export function draftOf(entries: readonly InFlightBranch[] | undefined, login: string | null, groups: ReadonlyMap<string, GroupOverview>, saves?: SavesTo): Draft | null {
+export type BatchDraft = Draft & { removedOnBranch?: true };
+
+const isEmptyDiff = (entry: InFlightBranch): boolean => (entry as InFlightBranch & { emptyDiff?: boolean }).emptyDiff === true;
+
+function removedDraftOf(entries: readonly InFlightBranch[], login: string | null, groups: ReadonlyMap<string, GroupOverview>): BatchDraft | null {
+  let groupHit: { entry: InFlightBranch; overview: GroupOverview } | null = null;
+  let ownHit: InFlightBranch | null = null;
+  let otherHit: InFlightBranch | null = null;
+  for (const entry of entries) {
+    if (entry.changedStatus !== "removed") continue;
+    if (isGroupBranch(entry.branch)) {
+      const overview = groups.get(entry.branch);
+      if (overview && groupHit === null) groupHit = { entry, overview };
+      continue;
+    }
+    if (!entry.isReviewBranch) continue;
+    const by = reviewAuthor(entry);
+    if (login !== null && login !== "" && by !== null && sameLogin(by, login)) {
+      if (ownHit === null) ownHit = entry;
+    } else if (otherHit === null) {
+      otherHit = entry;
+    }
+  }
+  if (groupHit) {
+    const { entry, overview } = groupHit;
+    return { branch: entry.branch, blob: null, by: reviewAuthor(entry), lastBy: entry.authorLogin || null, prNumber: overview.prNumber, inGroup: true, viaGroup: true, removedOnBranch: true };
+  }
+  const picked = ownHit ?? otherHit;
+  if (!picked) return null;
+  return { branch: picked.branch, blob: null, by: reviewAuthor(picked), lastBy: picked.authorLogin || null, prNumber: picked.prNumber ?? null, removedOnBranch: true };
+}
+
+export function draftOf(entries: readonly InFlightBranch[] | undefined, login: string | null, groups: ReadonlyMap<string, GroupOverview>, saves?: SavesTo): BatchDraft | null {
   const attributed = withViewerSaveEntries(entries, login);
   if (!attributed || attributed.length === 0) return null;
   const { group, own, branch } = pickFileReview(attributed, login, groups, saves);
   if (group) {
     const mine = branch === null || isGroupBranch(branch) ? null : attributed.find((one) => one.branch === branch);
-    if (!mine) return { branch: group.entry.branch, blob: group.entry.docBlobSha ?? null, by: reviewAuthor(group.entry), lastBy: group.entry.authorLogin || null, prNumber: group.overview.prNumber, inGroup: true, viaGroup: true };
-    return { branch: mine.branch, blob: mine.docBlobSha ?? null, by: reviewAuthor(mine), lastBy: mine.authorLogin || null, prNumber: mine.prNumber ?? null, inGroup: true };
+    if (!mine) {
+      const empty = isEmptyDiff(group.entry);
+      return { branch: group.entry.branch, blob: empty ? null : (group.entry.docBlobSha ?? null), by: reviewAuthor(group.entry), lastBy: group.entry.authorLogin || null, prNumber: group.overview.prNumber, inGroup: true, viaGroup: true, ...(empty ? { removedOnBranch: true as const } : {}) };
+    }
+    const empty = isEmptyDiff(mine);
+    return { branch: mine.branch, blob: empty ? null : (mine.docBlobSha ?? null), by: reviewAuthor(mine), lastBy: mine.authorLogin || null, prNumber: mine.prNumber ?? null, inGroup: true, ...(empty ? { removedOnBranch: true as const } : {}) };
   }
   const entry = openedBy(attributed, login) ?? own ?? (login === null || login === "" ? null : teammateEntry(attributed, login));
-  if (!entry) return null;
-  return { branch: entry.branch, blob: entry.docBlobSha ?? null, by: reviewAuthor(entry), lastBy: entry.authorLogin || null, prNumber: entry.prNumber ?? null };
+  if (!entry) return removedDraftOf(attributed, login, groups);
+  const empty = isEmptyDiff(entry);
+  return { branch: entry.branch, blob: empty ? null : (entry.docBlobSha ?? null), by: reviewAuthor(entry), lastBy: entry.authorLogin || null, prNumber: entry.prNumber ?? null, ...(empty ? { removedOnBranch: true as const } : {}) };
 }
 
 export function removalsByBranch(paths: Readonly<Record<string, readonly InFlightBranch[]>>, vaultPath: (path: string) => string): Map<string, Map<string, string | null>> {

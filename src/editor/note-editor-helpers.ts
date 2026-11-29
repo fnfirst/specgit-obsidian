@@ -171,14 +171,21 @@ export class LiveRemoteController {
         fromLive: true,
       });
       if (outcome.kind === "take-remote") {
-        this.host.takeRemote(after.room, outcome.text, outcome.notifyUpdated ? SAID.updatedOnGithub(noteName(after.path)) : null);
+        if (effectiveRemote.rewritten) this.services.clearRemoteRewritten?.(after.ref);
+        this.host.takeRemote(after.room, outcome.text, null);
+        if (outcome.notifyUpdated) this.services.notify(SAID.updatedOnGithub(noteName(after.path)), after.path);
       } else if (outcome.kind === "merged") {
+        if (effectiveRemote.rewritten) this.services.clearRemoteRewritten?.(after.ref);
         this.host.applyMerged(after.room, after.path, after.ref, outcome.text, outcome.base);
       } else if (outcome.kind === "review") {
         this.host.review({ kind: "review", regions: outcome.regions, fromBase: outcome.fromBase, snapshot: outcome.snapshot, base: outcome.base, other: outcome.other });
       } else if (outcome.kind === "behind") this.host.markBehind();
       else if (outcome.kind === "apart") this.host.stayReadOnly();
       else if (after.room.bridgeBehind) this.host.markBehind();
+      else if (effectiveRemote.rewritten) {
+        this.services.clearRemoteRewritten?.(after.ref);
+        this.services.notify(SAID.updatedOnGithub(noteName(after.path)), after.path);
+      }
     } catch {
       const after = this.host.active();
       if (!abort.signal.aborted && after && after.room === cur.room && after.ref === cur.ref && after.room.bridgeBehind) this.host.markBehind();
@@ -413,12 +420,15 @@ export function buildNoteStatus(input: {
   phase: Exclude<Phase, "off">;
   room: Room | null;
   paused: boolean;
+  choosing?: boolean;
+  choosingBehind?: boolean;
   documentDeleted: boolean;
   behind: boolean;
+  suppressBehind?: boolean;
   patienceTimedOut: boolean;
   stayOn: boolean;
 }): NoteStatus {
-  const { phase, room, paused, documentDeleted, behind, patienceTimedOut, stayOn } = input;
+  const { phase, room, paused, choosing, choosingBehind, documentDeleted, behind, suppressBehind, patienceTimedOut, stayOn } = input;
   const why = (): NonNullable<NoteStatus["why"]> => {
     if (behind || room?.bridgeBehind) return "behind";
     if (room?.readOnly) return "read-only";
@@ -427,16 +437,27 @@ export function buildNoteStatus(input: {
     if (patienceTimedOut && room?.state !== "failed" && room?.problem === null && stayOn) return "timeout";
     return "unreachable";
   };
+  const resolvedWhy = phase === "offline" ? why() : undefined;
+  const reportedPhase = phase === "offline" && suppressBehind === true && resolvedWhy === "behind" ? "local" : phase;
+  const statusWhy =
+    choosing === true && choosingBehind === true
+      ? ("behind" as const)
+      : reportedPhase === "offline" && resolvedWhy !== undefined
+        ? resolvedWhy
+        : reportedPhase === "locked" && documentDeleted
+          ? ("deleted" as const)
+          : undefined;
   return {
-    phase,
+    phase: reportedPhase,
     online: room?.online ?? false,
     readOnly: room?.readOnly ?? false,
     others: room?.others ?? 0,
     ...(room && room.alsoIn !== "" ? { alsoIn: room.alsoIn } : {}),
     ...(room && room.otherPeople.length ? { here: room.otherPeople } : {}),
     ...(paused ? { paused: true } : {}),
-    ...(phase === "offline" ? { why: why() } : phase === "locked" && documentDeleted ? { why: "deleted" as const } : {}),
-    ...(phase === "offline" && room?.retryAt != null ? { retryAt: room.retryAt } : {}),
-    ...(phase === "offline" && room?.bridgeRetryAt != null ? { bridgeRetryAt: room.bridgeRetryAt } : {}),
+    ...(choosing === true ? { choosing: true } : {}),
+    ...(statusWhy !== undefined ? { why: statusWhy } : {}),
+    ...(reportedPhase === "offline" && room?.retryAt != null ? { retryAt: room.retryAt } : {}),
+    ...(reportedPhase === "offline" && room?.bridgeRetryAt != null ? { bridgeRetryAt: room.bridgeRetryAt } : {}),
   };
 }

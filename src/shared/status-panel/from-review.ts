@@ -26,6 +26,7 @@ import type { CheckKind, Lane, StatusDoc, StatusGroup, StatusItem, StatusPerson,
 export interface ReviewFacts {
   isDraft: boolean;
   state: "open" | "closed" | "merged";
+  mergeable?: boolean | null;
   mergeableState: PrMergeableState | null;
   behind?: boolean;
   reviewDecision: PrReviewDecision | null;
@@ -39,6 +40,7 @@ export interface ReviewDetail {
   isDraft?: boolean;
   state?: string;
   merged?: boolean;
+  mergeable?: boolean | null;
   mergeableState?: PrMergeableState | null;
   behind?: boolean;
   reviewPolicy?: { reviewDecision?: PrReviewDecision | null } | null;
@@ -53,7 +55,8 @@ export function factsFromDetail(detail: ReviewDetail): ReviewFacts {
   return {
     isDraft: detail.isDraft === true || detail.state === "draft",
     state: detail.merged || detail.state === "merged" ? "merged" : detail.state === "closed" ? "closed" : "open",
-    mergeableState: detail.mergeableState ?? null,
+    ...(detail.mergeable === undefined ? {} : { mergeable: detail.mergeable }),
+    mergeableState: detail.mergeable === false ? "dirty" : (detail.mergeableState ?? null),
     behind: detail.behind === true,
     reviewDecision: detail.reviewPolicy?.reviewDecision ?? null,
     requestedReviewers: [...(detail.requestedReviewers ?? reviewers.filter((one) => one.state === "requested").map((one) => one.login))],
@@ -142,13 +145,20 @@ export function docItemOf({ entry, branch = null, facts = null, here, viewer, no
   const coWroteTeammateDraft = coWroteDraft && isSomeoneElses(enriched, viewer) && !asksYou;
   const teammate = isSomeoneElses(enriched, viewer) && !asksYou && !coWroteDraft;
   const without = entry.prNumber > 0 && !entry.isDraft ? "in-review" : "draft";
+  const mergeabilityUncomputed =
+    known === null || known.mergeable === null || known.mergeableState === "unknown" || known.mergeableState === null;
+  const draftBehindFallback =
+    known !== null && known.isDraft && !known.behind && known.mergeableState !== "dirty" && known.mergeable !== false;
   const state = pillOf({
     deleted: extra.deleted,
     offline: extra.offline,
     edited: extra.edited,
-    changedInBoth: extra.changedInBoth || (known === null && branch?.prMergeableState === "dirty"),
+    changedInBoth: extra.changedInBoth || known?.mergeable === false || (mergeabilityUncomputed && branch?.prMergeableState === "dirty"),
     held: extra.held,
-    behind: extra.behind || (known === null && branch?.prMergeableState === "behind"),
+    behind:
+      extra.behind ||
+      ((known === null || draftBehindFallback || (known.behind === undefined && known.mergeableState !== "dirty" && known.mergeable !== false)) &&
+        branch?.prMergeableState === "behind"),
     facts: known,
     without,
   });
@@ -157,7 +167,7 @@ export function docItemOf({ entry, branch = null, facts = null, here, viewer, no
     ? undefined
     : asksYou
       ? "approve"
-      : state === "draft" || state === "edited" || (state === "held" && entry.prNumber <= 0)
+      : state === "draft" || state === "edited"
         ? "submit"
         : state === "ready" || state === "deleted"
           ? "publish"
@@ -171,8 +181,18 @@ export function docItemOf({ entry, branch = null, facts = null, here, viewer, no
           ? (known?.reviewers ?? []).filter((one) => one.state === "changes_requested").map((one) => one.login)
           : undefined;
   const ownedByViewer = viewer !== "" && enriched.authorLogin !== null && sameLogin(enriched.authorLogin, viewer);
+  const coldMergeable = branch?.prMergeableState ?? null;
+  const unresolvedCold =
+    coldMergeable === "dirty" ||
+    coldMergeable === "behind" ||
+    coldMergeable === "blocked" ||
+    coldMergeable === "unstable" ||
+    extra.behind === true ||
+    extra.changedInBoth === true ||
+    entry.stage === "conflicts" ||
+    entry.block !== null;
   const lane: Lane | undefined =
-    known === null && ownedByViewer && !teammate && !asksYou && state === "in-review" && entry.prNumber > 0 && !entry.isDraft && entry.requestedReviewers.length === 0 ? "publish" : undefined;
+    known === null && ownedByViewer && !teammate && !asksYou && state === "in-review" && entry.prNumber > 0 && !entry.isDraft && entry.requestedReviewers.length === 0 && !unresolvedCold ? "publish" : undefined;
   const lastCommitAt = branch?.lastCommitAt;
   const changed = lastCommitAt ? Date.parse(lastCommitAt) : extra.changed;
   const whenIso = lastCommitAt || (extra.changed !== undefined && Number.isFinite(extra.changed) && extra.changed > 0 ? new Date(extra.changed).toISOString() : null);
@@ -240,7 +260,12 @@ export function groupItemOf({ overview, entries, facts = null, rooms, viewer, no
   for (const path of overview.paths) for (const one of rooms?.get(path) ?? []) if (!here.has(one.login.toLowerCase())) here.set(one.login.toLowerCase(), one);
   const check: CheckKind | undefined = teammate ? undefined : asksYou ? "approve" : state === "draft" ? "submit" : state === "ready" ? "publish" : undefined;
   const ownedByViewer = viewer !== "" && owners.some((login) => sameLogin(login, viewer));
-  const lane: Lane | undefined = awaitingFacts && ownedByViewer && !teammate && !asksYou && state === "in-review" ? "publish" : undefined;
+  const unresolvedGroupCold =
+    overview.mergeableState === "dirty" ||
+    overview.mergeableState === "blocked" ||
+    overview.hold !== null ||
+    overview.ending !== undefined;
+  const lane: Lane | undefined = awaitingFacts && ownedByViewer && !teammate && !asksYou && state === "in-review" && !unresolvedGroupCold ? "publish" : undefined;
   const words = heldWords(overview);
   return {
     kind: "group",
@@ -302,7 +327,31 @@ export function itemsFromInFlight({ inFlight, facts, rooms, viewer, now, exclude
     if (here.length === 0) continue;
     items.push({ kind: "doc", id: path, name: titleOf(path), people: here.map((one) => one.login), here });
   }
-  return items;
+  return disambiguateDocTitles(items);
+}
+
+export function disambiguateDocTitles(items: readonly StatusItem[]): StatusItem[] {
+  const basesByStem = new Map<string, Set<string>>();
+  for (const item of items) {
+    if (item.kind !== "doc") continue;
+    const stem = titleOf(item.id);
+    const base = basename(item.id);
+    let bases = basesByStem.get(stem);
+    if (!bases) {
+      bases = new Set();
+      basesByStem.set(stem, bases);
+    }
+    bases.add(base);
+  }
+  const colliding = new Set<string>();
+  for (const [stem, bases] of basesByStem) if (bases.size >= 2) colliding.add(stem);
+  if (colliding.size === 0) return [...items];
+  return items.map((item) => {
+    if (item.kind !== "doc") return item;
+    const stem = titleOf(item.id);
+    if (!colliding.has(stem) || item.name !== stem) return item;
+    return { ...item, name: basename(item.id) };
+  });
 }
 
 export function reviewerChips(facts: Pick<ReviewFacts, "reviewers">): StatusReviewer[] {

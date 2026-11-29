@@ -5,7 +5,7 @@ import { AuthError } from "../auth/errors";
 import type { BridgeReason, RoomTokenAnswer } from "../auth/token-source";
 import type { DocumentRef } from "../mapping";
 import { type Lease, rejoinDelay, type SocketPool } from "../network/sockets";
-import { ROOM_DIVERGED_MESSAGE, ROOM_ENDED_REASON, ROOM_OVER_BUDGET, ROOM_TOO_LARGE, sessionSeedClaim } from "../protocol";
+import { ROOM_DELETED_MESSAGE, ROOM_DIVERGED_MESSAGE, ROOM_ENDED_REASON, ROOM_OVER_BUDGET, ROOM_TOO_LARGE, sessionSeedClaim } from "../protocol";
 import type { RoomSteps, RoomToken, TokenSource } from "../token-source";
 import { sameAccount, tokenSub } from "./account";
 import type { BridgeHint } from "./bridge-requests";
@@ -30,7 +30,7 @@ export interface Transport {
   destroy(): void;
 }
 
-export type OpenTransport = (ref: DocumentRef, doc: Y.Doc, awareness: Awareness) => Promise<Transport>;
+export type OpenTransport = (ref: DocumentRef, doc: Y.Doc, awareness: Awareness, options?: { create?: boolean }) => Promise<Transport>;
 
 const FIRST_TOKEN_MAX_AGE_MS = 60_000;
 const BUDGET_SETTLE_MS = 5_000;
@@ -51,7 +51,7 @@ function hintOfToken(token: RoomTokenAnswer): BridgeHint | null {
 }
 
 type ActiveTokenSource = Pick<TokenSource, "roomToken"> & {
-  roomToken(doc: DocumentRef, options?: { session?: string | null; active?: boolean }): Promise<RoomTokenAnswer>;
+  roomToken(doc: DocumentRef, options?: { session?: string | null; active?: boolean; create?: boolean }): Promise<RoomTokenAnswer>;
 };
 
 function tokensFor(
@@ -167,6 +167,7 @@ class HocuspocusTransport implements Transport {
     provider.on("stateless", ({ payload }: { payload: string }) => {
       if (payload === ROOM_DIVERGED_MESSAGE) this.stop("diverged");
       else if (payload === ROOM_TOO_LARGE) this.stop("too_large");
+      else if (payload === ROOM_DELETED_MESSAGE) this.stop("deleted");
       else if (payload === ROOM_OVER_BUDGET) {
         this.budgetRefused = true;
         this.changed();
@@ -323,8 +324,12 @@ export function hocuspocusTransport(
   isActive?: (ref: DocumentRef) => boolean,
 ): OpenTransport {
   const source = tokens as ActiveTokenSource;
-  return async (ref, doc, awareness) => {
-    const first = await source.roomToken(ref, { session: sessionSeedClaim(doc), ...(isActive?.(ref) ? { active: true } : {}) });
+  return async (ref, doc, awareness, options) => {
+    const first = await source.roomToken(ref, {
+      session: sessionSeedClaim(doc),
+      ...(isActive?.(ref) ? { active: true } : {}),
+      ...(options?.create === true ? { create: true } : {}),
+    });
     const lease = sockets.lease(first.url);
     let transport: HocuspocusTransport | null = null;
     const token = tokensFor(

@@ -10,5 +10,5 @@ export const nativeHost = (app: App): Required<Pick<PanelHost, "openMenu" | "con
       items.map((item) => ({ label: item.label, run: item.run, ...(item.danger ? { danger: true } : {}) })),
       () => undefined,
     ),
-  confirm: (question) => askChoices(app, question),
+  confirm: (question, signal) => askChoices(app, question, signal),
 });

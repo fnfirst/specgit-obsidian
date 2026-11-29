@@ -1,7 +1,7 @@
-import { STATUS_HELD_REASONS, STATUS_ROW_BUTTONS, type StatusRowButton } from "../shared/review-flow";
+import { STATUS_HELD_REASONS, STATUS_NO_STEP, type StatusRowButton } from "../shared/review-flow";
 import { STAY_HELD } from "../stay/words";
 
-export type HeldResolveKind = "missing-draft" | "removed-on-github" | "closed-on-github";
+export type HeldResolveKind = "missing-draft" | "missing-review" | "removed-on-github" | "closed-on-github";
 export type LiveDeletePhase = "armed" | "closing" | null;
 
 export interface HeldDecoration {
@@ -11,16 +11,57 @@ export interface HeldDecoration {
   stripCheck?: boolean;
 }
 
-const OFFLINE_RENAME_SUFFIX = `${STATUS_ROW_BUTTONS["resume-sync"]} to update.`;
+const OFFLINE_RENAMED_TO = /^Renamed to (.+) on GitHub\. Resume sync to update\.$/;
+const OFFLINE_RENAMED_FROM = /^Renamed from (.+)\. Resume sync to update\.$/;
+
+const isOfflineRenameHold = (rawHold: string | null): boolean =>
+  rawHold !== null && (OFFLINE_RENAMED_TO.test(rawHold) || OFFLINE_RENAMED_FROM.test(rawHold));
 
 export function isOfflineHold(rawHold: string | null): boolean {
   if (rawHold === null) return false;
-  return rawHold === STAY_HELD.offline || rawHold.startsWith(STATUS_HELD_REASONS.workingOffline) || rawHold.endsWith(OFFLINE_RENAME_SUFFIX);
+  return (
+    rawHold === STAY_HELD.offline ||
+    rawHold === STATUS_HELD_REASONS.workingOfflinePublishedChanged ||
+    rawHold.startsWith(STATUS_HELD_REASONS.workingOffline) ||
+    isOfflineRenameHold(rawHold)
+  );
 }
 
-export function offlineReasonOf(rawHold: string | null): string {
-  if (rawHold !== null && rawHold.endsWith(OFFLINE_RENAME_SUFFIX)) return rawHold;
+export function offlineReasonOf(rawHold: string | null, isNewer = false, publishedChanged = false): string {
+  if (isOfflineRenameHold(rawHold)) return rawHold!;
+  if (publishedChanged) return STATUS_HELD_REASONS.workingOfflinePublishedChanged;
+  if (isNewer) return STATUS_HELD_REASONS.workingOfflineNewerOnGitHub;
   return STATUS_HELD_REASONS.workingOffline;
+}
+
+export function offlineCardReasonOf(rawHold: string | null, isNewer = false, publishedChanged = false): string {
+  if (isOfflineRenameHold(rawHold)) return rawHold!;
+  if (publishedChanged) return STATUS_HELD_REASONS.workingOfflinePublishedChanged;
+  if (isNewer) return STATUS_HELD_REASONS.workingOfflineNewerOnGitHub;
+  return STATUS_NO_STEP.offline.line;
+}
+
+export function offlineRenamedTargetOf(rawHold: string | null): string | null {
+  const match = rawHold?.match(OFFLINE_RENAMED_TO);
+  return match?.[1] ?? null;
+}
+
+export function offlineRenamedFromOf(rawHold: string | null): string | null {
+  const match = rawHold?.match(OFFLINE_RENAMED_FROM);
+  return match?.[1] ?? null;
+}
+
+export function isOfflineRenamePendingTarget(rawHold: string | null): boolean {
+  return rawHold !== null && OFFLINE_RENAMED_FROM.test(rawHold);
+}
+
+export function isBurstHold(rawHold: string | null): boolean {
+  return (
+    rawHold === STAY_HELD.flurry ||
+    rawHold === STAY_HELD.held ||
+    rawHold === STAY_HELD.baseline ||
+    rawHold === STATUS_HELD_REASONS.notSavedYet
+  );
 }
 
 export function missingDraftReasonOf(rawHold: string | null, isNewer: boolean): string {
@@ -71,4 +112,33 @@ export function classifyLocalHold(rawHold: string | null): HeldDecoration | null
     return { reason: rawHold };
   }
   return { reason: rawHold, button: "save-now" };
+}
+
+export function isModelReviewOpen(
+  model: {
+    state(): { phase: string; groups: ReadonlyArray<{ group?: { id: string; overview: { paths: readonly string[] } } }> };
+    draftsKnown?: () => boolean;
+    row(path: string): { entry: unknown } | undefined;
+    unchangedRow(path: string): { entry: unknown } | undefined;
+    flightAnswer(): { paths?: Record<string, ReadonlyArray<{ isReviewBranch?: boolean; changedStatus?: string }>> } | null;
+    vaultPathFor(path: string): string;
+  },
+  docPath: string | null,
+  path: string,
+  group?: string,
+): boolean {
+  const state = model.state();
+  if (state.phase !== "ready") return true;
+  if (typeof model.draftsKnown === "function" && !model.draftsKnown()) return true;
+  if (group !== undefined) {
+    return state.groups.some((card) => card.group !== undefined && `g:${card.group.id}` === group && card.group.overview.paths.includes(path));
+  }
+  if (model.row(path)?.entry != null || model.unchangedRow(path)?.entry != null) return true;
+  const flight = model.flightAnswer();
+  if (!flight?.paths) return false;
+  for (const [repoPath, entries] of Object.entries(flight.paths)) {
+    if (repoPath !== path && repoPath !== docPath && model.vaultPathFor(repoPath) !== path) continue;
+    if (entries.some((one) => one.isReviewBranch && one.changedStatus !== "removed")) return true;
+  }
+  return false;
 }

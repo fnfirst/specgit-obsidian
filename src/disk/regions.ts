@@ -17,7 +17,24 @@ export const isConflict = (region: Region): region is Conflict => region.kind ==
 
 export const conflictsIn = (regions: readonly Region[]): number => regions.filter(isConflict).length;
 
+function firstLineOf(text: string): readonly [string, string] {
+  const idx = text.indexOf("\n");
+  return idx === -1 ? [text, ""] : [text.slice(0, idx), text.slice(idx)];
+}
+
+function extendsLine(longer: string, prefix: string): boolean {
+  return prefix.length > 0 && longer.length > prefix.length && longer.startsWith(prefix) && !/[\p{L}\p{N}_]/u.test(longer[prefix.length]!);
+}
+
 export function both({ mine, theirs }: Conflict): string {
+  const [mHead, mRest] = firstLineOf(mine);
+  const [tHead, tRest] = firstLineOf(theirs);
+  if (tRest !== "" && extendsLine(mHead, tHead)) {
+    return mRest === "" ? `${mine}${tRest}` : `${mine}${mine.endsWith("\n") ? "" : "\n"}${tRest.replace(/^\n/, "")}`;
+  }
+  if (mRest !== "" && extendsLine(tHead, mHead)) {
+    return tRest === "" ? `${tHead}${mRest}` : `${tHead}${mRest}${mRest.endsWith("\n") ? "" : "\n"}${tRest.replace(/^\n/, "")}`;
+  }
   return mine !== "" && theirs !== "" && !mine.endsWith("\n") ? `${mine}\n${theirs}` : mine + theirs;
 }
 

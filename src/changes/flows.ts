@@ -2,7 +2,7 @@ import { changesBetween } from "../disk/merge";
 import { stripBom, toLf } from "../disk/line-endings";
 import { BURST_FROM } from "./burst";
 import type { Shown } from "../disk/regions";
-import { type DocumentRef, noteName } from "../mapping";
+import { type DocumentRef, noteName, uniqueNoteName } from "../mapping";
 import type { MainFile } from "../auth/git-copy";
 import { DELETED_WORDS } from "../deleted-words";
 import { deletedAtOf, isLostAnswerResult, MAIN_MOVED, type ReviewApi, reviewIsOpen, type Reviewer, type StepResult } from "../review/review-api";
@@ -65,8 +65,9 @@ import { mergedWith } from "./note-merge";
 import { inRepoEndings } from "./repo-endings";
 import { SentMemory } from "./sent-memory";
 import { writeCost } from "./write-cost";
-import { CHECKING_WORDS } from "./words";
-import { type ChangeRow, ChangesModel, type Doing, draftEntry } from "./model";
+import { CHECKING_WORDS, closedHeldDraftReviewWords, closedReviewWords, couldntSaveHeldWords, heldSaveNeedsChoiceWords } from "./words";
+import { type ChangeRow, ChangesModel, type Doing, draftEntry, type Looked } from "./model";
+import type { StatusRunning } from "../shared/status-panel";
 import type { SendHooks } from "../stay/types";
 import { type ReadBackDeps, ReadBacks, reviewHolds } from "./read-back";
 import type { AttachmentQuery, Dialogs, FlowDeps } from "./flow-deps";
@@ -78,6 +79,8 @@ import { DraftDeleteController } from "./draft-delete-controller";
 import { closeOneRetiredDraft, type DraftCloseHooks } from "./draft-lifecycle";
 
 const READS: ReadonlySet<string> = new Set(["status", "groups", "mergePreview", "catchUpPreview", "reviewers", "movesKnown"]);
+const SAVE_HELD_KIND: string = "save-held";
+const saveHeldDoing = (paths: readonly string[]): Doing => ({ words: "Saving…", paths, kind: SAVE_HELD_KIND as StatusRunning });
 
 export type Since = { kind: "same" } | { kind: "unreadable" } | { kind: "gone" } | { kind: "changes"; shown: Shown[] };
 
@@ -115,6 +118,9 @@ export class ChangesFlows {
   private readonly uploaded = new Map<string, string | null>();
   private stayOnCheck: (() => boolean) | null = null;
   private readonly deletes: DraftDeleteController;
+  private readonly saveHeldQueue: Array<{ path: string; promise: Promise<boolean>; resolve: (ok: boolean) => void }> = [];
+  private activeSaveHeld: { path: string; promise: Promise<boolean> } | null = null;
+  private drainingSaveHeld = false;
 
   private readonly deps: FlowDeps;
   private lostAnswers = 0;
@@ -186,6 +192,7 @@ export class ChangesFlows {
     this.deletes = new DraftDeleteController({
       deps: () => this.deps,
       stayOn: () => this.stayOnCheck?.() === true,
+      isPausedOffline: (path) => this.deps.isPausedOffline?.(path) === true,
       hooks: () => this.draftCloseHooks(),
       snapshotText: (path) => this.deps.model.snapshotText(path),
       sentRecord: (path) => this.memory.get(path),
@@ -196,6 +203,7 @@ export class ChangesFlows {
       },
     });
     this.deps.model.setOnLocalCreate((path, fromRename) => this.deletes.onLocalCreate(path, fromRename));
+    this.deps.model.setOnLocalRename((_oldPath, newPath) => this.flushSupersededIfReady(newPath));
     this.deps.model.setIsRestoringUndo((path) => this.deletes.isRestoringUndo(path));
     this.auto = new AutoCommitFlows({
       deps: this.deps,
@@ -210,6 +218,7 @@ export class ChangesFlows {
     });
     this.deps.model.onLooked((looked) => {
       if (!looked) return;
+      this.flushReadySuperseded(looked);
       if (this.deletes.hasPendingSupersededRetries()) void this.deletes.retrySuperseded();
       const lateRetired = this.deps.model.takeLateRetiredCloses();
       if (lateRetired.length > 0) void this.deletes.closeLateRetired(lateRetired);
@@ -228,6 +237,27 @@ export class ChangesFlows {
 
   noteLocalDelete(path: string, snapshot?: string): void {
     this.deletes.noteLocalDelete(path, snapshot);
+  }
+
+  private flushSupersededIfReady(target: string, looked?: Looked): void {
+    if (this.deps.model.draftRenameSources(target).length === 0) return;
+    if (!this.deps.vault.exists(target)) return;
+    const entry = looked ? looked.files.get(target) : (this.deps.model.cacheEntry(target) ?? undefined);
+    const rowReview = this.deps.model.row(target)?.review ?? null;
+    const hasOpenDraft =
+      looked?.drafts?.byPath.has(target) === true ||
+      this.deps.model.draftFor(target) !== undefined ||
+      (rowReview !== null && reviewIsOpen(rowReview));
+    const hasSent = entry?.sent !== undefined;
+    if (hasOpenDraft || hasSent || this.deps.model.hasRepoFile(target)) {
+      void this.deletes.closeSupersededFor(target, this.deps);
+    }
+  }
+
+  private flushReadySuperseded(looked: Looked): void {
+    for (const target of this.deps.model.pendingDraftRenames().keys()) {
+      this.flushSupersededIfReady(target, looked);
+    }
   }
 
   private draftCloseHooks(): DraftCloseHooks {
@@ -298,6 +328,7 @@ export class ChangesFlows {
       if (this.lostAnswers > 0 && !this.unsureTold) this.deps.dialogs.toast(LOST_ANSWER_TITLE, LOST_ANSWER_DESCRIPTION);
       this.model.setBusy(false);
       void this.model.refresh();
+      if (!this.drainingSaveHeld && this.saveHeldQueue.length > 0) void this.drainSaveHeldQueue();
     }
   }
 
@@ -530,16 +561,39 @@ export class ChangesFlows {
           return automatic ? { ok: false, unreadable: true, message: GONE_FROM_VAULT } : { ok: false, message: GONE_FROM_VAULT };
         }
         const savedSoleOwn = viewer === "" ? savedAuthor === null : savedAuthor !== null && !isAnotherAuthor(savedAuthor, viewer);
-        deps.model.updateDoomedDraft(change.path, { prNumber: savedPrNum, branch: savedBranchName, sha: savedSha });
-        const safeKnown = savedSoleOwn ? { prNumber: savedPrNum, branch: savedBranchName, authorLogin: savedAuthor } : undefined;
+        const savedDoomed = {
+          prNumber: savedPrNum,
+          branch: savedBranchName,
+          sha: savedSha,
+          ...(savedAuthor !== null ? { authorLogin: savedAuthor } : {}),
+        };
+        deps.model.updateDoomedDraft(change.path, savedDoomed);
+        const safeKnown = savedSoleOwn ? { prNumber: savedPrNum, branch: savedBranchName, authorLogin: savedAuthor, fromSave: true } : undefined;
         const closedRetired = await closeOneRetiredDraft(change.path, deps, this.draftCloseHooks(), safeKnown);
-        if (closedRetired && !deps.vault.exists(change.path)) deps.model.retireDraftSource(change.path);
+        if (closedRetired && !deps.vault.exists(change.path)) deps.model.retireDraftSource(change.path, savedDoomed);
         return automatic ? { ok: false, unreadable: true, message: GONE_FROM_VAULT } : { ok: false, message: GONE_FROM_VAULT };
       }
       if (!deps.vault.exists(change.path)) {
         if (this.stayOnCheck?.() === true) {
-          deps.model.noteLiveLocalDelete(change.path, false);
-          await this.deletes.closeDoomed(change.path, deps, { allowArmed: true });
+          const savedPrObj = saved.body.pr as { number?: unknown } | null | undefined;
+          const savedPrNum = typeof savedPrObj?.number === "number" && savedPrObj.number > 0 ? savedPrObj.number : null;
+          const savedBranchName = typeof saved.body.reviewBranch === "string" && saved.body.reviewBranch !== "" ? saved.body.reviewBranch : null;
+          const savedSha = typeof saved.body.contentSha === "string" && saved.body.contentSha !== "" ? saved.body.contentSha : gitBlobShaOfText(outgoing);
+          const sentTo = savedPrNum !== null ? (`pr:${savedPrNum}` as const) : null;
+          deps.model.learnSent(change.path, savedSha, sentTo, { agreed: savedSha });
+          if (deps.model.doomedDraftFor(change.path)?.armed === true) {
+            deps.model.updateDoomedDraft(change.path, { prNumber: savedPrNum, branch: savedBranchName, sha: savedSha });
+            this.deletes.recordArmedSave(change.path, savedSha, sentTo);
+          } else {
+            this.deletes.noteLocalDelete(change.path, outgoing);
+            if (deps.model.doomedDraftFor(change.path)?.armed === true) {
+              deps.model.updateDoomedDraft(change.path, { prNumber: savedPrNum, branch: savedBranchName, sha: savedSha });
+              this.deletes.recordArmedSave(change.path, savedSha, sentTo);
+            } else {
+              deps.model.noteLiveLocalDelete(change.path, false);
+              await this.deletes.closeDoomed(change.path, deps, { allowArmed: true });
+            }
+          }
         }
         return automatic ? { ok: false, unreadable: true, message: GONE_FROM_VAULT } : { ok: false, message: GONE_FROM_VAULT };
       }
@@ -646,6 +700,7 @@ export class ChangesFlows {
     if (holds === null) return { ok: false, unreadable: true, message: UNREADABLE(noteName(doc.path)) };
     if (!holds) return { ok: false, held: true };
     await memory.accepted(path, text, text, null, { reviewBranch: existing.reviewBranch, pr: existing.pr });
+    await this.deletes.closeSupersededFor(path, this.deps);
     return { ok: true, expectMain: null };
   }
 
@@ -680,6 +735,7 @@ export class ChangesFlows {
     const renamed = await this.deps.review.rename(from, doc.path, old.sha);
     if (renamed.ok) {
       await this.memory.accepted(change.path, old.text, old.text, null, renamed.body);
+      await this.deletes.closeSupersededFor(change.path, this.deps);
       return { ok: true, expectMain: null };
     }
     const transient = transientFailure(renamed, COULDNT_FINISH);
@@ -977,17 +1033,17 @@ export class ChangesFlows {
     return { rows, held, gone, expectOf };
   }
 
-  async publish(asked: readonly ChangeRow[], options: { document?: boolean; asked?: true; knownPerFile?: true; countedRenames?: true } = {}): Promise<void> {
+  async publish(asked: readonly ChangeRow[], options: { document?: boolean; asked?: true; knownPerFile?: true; countedRenames?: true } = {}): Promise<boolean> {
     const { rows: ready, held, expectOf } = await this.busy(() => this.readToPublish(asked), { words: CHECKING_WORDS, paths: asked.map((row) => row.change.path) });
     let rows = ready;
-    if (rows.length === 0) return;
+    if (rows.length === 0) return false;
     if (held.length) {
       await this.alert({
         title: "Not deleted",
         description: `${names(held)} ${held.length === 1 ? "was" : "were"} changed on GitHub after you last had ${held.length === 1 ? "it" : "them"}, or couldn't be checked just now. Deleting could remove someone's newer work, so nothing was deleted. Restore ${held.length === 1 ? "it" : "them"} to see the change, or delete ${held.length === 1 ? "it" : "them"} in specgit.`,
       });
       rows = rows.filter((row) => !held.includes(row));
-      if (rows.length === 0) return;
+      if (rows.length === 0) return false;
     }
     const toDelete = rows.filter((row) => row.change.kind === "deleted" && !row.group);
     const others = rows.filter((row) => !toDelete.includes(row));
@@ -1006,10 +1062,10 @@ export class ChangesFlows {
       countedRenames = countRenames;
       const fresh = this.freshOf(others.filter((row) => countRenames || !sets.includes(row)));
       const choice = await this.askSeparate(fresh, false, countRenames);
-      if (choice === "cancel") return;
+      if (choice === "cancel") return false;
       if (choice === "group") {
         const grouped = await this.groupThem(fresh);
-        if (!grouped) return;
+        if (!grouped) return false;
         return this.publish([grouped, ...rows.filter((row) => !fresh.includes(row) || row.change.kind === "renamed")], { ...options, asked: true, ...(knownPerFile ? { knownPerFile: true as const } : {}), ...(countedRenames ? { countedRenames: true as const } : {}) });
       }
     }
@@ -1017,23 +1073,30 @@ export class ChangesFlows {
     const hasBoard = others.some((row) => (row.group ? row.group.files.some((file) => /\.canvas$/i.test(file.path)) : /\.canvas$/i.test(row.change.path)));
     const hasNote = others.some((row) => (row.group ? row.group.files.some((file) => !/\.canvas$/i.test(file.path)) : !/\.canvas$/i.test(row.change.path)));
     const withBoard = hasBoard && hasNote;
+    const allNames = rows.map((row) => unitLabel(row.unit, () => noteName(row.change.path)));
+    const totalCount = rows.reduce((n, row) => n + documentsIn(row.unit), 0);
     const words = group
       ? { ...groupPublishWords(group), confirm: "Publish" }
       : options.document
         ? publishConfirm("note")
         : setPublishConfirm(
-            others.map((row) => unitLabel(row.unit, () => noteName(row.change.path))),
-            others.reduce((n, row) => n + documentsIn(row.unit), 0),
+            allNames,
+            totalCount,
             withBoard,
             this.model.publishQuota(),
             0,
             others.length,
+            toDelete.length,
           );
-    if (others.length > 0 && !(await this.deps.dialogs.confirm({ title: words.title, description: words.description, confirmLabel: words.confirm }))) return;
-    if (toDelete.length && !(await this.confirmDeletes(toDelete))) return;
-    if (others.length === 1 && toDelete.length === 0) return this.publishSingle(others[0]!);
+    if (others.length > 0 && !(await this.deps.dialogs.confirm({ title: words.title, description: words.description, confirmLabel: words.confirm }))) return false;
+    if (toDelete.length && !(await this.confirmDeletes(toDelete))) return false;
+    if (others.length === 1 && toDelete.length === 0) {
+      await this.publishSingle(others[0]!);
+      return true;
+    }
     const moves = knownPerFile ? [] : this.moving.renamesFor(others, toDelete);
     await this.publishSet(others.filter((row) => !moves.includes(row)), toDelete, expectOf, rows, moves, countedRenames);
+    return true;
   }
 
   private async publishSingle(row: ChangeRow): Promise<void> {
@@ -1266,12 +1329,27 @@ export class ChangesFlows {
     for (const row of rows) {
       const shown = row.entry?.prNumber;
       const expected = expectPr === null ? undefined : (expectPr ?? (row.review?.pr?.group === undefined && shown !== undefined && shown > 0 ? shown : undefined));
+      const draft = this.model.draftFor(row.change.path);
+      const closedPr =
+        expected ??
+        (row.review?.pr && row.review.pr.number > 0 ? row.review.pr.number : null) ??
+        (shown !== undefined && shown > 0 ? shown : null) ??
+        (draft?.prNumber != null && draft.prNumber > 0 ? draft.prNumber : null);
+      const closedBranch = row.review?.reviewBranch ?? draft?.branch ?? null;
       const result = await this.deps.review.abandon(row.doc, step, expected);
       if (!result.ok) return { closed, failed: { row, result } };
       this.uploaded.clear();
       this.memory.forget(row.change.path);
       this.model.learnSent(row.change.path, null);
       this.model.learn(row.change.path, { reviewBranch: null, pr: null });
+      const existsNow = this.deps.vault.exists(row.change.path);
+      this.model.clearInFlightPath(row.change.path, closedBranch, closedPr);
+      this.model.change({
+        kind: "gone",
+        prNumbers: closedPr !== null ? [closedPr] : [],
+        paths: existsNow && closedPr !== null ? [] : [row.doc.path],
+        groupIds: [],
+      });
       closed.push(row);
     }
     return { closed, failed: null };
@@ -1317,6 +1395,7 @@ export class ChangesFlows {
     if (this.model.state().busy || this.model.groupOf(path) !== undefined) return false;
     const doc = this.deps.documentFor(path);
     if (!doc) return false;
+    let wasDraft = true;
     const closedOk = await this.busy(async () => {
       const status = await this.deps.review.status(doc);
       if (status === null) {
@@ -1324,6 +1403,7 @@ export class ChangesFlows {
         return false;
       }
       if (reviewIsOpen(status)) {
+        wasDraft = status.pr?.isDraft !== false;
         const viewer = this.deps.viewerLogin();
         const author = status.pr?.authorLogin ?? null;
         const grouped = Boolean(status.pr?.group) || (status.reviewBranch !== null && isGroupBranch(status.reviewBranch));
@@ -1353,7 +1433,12 @@ export class ChangesFlows {
       this.model.clearLocallyDeleted(path);
       return true;
     }, { words: "Closing…", paths: [path] });
-    if (closedOk) await this.model.refresh();
+    if (closedOk) {
+      this.deps.onSavedHeld?.(path);
+      const name = uniqueNoteName(path);
+      this.deps.dialogs.toast(wasDraft ? closedHeldDraftReviewWords(name) : closedReviewWords(name));
+      await this.model.refresh();
+    }
     return closedOk;
   }
 
@@ -1379,30 +1464,95 @@ export class ChangesFlows {
     return started;
   }
 
-  async saveHeldNow(path: string): Promise<boolean> {
-    if (this.model.state().busy || !this.deps.vault.exists(path)) return false;
+  saveHeldNow(path: string): Promise<boolean> {
+    if (this.activeSaveHeld?.path === path) return this.activeSaveHeld.promise;
+    const queued = this.saveHeldQueue.find((item) => item.path === path);
+    if (queued) return queued.promise;
+    if (!this.deps.vault.exists(path) || !this.deps.documentFor(path)) {
+      this.deps.dialogs.toast(couldntSaveHeldWords(noteName(path)));
+      return Promise.resolve(false);
+    }
+    let resolve!: (ok: boolean) => void;
+    const promise = new Promise<boolean>((done) => {
+      resolve = done;
+    });
+    this.saveHeldQueue.push({ path, promise, resolve });
+    if (this.drainingSaveHeld && this.activeSaveHeld) {
+      this.model.setBusy(true, saveHeldDoing([this.activeSaveHeld.path, ...this.saveHeldQueue.map((item) => item.path)]));
+    } else if (!this.drainingSaveHeld && !this.model.state().busy) {
+      void this.drainSaveHeldQueue();
+    }
+    return promise;
+  }
+
+  private async saveOneHeld(path: string): Promise<boolean> {
+    if (!this.deps.vault.exists(path)) {
+      this.deps.dialogs.toast(couldntSaveHeldWords(noteName(path)));
+      return false;
+    }
     const doc = this.deps.documentFor(path);
-    if (!doc) return false;
-    const saved = await this.busy(async () => {
-      let row = await this.rowForLocalPath(path, doc);
-      if (!row) return false;
-      if (this.model.row(path)) {
-        const read = await this.model.read([row]);
-        row = read[0] ?? row;
-      } else {
-        const status = await this.deps.review.status(doc);
-        if (status !== null) row = { ...row, review: status };
+    if (!doc) {
+      this.deps.dialogs.toast(couldntSaveHeldWords(noteName(path)));
+      return false;
+    }
+    let row = await this.rowForLocalPath(path, doc);
+    if (!row) {
+      this.deps.dialogs.toast(couldntSaveHeldWords(noteName(path)));
+      return false;
+    }
+    if (this.model.row(path)) {
+      const read = await this.model.read([row]);
+      row = read[0] ?? row;
+    } else {
+      const status = await this.deps.review.status(doc);
+      if (status !== null) row = { ...row, review: status };
+    }
+    const group = this.model.groupOf(path);
+    const sent = group ? await this.members.syncAll([row], group.unit.name) : await this.send(row, { afresh: false });
+    if (!sent.ok) {
+      if ("held" in sent) this.deps.dialogs.toast(heldSaveNeedsChoiceWords(noteName(path)));
+      else await this.alert({ title: COULDNT_FINISH, description: sent.message });
+      return false;
+    }
+    return true;
+  }
+
+  private async drainSaveHeldQueue(): Promise<void> {
+    if (this.drainingSaveHeld) return;
+    this.drainingSaveHeld = true;
+    try {
+      while (this.saveHeldQueue.length > 0) {
+        const pendingResolves: Array<() => void> = [];
+        let anySaved = false;
+        const initialPaths = this.saveHeldQueue.map((item) => item.path);
+        await this.busy(async () => {
+          while (this.saveHeldQueue.length > 0) {
+            const item = this.saveHeldQueue.shift()!;
+            this.activeSaveHeld = { path: item.path, promise: item.promise };
+            this.model.setBusy(true, saveHeldDoing([item.path, ...this.saveHeldQueue.map((q) => q.path)]));
+            let saved = false;
+            try {
+              saved = await this.saveOneHeld(item.path);
+            } catch {
+              this.deps.dialogs.toast(couldntSaveHeldWords(noteName(item.path)));
+              saved = false;
+            }
+            if (saved) {
+              anySaved = true;
+              this.deps.onSavedHeld?.(item.path);
+            }
+            if (this.saveHeldQueue.length > 0) item.resolve(saved);
+            else pendingResolves.push(() => item.resolve(saved));
+          }
+          this.activeSaveHeld = null;
+        }, saveHeldDoing(initialPaths));
+        if (anySaved) await this.model.refresh();
+        for (const done of pendingResolves) done();
       }
-      const group = this.model.groupOf(path);
-      const sent = group ? await this.members.syncAll([row], group.unit.name) : await this.send(row, { afresh: false });
-      if (!sent.ok) {
-        if (!("held" in sent)) await this.alert({ title: COULDNT_FINISH, description: sent.message });
-        return false;
-      }
-      return true;
-    }, { words: "Saving…", paths: [path] });
-    if (saved) await this.model.refresh();
-    return saved;
+    } finally {
+      this.activeSaveHeld = null;
+      this.drainingSaveHeld = false;
+    }
   }
 }
 

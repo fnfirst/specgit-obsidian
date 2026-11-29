@@ -1,4 +1,4 @@
-import { CATCH_UP, type CatchUpPreview, isViewersBranch, sameLogin, type SaverStatus, TRY_AGAIN } from "../shared/review-flow";
+import { CATCH_UP, type CatchUpPreview, isViewersBranch, sameLogin, TRY_AGAIN } from "../shared/review-flow";
 import type { ActionAnswer, PanelAction, PanelHost, ReviewFacts, StatusNotice, StatusReviewer } from "../shared/status-panel";
 import { comparedOf, onGitHubFiles, type VaultStates } from "../changes/vault-state";
 import { type Built, panelModelFromVault, type VaultPanelBase, vaultPanelOf } from "./panel-model";
@@ -13,9 +13,14 @@ import { CATCH_UP_HERE } from "../review/words";
 import { viewsOf } from "../changes/vault-since";
 import { type DocumentRef, noteName, pathKind } from "../mapping";
 import type { BroughtDraft } from "../changes/bring-in";
-import { phaseOf, type NoteStatus } from "../status";
+import { isNotLive, phaseOf } from "../status";
+import { outdatedRooms } from "../room/outdated";
+import { ControllerTrackers, saverSignature, SinceView, statusSignature, unchangedSignature } from "./controller-state";
 import { DraftHold, HELD_RECHECK_MS } from "./draft-hold";
+import { isModelReviewOpen, isOfflineHold } from "./held-rows";
 import type { GithubStatusReader } from "./github-status";
+
+export { SinceView };
 
 export const FACTS_PER_REQUEST = 50;
 export const FACTS_FRESH_MS = 120_000;
@@ -47,6 +52,11 @@ export interface StatusEnv {
   offered?: () => readonly string[];
   addOffered?: () => void;
   inVault: (path: string) => boolean;
+  hydratingDraftsCount?: () => number;
+  wasEverInVault?: (path: string) => boolean;
+  isRetiredRenameSource?: (path: string) => boolean;
+  isPendingInboundRenameTarget?: (path: string) => boolean;
+  isRemoteDeleted?: (path: string) => boolean;
   documentFor: (path: string) => DocumentRef | null;
   ask: PanelHost["confirm"];
   openMenu: PanelHost["openMenu"];
@@ -57,73 +67,6 @@ export interface StatusEnv {
   now?: () => number;
   random?: () => number;
   timers?: { set: (run: () => void, ms: number) => unknown; clear: (handle: unknown) => void };
-}
-
-export class SinceView {
-  private open: { path: string; close: () => void } | null = null;
-  private pending: string | null = null;
-  private readonly listeners = new Set<() => void>();
-
-  subscribe = (listener: () => void): (() => void) => {
-    this.listeners.add(listener);
-    return () => void this.listeners.delete(listener);
-  };
-
-  expect(path: string): void {
-    this.pending = path;
-  }
-
-  opened(close: () => void): void {
-    this.open = { path: this.pending ?? "", close };
-    this.pending = null;
-    this.listeners.forEach((listener) => listener());
-  }
-
-  closed(): void {
-    this.open = null;
-    this.listeners.forEach((listener) => listener());
-  }
-
-  isOpenFor(path: string): boolean {
-    return this.open !== null && this.open.path === path;
-  }
-
-  close(): void {
-    this.open?.close();
-  }
-}
-
-function saverSignature(saver: SaverStatus | null): string {
-  return saver ? `${saver.state}\0${saver.reason ?? ""}` : "";
-}
-
-function statusSignature(status: NoteStatus | null): string {
-  const phase = phaseOf(status);
-  const why = status?.why ?? "";
-  const here = status?.here;
-  if (!here || here.length === 0) return why ? `${phase}\0${why}` : phase;
-  return `${phase}\0${why}\0${here.map((one) => `${one.login ?? one.name}\u0001${one.picture ?? ""}`).join("\0")}`;
-}
-
-function unchangedSignature(row: ChangeRow | undefined): string {
-  if (!row?.entry) return "";
-  const { entry, review } = row;
-  const pr = review?.pr;
-  return [
-    row.change.path,
-    entry.prNumber,
-    entry.prUrl,
-    entry.isDraft ? "1" : "0",
-    entry.stage,
-    entry.openComments,
-    entry.requestedReviewers.join(","),
-    pr?.state ?? "",
-    pr?.mergeableState ?? "",
-    pr?.reviewPolicy?.reviewDecision ?? "",
-    pr?.autoMergeEnabled ? "1" : "0",
-    review?.saver?.state ?? "",
-    review?.saver?.reason ?? "",
-  ].join("\0");
 }
 
 export interface StatusView {
@@ -152,6 +95,7 @@ export class StatusController {
   private facts = new Map<number, ReviewFacts>();
   private factsFor = "";
   private readonly holds: DraftHold;
+  private readonly trackers = new ControllerTrackers();
   private seq = 0;
   private asked = "";
   private askedSet = new Set<number>();
@@ -173,6 +117,7 @@ export class StatusController {
   private editing: string | null = null;
   private behind: { path: string; blob: string; behind: boolean } | null = null;
   private previewing = "";
+  private previewPath: string | null = null;
   private version = 0;
   private vaultVersion = 0;
   private vaultBuilt: { key: unknown[]; value: VaultPanelBase } | null = null;
@@ -213,6 +158,7 @@ export class StatusController {
     this.stops.push(env.model.subscribe(() => this.modelChanged()));
     this.stops.push(env.model.onDraftMoved((prNumber, isDraft, requestedReviewers) => this.holdDraft(prNumber, isDraft, requestedReviewers)));
     this.stops.push(env.since.subscribe(() => this.changed(false)));
+    this.stops.push(outdatedRooms.subscribe(() => this.changed(false)));
     if (env.githubStatus) {
       this.stops.push(env.githubStatus.subscribe(() => this.changed(false)));
       this.stops.push(env.githubStatus.onRecover(() => this.githubRecovered()));
@@ -228,6 +174,7 @@ export class StatusController {
     this.lastChoices.clear();
     this.cancelRetry();
     this.holds.clear();
+    this.trackers.clear();
     this.stops.forEach((stop) => stop());
     this.listeners.clear();
   }
@@ -371,6 +318,7 @@ export class StatusController {
     this.lastChoices.clear();
     this.cancelRetry();
     this.holds.clear();
+    this.trackers.clear();
   }
 
   private syncNumbers(current: readonly number[]): void {
@@ -424,6 +372,7 @@ export class StatusController {
     const { model } = this.env;
     if (this.vaultBuilt.key[4] !== (this.env.offered?.().length ?? 0)) return true;
     if (this.vaultBuilt.key[5] !== this.env.viewer() || this.vaultBuilt.key[6] !== this.env.folder()) return true;
+    if (this.vaultBuilt.key[9] !== (this.env.hydratingDraftsCount?.() ?? 0)) return true;
     for (const [id, prev] of this.vaultBuilt.value.holdById) if (model.holdOf(id) !== prev) return true;
     for (const [id, prev] of this.vaultBuilt.value.liveDeleteById) if ((typeof model.liveDeleteState === "function" ? model.liveDeleteState(id) : null) !== prev) return true;
     for (const [id, prev] of this.vaultBuilt.value.pausedById) if ((this.env.isPaused?.(id) === true) !== prev) return true;
@@ -483,6 +432,18 @@ export class StatusController {
     return true;
   }
 
+  private trackCurrentFlight(): void {
+    const { model } = this.env;
+    this.trackers.trackFlight(
+      model.flightAnswer(),
+      this.env.viewer(),
+      (one) => model.vaultHas(one),
+      typeof model.sentSha === "function" ? (one) => model.sentSha(one) : undefined,
+      this.draftSigs,
+      this.env.isPaused,
+    );
+  }
+
   private modelChanged(): void {
     if (this.disposed) return;
     this.syncRepo();
@@ -495,6 +456,7 @@ export class StatusController {
     const ended = this.wasBusy && !busy;
     this.wasBusy = busy;
     const dirtyMoved = this.dirtyDraftsMoved();
+    this.trackCurrentFlight();
     if (state.phase === "rate-limited") {
       for (const number of dirtyMoved) this.pendingRefresh.add(number);
     } else if (ended || this.fullRefreshPending) {
@@ -529,6 +491,7 @@ export class StatusController {
     this.syncRepo();
     void this.env.githubStatus?.refresh();
     const dirtyMoved = this.dirtyDraftsMoved();
+    this.trackCurrentFlight();
     if (this.env.model.state().phase === "rate-limited") {
       for (const number of dirtyMoved) this.pendingRefresh.add(number);
       return;
@@ -610,7 +573,7 @@ export class StatusController {
           else if (answer !== null) backedOff = answer;
           break;
         }
-        for (const [number, detail] of answer) next.set(number, factsOf(detail));
+        for (const [number, detail] of answer) next.set(number, this.trackers.reconcileFact(number, factsOf(detail), this.draftSigs.get(number) ?? ""));
       }
       if (this.disposed || this.env.repo() !== repo) return;
       if (complete) {
@@ -656,8 +619,8 @@ export class StatusController {
     return this.reading;
   }
 
-  private preview(): void {
-    const path = this.env.activePath();
+  private preview(targetPath?: string | null): void {
+    const path = targetPath !== undefined ? targetPath : this.env.activePath();
     const state = this.env.model.state();
     const row = path === null ? undefined : this.env.model.row(path);
     if (!path || !row || !row.entry || state.busy) return;
@@ -667,7 +630,20 @@ export class StatusController {
     this.previewing = key;
     void this.env.flows.preview(row.doc).then((answer: CatchUpPreview | null) => {
       if (this.disposed || this.previewing !== key) return;
-      this.behind = { path, blob: answer?.kind === "behind" ? answer.mainBlob : "", behind: answer?.kind === "behind" };
+      if (answer?.kind === "behind" && answer.merge === "conflicts") {
+        this.trackers.notePreviewConflict(path, row.entry!.prNumber, draftSig);
+        this.behind = { path, blob: "", behind: false };
+        this.changed();
+        return;
+      }
+      if (answer?.kind === "up_to_date" || answer?.kind === "no_review") {
+        this.trackers.clearPreviewConflict(path, row.entry!.prNumber);
+        this.behind = { path, blob: "", behind: false };
+        this.changed();
+        return;
+      }
+      const isBehind = answer?.kind === "behind" && !this.trackers.hasConfirmedConflict(row.entry!.prNumber, draftSig);
+      this.behind = { path, blob: isBehind ? answer.mainBlob : "", behind: isBehind };
       this.changed(false);
     });
   }
@@ -739,15 +715,31 @@ export class StatusController {
     }
     const state = model.state();
     const vault = model.vault();
+    const flight = model.flightAnswer();
     const viewer = this.env.viewer();
     const linked = this.env.folder();
+    const stay = view ? view.state.stay : this.env.stayOn?.() === true;
+    const hydratingDraftsCount = this.env.hydratingDraftsCount?.() ?? 0;
     const offered = this.env.offered?.().length ?? 0;
     const active = this.activeFile(view);
     const path = active?.path ?? null;
+    if (path !== this.previewPath) {
+      this.previewPath = path;
+      if (path !== null) this.preview(path);
+    }
     const liveCapable = active?.liveCapable ?? true;
-    const hold = path !== null ? model.holdOf(path) : null;
+    const holdOf = (one: string): string | null => {
+      const row = model.row(one);
+      const unsentSha =
+        row && row.entry === null && row.review === null && (typeof model.sentSha !== "function" || model.sentSha(one) !== row.change.sha)
+          ? row.change.sha
+          : null;
+      return this.trackers.effectiveHold(one, model.holdOf(one), stay, unsentSha);
+    };
+    const hold = path !== null ? holdOf(path) : null;
     const activeLiveDelete = path !== null && typeof model.liveDeleteState === "function" ? model.liveDeleteState(path) : null;
-    const vaultKey: unknown[] = [state, this.facts, this.vaultVersion, vault, offered, viewer, linked, this.editing];
+    this.trackCurrentFlight();
+    const vaultKey: unknown[] = [state, this.facts, this.vaultVersion, vault, offered, viewer, linked, this.editing, this.trackers.flightSignature(), hydratingDraftsCount, stay];
     let learnedExpired = false;
     if (this.vaultBuilt !== null) {
       for (const one of this.vaultBuilt.value.learnedProtected) {
@@ -764,7 +756,8 @@ export class StatusController {
       !learnedExpired &&
       !(path !== null && !this.vaultBuilt.value.looseByPath.has(path) && this.vaultBuilt.value.holdById.has(path) && hold !== this.vaultBuilt.value.holdById.get(path)) &&
       !(path !== null && this.vaultBuilt.value.liveDeleteById.has(path) && activeLiveDelete !== this.vaultBuilt.value.liveDeleteById.get(path)) &&
-      !(path !== null && this.vaultBuilt.value.pausedById.has(path) && (this.env.isPaused?.(path) === true) !== this.vaultBuilt.value.pausedById.get(path));
+      !(path !== null && (this.env.isPaused?.(path) === true || isOfflineHold(hold)) !== (this.vaultBuilt.value.pausedById.get(path) === true)) &&
+      ![...this.vaultBuilt.value.pausedById.keys()].some((one) => !(this.env.isPaused?.(one) === true || isOfflineHold(holdOf(one))));
     let vaultBase: VaultPanelBase;
     if (vaultMatches) {
       vaultBase = this.vaultBuilt!.value;
@@ -779,18 +772,23 @@ export class StatusController {
           views.set(file.path, viewsOf(compared).flatMap((one) => (one === "github" || one === "difference" ? [one] : [])));
         }
       }
+      for (const conflictPath of this.trackers.previewConflictPaths((one) => {
+        const prNumber = model.row(one)?.entry?.prNumber;
+        return prNumber === undefined ? undefined : { prNumber };
+      }, this.draftSigs)) {
+        both.add(conflictPath);
+      }
       const toldById = new Map<string, string | null>();
-      const flight = model.flightAnswer();
       vaultBase = vaultPanelOf({
         state,
         viewer,
         now: this.now(),
-        facts: this.holds.apply(this.facts),
+        facts: this.trackers.applyStickyFacts(this.holds.apply(this.facts), this.draftSigs),
         flight,
         rooms: model.roomsNow(),
         vaultHas: (one) => model.vaultHas(one),
         docFor: this.env.documentFor,
-        holdOf: (one) => model.holdOf(one),
+        holdOf,
         told: (one) => {
           const words = model.toldWords(one);
           toldById.set(one, words);
@@ -806,7 +804,12 @@ export class StatusController {
         ...(this.env.isPaused ? { isPaused: this.env.isPaused } : {}),
         ...(typeof model.liveDeleteState === "function" ? { liveDeleteState: (one) => model.liveDeleteState(one) } : {}),
         ...(typeof model.wasDeletedLocally === "function" ? { wasDeletedLocally: (one) => model.wasDeletedLocally(one) } : {}),
-        ...(typeof model.sentSha === "function" ? { isDraftNewer: (one) => { const s = model.sentSha(one); const b = flight?.paths[one]?.[0]?.docBlobSha ?? null; return s !== null && b !== null && b !== s; } } : {}),
+        ...(hydratingDraftsCount > 0 ? { hydratingDraftsCount } : {}),
+        ...(this.env.wasEverInVault ? { wasEverInVault: this.env.wasEverInVault } : {}),
+        ...(this.env.isRetiredRenameSource ? { isRetiredRenameSource: this.env.isRetiredRenameSource } : {}),
+        ...(this.env.isPendingInboundRenameTarget ? { isPendingInboundRenameTarget: this.env.isPendingInboundRenameTarget } : {}),
+        ...(this.env.isRemoteDeleted ? { isRemoteDeleted: this.env.isRemoteDeleted } : {}),
+        isDraftNewer: (one) => this.trackers.isDraftNewer(one),
         ...(vault ? { repoShaOf: (one) => vault.files.get(one)?.repoSha ?? null } : {}),
         openComments: (one) => this.env.openComments(one),
         mtimeOf: (one) => model.mtimeOf?.(one),
@@ -819,7 +822,6 @@ export class StatusController {
     const status = liveCapable ? (view?.state.status ?? null) : null;
     const behind = path !== null && this.behind?.path === path && this.behind.behind;
     const saver = path !== null ? model.saverOf(path) : null;
-    const stay = view ? view.state.stay : this.env.stayOn?.() === true;
     const paused = path !== null && this.env.isPaused?.(path) === true;
     const showChanges = path !== null && this.env.since.isOpenFor(path);
     const unchanged = path !== null && !vaultBase.loosePaths.has(path) ? model.unchangedRow(path) : undefined;
@@ -827,6 +829,7 @@ export class StatusController {
     const readOnly = model.readOnly();
     const plansUrl = this.env.plansUrl();
     const repo = this.env.repo();
+    const outdated = path !== null && outdatedRooms.messageForNote(repo, linked, path) !== null;
     const joinKey = this.joinKeyOf(vaultBase);
     this.lastViewMeta = [stay ? "1" : "0", paused ? "1" : "0", hold ?? "", joinKey].join("\0");
     const place = this.env.place();
@@ -845,7 +848,7 @@ export class StatusController {
     const activePeople = liveCapable && phaseOf(status) === "local" && (view?.state.people ?? 0) > 0 ? view!.state.people! : 0;
     const activeLearned = path !== null && model.isLearned?.(path) === true;
     const activePublished = path === null ? true : !this.isLocalOnlyNew(path) && (vault === null || typeof model.hasRepoFile !== "function" || model.hasRepoFile(path));
-    const key: unknown[] = [vaultBase, this.version, path, liveCapable, behind, statusSignature(status), activePeople, saverSignature(saver), stay, paused, hold, showChanges, unchangedSignature(unchanged), activeComments, activeLearned, draftsKnown, activePublished, activeLiveDelete, this.checked, this.notice, githubStatus, this.reviewers, readOnly, plansUrl, joinKey, repo];
+    const key: unknown[] = [vaultBase, this.version, path, liveCapable, behind, statusSignature(status), activePeople, saverSignature(saver), stay, paused, hold, showChanges, unchangedSignature(unchanged), activeComments, activeLearned, draftsKnown, activePublished, activeLiveDelete, this.checked, this.notice, githubStatus, this.reviewers, readOnly, plansUrl, joinKey, repo, outdated, hydratingDraftsCount];
     if (this.built && this.built.key.length === key.length && this.built.key.every((one, at) => one === key[at])) {
       this.lastView = view;
       return this.built.value;
@@ -856,15 +859,19 @@ export class StatusController {
       repo,
       unchanged: (one) => (one === path ? unchanged : model.unchangedRow(one)),
       plansUrl,
-      holdOf: (one) => (one === path ? hold : model.holdOf(one)),
+      holdOf: (one) => (one === path ? hold : holdOf(one)),
       isLive: (one) => this.env.isLive(one),
       draftsKnown,
+      ...(hydratingDraftsCount > 0 ? { hydratingDraftsCount } : {}),
+      ...(this.env.isPendingInboundRenameTarget ? { isPendingInboundRenameTarget: this.env.isPendingInboundRenameTarget } : {}),
+      ...(this.env.isRemoteDeleted ? { isRemoteDeleted: this.env.isRemoteDeleted } : {}),
+      isDraftNewer: (one) => this.trackers.isDraftNewer(one),
       isPublished: (one) => (one === path ? activePublished : !this.isLocalOnlyNew(one) && (vault === null || typeof model.hasRepoFile !== "function" || model.hasRepoFile(one))),
       ...(typeof model.liveDeleteState === "function" ? { liveDeleteState: (one) => model.liveDeleteState(one) } : {}),
-      ...(stay ? { stay: true } : {}),
+      stay,
       ...(this.env.isPaused ? { isPaused: this.env.isPaused } : {}),
       openComments: (one) => this.env.openComments(one),
-      active: path ? { path, status, behind, people: liveCapable ? (view?.state.people ?? null) : null, liveCapable, ...(saver ? { saver } : {}) } : null,
+      active: path ? { path, status, behind, people: liveCapable ? (view?.state.people ?? null) : null, liveCapable, ...(outdated ? { outdated: true } : {}), ...(saver ? { saver } : {}) } : null,
       showChanges,
       checked: this.checked,
       notice: this.notice,
@@ -914,7 +921,13 @@ export class StatusController {
       openNoteInSpecgit: (path) => view?.actions.openInSpecgit(path),
       openUrl: env.note.openUrl,
       join: (path) => env.note.join?.(path),
-      connect: (path) => (view ? view.actions.connect(path) : env.note.join?.(path)),
+      connect: (path) => {
+        if (view && path === this.activeFile(view)?.path && isNotLive(phaseOf(view.state.status))) {
+          if (view.state.status?.why === "revoked") return view.actions.signIn();
+          if (view.actions.tryNow) return view.actions.tryNow();
+        }
+        return view ? view.actions.connect(path) : env.note.join?.(path);
+      },
       disconnect: (path) => view?.actions.disconnect(path),
       copyLink: (path) => view?.actions.copyLink(path),
       copyIn: env.copyIn,
@@ -930,7 +943,13 @@ export class StatusController {
         env.since.expect(path);
         void env.flows.showRowChanges(row);
       },
-      ask: (question) => env.ask?.(question) ?? Promise.resolve(""),
+      ask: (question, signal) => env.ask?.(question, signal) ?? Promise.resolve(""),
+      subscribe: (listener) => {
+        const stopModel = env.model.subscribe(listener);
+        const stopSelf = this.subscribe(listener);
+        return () => (stopModel(), stopSelf());
+      },
+      isReviewOpen: (path, group) => isModelReviewOpen(env.model, env.documentFor(path)?.path ?? null, path, group),
       confirmCatchUp: (row, preview) => this.confirmCatchUp(row, preview),
       editGroup: (id) => {
         this.editing = id;
@@ -944,7 +963,8 @@ export class StatusController {
         this.notice = notice;
         this.changed(false);
       },
-      done: (step, id) => this.done(step, id),
+      snapshotPublished: () => new Set(env.model.state().published.map((one) => one.change.path)),
+      done: (step, id, publishedBefore) => this.done(step, id, publishedBefore),
       refresh: () => {
         void env.githubStatus?.refresh();
         return env.model.refresh();
@@ -960,11 +980,15 @@ export class StatusController {
     return runAction(action, ports);
   }
 
-  private done(step: "submit" | "publish", id: string): boolean {
+  private done(step: "submit" | "publish", id: string, publishedBefore?: ReadonlySet<string>): boolean {
     const { model } = this.env;
     const state = model.state();
     const row = id.startsWith("g:") ? state.groups.find((card) => `g:${card.group?.id}` === id) : state.rows.find((one) => one.change.path === id);
-    if (step === "publish") return row === undefined || state.published.some((one) => one.change.path === id);
+    if (step === "publish") {
+      if (row === undefined) return true;
+      if (publishedBefore?.has(id)) return false;
+      return state.published.some((one) => one.change.path === id);
+    }
     return row?.entry !== null && row?.entry !== undefined && !row.entry.isDraft;
   }
 

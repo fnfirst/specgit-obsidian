@@ -11,7 +11,7 @@ const LANE_OF_KIND: Record<CheckKind, Lane> = { approve: "approve", publish: "pu
 export const loginsOf = (people: readonly (string | StatusPerson)[] | undefined): string[] =>
   (people ?? []).map((one) => (typeof one === "string" ? one : one.login)).filter((login) => login !== "you");
 
-export function laneOf(item: { lane?: Lane; check?: CheckKind; state?: StatusDoc["state"]; asksYou?: boolean; teammate?: boolean; draft?: boolean; here?: readonly unknown[] }): Lane {
+export function laneOf(item: { lane?: Lane; check?: CheckKind; state?: StatusDoc["state"]; asksYou?: boolean; teammate?: boolean; draft?: boolean; hasReview?: boolean; here?: readonly unknown[] }): Lane {
   if (item.lane) return item.lane;
   if (item.check) return LANE_OF_KIND[item.check];
   switch (item.state) {
@@ -20,6 +20,7 @@ export function laneOf(item: { lane?: Lane; check?: CheckKind; state?: StatusDoc
     case "ready":
       return item.teammate ? "others" : "publish";
     case "held":
+      return item.teammate ? "others" : item.hasReview === false ? "none" : "drafts";
     case "offline":
     case "changes-requested":
     case "changed-in-both":
@@ -75,7 +76,9 @@ export interface Layout {
   empty: boolean;
 }
 
-const byChange = (entries: readonly Entry[]): Entry[] => [...entries].sort((a, b) => Number(b.needs) - Number(a.needs) || (b.item.changed ?? 0) - (a.item.changed ?? 0));
+const isHeldDoc = (entry: Entry): boolean => entry.item.kind === "doc" && entry.item.state === "held";
+const byChange = (entries: readonly Entry[]): Entry[] =>
+  [...entries].sort((a, b) => Number(b.needs) - Number(a.needs) || Number(isHeldDoc(b)) - Number(isHeldDoc(a)) || (b.item.changed ?? 0) - (a.item.changed ?? 0));
 const liveFirst = (entries: readonly Entry[]): Entry[] => [...entries].sort((a, b) => Number(b.needs) - Number(a.needs) || Number(b.live) - Number(a.live));
 
 export function layoutOf(model: StatusPanelModel): Layout {
@@ -136,11 +139,13 @@ export function layoutOf(model: StatusPanelModel): Layout {
   byLane.publish.sort((a, b) => Number(b.needs) - Number(a.needs) || Number(isDeleted(b)) - Number(isDeleted(a)));
   const counts = { approve: 0, publish: 0, drafts: 0, others: 0 };
   for (const lane of LANES) counts[lane] = byLane[lane].length;
+  const isUnsavedHeld = (item: StatusItem): boolean =>
+    item.kind === "doc" && item.state === "held" && item.hasReview === false && !item.teammate && item.lane !== "none";
   return {
     pinned,
     entries: sorted,
     byLane,
-    all: sorted.filter((entry) => entry.lane !== "none"),
+    all: sorted.filter((entry) => entry.lane !== "none" || isUnsavedHeld(entry.item)),
     live: sorted.filter((entry) => entry.live && !entry.open),
     counts,
     empty: entries.length === 0,
@@ -155,6 +160,7 @@ export function checkablesOf(layout: Layout, chip: StatusChipKey): Map<string, C
     const kind = entry.check;
     if (!kind || (only && kind !== only)) continue;
     const item = entry.item;
+    if (item.kind === "doc" && item.state === "held" && !item.hasReview) continue;
     out.set(item.id, {
       id: item.id,
       name: item.name,

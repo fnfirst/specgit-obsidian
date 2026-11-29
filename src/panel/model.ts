@@ -1,6 +1,7 @@
 import type { Board } from "../board";
 import { changesIn, type Shown } from "../disk/regions";
 import { type DocumentRef, docKey, type FileKind, noteName, type PathKind, type Place } from "../mapping";
+import type { CopyInProgressState } from "../pick/flow";
 import { IDLE_AFTER_MS, IDLE_FOCUSED_AFTER_MS, type PollSignals } from "../shared/review-flow";
 import type { NoteStatus, StatusBoard } from "../status";
 
@@ -14,6 +15,8 @@ export interface PanelState {
   elsewhere: PathKind | null;
   signedIn: boolean;
   mapped: boolean;
+  unkeptSessionEnded?: boolean;
+  copyingIn?: CopyInProgressState | null;
   repo: string;
   folder: string;
   stay: boolean;
@@ -29,6 +32,8 @@ export interface PanelDeps {
   cameIn: Board<Shown[]>;
   signedIn(): boolean;
   mapped(): boolean;
+  unkeptSessionEnded?(): boolean;
+  copyingIn?(): CopyInProgressState | null;
   repo?(): string;
   folder?(): string;
   stayConnected(): boolean;
@@ -42,6 +47,13 @@ function samePanelState(a: PanelState, b: PanelState): boolean {
   return (
     a.signedIn === b.signedIn &&
     a.mapped === b.mapped &&
+    a.unkeptSessionEnded === b.unkeptSessionEnded &&
+    (a.copyingIn === b.copyingIn ||
+      (a.copyingIn != null &&
+        b.copyingIn != null &&
+        a.copyingIn.repo === b.copyingIn.repo &&
+        a.copyingIn.done === b.copyingIn.done &&
+        a.copyingIn.total === b.copyingIn.total)) &&
     a.repo === b.repo &&
     a.folder === b.folder &&
     a.stay === b.stay &&
@@ -153,6 +165,8 @@ export class PanelModel {
       elsewhere: null,
       signedIn: this.deps.signedIn(),
       mapped: this.deps.mapped(),
+      ...(this.deps.unkeptSessionEnded ? { unkeptSessionEnded: this.deps.unkeptSessionEnded() } : {}),
+      ...(this.deps.copyingIn ? { copyingIn: this.deps.copyingIn() } : {}),
       repo: this.deps.repo?.() ?? "",
       folder: this.deps.folder?.() ?? "",
       stay: this.deps.stayConnected(),

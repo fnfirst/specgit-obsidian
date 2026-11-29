@@ -4,7 +4,7 @@ import { EmptyState, Mark, Wordmark } from "../brand/parts";
 import { Tip, useTipOpen, useTipTouch } from "../brand/tip";
 import type { OnboardState } from "../onboard/flow";
 import { CONTINUE, FREE, ONBOARD, ONBOARD_TIP, SHOW, STOPPED, underWay } from "../onboard/words";
-import { NO_REPOSITORY_WORDS } from "../pick/words";
+import { copyingWords, NO_REPOSITORY_WORDS } from "../pick/words";
 
 export interface OnboardActions {
   onboard: () => void;
@@ -68,18 +68,46 @@ export function OnboardProgress({ phase, done, total, show }: { phase: "reading"
   );
 }
 
-export function Welcome({ signIn, mapped, onboarding, actions }: { signIn: () => void; mapped: boolean; onboarding: OnboardState; actions: OnboardActions }) {
+export function CopyInProgress({ done, total }: { done: number; total: number }) {
+  return (
+    <div class="specgit-welcome" data-testid="copy-in-progress">
+      <EmptyState icon="download">{copyingWords(done, total)}</EmptyState>
+    </div>
+  );
+}
+
+export function Welcome({
+  signIn,
+  mapped,
+  onboarding,
+  actions,
+  unkeptSessionEnded,
+}: {
+  signIn: () => void;
+  mapped: boolean;
+  onboarding: OnboardState;
+  actions: OnboardActions;
+  unkeptSessionEnded?: boolean;
+}) {
   return (
     <div class="specgit-welcome" data-testid="welcome">
       <Mark large />
       <p class="specgit-welcome-title">
         Welcome to <Wordmark />
       </p>
-      <p class="specgit-welcome-line">{TAGLINE} specgit handles the Git.</p>
+      {unkeptSessionEnded ? (
+        <p class="specgit-welcome-line" data-testid="unkept-session-ended">
+          Your session ended when Obsidian closed because Keep me signed in is off.
+        </p>
+      ) : (
+        <p class="specgit-welcome-line">{TAGLINE} specgit handles the Git.</p>
+      )}
       <button type="button" class={primaryUnless(mapped ? { kind: "idle" } : onboarding)} onClick={signIn}>
         Sign in
       </button>
-      <p class="specgit-hint">You sign in with GitHub.</p>
+      <p class="specgit-hint">
+        {unkeptSessionEnded ? "Turn on Keep me signed in in settings to stay signed in between sessions." : "You sign in with GitHub."}
+      </p>
       {!mapped && <Onboarding state={onboarding} actions={actions} />}
     </div>
   );

@@ -36,7 +36,7 @@ import {
 
 const fileNameOf = (path: string): string => path.split("/").pop() ?? path;
 
-export type GroupChange = { ok: true; id?: string; ungrouped?: UngroupAnswer; writes?: number } | { ok: false; limited?: true; retryAfterMs?: number; writes?: number };
+export type GroupChange = { ok: true; id?: string; grouped?: number; ungrouped?: UngroupAnswer; writes?: number } | { ok: false; limited?: true; retryAfterMs?: number; writes?: number };
 
 export interface GroupHost {
   readonly deps: FlowDeps;
@@ -122,7 +122,7 @@ export class GroupFlows {
       const { send } = planBurst(rows);
       if (send.length >= 2) {
         const together = new Set(send.map((pick) => pick.row.change.path));
-        return this.burstGroup(send.map((pick) => pick.row), rows.filter((row) => !together.has(row.change.path)));
+        return this.burstGroup(send.map((pick) => pick.row), groupableRows(rows.filter((row) => !together.has(row.change.path))));
       }
     }
     return this.usualGroup(asked);
@@ -235,13 +235,14 @@ export class GroupFlows {
       return said ? [{ pick, text: texts[i] ?? null, comparedWith: said.sha }] : [];
     });
     for (const { pick, text, comparedWith } of level) if (text !== null && comparedWith !== undefined && comparedWith === pick.row.change.repoSha && isTextOfBytes(text, pick.row.change.sha)) this.host.model.learnSame(pick.row.change.path, pick.row.change.sha, comparedWith, "server");
+    const groupedCount = Math.max(0, burst.length - done.left.length);
     const leftOut = [sameAsGitHubWords(level.map(({ pick }) => fileNameOf(pick.row.change.path))), leftOutWords([...left, ...done.left.filter((one) => one.why !== "same")])].filter((words) => words !== null).join(" ");
-    if (leftOut) this.host.deps.dialogs.toast(`Grouped ${burst.length - done.left.length} files`, leftOut);
+    if (leftOut) this.host.deps.dialogs.toast(`Grouped ${groupedCount} ${groupedCount === 1 ? "file" : "files"}`, leftOut);
     if (allUsual.length > 0 && done.id) {
       const added = await this.addRows(repo, done.id, name, allUsual, true);
       if (!added.ok) return added;
     }
-    return { ok: true, ...(done.id ? { id: done.id } : {}) };
+    return { ok: true, grouped: groupedCount + allUsual.length, ...(done.id ? { id: done.id } : {}) };
   }
 
   async addToGroup(group: ChangeRow, asked: readonly ChangeRow[]): Promise<GroupChange> {

@@ -1,5 +1,7 @@
 import { Board } from "./board";
 import type { Here } from "./presence";
+import { PLUGIN_OUTDATED_BANNER } from "./room/outdated";
+import { STATUS_PILL_WORDS } from "./shared/review-flow";
 
 export type NotePhase = "local" | "joining" | "live" | "offline" | "blocked" | "locked";
 
@@ -11,6 +13,7 @@ export interface NoteStatus {
   here?: Here[];
   alsoIn?: string;
   paused?: boolean;
+  choosing?: boolean;
   why?: "read-only" | "revoked" | "unreachable" | "deleted" | "full" | "timeout" | "behind";
   retryAt?: number;
   bridgeRetryAt?: number;
@@ -20,9 +23,12 @@ export const isNotLive = (phase: NotePhase): boolean => phase === "offline" || p
 
 export const phaseOf = (status: NoteStatus | null | undefined): NotePhase => status?.phase ?? "local";
 
-export type NoteWord = "Local" | "Offline" | "Connecting…" | "Live" | "Reconnecting…" | "Not live";
+export const CHANGED_IN_BOTH_WORD = STATUS_PILL_WORDS["changed-in-both"];
 
-export function wordFor({ phase, online, paused }: NoteStatus): NoteWord {
+export type NoteWord = "Local" | "Offline" | "Connecting…" | typeof CHANGED_IN_BOTH_WORD | "Live" | "Reconnecting…" | "Not live";
+
+export function wordFor({ phase, online, paused, choosing }: NoteStatus): NoteWord {
+  if (choosing === true) return CHANGED_IN_BOTH_WORD;
   switch (phase) {
     case "local":
       return paused === true ? "Offline" : "Local";
@@ -41,6 +47,7 @@ export const NOT_CONNECTED = "Couldn't connect this note just now. Try again in 
 
 export function joinFailedWords(problem: string): string {
   const reason = problem.trim().replace(/\.$/, "");
+  if (/out of date/i.test(reason)) return PLUGIN_OUTDATED_BANNER;
   return /try again/i.test(reason) ? `Couldn't connect this note live: ${reason}.` : `Couldn't connect this note live: ${reason}. Try again in a moment.`;
 }
 
@@ -50,7 +57,8 @@ export function statusText(status: NoteStatus | undefined): string {
   return word === "Live" && status.readOnly ? "Live, read-only" : word;
 }
 
-export function statusTip(status: { phase: NotePhase; online?: boolean; readOnly?: boolean; paused?: boolean; why?: NoteStatus["why"] }): string {
+export function statusTip(status: { phase: NotePhase; online?: boolean; readOnly?: boolean; paused?: boolean; choosing?: boolean; why?: NoteStatus["why"] }): string {
+  if (status.choosing === true) return "specgit: choose what to keep before this note connects.";
   switch (status.phase) {
     case "local":
       return status.paused === true
@@ -66,7 +74,7 @@ export function statusTip(status: { phase: NotePhase; online?: boolean; readOnly
       return "specgit: this note isn't live just now. Your edits stay in this vault.";
     case "locked":
       if (status.why === "deleted") return "specgit: this note was deleted on specgit.com, so it can't be edited here.";
-      return "specgit: this note is read-only and isn't live. Click Disconnect, then Connect Live to fix it.";
+      return "specgit: this note is read-only and isn't live. Reconnect it from the specgit panel to fix it.";
   }
 }
 

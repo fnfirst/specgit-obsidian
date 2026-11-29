@@ -45,7 +45,7 @@ export function addedAttachmentLinks(path: string, transaction: Transaction): st
 
 export const fromRoom = Annotation.define<true>();
 
-const ROOM_CHANGE = [fromRoom.of(true), Transaction.addToHistory.of(false), Transaction.remote.of(true)];
+export const ROOM_CHANGE = [fromRoom.of(true), Transaction.addToHistory.of(false), Transaction.remote.of(true)];
 
 const JOINING = {};
 
@@ -133,13 +133,21 @@ export class Binding {
     const target = room.readOnly ? inRoom : note;
     const toRoom = splices(inRoom, target, budget);
     if (toRoom.length > 0) {
-      room.markLocalEdit?.();
       const changes = toRoom.map((change) => lens.toRoom(change));
       text.doc?.transact(() => write(text, changes), JOINING);
       lens.changed(changes.map((change) => change.insert).join(""));
     }
     const toEditor = splices(editor, target, budget);
     if (toEditor.length > 0) view.dispatch({ changes: toEditor.map(({ from, to, insert }): ChangeSpec => ({ from, to, insert })), annotations: ROOM_CHANGE });
+    const afterEditor = toLf(view.state.doc.toString());
+    if (!room.readOnly && afterEditor !== target) {
+      const adjust = splices(lens.projected, afterEditor, budget);
+      if (adjust.length > 0) {
+        const changes = adjust.map((change) => lens.toRoom(change));
+        text.doc?.transact(() => write(text, changes), JOINING);
+        lens.changed(changes.map((change) => change.insert).join(""));
+      }
+    }
     return new Binding(view, room, lost, lens, active, boundPath, links);
   }
 

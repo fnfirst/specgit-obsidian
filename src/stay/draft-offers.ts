@@ -1,7 +1,7 @@
 import type { Looked } from "../changes/model";
 import type { NoticeHandle } from "../notices";
 import { sameLogin } from "../shared/review-flow";
-import { type Draft, draftKey, draftWriter, type StayDrafts } from "./draft-state";
+import { type Draft, draftWriter, type StayDrafts } from "./draft-state";
 import type { StayState } from "./state";
 import type { StayPorts } from "./types";
 import { DRAFT_SAID } from "./words";
@@ -18,6 +18,7 @@ export class TeammateOffers {
   private readonly toldOffer = new Map<string, string>();
   private initial: Map<string, string> | null = null;
   private readonly initialOffered = new Set<string>();
+  private readonly accepted = new Map<string, string>();
   private offerNotice: NoticeHandle | null = null;
   private offerSaid = 0;
 
@@ -26,10 +27,11 @@ export class TeammateOffers {
   stop(): void {
     this.offerNotice?.hide();
     this.offerNotice = null;
+    this.accepted.clear();
   }
 
   offer(path: string, draft: Draft | null): void {
-    if (!draft || draft.blob === null) return;
+    if (!draft || draft.blob === null || this.ctx.ports.policy() === "everyone") return;
     const key = offerKey(draft);
     if (this.toldOffer.get(path) === key) return;
     this.toldOffer.set(path, key);
@@ -37,22 +39,13 @@ export class TeammateOffers {
   }
 
   policyFor(path: string, draft: Pick<Draft, "blob">): StayDrafts {
-    const policy = this.ctx.ports.policy();
-    return policy === "everyone" && draft.blob !== null && this.initial?.get(path) === draft.blob ? "mine" : policy;
+    if (draft.blob !== null && this.accepted.get(path) === draft.blob) return "everyone";
+    return this.ctx.ports.policy();
   }
 
-  noteInitial(looked: Looked, drafts: NonNullable<Looked["drafts"]>): void {
+  noteInitial(_looked: Looked, _drafts: NonNullable<Looked["drafts"]>): void {
     if (this.initial !== null) return;
-    const { ports } = this.ctx;
     this.initial = new Map();
-    if (ports.policy() !== "everyone") return;
-    for (const [path, draft] of drafts.byPath) {
-      if (draft.blob === null || draft.inGroup === true) continue;
-      const sentTo = looked.files.get(path)?.sentTo;
-      const key = draftKey(draft);
-      const followedAtStart = sameLogin(draftWriter(draft), ports.login()) || (key !== null && sentTo === key);
-      if (!followedAtStart) this.initial.set(path, draft.blob);
-    }
   }
 
   private remove(path: string, keepTold = false): boolean {
@@ -60,6 +53,15 @@ export class TeammateOffers {
     if (!this.initialOffered.delete(path)) return false;
     this.initial?.delete(path);
     return true;
+  }
+
+  private currentKeys(): string[] {
+    const out: string[] = [];
+    for (const path of this.initialOffered) {
+      const key = this.toldOffer.get(path);
+      out.push(key !== undefined ? `${path}\0${key}` : path);
+    }
+    return out;
   }
 
   private syncNotice(allowOpen: boolean): void {
@@ -87,22 +89,52 @@ export class TeammateOffers {
       this.offerSaid = count;
       return;
     }
+    const dismissed = new Set(this.ctx.state.data.offerDismissed ?? []);
+    const keys = this.currentKeys();
+    if (dismissed.size > 0 && keys.every((key) => dismissed.has(key))) {
+      this.offerSaid = count;
+      return;
+    }
     this.offerSaid = count;
     if (count <= (this.ctx.state.data.offerTold ?? 0)) return;
     this.ctx.state.data.offerTold = count;
     const action = aware ? { label: DRAFT_SAID.offerTogetherButton, run: () => this.ctx.ports.openStatus?.() } : { label: DRAFT_SAID.offerTogetherPlainButton, run: () => this.addAll() };
-    this.offerNotice = this.ctx.ports.notify(words, action, { lasting: true }) ?? null;
+    this.offerNotice =
+      this.ctx.ports.notify(words, action, {
+        lasting: true,
+        onDismiss: () => {
+          const next = new Set([...(this.ctx.state.data.offerDismissed ?? []), ...this.currentKeys()]);
+          this.ctx.state.data.offerDismissed = [...next];
+          this.ctx.state.data.offerTold = Math.max(this.ctx.state.data.offerTold ?? 0, this.initialOffered.size);
+          this.ctx.state.save();
+        },
+      }) ?? null;
   }
 
   tell(drafts: NonNullable<Looked["drafts"]>): void {
     const everyone = this.ctx.ports.policy() === "everyone";
+    if (everyone) {
+      for (const path of [...this.initialOffered]) this.remove(path);
+      this.syncNotice(false);
+      return;
+    }
     const login = this.ctx.ports.login();
     for (const path of [...this.initialOffered]) {
       const draft = drafts.byPath.get(path);
       const gone = drafts.level && draft?.blob == null;
       const mineNow = draft !== undefined && sameLogin(draftWriter(draft), login);
-      const advanced = everyone && this.initial?.has(path) === true && draft?.blob != null && draft.blob !== this.initial.get(path);
-      if (gone || mineNow || advanced) this.remove(path);
+      if (gone || mineNow) this.remove(path);
+    }
+    if (drafts.level && this.ctx.state.data.offerDismissed && this.ctx.state.data.offerDismissed.length > 0) {
+      const active = new Set<string>();
+      for (const [path, draft] of drafts.byPath) {
+        if (draft.blob !== null) active.add(`${path}\0${offerKey(draft)}`);
+      }
+      const kept = this.ctx.state.data.offerDismissed.filter((key) => active.has(key));
+      if (kept.length !== this.ctx.state.data.offerDismissed.length) {
+        if (kept.length === 0) delete this.ctx.state.data.offerDismissed;
+        else this.ctx.state.data.offerDismissed = kept;
+      }
     }
     this.syncNotice(true);
   }
@@ -117,16 +149,19 @@ export class TeammateOffers {
   }
 
   drop(path: string, options?: { keepTold?: boolean }): void {
+    this.accepted.delete(path);
     if (!this.remove(path, options?.keepTold === true)) return;
     this.syncNotice(false);
   }
 
   addAll(): void {
-    if (this.ctx.ports.policy() !== "everyone") {
-      for (const path of [...this.initialOffered]) void this.ctx.settleNow(path);
-      return;
+    for (const path of [...this.initialOffered]) {
+      const key = this.toldOffer.get(path);
+      const sep = key?.indexOf("\0") ?? -1;
+      const blob = sep >= 0 ? key!.slice(sep + 1) : "";
+      if (blob !== "") this.accepted.set(path, blob);
+      this.remove(path, true);
     }
-    for (const path of [...this.initialOffered]) this.remove(path, true);
     this.syncNotice(false);
     this.ctx.ports.lookAgain();
   }

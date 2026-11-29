@@ -243,7 +243,7 @@ export class SentMemory {
   }
 
   private learnFromAnswer(path: string, answer?: Record<string, unknown> | null): void {
-    if (!answer || this.host.model.state().busy) return;
+    if (!answer) return;
     const raw = answer.pr as (Partial<PrInfo> & { headRef?: unknown }) | null | undefined;
     const branch =
       typeof answer.reviewBranch === "string" && answer.reviewBranch !== ""
@@ -293,7 +293,8 @@ export class SentMemory {
       return true;
     }
     this.rememberLocally(path, text, to, commit);
-    if (this.host.model.sentSha(path) === null && this.host.model.row(path)?.change.kind === "new") {
+    const rowKind = this.host.model.row(path)?.change.kind;
+    if (this.host.model.sentSha(path) === null && (rowKind === "new" || rowKind === "renamed")) {
       const uploadedSha = (typeof answer?.contentSha === "string" && answer.contentSha !== "" ? answer.contentSha : null) ?? (remembered !== null ? gitBlobShaOfText(toLf(remembered)) : null);
       if (uploadedSha !== null) this.host.model.learnSent(path, uploadedSha, to);
     }

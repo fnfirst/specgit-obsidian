@@ -1,8 +1,9 @@
 import { type Bearer, withBearer } from "./auth/bearer";
-import { GIT_PROVIDER, NOTE_BRANCH, normalizeServer, VERSION_HEADER } from "./auth/config";
+import { GIT_PROVIDER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, VERSION_HEADER } from "./auth/config";
 import { headerOf, parseApiAnswer, type Transport } from "./auth/transport";
 import { isFastFailResponse, retryAfterFromResponse } from "./api/retry-after";
 import type { DocumentRef } from "./mapping";
+import { PLUGIN_OUTDATED_BANNER } from "./room/outdated";
 import { GITHUB_UNAVAILABLE_CODE } from "./shared/review-flow";
 
 const NON_GITHUB_PATHS = /^\/api\/(?:status\/github|support\/report)$|\/(?:events|presence)$/;
@@ -25,6 +26,7 @@ export interface ApiOptions {
   transport: Transport;
   onGithubFastFail?: (retryAfterMs: number | undefined) => void;
   onGithubHealthy?: () => void;
+  onOutdated?: (message: string) => void;
 }
 
 export function splitRepo(repo: string): { owner: string; repo: string } | null {
@@ -41,11 +43,13 @@ export class SpecgitApi {
   private readonly server: string;
   onGithubFastFail?: (retryAfterMs: number | undefined) => void;
   onGithubHealthy?: () => void;
+  onOutdated?: (message: string) => void;
 
   constructor(private readonly options: ApiOptions) {
     this.server = normalizeServer(options.server);
     this.onGithubFastFail = options.onGithubFastFail;
     this.onGithubHealthy = options.onGithubHealthy;
+    this.onOutdated = options.onOutdated;
   }
 
   async call(method: "GET" | "POST", path: string, input: { query?: Record<string, string>; body?: unknown; signal?: AbortSignal; maxRetryAfterMs?: number; etag?: string } = {}): Promise<ApiAnswer> {
@@ -67,6 +71,9 @@ export class SpecgitApi {
       input.signal,
     );
     const answer = parseApiAnswer(response.status, response.text);
+    if (answer.status === 426 || answer.code === PLUGIN_OUTDATED_CODE) {
+      this.onOutdated?.(answer.message ?? PLUGIN_OUTDATED_BANNER);
+    }
     const fastFail = isFastFailResponse(response.headers, answer.body);
     const githubUnavailable = answer.status === 503 || answer.code === GITHUB_UNAVAILABLE_CODE || fastFail;
     const retryAfterMs =
