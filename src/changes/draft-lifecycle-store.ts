@@ -454,11 +454,21 @@ export class DraftLifecycleStore {
 
   onLearnedOpenPr(path: string, prNumber: number): void {
     const record = this.records.get(path);
-    if (!record?.closed) return;
-    if (record.closed.prNumber === null || record.closed.prNumber !== prNumber) {
-      delete record.closed;
+    if (!record) return;
+    const sameClosedPr = record.closed?.prNumber != null && record.closed.prNumber === prNumber;
+    if (!sameClosedPr) {
+      if (record.closed) delete record.closed;
+      if (record.tombstoneAt !== undefined) delete record.tombstoneAt;
       this.pruneEmpty(path);
     }
+  }
+
+  clearTombstone(path: string): boolean {
+    const record = this.records.get(path);
+    if (!record || record.tombstoneAt === undefined) return false;
+    delete record.tombstoneAt;
+    this.pruneEmpty(path);
+    return true;
   }
 
   onSent(path: string, to: string | null = null): boolean {

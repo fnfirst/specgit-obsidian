@@ -6,6 +6,7 @@ import type { Shown } from "../disk/regions";
 import { noteUrl, openExternalUrl } from "../links";
 import type { DocumentRef, Place } from "../mapping";
 import { showNotice } from "../notices";
+import type { PanelModel } from "../panel/model";
 import type { OnboardingWatch, PanelComments } from "../panel/panel";
 import { type PanelHandle, setUpPanel } from "../panel/setup";
 import type { CopyInProgressState } from "../pick/flow";
@@ -44,6 +45,7 @@ export interface ConnectDeps {
   signals?: PollSignals;
   unkeptSessionEnded?: () => boolean;
   copyingIn?: () => CopyInProgressState | null;
+  isRemoteDeleted?: (path: string) => boolean;
 }
 
 export async function ensureOpen(plugin: Plugin, path: string): Promise<void> {
@@ -88,6 +90,12 @@ export function setUpConnect(plugin: Plugin, deps: ConnectDeps): PanelHandle {
     ...(deps.signals ? { signals: deps.signals } : {}),
     ...(deps.unkeptSessionEnded ? { unkeptSessionEnded: deps.unkeptSessionEnded } : {}),
     ...(deps.copyingIn ? { copyingIn: deps.copyingIn } : {}),
+    ...(deps.isRemoteDeleted ? { isRemoteDeleted: deps.isRemoteDeleted } : {}),
+  };
+  let panelModel: PanelModel | null = null;
+  const dismissCameIn = (path: string): void => {
+    if (panelModel) panelModel.dismissCameIn(path);
+    else deps.cameIn.set(path, null);
   };
   const panel = setUpPanel(
     plugin,
@@ -107,11 +115,16 @@ export function setUpConnect(plugin: Plugin, deps: ConnectDeps): PanelHandle {
       copyLink: (path) => void flows.copyLink(path),
       seeChanges: (path) => {
         const shown = deps.cameIn.get(path);
-        if (shown) showChanges(plugin.app, shown);
+        if (shown) {
+          dismissCameIn(path);
+          showChanges(plugin.app, shown);
+        }
       },
+      dismissCameIn,
     },
     deps.comments,
   );
+  panelModel = panel.model;
   plugin.register(deps.account.onChange(() => panel.model.update()));
   addNoteCommands(plugin, { openNote: noteOpen, placeOf: deps.placeOf, status: deps.status, flows });
   return panel;

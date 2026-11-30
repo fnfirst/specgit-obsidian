@@ -412,13 +412,13 @@ export function GroupCard({ entry, ctx, lane }: { entry: Entry; ctx: Ctx; lane: 
               <button type="button" className="sp-name-link" onClick={() => ctx.act({ type: "row", id: member.id, action: "open" })}>
                 {member.name}
               </button>
-              {member.deletedHere ? <span className="sp-member-note">{statusClipReason(member.reason ?? STATUS_GROUP_MEMBER_DELETED)}</span> : null}
+              {member.deletedHere || member.reason ? <span className="sp-member-note">{statusClipReason(member.reason ?? STATUS_GROUP_MEMBER_DELETED)}</span> : null}
               {member.deletedHere && !ctx.readOnly ? (
                 <button type="button" className="sp-btn sp-row-button sp-member-resolve" disabled={buttonsOff(ctx)} onClick={() => ctx.resolveMember?.(group.id, member)}>
                   {STATUS_ROW_BUTTONS.resolve}
                 </button>
               ) : null}
-              {!ctx.readOnly ? <MoreButton id={memberMenuId(member.id)} name={member.name} ctx={ctx} disabled={buttonsOff(ctx)} open={(anchor) => ctx.memberMenuFor(group.id, member.id, anchor)} /> : null}
+              {!ctx.readOnly && (member.bringIn === true || !member.noTakeOut) ? <MoreButton id={memberMenuId(member.id)} name={member.name} ctx={ctx} disabled={buttonsOff(ctx)} open={(anchor) => ctx.memberMenuFor(group.id, member.id, anchor)} /> : null}
             </li>
           ))}
           {rest > 0 ? (

@@ -52,7 +52,9 @@ export function StatusPanelTab({ controller, view, actions }: { controller: Stat
     };
   }, [controller]);
   const wait = untitledCreateRemainingMs();
-  const deferBuild = wait > 0 && lastBuilt.current?.controller === controller;
+  const viewPath = view?.state.note?.path ?? view?.state.file?.path ?? null;
+  const samePinnedPath = lastBuilt.current !== null && (lastBuilt.current.model.pinned?.id ?? null) === viewPath;
+  const deferBuild = wait > 0 && lastBuilt.current?.controller === controller && (view === null || samePinnedPath);
   useEffect(() => {
     if (deferBuild) scheduleRef.current?.();
   }, [deferBuild, view]);

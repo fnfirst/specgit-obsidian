@@ -10,7 +10,7 @@ import { StayControl } from "./stay-control";
 import { cameInWords } from "../disk/regions";
 import { CHANGED_IN_BOTH_WORD, isNotLive, type NoteWord, phaseOf, statusTip, wordFor } from "../status";
 import { FILE_WORDS, outsideFolderWords } from "../pick/words";
-import type { PanelModel, PanelState, TabId } from "./model";
+import { type PanelModel, type PanelState, REMOTE_DELETED_STATUS, type TabId } from "./model";
 import { NEVER, useWatch } from "./use-watch";
 import { NOT_LIVE } from "../review/words";
 import { outdatedRooms } from "../room/outdated";
@@ -32,6 +32,7 @@ export interface PanelActions extends OnboardActions {
   openInSpecgit: (path: string) => void;
   copyLink: (path: string) => void;
   seeChanges: (path: string) => void;
+  dismissCameIn?: (path: string) => void;
   setStayConnected: (on: boolean) => void;
   repo?: () => string;
   tryNow?: () => void;
@@ -128,10 +129,19 @@ export function Panel({ model, actions, badges = NO_BADGES, comments }: { model:
         )}
         {tab === "status" && note !== null && cameIn !== null && (
           <p class="specgit-said" role="status">
-            {cameInWords(cameIn)}
-            <button type="button" class="specgit-button" onClick={() => actions.seeChanges(note.path)}>
-              See changes
-            </button>
+            <span>{cameInWords(cameIn)}</span>
+            <span class="specgit-said-actions">
+              <button type="button" class="specgit-button" onClick={() => actions.seeChanges(note.path)}>
+                See changes
+              </button>
+              <button
+                type="button"
+                class="specgit-button"
+                onClick={() => (actions.dismissCameIn ? actions.dismissCameIn(note.path) : model.dismissCameIn(note.path))}
+              >
+                Dismiss
+              </button>
+            </span>
           </p>
         )}
         {tab === "comments" ? <CommentsTab env={comments.env} path={note?.path ?? null} file={state.file?.kind} /> : statusTab}
@@ -219,7 +229,14 @@ function Retrying({ at, disableUntil = null, tryNow }: { at: number | null; disa
     <p class="specgit-hint specgit-retrying" data-testid="not-live-retry" role="status">
       <span>{seconds > 0 ? NOT_LIVE.retryIn(seconds) : NOT_LIVE.trying}</span>
       {tryNow && (
-        <button type="button" class="specgit-retry-now" disabled={disabled} onClick={tryNow}>
+        <button
+          type="button"
+          class="specgit-retry-now"
+          disabled={disabled}
+          aria-disabled={disabled ? "true" : undefined}
+          title={disabled ? NOT_LIVE.retryWaiting : undefined}
+          onClick={tryNow}
+        >
           {NOT_LIVE.tryNow}
         </button>
       )}
@@ -262,15 +279,21 @@ function StatePill({ word, status }: { word: NoteWord; status: PanelState["statu
   );
 }
 
+function effectiveStatusOf(state: PanelState): PanelState["status"] {
+  if (!state.remoteDeleted) return state.status;
+  return state.status?.phase === "locked" && state.status.why === "deleted" ? state.status : REMOTE_DELETED_STATUS;
+}
+
 function Header({ state, actions }: { state: PanelState; actions: PanelActions }) {
-  const { note, status } = state;
-  const word = status ? wordFor(status) : "Local";
+  const { note } = state;
+  const effectiveStatus = effectiveStatusOf(state);
+  const word = effectiveStatus ? wordFor(effectiveStatus) : "Local";
   const outdated = useWatch(outdatedRooms.subscribe, () => outdatedRooms.messageForNote(state.repo, state.folder, note?.path));
   return (
     <Top
       repo={state.repo}
       tools={<StayControl on={state.stay} set={actions.setStayConnected} />}
-      bar={note && <StatePill word={word} status={status} />}
+      bar={note && <StatePill word={word} status={effectiveStatus} />}
     >
       {note ? noteLines(state, actions, outdated) : state.file ? <FileBlock file={state.file} actions={actions} /> : <NoNote elsewhere={state.elsewhere} repo={state.repo} folder={state.folder} />}
     </Top>
@@ -313,12 +336,13 @@ function NoNote({ elsewhere, repo, folder }: { elsewhere: PanelState["elsewhere"
 }
 
 function noteLines(state: PanelState, actions: PanelActions, outdated: string | null): ComponentChildren {
-  const phase = phaseOf(state.status);
-  const choosingBehind = state.status?.choosing === true && state.status?.why === "behind";
-  const readOnly = phase === "live" && state.status?.readOnly === true;
+  const effectiveStatus = effectiveStatusOf(state);
+  const phase = phaseOf(effectiveStatus);
+  const choosingBehind = effectiveStatus?.choosing === true && effectiveStatus?.why === "behind";
+  const readOnly = phase === "live" && effectiveStatus?.readOnly === true;
   const teammates =
     phase === "live"
-      ? (state.status?.here ?? []).map((one) => one.login || one.name).filter((name): name is string => Boolean(name && name.trim() !== ""))
+      ? (effectiveStatus?.here ?? []).map((one) => one.login || one.name).filter((name): name is string => Boolean(name && name.trim() !== ""))
       : [];
   if (!isNotLive(phase) && !choosingBehind && !readOnly && teammates.length === 0) return null;
   return (
@@ -329,7 +353,7 @@ function noteLines(state: PanelState, actions: PanelActions, outdated: string | 
         </p>
       )}
       {choosingBehind && <p class="specgit-hint" data-testid="not-live-why">{NOT_LIVE.behind}</p>}
-      {isNotLive(phase) && <NotLiveWhy status={state.status} actions={actions} outdated={outdated} />}
+      {isNotLive(phase) && <NotLiveWhy status={effectiveStatus} actions={actions} outdated={outdated} />}
       {readOnly && <p class="specgit-hint">You can read this note live but not change it.</p>}
     </>
   );

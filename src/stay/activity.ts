@@ -90,6 +90,10 @@ export class Activity {
     return this.writing(path);
   }
 
+  isOwnWrite(path: string): boolean {
+    return this.writing(path) || (this.own.get(path) ?? 0) > this.now();
+  }
+
   lastWrittenSha(path: string): string | undefined {
     return this.wrote.get(path)?.sha;
   }

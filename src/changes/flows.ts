@@ -537,7 +537,7 @@ export class ChangesFlows {
           return automatic ? { ok: false, unreadable: true, message: GONE_FROM_VAULT } : { ok: false, message: GONE_FROM_VAULT };
         }
         saved = await runSave({ afresh: true, clean: true });
-      } else if (!saved.ok && saved.status === 409 && saved.code === "conflict" && main.kind === "absent" && !options.toReview && !options.afresh && deps.model.wasRecentlyClosedDraft(change.path)) {
+      } else if (!saved.ok && saved.status === 409 && saved.code === "conflict" && main.kind === "absent" && !options.toReview && !options.afresh && (deps.model.wasRecentlyClosedDraft(change.path) || deps.model.draftRenameSources(change.path).length > 0)) {
         saved = await runSave({ afresh: true, clean: true });
       }
     } finally {

@@ -20,7 +20,7 @@ export interface TokenSourceOptions {
 }
 
 const MOST_STEPS = 16;
-const RETIRED_TTL_MS = 10 * 60_000;
+const RETIRED_TTL_MS = 15 * 60_000;
 const MAX_RETIRED = 500;
 
 export class RoomTokenError extends AuthError {

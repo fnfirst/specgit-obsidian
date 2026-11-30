@@ -223,6 +223,7 @@ export const prioritizeDraftPaths = (paths: Iterable<string>, activePath?: strin
 export interface AdmitDraftReadsEnv {
   looked: Looked;
   paths: ReadonlySet<string>;
+  ordered?: readonly string[];
   drafts: NonNullable<Looked["drafts"]>;
   skip: ReadonlySet<string>;
   ports: Pick<StayPorts, "documentFor" | "inGroup" | "login" | "activePath">;
@@ -249,7 +250,7 @@ export const admitDraftReads = async (
   const deferred = new Set<string>();
   const seen = new Set<string>();
   let admitted = 0;
-  for (const path of prioritizeDraftPaths(paths, ports.activePath?.() ?? null, looked.repo)) {
+  for (const path of env.ordered ?? prioritizeDraftPaths(paths, ports.activePath?.() ?? null, looked.repo)) {
     if (skip.has(path)) continue;
     const draft = drafts.byPath.get(path);
     const doc = ports.documentFor(path);
@@ -654,8 +655,11 @@ export const writeDraftText = async (
   const targetLf = toLf(target);
   const text = withBomAndEol(targetLf, mine);
   if (toLf(mine) === targetLf || text === mine) return { ok: true, text: mine, changed: false };
-  activity.ownWrite(path);
-  const written = await ports.vault.process(path, (current) => (current === mine ? text : null), options.confirmed ? { confirmed: true } : undefined);
+  const written = await activity.during(
+    [path],
+    () => ports.vault.process(path, (current) => (current === mine ? text : null), options.confirmed ? { confirmed: true } : undefined),
+    (outcome) => (outcome === "written" ? { [path]: gitBlobShaOfText(text) } : null),
+  );
   if (written !== "written") {
     activity.notWritten(path);
     if (options.notifyOnFail) ports.notify(DRAFT_SAID.notApplied(noteName(path)));

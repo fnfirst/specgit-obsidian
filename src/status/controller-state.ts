@@ -1,8 +1,250 @@
-import { isGroupBranch, isViewersBranch, withViewerSaveEntries, type InFlightBranch, type InFlightResponse, type SaverStatus } from "../shared/review-flow";
+import { CATCH_UP, type CatchUpPreview, isGroupBranch, isViewersBranch, sameLogin, withViewerSaveEntries, type InFlightBranch, type InFlightResponse, type SaverStatus } from "../shared/review-flow";
 import type { ReviewFacts } from "../shared/status-panel";
-import type { ChangeRow } from "../changes/model";
+import type { Dialogs } from "../changes/flow-deps";
+import type { ChangeRow, ChangesState, Looked } from "../changes/model";
+import { type DocumentRef, noteName } from "../mapping";
+import { CATCH_UP_HERE } from "../review/words";
 import { phaseOf, type NoteStatus } from "../status";
 import { isBurstHold } from "./held-rows";
+import { groupId, type Units } from "./panel-model";
+
+export function catchUpQuestion(row: ChangeRow, preview: CatchUpPreview | null): Parameters<Dialogs["confirm"]>[0] {
+  const changes = preview?.kind === "behind" ? preview.changes : null;
+  const submitted = row.entry !== null && !row.entry.isDraft;
+  return {
+    title: CATCH_UP_HERE.title,
+    confirmLabel: CATCH_UP_HERE.button,
+    description: [CATCH_UP_HERE.body(noteName(row.change.path)), submitted ? CATCH_UP_HERE.lookAgain : ""].filter(Boolean).join(" "),
+    ...(changes
+      ? {
+          points: changes.lines.map((line) => ({ icon: "file-diff", text: CATCH_UP.line(line) })),
+          note: [changes.summary, changes.more > 0 ? CATCH_UP.moreLines(changes.more) : ""].filter(Boolean).join(" "),
+        }
+      : {}),
+  };
+}
+
+export function collectReviewNumbers(
+  state: ChangesState,
+  flight: InFlightResponse | null,
+  viewer: string,
+  shouldRead: (prNumber: number) => boolean,
+): { all: number[]; ordered: number[]; known: Set<number> } {
+  const { rows, groups, choices } = state;
+  const known = new Set<number>();
+  const found = new Set<number>();
+  const own = new Set<number>();
+  for (const row of rows) {
+    const n = row.entry?.prNumber ?? 0;
+    if (n <= 0) continue;
+    known.add(n);
+    const diverged = row.change.mainMoved || (row.change.repoSha !== null && row.change.baseUnknown);
+    if (!row.entry!.isDraft || row.entry!.stage === "conflicts" || diverged || choices.has(row.change.path) || shouldRead(n)) {
+      found.add(n);
+      own.add(n);
+    }
+  }
+  for (const card of groups) {
+    const overview = card.group?.overview;
+    if (!overview || overview.prNumber <= 0) continue;
+    const n = overview.prNumber;
+    known.add(n);
+    if (!overview.isDraft || shouldRead(n)) {
+      found.add(n);
+      own.add(n);
+    }
+  }
+  const paths = flight?.paths;
+  if (paths) {
+    for (const key in paths) {
+      for (const one of paths[key]!) {
+        if (!one.isReviewBranch || one.changedStatus === "removed") continue;
+        if (one.prNumber === undefined || one.prNumber <= 0) continue;
+        const n = one.prNumber;
+        known.add(n);
+        if (one.prIsDraft === false || choices.has(key) || shouldRead(n)) {
+          found.add(n);
+          if (isViewersBranch(one, viewer)) own.add(n);
+        }
+      }
+    }
+  }
+  const flightGroups = flight?.groups;
+  if (flightGroups) {
+    for (const key in flightGroups) {
+      const overview = flightGroups[key]!;
+      if (overview.prNumber <= 0) continue;
+      const n = overview.prNumber;
+      known.add(n);
+      if (!overview.isDraft || shouldRead(n)) {
+        found.add(n);
+        if (sameLogin(overview.authorLogin, viewer)) own.add(n);
+      }
+    }
+  }
+  const all = [...found].sort((a, b) => a - b);
+  return { all, ordered: [...all.filter((number) => own.has(number)), ...all.filter((number) => !own.has(number))], known };
+}
+
+export class OptimisticRenames {
+  private readonly toTarget = new Map<string, string>();
+  private readonly toOrig = new Map<string, string>();
+
+  record(oldPath: string, newPath: string): void {
+    if (oldPath === newPath) return;
+    const orig = this.toOrig.get(oldPath) ?? oldPath;
+    this.toOrig.delete(oldPath);
+    if (orig === newPath) {
+      this.toTarget.delete(orig);
+      return;
+    }
+    const priorForNew = this.toOrig.get(newPath);
+    if (priorForNew !== undefined && priorForNew !== orig) {
+      this.toTarget.delete(priorForNew);
+    }
+    this.toTarget.set(orig, newPath);
+    this.toOrig.set(newPath, orig);
+  }
+
+  prune(looked: Looked | null): boolean {
+    if (this.toTarget.size === 0) return false;
+    if (looked === null) {
+      this.clear();
+      return true;
+    }
+    let changed = false;
+    for (const [orig, target] of [...this.toTarget]) {
+      if (!looked.files.has(orig) || looked.files.has(target)) {
+        this.toTarget.delete(orig);
+        this.toOrig.delete(target);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  clear(): void {
+    this.toTarget.clear();
+    this.toOrig.clear();
+  }
+
+  activeMap(vaultHas: (path: string) => boolean, docFor: (path: string) => DocumentRef | null): Map<string, string> {
+    const out = new Map<string, string>();
+    for (const [orig, target] of this.toTarget) {
+      if (!vaultHas(orig) && vaultHas(target) && docFor(target) !== null) out.set(orig, target);
+    }
+    return out;
+  }
+
+  signature(active: ReadonlyMap<string, string>): string {
+    if (active.size === 0) return "";
+    return [...active.entries()].map(([orig, target]) => `${orig}\0${target}`).sort().join("\n");
+  }
+
+  sourceOf(active: ReadonlyMap<string, string>, path: string): string | null {
+    const orig = this.toOrig.get(path);
+    return orig !== undefined && active.get(orig) === path ? orig : null;
+  }
+
+  remapRow(row: ChangeRow, target: string, docFor: (path: string) => DocumentRef | null): ChangeRow {
+    if (row.change.path === target) return row;
+    const nextDoc = docFor(target) ?? row.doc;
+    const nextEntry = row.entry ? { ...row.entry, path: target } : null;
+    const nextUnit = { ...row.unit, path: target };
+    return { ...row, change: { ...row.change, path: target }, doc: nextDoc, entry: nextEntry, unit: nextUnit };
+  }
+
+  remapState(state: ChangesState, active: ReadonlyMap<string, string>, docFor: (path: string) => DocumentRef | null): ChangesState {
+    if (active.size === 0) return state;
+    const mapRow = (row: ChangeRow): ChangeRow => {
+      const target = active.get(row.change.path);
+      return target === undefined ? row : this.remapRow(row, target, docFor);
+    };
+    const rows = state.rows.map(mapRow);
+    const loose = state.loose.map(mapRow);
+    const groups = state.groups.map((card) => {
+      if (!card.group) return card;
+      const { overview } = card.group;
+      const changedPath = overview.paths.some((p) => active.has(p)) || card.group.files.some((f) => active.has(f.path));
+      if (!changedPath) return card;
+      return {
+        ...card,
+        group: {
+          ...card.group,
+          overview: { ...overview, paths: overview.paths.map((p) => active.get(p) ?? p) },
+          members: card.group.members.map(mapRow),
+          files: card.group.files.map((f) => {
+            const target = active.get(f.path);
+            if (target === undefined) return f;
+            return { path: target, row: f.row ? this.remapRow(f.row, target, docFor) : null };
+          }),
+        },
+      };
+    });
+    let nextChoices: Map<string, ChangesState["choices"] extends ReadonlyMap<string, infer V> ? V : never> | null = null;
+    for (const [orig, target] of active) {
+      if (state.choices.has(orig) && !state.choices.has(target)) {
+        if (nextChoices === null) nextChoices = new Map(state.choices);
+        const entry = nextChoices.get(orig)!;
+        nextChoices.delete(orig);
+        nextChoices.set(target, entry);
+      }
+    }
+    return { ...state, rows, loose, groups, ...(nextChoices !== null ? { choices: nextChoices } : {}) };
+  }
+
+  remapFlight(flight: InFlightResponse | null, active: ReadonlyMap<string, string>): InFlightResponse | null {
+    if (!flight || active.size === 0) return flight;
+    let nextPaths: Record<string, InFlightBranch[]> | null = null;
+    for (const [orig, target] of active) {
+      if (orig in flight.paths && !(target in flight.paths)) {
+        if (nextPaths === null) nextPaths = { ...flight.paths };
+        nextPaths[target] = nextPaths[orig]!;
+        delete nextPaths[orig];
+      }
+    }
+    let nextGroups: NonNullable<InFlightResponse["groups"]> | null = null;
+    if (flight.groups) {
+      for (const [key, overview] of Object.entries(flight.groups)) {
+        if (overview.paths.some((p) => active.has(p))) {
+          if (nextGroups === null) nextGroups = { ...flight.groups };
+          nextGroups[key] = { ...overview, paths: overview.paths.map((p) => active.get(p) ?? p) };
+        }
+      }
+    }
+    if (nextPaths === null && nextGroups === null) return flight;
+    return { ...flight, ...(nextPaths !== null ? { paths: nextPaths } : {}), ...(nextGroups !== null ? { groups: nextGroups } : {}) };
+  }
+
+  stripSyntheticUnits(units: Units, rawState: ChangesState, active: ReadonlyMap<string, string>, hasRealRow: (path: string) => boolean): Units {
+    if (active.size === 0) return units;
+    const targets = new Set(active.values());
+    let rows: Map<string, ChangeRow> | null = null;
+    let members: Map<string, ChangeRow> | null = null;
+    for (const target of targets) {
+      if (hasRealRow(target)) continue;
+      if (units.rows.has(target)) {
+        if (rows === null) rows = new Map(units.rows);
+        rows.delete(target);
+      }
+      if (units.members.has(target)) {
+        if (members === null) members = new Map(units.members);
+        members.delete(target);
+      }
+    }
+    for (const card of rawState.groups) {
+      const id = card.group?.overview.id;
+      if (!id) continue;
+      const key = groupId(id);
+      if (units.rows.has(key) && units.rows.get(key) !== card) {
+        if (rows === null) rows = new Map(units.rows);
+        rows.set(key, card);
+      }
+    }
+    if (rows === null && members === null) return units;
+    return { ...units, ...(rows !== null ? { rows } : {}), ...(members !== null ? { members } : {}) };
+  }
+}
 
 export class SinceView {
   private open: { path: string; close: () => void } | null = null;

@@ -1,26 +1,25 @@
-import { CATCH_UP, type CatchUpPreview, isViewersBranch, sameLogin, TRY_AGAIN } from "../shared/review-flow";
+import { type CatchUpPreview, TRY_AGAIN } from "../shared/review-flow";
 import type { ActionAnswer, PanelAction, PanelHost, ReviewFacts, StatusNotice, StatusReviewer } from "../shared/status-panel";
 import { comparedOf, onGitHubFiles, type VaultStates } from "../changes/vault-state";
 import { type Built, panelModelFromVault, type VaultPanelBase, vaultPanelOf } from "./panel-model";
 import { runAction, type StatusFlows, type StatusPorts } from "./panel-actions";
-import type { ChangeRow, ChangesModel, ChangesPhase, ChangesState } from "../changes/model";
+import type { ChangeRow, ChangesModel, ChangesPhase, ChangesState, Looked } from "../changes/model";
 import type { Dialogs } from "../changes/flow-deps";
 import type { PanelState } from "../panel/model";
 import type { PanelActions } from "../panel/panel";
 import type { ReviewApi } from "../review/review-api";
 import { factsOf } from "../review/review-api";
-import { CATCH_UP_HERE } from "../review/words";
 import { viewsOf } from "../changes/vault-since";
-import { type DocumentRef, noteName, pathKind } from "../mapping";
+import { type DocumentRef, pathKind } from "../mapping";
 import type { BroughtDraft } from "../changes/bring-in";
 import { isNotLive, phaseOf } from "../status";
 import { outdatedRooms } from "../room/outdated";
-import { ControllerTrackers, saverSignature, SinceView, statusSignature, unchangedSignature } from "./controller-state";
+import { catchUpQuestion, collectReviewNumbers, ControllerTrackers, OptimisticRenames, saverSignature, SinceView, statusSignature, unchangedSignature } from "./controller-state";
 import { DraftHold, HELD_RECHECK_MS } from "./draft-hold";
 import { isModelReviewOpen, isOfflineHold } from "./held-rows";
 import type { GithubStatusReader } from "./github-status";
 
-export { SinceView };
+export { catchUpQuestion, SinceView };
 
 export const FACTS_PER_REQUEST = 50;
 export const FACTS_FRESH_MS = 120_000;
@@ -57,6 +56,7 @@ export interface StatusEnv {
   isRetiredRenameSource?: (path: string) => boolean;
   isPendingInboundRenameTarget?: (path: string) => boolean;
   isRemoteDeleted?: (path: string) => boolean;
+  isLocallyDirty?: (path: string) => boolean;
   documentFor: (path: string) => DocumentRef | null;
   ask: PanelHost["confirm"];
   openMenu: PanelHost["openMenu"];
@@ -74,28 +74,13 @@ export interface StatusView {
   actions: PanelActions;
 }
 
-export function catchUpQuestion(row: ChangeRow, preview: CatchUpPreview | null): Parameters<StatusEnv["dialogs"]["confirm"]>[0] {
-  const changes = preview?.kind === "behind" ? preview.changes : null;
-  const submitted = row.entry !== null && !row.entry.isDraft;
-  return {
-    title: CATCH_UP_HERE.title,
-    confirmLabel: CATCH_UP_HERE.button,
-    description: [CATCH_UP_HERE.body(noteName(row.change.path)), submitted ? CATCH_UP_HERE.lookAgain : ""].filter(Boolean).join(" "),
-    ...(changes
-      ? {
-          points: changes.lines.map((line) => ({ icon: "file-diff", text: CATCH_UP.line(line) })),
-          note: [changes.summary, changes.more > 0 ? CATCH_UP.moreLines(changes.more) : ""].filter(Boolean).join(" "),
-        }
-      : {}),
-  };
-}
-
 export class StatusController {
   private readonly listeners = new Set<() => void>();
   private facts = new Map<number, ReviewFacts>();
   private factsFor = "";
   private readonly holds: DraftHold;
   private readonly trackers = new ControllerTrackers();
+  private readonly renames = new OptimisticRenames();
   private seq = 0;
   private asked = "";
   private askedSet = new Set<number>();
@@ -154,7 +139,7 @@ export class StatusController {
         if (!this.disposed) this.changed();
       },
     });
-    this.stops.push(env.model.onLooked(() => this.look()));
+    this.stops.push(env.model.onLooked((looked) => this.look(looked)));
     this.stops.push(env.model.subscribe(() => this.modelChanged()));
     this.stops.push(env.model.onDraftMoved((prNumber, isDraft, requestedReviewers) => this.holdDraft(prNumber, isDraft, requestedReviewers)));
     this.stops.push(env.since.subscribe(() => this.changed(false)));
@@ -175,8 +160,21 @@ export class StatusController {
     this.cancelRetry();
     this.holds.clear();
     this.trackers.clear();
+    this.renames.clear();
     this.stops.forEach((stop) => stop());
     this.listeners.clear();
+  }
+
+  noteLocalEdit(): void {
+    if (!this.disposed) this.changed(false);
+  }
+
+  noteRenamed(oldPath: string, newPath: string): void {
+    if (this.disposed || oldPath === newPath) return;
+    this.syncRepo();
+    this.renames.record(oldPath, newPath);
+    if (this.checked?.includes(oldPath)) this.checked = this.checked.map((id) => (id === oldPath ? newPath : id));
+    this.changed(true);
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -199,62 +197,7 @@ export class StatusController {
   }
 
   private collectNumbers(): { all: number[]; ordered: number[]; known: Set<number> } {
-    const { rows, groups, choices } = this.env.model.state();
-    const known = new Set<number>();
-    const found = new Set<number>();
-    const own = new Set<number>();
-    for (const row of rows) {
-      const n = row.entry?.prNumber ?? 0;
-      if (n <= 0) continue;
-      known.add(n);
-      const diverged = row.change.mainMoved || (row.change.repoSha !== null && row.change.baseUnknown);
-      if (!row.entry!.isDraft || row.entry!.stage === "conflicts" || diverged || choices.has(row.change.path) || this.shouldRead(n)) {
-        found.add(n);
-        own.add(n);
-      }
-    }
-    for (const card of groups) {
-      const overview = card.group?.overview;
-      if (!overview || overview.prNumber <= 0) continue;
-      const n = overview.prNumber;
-      known.add(n);
-      if (!overview.isDraft || this.shouldRead(n)) {
-        found.add(n);
-        own.add(n);
-      }
-    }
-    const viewer = this.env.viewer();
-    const flight = this.env.model.flightAnswer();
-    const paths = flight?.paths;
-    if (paths) {
-      for (const key in paths) {
-        for (const one of paths[key]!) {
-          if (!one.isReviewBranch || one.changedStatus === "removed") continue;
-          if (one.prNumber === undefined || one.prNumber <= 0) continue;
-          const n = one.prNumber;
-          known.add(n);
-          if (one.prIsDraft === false || choices.has(key) || this.shouldRead(n)) {
-            found.add(n);
-            if (isViewersBranch(one, viewer)) own.add(n);
-          }
-        }
-      }
-    }
-    const flightGroups = flight?.groups;
-    if (flightGroups) {
-      for (const key in flightGroups) {
-        const overview = flightGroups[key]!;
-        if (overview.prNumber <= 0) continue;
-        const n = overview.prNumber;
-        known.add(n);
-        if (!overview.isDraft || this.shouldRead(n)) {
-          found.add(n);
-          if (sameLogin(overview.authorLogin, viewer)) own.add(n);
-        }
-      }
-    }
-    const all = [...found].sort((a, b) => a - b);
-    return { all, ordered: [...all.filter((number) => own.has(number)), ...all.filter((number) => !own.has(number))], known };
+    return collectReviewNumbers(this.env.model.state(), this.env.model.flightAnswer(), this.env.viewer(), (n) => this.shouldRead(n));
   }
 
   private setTimer(run: () => void, ms: number): unknown {
@@ -319,6 +262,7 @@ export class StatusController {
     this.cancelRetry();
     this.holds.clear();
     this.trackers.clear();
+    this.renames.clear();
   }
 
   private syncNumbers(current: readonly number[]): void {
@@ -375,6 +319,7 @@ export class StatusController {
     if (this.vaultBuilt.key[9] !== (this.env.hydratingDraftsCount?.() ?? 0)) return true;
     for (const [id, prev] of this.vaultBuilt.value.holdById) if (model.holdOf(id) !== prev) return true;
     for (const [id, prev] of this.vaultBuilt.value.liveDeleteById) if ((typeof model.liveDeleteState === "function" ? model.liveDeleteState(id) : null) !== prev) return true;
+    for (const [id, prev] of this.vaultBuilt.value.remoteDeletedById) if ((this.env.isRemoteDeleted?.(id) === true) !== prev) return true;
     for (const [id, prev] of this.vaultBuilt.value.pausedById) if ((this.env.isPaused?.(id) === true) !== prev) return true;
     for (const [id, prev] of this.vaultToldById) if (model.toldWords(id) !== prev) return true;
     return false;
@@ -486,8 +431,9 @@ export class StatusController {
     this.changed();
   }
 
-  private look(): void {
+  private look(looked: Looked | null = null): void {
     if (this.disposed) return;
+    if (this.renames.prune(looked)) this.changed(true);
     this.syncRepo();
     void this.env.githubStatus?.refresh();
     const dirtyMoved = this.dirtyDraftsMoved();
@@ -713,9 +659,14 @@ export class StatusController {
       this.vaultVersion++;
       this.version++;
     }
-    const state = model.state();
+    const rawState = model.state();
     const vault = model.vault();
-    const flight = model.flightAnswer();
+    const rawFlight = model.flightAnswer();
+    const activeRenames = this.renames.activeMap((one) => model.vaultHas(one), this.env.documentFor);
+    const renameSig = this.renames.signature(activeRenames);
+    const state = this.renames.remapState(rawState, activeRenames, this.env.documentFor);
+    const flight = this.renames.remapFlight(rawFlight, activeRenames);
+    const origFor = (one: string): string => this.renames.sourceOf(activeRenames, one) ?? one;
     const viewer = this.env.viewer();
     const linked = this.env.folder();
     const stay = view ? view.state.stay : this.env.stayOn?.() === true;
@@ -729,17 +680,19 @@ export class StatusController {
     }
     const liveCapable = active?.liveCapable ?? true;
     const holdOf = (one: string): string | null => {
-      const row = model.row(one);
+      const lookup = origFor(one);
+      const row = model.row(one) ?? (lookup !== one ? model.row(lookup) : undefined);
       const unsentSha =
-        row && row.entry === null && row.review === null && (typeof model.sentSha !== "function" || model.sentSha(one) !== row.change.sha)
+        row && row.entry === null && row.review === null && (typeof model.sentSha !== "function" || model.sentSha(row.change.path) !== row.change.sha)
           ? row.change.sha
           : null;
-      return this.trackers.effectiveHold(one, model.holdOf(one), stay, unsentSha);
+      return this.trackers.effectiveHold(one, model.holdOf(one) ?? (lookup !== one ? model.holdOf(lookup) : null), stay, unsentSha);
     };
     const hold = path !== null ? holdOf(path) : null;
     const activeLiveDelete = path !== null && typeof model.liveDeleteState === "function" ? model.liveDeleteState(path) : null;
+    const activeRemoteDeleted = path !== null && this.env.isRemoteDeleted?.(path) === true;
     this.trackCurrentFlight();
-    const vaultKey: unknown[] = [state, this.facts, this.vaultVersion, vault, offered, viewer, linked, this.editing, this.trackers.flightSignature(), hydratingDraftsCount, stay];
+    const vaultKey: unknown[] = [rawState, this.facts, this.vaultVersion, vault, offered, viewer, linked, this.editing, this.trackers.flightSignature(), hydratingDraftsCount, stay, renameSig];
     let learnedExpired = false;
     if (this.vaultBuilt !== null) {
       for (const one of this.vaultBuilt.value.learnedProtected) {
@@ -756,6 +709,7 @@ export class StatusController {
       !learnedExpired &&
       !(path !== null && !this.vaultBuilt.value.looseByPath.has(path) && this.vaultBuilt.value.holdById.has(path) && hold !== this.vaultBuilt.value.holdById.get(path)) &&
       !(path !== null && this.vaultBuilt.value.liveDeleteById.has(path) && activeLiveDelete !== this.vaultBuilt.value.liveDeleteById.get(path)) &&
+      !(path !== null && this.vaultBuilt.value.remoteDeletedById.has(path) && activeRemoteDeleted !== this.vaultBuilt.value.remoteDeletedById.get(path)) &&
       !(path !== null && (this.env.isPaused?.(path) === true || isOfflineHold(hold)) !== (this.vaultBuilt.value.pausedById.get(path) === true)) &&
       ![...this.vaultBuilt.value.pausedById.keys()].some((one) => !(this.env.isPaused?.(one) === true || isOfflineHold(holdOf(one))));
     let vaultBase: VaultPanelBase;
@@ -821,10 +775,19 @@ export class StatusController {
     }
     const status = liveCapable ? (view?.state.status ?? null) : null;
     const behind = path !== null && this.behind?.path === path && this.behind.behind;
-    const saver = path !== null ? model.saverOf(path) : null;
-    const paused = path !== null && this.env.isPaused?.(path) === true;
+    const activeOrig = path !== null ? origFor(path) : null;
+    const saver = path !== null ? (model.saverOf(path) ?? (activeOrig && activeOrig !== path ? model.saverOf(activeOrig) : null)) : null;
+    const paused = path !== null && (this.env.isPaused?.(path) === true || (activeOrig !== null && activeOrig !== path && this.env.isPaused?.(activeOrig) === true));
     const showChanges = path !== null && this.env.since.isOpenFor(path);
-    const unchanged = path !== null && !vaultBase.loosePaths.has(path) ? model.unchangedRow(path) : undefined;
+    const unchangedOf = (one: string): ChangeRow | undefined => {
+      const direct = model.unchangedRow(one);
+      if (direct) return direct;
+      const orig = origFor(one);
+      if (orig === one) return undefined;
+      const fromOrig = model.unchangedRow(orig);
+      return fromOrig ? this.renames.remapRow(fromOrig, one, this.env.documentFor) : undefined;
+    };
+    const unchanged = path !== null && !vaultBase.loosePaths.has(path) ? unchangedOf(path) : undefined;
     const activeComments = path !== null ? this.env.openComments(path) : 0;
     const readOnly = model.readOnly();
     const plansUrl = this.env.plansUrl();
@@ -848,7 +811,8 @@ export class StatusController {
     const activePeople = liveCapable && phaseOf(status) === "local" && (view?.state.people ?? 0) > 0 ? view!.state.people! : 0;
     const activeLearned = path !== null && model.isLearned?.(path) === true;
     const activePublished = path === null ? true : !this.isLocalOnlyNew(path) && (vault === null || typeof model.hasRepoFile !== "function" || model.hasRepoFile(path));
-    const key: unknown[] = [vaultBase, this.version, path, liveCapable, behind, statusSignature(status), activePeople, saverSignature(saver), stay, paused, hold, showChanges, unchangedSignature(unchanged), activeComments, activeLearned, draftsKnown, activePublished, activeLiveDelete, this.checked, this.notice, githubStatus, this.reviewers, readOnly, plansUrl, joinKey, repo, outdated, hydratingDraftsCount];
+    const activeDirty = path !== null && this.env.isLocallyDirty?.(path) === true;
+    const key: unknown[] = [vaultBase, this.version, path, liveCapable, behind, statusSignature(status), activePeople, saverSignature(saver), stay, paused, hold, showChanges, unchangedSignature(unchanged), activeComments, activeLearned, draftsKnown, activePublished, activeDirty, activeLiveDelete, activeRemoteDeleted, this.checked, this.notice, githubStatus, this.reviewers, readOnly, plansUrl, joinKey, repo, outdated, hydratingDraftsCount, renameSig];
     if (this.built && this.built.key.length === key.length && this.built.key.every((one, at) => one === key[at])) {
       this.lastView = view;
       return this.built.value;
@@ -857,7 +821,7 @@ export class StatusController {
       state,
       viewer,
       repo,
-      unchanged: (one) => (one === path ? unchanged : model.unchangedRow(one)),
+      unchanged: (one) => (one === path ? unchanged : unchangedOf(one)),
       plansUrl,
       holdOf: (one) => (one === path ? hold : holdOf(one)),
       isLive: (one) => this.env.isLive(one),
@@ -871,7 +835,7 @@ export class StatusController {
       stay,
       ...(this.env.isPaused ? { isPaused: this.env.isPaused } : {}),
       openComments: (one) => this.env.openComments(one),
-      active: path ? { path, status, behind, people: liveCapable ? (view?.state.people ?? null) : null, liveCapable, ...(outdated ? { outdated: true } : {}), ...(saver ? { saver } : {}) } : null,
+      active: path ? { path, status, behind, people: liveCapable ? (view?.state.people ?? null) : null, liveCapable, ...(outdated ? { outdated: true } : {}), ...(saver ? { saver } : {}), ...(activeDirty ? { dirty: true } : {}) } : null,
       showChanges,
       checked: this.checked,
       notice: this.notice,
@@ -881,10 +845,12 @@ export class StatusController {
       onAction: (action) => this.act(action),
       onChecked: (ids) => this.remember(ids),
     });
-    this.units = value.units;
+    const safeUnits = this.renames.stripSyntheticUnits(value.units, rawState, activeRenames, (one) => Boolean(model.row(one) || model.unchangedRow(one)));
+    const builtValue = safeUnits === value.units ? value : { ...value, units: safeUnits };
+    this.units = builtValue.units;
     this.lastView = view;
-    this.built = { key, value };
-    return value;
+    this.built = { key, value: builtValue };
+    return builtValue;
   }
 
   phase(): ChangesPhase {

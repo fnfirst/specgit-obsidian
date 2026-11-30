@@ -99,7 +99,19 @@ const repoLowerCache = new WeakMap<ReadonlyMap<string, string>, ReadonlySet<stri
 const flightLowerCache = new WeakMap<object, { place: string; set: ReadonlySet<string> }>();
 const stateLowerCache = new WeakMap<VaultStates, ReadonlyMap<string, readonly string[]>>();
 const trackersByPlugin = new WeakMap<Plugin, PluginLocalTracker>();
+const pluginOwnWrites = new WeakMap<Plugin, (path: string) => boolean>();
 const activeTrackers = new Set<PluginLocalTracker>();
+
+export function registerPluginOwnWrites(plugin: Plugin, check: (path: string) => boolean): () => void {
+  pluginOwnWrites.set(plugin, check);
+  return () => {
+    if (pluginOwnWrites.get(plugin) === check) pluginOwnWrites.delete(plugin);
+  };
+}
+
+export function isPluginOwnWrite(plugin: Plugin, path: string): boolean {
+  return pluginOwnWrites.get(plugin)?.(path) === true;
+}
 const quietEndListeners = new Set<() => void>();
 
 function notifyQuietEnd(): void {
@@ -545,13 +557,14 @@ export function trackFreshLocalNotes(plugin: Plugin): void {
   const keep = (ref: ReturnType<typeof vault.on>): void => {
     if (typeof plugin.registerEvent === "function") plugin.registerEvent(ref);
   };
+  const isOwnWritePath = (path: string): boolean => isPluginOwnWrite(plugin, path) || tracker.model?.isOwnWrite?.(path) === true;
   keep(
     vault.on("create", (file) => {
       if (disposed || !ready || !file || typeof file.path !== "string" || "children" in file) return;
       tracker.model?.noteLocalCreate?.(file.path);
       const blankUntitled = isEmptyUntitledFile(file);
       if (
-        tracker.model?.isOwnWrite?.(file.path) !== true &&
+        !isOwnWritePath(file.path) &&
         tracker.model?.hasRepoFile?.(file.path) !== true &&
         tracker.model?.hasForeignDraft?.(file.path) !== true &&
         (blankUntitled || tracker.model?.hasUnagreedRemoteDraft?.(file.path) !== true)
@@ -576,7 +589,10 @@ export function trackFreshLocalNotes(plugin: Plugin): void {
   keep(
     vault.on("rename", (file, oldPath) => {
       if (disposed || typeof oldPath !== "string" || !file || typeof file.path !== "string" || "children" in file) return;
-      tracker.model?.noteLocalRename?.(oldPath, file.path);
+      const ownWrite = isOwnWritePath(file.path);
+      if (!ownWrite) {
+        tracker.model?.noteLocalRename?.(oldPath, file.path);
+      }
       if (tracker.rescue && tracker.rescue.expectedPath !== null && tracker.rescue.expectedPath.toLowerCase() === oldPath.toLowerCase()) {
         tracker.rescue.expectedPath = file.path;
       }
@@ -588,7 +604,7 @@ export function trackFreshLocalNotes(plugin: Plugin): void {
       deleteLocallyCreated(tracker, oldPath);
       if (
         hadLocallyCreated &&
-        tracker.model?.isOwnWrite?.(file.path) !== true &&
+        !ownWrite &&
         tracker.model?.hasRepoFile?.(file.path) !== true &&
         tracker.model?.hasForeignDraft?.(file.path) !== true &&
         tracker.model?.hasUnagreedRemoteDraft?.(file.path) !== true

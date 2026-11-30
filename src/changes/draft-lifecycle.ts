@@ -364,8 +364,10 @@ export async function closeOneDoomedDraft(
       deps.model.learnSent(path, null);
     }
     if (activeInfo.kind === "superseded") {
-      if (!deps.vault.exists(path)) deps.model.retireDraftSource(path, activeInfo.doomed);
-      else deps.model.finishDoomedDraft(path);
+      if (!deps.vault.exists(path)) {
+        deps.model.retireDraftSource(path, activeInfo.doomed);
+        deps.model.settledDelete(path);
+      } else deps.model.finishDoomedDraft(path);
       return { outcome: "done", closed: false };
     }
     if (!deps.vault.exists(path) && activeInfo.liveFlushSha) {
@@ -459,6 +461,7 @@ export async function closeOneDoomedDraft(
   deps.model.change({ kind: "gone", prNumbers: expectPr !== undefined ? [expectPr] : [], paths: existsNow ? [] : [doc.path], groupIds: [] });
   if (activeInfo.kind === "superseded" && !existsNow) {
     deps.model.retireDraftSource(path, discovered);
+    deps.model.settledDelete(path);
   } else {
     deps.model.finishDoomedDraft(path);
     if (!existsNow) deps.model.settledDelete(path);

@@ -1,6 +1,6 @@
 import type { Plugin } from "obsidian";
 import { MARK_ICON } from "../brand/mark";
-import { coalesceDuringUntitled, createUntitledDeferrer, deferDuringUntitled, isPluginLocalOnlyNew, onLocalNewUpdate, trackFreshLocalNotes } from "../changes/local-new";
+import { createUntitledDeferrer, deferDuringUntitled, isPluginLocalOnlyNew, onLocalNewUpdate, onUntitledQuietEnd, trackFreshLocalNotes, untitledCreateRemainingMs } from "../changes/local-new";
 import { PanelModel, type PanelDeps, type TabId } from "./model";
 import type { PanelActions, PanelComments, PanelTabs } from "./panel";
 import { PANEL_TYPE, PanelView } from "./view";
@@ -24,6 +24,68 @@ function guardTabSubscribe(plugin: Plugin, tabs: PanelTabs): PanelTabs {
       };
     },
   };
+}
+
+function createPanelUpdater(plugin: Plugin, run: () => void): { immediate: () => void; deferred: () => void } {
+  let raf: number | null = null;
+  let timer: number | null = null;
+  let alive = true;
+  const clearAll = (): void => {
+    if (raf !== null) {
+      window.cancelAnimationFrame(raf);
+      raf = null;
+    }
+    if (timer !== null) {
+      window.clearTimeout(timer);
+      timer = null;
+    }
+  };
+  const flush = (): void => {
+    raf = null;
+    timer = null;
+    if (alive) run();
+  };
+  const immediate = (): void => {
+    if (!alive) return;
+    if (timer !== null) {
+      window.clearTimeout(timer);
+      timer = null;
+    }
+    if (raf !== null) return;
+    raf = window.requestAnimationFrame(flush);
+  };
+  const deferred = (): void => {
+    if (!alive || raf !== null) return;
+    const wait = untitledCreateRemainingMs(plugin);
+    if (wait === 0) {
+      immediate();
+      return;
+    }
+    if (timer !== null) return;
+    const fire = (): void => {
+      timer = null;
+      if (!alive || raf !== null) return;
+      const left = untitledCreateRemainingMs(plugin);
+      if (left > 0) {
+        timer = window.setTimeout(fire, left);
+        return;
+      }
+      immediate();
+    };
+    timer = window.setTimeout(fire, wait);
+  };
+  const stopQuiet = onUntitledQuietEnd(() => {
+    if (!alive || timer === null || untitledCreateRemainingMs(plugin) > 0) return;
+    window.clearTimeout(timer);
+    timer = null;
+    immediate();
+  });
+  plugin.register(() => {
+    alive = false;
+    clearAll();
+    stopQuiet();
+  });
+  return { immediate, deferred };
 }
 
 export function setUpPanel(plugin: Plugin, deps: PanelDeps, actions: PanelActions, comments: PanelComments): PanelHandle {
@@ -53,13 +115,25 @@ export function setUpPanel(plugin: Plugin, deps: PanelDeps, actions: PanelAction
   plugin.addRibbonIcon(MARK_ICON, OPEN_PANEL, () => void show());
   plugin.addCommand({ id: "show-panel", name: OPEN_PANEL, icon: MARK_ICON, callback: () => void show() });
 
-  const scheduleUpdate = coalesceDuringUntitled(plugin, () => model.update());
+  const updater = createPanelUpdater(plugin, () => model.update());
   const scheduleAskPeople = deferDuringUntitled(plugin, () => model.askPeople());
 
-  plugin.registerEvent(workspace.on("active-leaf-change", scheduleUpdate));
-  plugin.registerEvent(workspace.on("file-open", scheduleUpdate));
-  plugin.register(deps.status.subscribe(scheduleUpdate));
-  plugin.register(deps.cameIn.subscribe(scheduleUpdate));
+  plugin.registerEvent(workspace.on("active-leaf-change", updater.immediate));
+  plugin.registerEvent(workspace.on("file-open", updater.immediate));
+  plugin.registerEvent(workspace.on("layout-change", updater.immediate));
+  if (plugin.app.vault && typeof plugin.app.vault.on === "function") {
+    plugin.registerEvent(
+      plugin.app.vault.on("rename", (file, oldPath) => {
+        if (typeof oldPath !== "string") return;
+        const cur = model.state();
+        if (cur.note?.path === oldPath || cur.file?.path === oldPath || deps.activeNote() === file.path) {
+          updater.immediate();
+        }
+      }),
+    );
+  }
+  plugin.register(deps.status.subscribe(updater.deferred));
+  plugin.register(deps.cameIn.subscribe(updater.deferred));
   plugin.register(onLocalNewUpdate(plugin, scheduleAskPeople));
   return { model, reveal };
 }

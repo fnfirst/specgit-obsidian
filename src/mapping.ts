@@ -18,6 +18,8 @@ export const normalizeFolder = (folder: string): string => folder.trim().replace
 
 export const noteName = (path: string): string => (path.split("/").pop() ?? path).replace(/\.md$/i, "");
 
+export const fileName = (path: string): string => path.split("/").pop() ?? path;
+
 const MAX_UNIQUE_NOTE_NAME = 60;
 
 export function uniqueNoteName(path: string, maxLength = MAX_UNIQUE_NOTE_NAME): string {

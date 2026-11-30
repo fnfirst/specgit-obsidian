@@ -78,7 +78,7 @@ export type Shown = Same | Change | Heading;
 
 export const changesIn = (shown: readonly Shown[]): number => shown.filter((part) => part.kind === "change").length;
 
-export const cameInWords = (count: number): string => `${count} ${count === 1 ? "change" : "changes"} came in`;
+export const cameInWords = (count: number): string => `${count} ${count === 1 ? "change was" : "changes were"} added`;
 
 const places = (count: number): string => `${count} ${count === 1 ? "place" : "places"}`;
 

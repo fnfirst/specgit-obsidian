@@ -109,6 +109,36 @@ const isPublishedBytes = (entry: Pick<CacheEntry, "base">, blob: string | null):
 const isRenamedFrom = (draft: Draft, from: string, to: string): boolean => draft.renamedFrom === from || draft.removes?.get(from) === to;
 const isRemovedBy = (draft: Draft, from: string): boolean => draft.removes?.get(from) === null;
 
+const isSameDraftIdentity = (a: Pick<Draft, "branch" | "prNumber">, b: Pick<Draft, "branch" | "prNumber">): boolean =>
+  (a.branch !== "" && b.branch !== "" && a.branch === b.branch) || (a.prNumber !== null && b.prNumber !== null && a.prNumber === b.prNumber);
+
+const hasConcurrentDraft = (looked: Looked, byPath: ReadonlyMap<string, Draft>, from: string, draft: Pick<Draft, "branch" | "prNumber">): boolean => {
+  if (!looked.repo.has(from)) return false;
+  const fromDraft = byPath.get(from);
+  return fromDraft !== undefined && !isSameDraftIdentity(fromDraft, draft);
+};
+
+export const isRenameSourceOfOtherDraft = (
+  looked: Pick<Looked, "files">,
+  byPath: ReadonlyMap<string, Draft> | undefined,
+  path: string,
+  draft: Pick<Draft, "branch" | "prNumber">,
+): { matched: boolean; targetAgreed: boolean } => {
+  if (!byPath) return { matched: false, targetAgreed: false };
+  let matched = false;
+  for (const [to, other] of byPath) {
+    if (to === path || isSameDraftIdentity(other, draft)) continue;
+    if (isRenamedFrom(other, path, to) || isRemovedBy(other, path)) {
+      matched = true;
+      const target = looked.files.get(to);
+      if (target !== undefined && (target.sent !== undefined || agreedOf(target) !== undefined)) {
+        return { matched: true, targetAgreed: true };
+      }
+    }
+  }
+  return { matched, targetAgreed: false };
+};
+
 const matchesDraftIdentity = (entry: Pick<CacheEntry, "sentTo">, draft: Pick<Draft, "prNumber" | "inGroup" | "branch">): boolean => {
   if (entry.sentTo === undefined) return false;
   const key = draftKey(draft);
@@ -138,6 +168,7 @@ const bytesMatch = (entry: Pick<CacheEntry, "sha" | "sent" | "base">, blob: stri
   blob !== null && blob !== EMPTY_BLOB && (entry.sha === blob || entry.sent === blob || isPublishedBytes(entry, blob));
 
 const isCleanRenameSource = (looked: Looked, byPath: ReadonlyMap<string, Draft>, from: string, to: string, entry: CacheEntry, draft: Draft): { exactBlob: boolean; clean: boolean } => {
+  if (hasConcurrentDraft(looked, byPath, from, draft)) return { exactBlob: false, clean: false };
   const exactBlob = draft.blob !== null && draft.blob !== EMPTY_BLOB && entry.sha === draft.blob;
   if (exactBlob) return { exactBlob: true, clean: true };
   const agreed = agreedOf(entry);
@@ -664,8 +695,9 @@ export class DraftRenames {
         if (!byPath.has(from)) out.heldFrom.add(from);
         continue;
       }
+      const concurrentAtSource = hasConcurrentDraft(looked, byPath, from, draft);
       let { exactBlob, clean } = isCleanRenameSource(looked, byPath, from, to, entry, draft);
-      if (!exactBlob && draft.blob !== null && draft.blob !== EMPTY_BLOB) {
+      if (!concurrentAtSource && !exactBlob && draft.blob !== null && draft.blob !== EMPTY_BLOB) {
         if (nlMatchedText === null) {
           const localText = await ports.vault.read(from);
           if (!this.ctx.current()) break;
@@ -678,6 +710,7 @@ export class DraftRenames {
       }
       const wasPaused = this.host.pausedRenameTarget?.(from) === to;
       if (!clean) {
+        if (concurrentAtSource && entry.sent === undefined && unchangedHere(entry)) continue;
         if (wasPaused) {
           this.host.offerPausedRenameConflict?.(from, to, draft);
           pendingTargets.set(to, { from, paused: false });
@@ -786,7 +819,7 @@ export class DraftRenames {
     const fromDoc = ports.documentFor(path);
     const knownTarget = this.knownRenames.get(path)?.path;
     for (const [to, draft] of byPath) {
-      if (to === path || looked.files.has(to)) continue;
+      if (to === path || looked.files.has(to) || hasConcurrentDraft(looked, byPath, path, draft)) continue;
       if (!follows(draft, ports.login(), undefined, ports.policy())) continue;
       if (isRenamedFrom(draft, path, to)) return true;
       const toDoc = ports.documentFor(to);
@@ -825,7 +858,7 @@ export class DraftRenames {
     for (const [from, entry] of candidates) {
       const removed = isRenamedFrom(draft, from, to) || isRemovedBy(draft, from);
       const provenDraftRename = !looked.repo.has(from) && toDoc !== null && this.knownRenames.get(from)?.path === toDoc.path;
-      if (from === to || (!removed && !provenDraftRename) || paths.has(from) || ports.inGroup(from)) continue;
+      if (from === to || (!removed && !provenDraftRename) || paths.has(from) || ports.inGroup(from) || hasConcurrentDraft(looked, byPath, from, draft)) continue;
       if (entry.sha !== at.sha) {
         toText = toText === undefined ? await ports.vault.read(to) : toText;
         const fromText = toText !== null ? await ports.vault.read(from) : null;

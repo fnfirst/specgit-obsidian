@@ -25,6 +25,7 @@ import type { BroughtDraft } from "./bring-in";
 import { chooseWhatToKeep, showChanges } from "../review/modals";
 import { ReviewApi } from "../review/review-api";
 import type { BranchFile, MainFile } from "../auth/git-copy";
+import { gitBlobShaOfText } from "./blob-sha";
 import { FileCache } from "./cache";
 import type { CopyInFile } from "./copy-in";
 import { writeIfHolds } from "./guarded-write";
@@ -37,14 +38,16 @@ import { ChangesFlows } from "./flows";
 import { FILES_PER_BATCH } from "./copy-in";
 import { collectAttachments } from "./collect-attachments";
 import { attachmentRenamed, RENAME_LOOKS_AFTER_MS } from "./attachment-rename";
-import { deferDuringUntitled, isFreshUntitled, untitledCreateRemainingMs } from "./local-new";
+import { deferDuringUntitled, isFreshUntitled, isPluginOwnWrite, registerPluginOwnWrites, untitledCreateRemainingMs } from "./local-new";
+
+export { registerPluginOwnWrites };
 import { LiveFiles } from "./live-files";
 import { type Attachment, AttachmentMemory } from "./attachment-memory";
 import { MirrorClient } from "./mirror";
 import type { OwnLinks } from "./own-links";
 import { ReviewEvents } from "./review-events";
 import type { ReviewKey } from "./review-key";
-import { BLOB_CACHE_MAX, BlobCache, sameAsRepo } from "./same-text";
+import { BLOB_CACHE_MAX, BlobCache, layoutShas, sameAsRepo } from "./same-text";
 import { sentBaseFor, type SentRecord } from "./sent-memory";
 import { CHECK_EVERY_MS, restingSignals, Watch, watchSignature } from "./watch";
 import { ChangesModel } from "./model";
@@ -111,13 +114,18 @@ export const OWN_WRITE_LOOK_MS = 4_000;
 const UNTITLED_LOOK_PAD_MS = 50;
 export const RESUME_FLOOR_MS = 30_000;
 
-const pluginOwnWrites = new WeakMap<Plugin, (path: string) => boolean>();
+const BOM = "\uFEFF";
 
-export function registerPluginOwnWrites(plugin: Plugin, check: (path: string) => boolean): () => void {
-  pluginOwnWrites.set(plugin, check);
-  return () => {
-    if (pluginOwnWrites.get(plugin) === check) pluginOwnWrites.delete(plugin);
-  };
+function matchesCleanFile(text: string, repoSha: string, diskSha: string | null): boolean {
+  const same = (sha: string): boolean => sha === repoSha || (diskSha !== null && sha === diskSha);
+  if (same(gitBlobShaOfText(text))) return true;
+  const lf = stripBom(toLf(text));
+  for (const bom of ["", BOM]) {
+    if (same(gitBlobShaOfText(bom + lf))) return true;
+    if (same(gitBlobShaOfText(bom + lf.replace(/\n/g, "\r\n")))) return true;
+  }
+  const shas = layoutShas(text);
+  return shas.has(repoSha) || (diskSha !== null && shas.has(diskSha));
 }
 
 const base64Of = (buffer: ArrayBuffer): string => {
@@ -167,6 +175,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
   const fetched = new BlobCache(BLOB_CACHE_MAX);
   const blobKey = (repoName: string, sha: string): string => `${repoName}\n${sha}`;
   const vaultIgnore = new VaultIgnore(ignoreAdapterOf(app.vault));
+  const isOwnWrite = (path: string): boolean => deps.isOwnWrite?.(path) === true || isPluginOwnWrite(plugin, path);
   const model = new ChangesModel({
     prefetchBlobs: async (reads) => {
       if (!deps.gitBlobs) return;
@@ -238,6 +247,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     isLive: (path) => deps.isLive(path),
     refreshIgnore: () => vaultIgnore.refresh(),
     isIgnored: (path) => vaultIgnore.isIgnored(path),
+    isOwnWrite: (path) => isOwnWrite(path),
   });
   const repoPathOf = (path: string): string | null => underFolder(folder(), path);
   const ownOnly = (path: string): ((link: string) => boolean) => (link) => deps.ownLinks?.has(path, link) === true;
@@ -323,6 +333,26 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
   };
   const vault = guardedVault(app);
   const since = new SinceView();
+  const liveText = (path: string): string | null => {
+    let found: string | null = null;
+    app.workspace.iterateAllLeaves((leaf) => {
+      if (found !== null) return;
+      const view = leaf.view as { file?: { path: string } | null; editor?: { getValue(): string }; getViewData?: () => string };
+      if (view?.file?.path !== path) return;
+      if (typeof view.editor?.getValue === "function") {
+        found = view.editor.getValue();
+      } else if (typeof view.getViewData === "function") {
+        try {
+          const data = view.getViewData();
+          if (typeof data === "string") found = data;
+        } catch {
+          void 0;
+        }
+      }
+    });
+    return found;
+  };
+  const dirtyPaths = new Set<string>();
   const flows = new ChangesFlows({
     review,
     model,
@@ -377,25 +407,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
       if (yours) since.opened(() => modal.close());
     },
     notifyDeleteWithUndo: (message, actionLabel, run) => showNoticeWithAction(message, actionLabel, run),
-    liveText: (path) => {
-      let found: string | null = null;
-      app.workspace.iterateAllLeaves((leaf) => {
-        if (found !== null) return;
-        const view = leaf.view as { file?: { path: string } | null; editor?: { getValue(): string }; getViewData?: () => string };
-        if (view?.file?.path !== path) return;
-        if (typeof view.editor?.getValue === "function") {
-          found = view.editor.getValue();
-        } else if (typeof view.getViewData === "function") {
-          try {
-            const data = view.getViewData();
-            if (typeof data === "string") found = data;
-          } catch {
-            void 0;
-          }
-        }
-      });
-      return found;
-    },
+    liveText,
     openNote: (path) => openNote(app, path),
     publishedBranch: NOTE_BRANCH,
     ...(deps.stopped ? { stopped: deps.stopped } : {}),
@@ -423,7 +435,6 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
   };
 
   const host = nativeHost(app);
-  const isOwnWrite = (path: string): boolean => deps.isOwnWrite?.(path) === true || pluginOwnWrites.get(plugin)?.(path) === true;
   const status = new StatusController({
     model,
     flows,
@@ -451,6 +462,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     ...(deps.isRetiredRenameSource ? { isRetiredRenameSource: deps.isRetiredRenameSource } : {}),
     ...(deps.isPendingInboundRenameTarget ? { isPendingInboundRenameTarget: deps.isPendingInboundRenameTarget } : {}),
     ...(deps.isRemoteDeleted ? { isRemoteDeleted: deps.isRemoteDeleted } : {}),
+    isLocallyDirty: (path) => dirtyPaths.has(path),
     isLive: (path) => deps.isLive(path),
     ...(deps.stayOn ? { stayOn: deps.stayOn } : {}),
     ...(deps.isPaused ? { isPaused: deps.isPaused } : {}),
@@ -576,11 +588,29 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
   });
   plugin.registerEvent(app.vault.on("modify", (file) => (/\.md$/i.test(file.path) ? liveFiles.changed(file.path) : undefined)));
   plugin.register(() => liveFiles.dispose());
+  plugin.registerEvent(
+    app.workspace.on("editor-change", (editor, info) => {
+      const path = (info as { file?: { path?: string } | null } | null)?.file?.path ?? activePath();
+      if (!path || !LISTED_FILE.test(path) || mapped(path) === null || isFreshUntitled(plugin, path)) return;
+      const vaultFile = model.vault()?.files.get(path);
+      if (!vaultFile?.repoSha) return;
+      const text = typeof editor?.getValue === "function" ? editor.getValue() : null;
+      if (text === null) return;
+      const dirty = !matchesCleanFile(text, vaultFile.repoSha, vaultFile.sha);
+      const had = dirtyPaths.has(path);
+      if (dirty === had) return;
+      if (dirty) dirtyPaths.add(path);
+      else dirtyPaths.delete(path);
+      status.noteLocalEdit();
+    }),
+  );
   const renames = new Set<number>();
   plugin.registerEvent(
     app.vault.on("rename", (file, oldPath) => {
       if (typeof oldPath === "string") {
         deps.ownLinks?.moved(oldPath, file.path);
+        if (dirtyPaths.delete(oldPath)) dirtyPaths.add(file.path);
+        if (LISTED_FILE.test(file.path) || LISTED_FILE.test(oldPath)) status.noteRenamed(oldPath, file.path);
       }
       watch(file, typeof oldPath === "string" ? oldPath : undefined);
       if (LISTED_FILE.test(file.path) || underFolder(folder(), file.path) === null) return;
@@ -597,6 +627,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
   plugin.register(() => renames.forEach((timer) => window.clearTimeout(timer)));
   plugin.registerEvent(
     app.vault.on("modify", (file) => {
+      if (isOwnWrite(file.path) && dirtyPaths.delete(file.path)) status.noteLocalEdit();
       snapshotDraft(file);
       watch(file);
     }),
@@ -604,13 +635,41 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
   plugin.registerEvent(
     app.vault.on("delete", (file) => {
       deps.ownLinks?.forget(file.path);
+      if (dirtyPaths.delete(file.path)) status.noteLocalEdit();
       watch(file);
     }),
   );
   const signals = deps.signals ?? pageSignals(plugin, deps.live);
   const watcher = new Watch({ signals, moved: () => placed().mirror.moved(), live: () => deps.live?.() === true, look: () => lookSoon("poll"), stay: () => deps.stayOn?.() === true });
   const unquiet = (): void => watcher.unquiet();
-  plugin.register(model.onLooked((looked) => watcher.looked(watchSignature(looked))));
+  plugin.register(
+    model.onLooked((looked) => {
+      if (dirtyPaths.size > 0) {
+        let changed = false;
+        for (const path of [...dirtyPaths]) {
+          if (model.row(path) || !looked?.files.has(path)) {
+            dirtyPaths.delete(path);
+            changed = true;
+            continue;
+          }
+          const repoSha = looked.repo.get(path);
+          const vf = looked.files.get(path);
+          const live = liveText(path);
+          if (live === null || !repoSha) {
+            dirtyPaths.delete(path);
+            changed = true;
+            continue;
+          }
+          if (matchesCleanFile(live, repoSha, vf?.sha ?? null)) {
+            dirtyPaths.delete(path);
+            changed = true;
+          }
+        }
+        if (changed) status.noteLocalEdit();
+      }
+      watcher.looked(watchSignature(looked));
+    }),
+  );
   let lastResumedAt = Number.NEGATIVE_INFINITY;
   const resumed = (): void => {
     if (appHidden()) return;

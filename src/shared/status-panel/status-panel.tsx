@@ -473,14 +473,18 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
               },
             ]
           : []),
-        {
-          label: GROUP_CARD.takeOut,
-          ...(off ? { disabled: true } : {}),
-          run: () => {
-            if (offRef.current) return;
-            act({ type: "take-out", group, id: member });
-          },
-        },
+        ...(foundMember?.noTakeOut === true
+          ? []
+          : [
+              {
+                label: GROUP_CARD.takeOut,
+                ...(off ? { disabled: true } : {}),
+                run: () => {
+                  if (offRef.current) return;
+                  act({ type: "take-out", group, id: member });
+                },
+              },
+            ]),
       ];
       openMenu(items, anchor, memberMenuId(member));
     },

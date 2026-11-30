@@ -508,9 +508,18 @@ button.specgit-retry-now {
   cursor: pointer;
 }
 
-button.specgit-retry-now:hover {
+button.specgit-retry-now:hover:not(:disabled) {
   background: none;
   color: var(--text-accent);
+}
+
+button.specgit-retry-now:disabled,
+button.specgit-retry-now:disabled:hover {
+  background: none;
+  color: var(--text-faint);
+  opacity: 0.55;
+  text-decoration: none;
+  cursor: not-allowed;
 }
 
 .specgit-hint {
@@ -945,6 +954,7 @@ body:not(.is-mobile) .specgit-panel-body.specgit-panel-body-status > .specgit-we
 
 .specgit-said {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--size-4-2);
@@ -952,6 +962,12 @@ body:not(.is-mobile) .specgit-panel-body.specgit-panel-body-status > .specgit-we
   padding: var(--size-4-2) var(--size-4-3);
   border-radius: var(--specgit-radius);
   background-color: color-mix(in srgb, var(--specgit-accent) 12%, transparent);
+}
+
+.specgit-said-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--size-2-2);
 }
 
 .specgit-signin-confirm {

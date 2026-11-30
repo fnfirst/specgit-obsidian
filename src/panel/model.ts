@@ -9,6 +9,8 @@ export type TabId = "status" | "comments";
 
 export const PEOPLE_FRESH_MS = 25_000;
 
+export const REMOTE_DELETED_STATUS: NoteStatus = { phase: "locked", online: false, readOnly: false, others: 0, why: "deleted" };
+
 export interface PanelState {
   note: { path: string; name: string } | null;
   file: { path: string; name: string; kind: FileKind } | null;
@@ -21,6 +23,7 @@ export interface PanelState {
   folder: string;
   stay: boolean;
   status: NoteStatus | null;
+  remoteDeleted?: boolean;
   people: number | null;
   cameIn: number | null;
 }
@@ -39,6 +42,7 @@ export interface PanelDeps {
   stayConnected(): boolean;
   peopleIn(doc: DocumentRef): Promise<number | null>;
   isLocalOnlyNew?: (path: string) => boolean;
+  isRemoteDeleted?: (path: string) => boolean;
   now?: () => number;
   signals?: PollSignals;
 }
@@ -59,6 +63,7 @@ function samePanelState(a: PanelState, b: PanelState): boolean {
     a.stay === b.stay &&
     a.elsewhere === b.elsewhere &&
     a.status === b.status &&
+    a.remoteDeleted === b.remoteDeleted &&
     a.people === b.people &&
     a.cameIn === b.cameIn &&
     (a.note === b.note || (a.note !== null && b.note !== null && a.note.path === b.note.path && a.note.name === b.note.name)) &&
@@ -75,6 +80,7 @@ export class PanelModel {
   private open = 0;
   private stopShown: (() => void) | null = null;
   private tabId: TabId = "status";
+  private seenCameIn: { path: string; shown: Shown[] } | null = null;
   private readonly now: () => number;
 
   constructor(private readonly deps: PanelDeps) {
@@ -87,6 +93,20 @@ export class PanelModel {
     return typeof this.deps.status.revision === "function" ? this.deps.status.revision() : -1;
   }
 
+  private noteSeenCameIn(): void {
+    const path = this.current.note?.path ?? null;
+    if (this.open > 0 && this.tabId === "status" && this.current.signedIn && this.current.mapped && path !== null && this.current.cameIn !== null) {
+      const shown = this.deps.cameIn.get(path);
+      if (shown !== undefined) {
+        this.seenCameIn = { path, shown };
+        return;
+      }
+    }
+    if (this.seenCameIn !== null && path === this.seenCameIn.path && this.deps.cameIn.get(path) !== this.seenCameIn.shown) {
+      this.seenCameIn = null;
+    }
+  }
+
   state(): PanelState {
     return this.current;
   }
@@ -96,7 +116,14 @@ export class PanelModel {
   selectTab = (tab: TabId): void => {
     if (tab === this.tabId) return;
     this.tabId = tab;
+    this.noteSeenCameIn();
     this.listeners.forEach((listener) => listener());
+  };
+
+  dismissCameIn = (path: string): void => {
+    if (this.seenCameIn?.path === path) this.seenCameIn = null;
+    this.deps.cameIn.set(path, null);
+    this.update();
   };
 
   subscribe = (listener: () => void): (() => void) => {
@@ -125,18 +152,29 @@ export class PanelModel {
 
   update(): void {
     const next = this.read();
+    const nextPath = next.note?.path ?? null;
+    if (this.seenCameIn !== null && nextPath !== this.seenCameIn.path) {
+      const { path: stalePath, shown: staleShown } = this.seenCameIn;
+      this.seenCameIn = null;
+      if (this.deps.cameIn.get(stalePath) === staleShown) {
+        this.deps.cameIn.set(stalePath, null);
+      }
+    }
     const boardRevision = this.readBoardRevision();
     if (boardRevision !== this.boardRevision || !samePanelState(this.current, next)) {
       this.boardRevision = boardRevision;
       this.current = next;
+      this.noteSeenCameIn();
       this.listeners.forEach((listener) => listener());
+    } else {
+      this.noteSeenCameIn();
     }
     this.askPeople();
   }
 
   askPeople(): void {
-    const { note, status } = this.current;
-    if (this.open === 0 || !note || !this.current.signedIn || (status && status.phase !== "local")) return;
+    const { note, status, remoteDeleted } = this.current;
+    if (this.open === 0 || !note || !this.current.signedIn || remoteDeleted || (status && status.phase !== "local")) return;
     if (this.deps.isLocalOnlyNew?.(note.path) === true) return;
     const { signals } = this.deps;
     if (signals) {
@@ -186,10 +224,12 @@ export class PanelModel {
       case "other":
         return { ...vault, file: { path, name: noteName(path), kind: place.kind } };
       case "note": {
-        const status = this.deps.status.get(path) ?? null;
+        const rawStatus = this.deps.status.get(path) ?? null;
+        const remoteDeleted = (rawStatus?.phase === "locked" && rawStatus.why === "deleted") || this.deps.isRemoteDeleted?.(path) === true;
+        const status = remoteDeleted ? (rawStatus?.phase === "locked" && rawStatus.why === "deleted" ? rawStatus : REMOTE_DELETED_STATUS) : rawStatus;
         const shown = this.deps.cameIn.get(path);
         const people = status && status.phase !== "local" ? status.others : (this.asked.get(docKey(place.doc))?.people ?? null);
-        return { ...vault, note: { path, name: noteName(path) }, status, people, cameIn: shown ? changesIn(shown) : null };
+        return { ...vault, note: { path, name: noteName(path) }, status, people, cameIn: shown ? changesIn(shown) : null, ...(remoteDeleted ? { remoteDeleted: true } : {}) };
       }
     }
   }

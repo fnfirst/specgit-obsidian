@@ -1,10 +1,11 @@
+import { gitBlobShaOfText } from "../changes/blob-sha";
 import { Budget, diffTokens, withoutFinalBreaks } from "../disk/diff";
 import { toLf } from "../disk/line-endings";
 import { reconcile, roomIsUnwritten } from "../disk/reconcile";
 import type { Region } from "../disk/regions";
 import { type DocumentRef, docKey, noteName } from "../mapping";
 import { GIT_COPY_PATIENCE_MS, SENT_BASE_PATIENCE_MS, withDeadline } from "../patience";
-import { holdsLineage } from "../room/lineage";
+import { holdsLineage, roomBaseSha } from "../room/lineage";
 import type { Room } from "../room/room";
 import { reconcileRemoteBranch, type RemoteBranchState } from "./resume-branch";
 import type { EditorServices, ReviewSide } from "./services";
@@ -23,6 +24,15 @@ const SAID = {
 };
 
 const encoder = new TextEncoder();
+
+function roomMatchesBaseSha(raw: string, lf: string, baseSha: string): boolean {
+  if (gitBlobShaOfText(raw) === baseSha || gitBlobShaOfText(lf) === baseSha) return true;
+  const toggled = lf.endsWith("\n") ? lf.slice(0, -1) : `${lf}\n`;
+  if (gitBlobShaOfText(toggled) === baseSha) return true;
+  const crlf = lf.replace(/\n/g, "\r\n");
+  if (crlf !== lf && (gitBlobShaOfText(crlf) === baseSha || gitBlobShaOfText(toggled.replace(/\n/g, "\r\n")) === baseSha)) return true;
+  return false;
+}
 
 function tooLarge(text: string): boolean {
   return text.length > MAX_NOTE_BYTES || (text.length * 3 > MAX_NOTE_BYTES && encoder.encode(text).length > MAX_NOTE_BYTES);
@@ -59,7 +69,7 @@ export type Outcome =
   | { kind: "retire" }
   | { kind: "behind" }
   | { kind: "review"; regions: Region[]; fromBase: boolean; snapshot: Snapshot; base: string | null; other?: ReviewSide }
-  | { kind: "bind"; text: string; notice: string | null; kept: boolean; base: string | null; git?: string | null; remoteSynced?: boolean };
+  | { kind: "bind"; text: string; notice: string | null; kept: boolean; base: string | null; git?: string | null; remoteSynced?: boolean; fromRemote?: boolean };
 
 const WAIT: Outcome = { kind: "wait" };
 
@@ -255,7 +265,22 @@ export class Join {
       }
       if (this.git === null) safeApart = { base: roomText, startedOver: false, fromGit: false };
     }
-    const effective: Apart = this.sent !== null && this.sent !== undefined ? { base: this.sent, startedOver: false, fromGit: false } : safeApart;
+    const hasSent = this.sent !== null && this.sent !== undefined;
+    const sentDiffersFromRoom = hasSent && withoutFinalBreaks(this.sent!) !== withoutFinalBreaks(roomText);
+    const staleRoomAgainstSent =
+      sentDiffersFromRoom &&
+      safeApart.base !== null &&
+      !safeApart.startedOver &&
+      withoutFinalBreaks(roomText) === withoutFinalBreaks(safeApart.base);
+    const baseSha = roomBaseSha(room.doc);
+    const roomMatchesBase = baseSha !== null && roomMatchesBaseSha(room.text.toJSON(), roomText, baseSha);
+    const verifySentRemote =
+      sentDiffersFromRoom &&
+      !staleRoomAgainstSent &&
+      withoutFinalBreaks(editor) === withoutFinalBreaks(this.sent!) &&
+      this.services.remoteBranchState !== undefined &&
+      roomMatchesBase;
+    const effective: Apart = hasSent && !staleRoomAgainstSent ? { base: this.sent!, startedOver: false, fromGit: false } : safeApart;
     if (
       effective.startedOver &&
       !room.readOnly &&
@@ -271,7 +296,7 @@ export class Join {
       }
       if (this.git === null) return { kind: "retire" };
     }
-    const needsRemote = this.checkRemote || room.bridgeBehind;
+    const needsRemote = this.checkRemote || room.bridgeBehind || staleRoomAgainstSent || verifySentRemote;
     if (needsRemote) {
       if (this.services.remoteBranchState !== undefined) {
         if (this.remote === undefined) {
@@ -281,54 +306,63 @@ export class Join {
         if (this.remote === null) {
           if (room.bridgeBehind) return { kind: "behind" };
         } else {
-          const locallyEdited =
-            effective.base !== null
-              ? withoutFinalBreaks(editor) !== withoutFinalBreaks(effective.base)
-              : withoutFinalBreaks(editor) !== withoutFinalBreaks(roomText);
-          const remoteOutcome = reconcileRemoteBranch({
-            editor,
-            roomText,
-            base: effective.base,
-            remote: room.bridgeBehind ? { ...this.remote, saverBehind: true } : this.remote,
-            locallyEdited,
-            readOnly: room.readOnly,
-          });
-          switch (remoteOutcome.kind) {
-            case "behind":
-              return { kind: "behind" };
-            case "apart":
-              return { kind: "apart", why: SAID.apart };
-            case "review":
-              return {
-                kind: "review",
-                regions: remoteOutcome.regions,
-                fromBase: remoteOutcome.fromBase,
-                snapshot: remoteOutcome.snapshot,
-                base: remoteOutcome.base,
-                other: remoteOutcome.other,
-              };
-            case "merged":
-              return {
-                kind: "bind",
-                text: remoteOutcome.text,
-                notice: null,
-                kept: true,
-                base: remoteOutcome.base,
-                remoteSynced: true,
-                ...(this.git !== undefined ? { git: this.git } : {}),
-              };
-            case "take-remote":
-              return {
-                kind: "bind",
-                text: remoteOutcome.text,
-                notice: remoteOutcome.notifyUpdated ? `${noteName(this.host.path())} was updated on GitHub.` : null,
-                kept: false,
-                base: remoteOutcome.text,
-                ...(this.git !== undefined ? { git: this.git } : {}),
-              };
-            case "none":
-              if (room.bridgeBehind) return { kind: "behind" };
-              break;
+          const roomBaseBehindRemote = roomMatchesBase && this.remote.fileSha !== null && baseSha !== this.remote.fileSha;
+          const shouldReconcileRemote =
+            this.checkRemote || room.bridgeBehind || staleRoomAgainstSent || this.remote.saverBehind || this.remote.rewritten || roomBaseBehindRemote;
+          if (shouldReconcileRemote) {
+            const remoteBase = staleRoomAgainstSent && hasSent ? this.sent! : effective.base;
+            const locallyEdited =
+              remoteBase !== null
+                ? withoutFinalBreaks(editor) !== withoutFinalBreaks(remoteBase)
+                : withoutFinalBreaks(editor) !== withoutFinalBreaks(roomText);
+            const remoteOutcome = reconcileRemoteBranch({
+              editor,
+              roomText,
+              base: remoteBase,
+              remote: room.bridgeBehind ? { ...this.remote, saverBehind: true } : this.remote,
+              locallyEdited,
+              readOnly: room.readOnly,
+            });
+            switch (remoteOutcome.kind) {
+              case "behind":
+                return { kind: "behind" };
+              case "apart":
+                return { kind: "apart", why: SAID.apart };
+              case "review":
+                return {
+                  kind: "review",
+                  regions: remoteOutcome.regions,
+                  fromBase: remoteOutcome.fromBase,
+                  snapshot: remoteOutcome.snapshot,
+                  base: remoteOutcome.base,
+                  other: remoteOutcome.other,
+                };
+              case "merged":
+                return {
+                  kind: "bind",
+                  text: remoteOutcome.text,
+                  notice: null,
+                  kept: true,
+                  base: remoteOutcome.base,
+                  remoteSynced: true,
+                  ...(this.git !== undefined ? { git: this.git } : {}),
+                };
+              case "take-remote": {
+                const syncStaleRoom = withoutFinalBreaks(roomText) !== withoutFinalBreaks(remoteOutcome.text) && (staleRoomAgainstSent || roomBaseBehindRemote);
+                return {
+                  kind: "bind",
+                  text: remoteOutcome.text,
+                  notice: remoteOutcome.notifyUpdated ? `${noteName(this.host.path())} was updated on GitHub.` : null,
+                  kept: false,
+                  base: remoteOutcome.text,
+                  ...(syncStaleRoom ? { remoteSynced: true, fromRemote: true } : {}),
+                  ...(this.git !== undefined ? { git: this.git } : {}),
+                };
+              }
+              case "none":
+                if (room.bridgeBehind) return { kind: "behind" };
+                break;
+            }
           }
         }
       } else if (room.bridgeBehind) {

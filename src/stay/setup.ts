@@ -175,7 +175,7 @@ export class TrackedActivity extends Activity {
     super.clearOwnWrite(path);
   }
 
-  isOwnWrite(path: string): boolean {
+  override isOwnWrite(path: string): boolean {
     if ((this.writingDepth.get(path) ?? 0) > 0) return true;
     const until = this.ownUntil.get(path);
     if (until === undefined) return false;

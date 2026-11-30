@@ -497,6 +497,13 @@ export class FileCache {
     return this.lifecycle.wasRecentlyClosed(path);
   }
 
+  clearAbandonedDraftTombstone(path: string): void {
+    if (this.lifecycle.clearTombstone(path)) {
+      this.dirty = true;
+      this.save();
+    }
+  }
+
   isSupersededDraftSource(oldPath: string): boolean {
     return this.lifecycle.isSupersededSource(oldPath, this.entries.has(oldPath));
   }
@@ -607,7 +614,14 @@ export class FileCache {
         this.settled(gone.path);
         continue;
       }
-      if (draftsKnown && gone.base === null && !repo.has(gone.path) && !inFlight.has(gone.path) && !this.isSupersededDraftSource(gone.path) && !this.lifecycle.hasPendingLiveDelete(gone.path)) {
+      const activeKind = this.lifecycle.entries().get(gone.path)?.active?.kind;
+      if (
+        gone.base === null &&
+        !repo.has(gone.path) &&
+        !this.lifecycle.hasPendingLiveDelete(gone.path) &&
+        ((activeKind === "retired" && !this.lifecycle.wasLocallyDeleted(gone.path)) ||
+          (draftsKnown && !inFlight.has(gone.path) && !this.isSupersededDraftSource(gone.path)))
+      ) {
         this.settled(gone.path);
       }
     }

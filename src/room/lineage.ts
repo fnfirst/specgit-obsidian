@@ -3,6 +3,20 @@ import * as Y from "yjs";
 
 const SYNC_MESSAGE = 0;
 const SYNC_STEP_1 = 0;
+const ROOM_LINEAGE = "board:meta";
+const COMMITTED = "specgit:lineage";
+const BASE_SHA = "specgit:base";
+
+export function roomBaseSha(doc: Y.Doc): string | null {
+  if (typeof (doc as { getMap?: unknown } | null | undefined)?.getMap !== "function") return null;
+  const map = doc.getMap<unknown>(ROOM_LINEAGE);
+  const hash = map.get(COMMITTED);
+  if (typeof hash !== "string") return null;
+  const base = map.get(BASE_SHA);
+  if (typeof base !== "object" || base === null) return null;
+  const { hash: baseHash, sha } = base as { hash?: unknown; sha?: unknown };
+  return baseHash === hash && typeof sha === "string" && sha !== "" ? sha : null;
+}
 
 const stateOf = (doc: Y.Doc): Map<number, number> => Y.decodeStateVector(Y.encodeStateVector(doc));
 

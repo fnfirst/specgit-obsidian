@@ -131,17 +131,18 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
       const doc = documentFor(this.config, active);
       return doc !== null && docKey(doc) === docKey(ref);
     };
+    let wasRecentlyClosedDraft = (_doc: DocumentRef): boolean => false;
+    let hasOpenDraftFor = (_doc: DocumentRef): boolean => false;
+    let clearRecentlyClosedDraft = (_doc: DocumentRef): void => undefined;
     const rooms = new RoomPool(
       hocuspocusTransport(sockets, tokens, Date.now, isActiveDoc),
       () => identityFrom(this.config),
-      (note) => {
-        tokens.leave(note);
-        if (backgroundParked.delete(docKey(note))) return;
-        if (this.config.stayConnected && !rooms.hasActive(note)) clearChosenOn(note);
-      },
+      (note) => { tokens.leave(note); if (!backgroundParked.delete(docKey(note)) && this.config.stayConnected && !rooms.hasActive(note)) clearChosenOn(note); },
       tokens,
       Date.now,
       isActiveDoc,
+      (ref) => wasRecentlyClosedDraft(ref),
+      { hasOpenDraft: (ref) => hasOpenDraftFor(ref), onCreatedClosed: (ref) => clearRecentlyClosedDraft(ref) },
     );
     this.rooms = rooms;
     const board = new StatusBoard();
@@ -233,10 +234,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
         onLayout: (listener) => {
           const active = this.app.workspace.on("active-leaf-change", listener);
           const layout = this.app.workspace.on("layout-change", listener);
-          return () => {
-            this.app.workspace.offref(active);
-            this.app.workspace.offref(layout);
-          };
+          return () => { this.app.workspace.offref(active); this.app.workspace.offref(layout); };
         },
         mainMoved: (path) => mainMoved(path),
         documentFor: (path) => documentFor(this.config, path),
@@ -271,10 +269,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
         onVisibilityChange: (listener) => {
           const active = this.app.workspace.on("active-leaf-change", listener);
           const layout = this.app.workspace.on("layout-change", listener);
-          return () => {
-            this.app.workspace.offref(active);
-            this.app.workspace.offref(layout);
-          };
+          return () => { this.app.workspace.offref(active); this.app.workspace.offref(layout); };
         },
         onBackgroundPark: (doc) => void backgroundParked.add(docKey(doc)),
         remoteBranchState: (_path, doc, signal) => remoteBranch.inspect(doc, signal),
@@ -366,7 +361,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
     this.watchConnection(lifecycle, account, () => signedInCache.invalidate());
 
     const signals = pageSignals(this, () => events.connected());
-    this.showStatus(board, () => void panel?.reveal());
+    this.showStatus(board, () => void panel?.reveal(), isRemoteDeletedPath, (fn) => remoteDeleted.subscribe(fn));
     const comments = setUpComments(this, {
       server: this.config.server,
       version: this.manifest.version,
@@ -506,6 +501,9 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
 
     bindLocalNewModel(this, changes.model);
     changesPathFor = (doc) => changes.model.vaultPathFor(doc.path);
+    wasRecentlyClosedDraft = (doc) => changes.model.wasRecentlyClosedDraft(changesPathFor(doc));
+    hasOpenDraftFor = (doc) => changes.model.hasOpenDraft(changesPathFor(doc));
+    clearRecentlyClosedDraft = (doc) => changes.model.clearRecentlyClosedDraft(changesPathFor(doc));
     repoShaOf = (path) => changes.model.vault()?.files.get(path)?.repoSha ?? null;
     clearFreshSent = (path) => changes.model.learnSent(path, null);
     isLocalOnlyNew = (path) => {
@@ -626,7 +624,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
         }
       }),
     );
-    this.register(remoteDeleted.subscribe(() => changes.model.redraw()));
+    this.register(remoteDeleted.subscribe(() => { changes.model.redraw(); panel?.model.update(); }));
     this.register(
       changes.model.onLooked((looked) => {
         lastDrafts = looked?.drafts?.byPath ?? null;
@@ -826,6 +824,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
       hasUnsentEdits: (path) => changes.model.row(path)?.change.kind !== undefined,
       signals,
       unkeptSessionEnded,
+      isRemoteDeleted: isRemoteDeletedPath,
     });
     this.register(this.settingsSaved.subscribe(() => panel?.model.update()));
     this.register(() => {
@@ -960,14 +959,15 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
     this.addCommand({ id: "reconnect", name: "Reconnect live notes", callback: () => lifecycle.online() });
   }
 
-  private showStatus(board: StatusBoard, openPanel: () => void): void {
+  private showStatus(board: StatusBoard, openPanel: () => void, isRemoteDeleted: (path: string) => boolean, onRemoteDeleted: (fn: () => void) => () => void): void {
     if (Platform.isMobile) return;
     const item = this.addStatusBarItem();
     item.addClass("specgit-status-item", "mod-clickable");
     this.registerDomEvent(item, "click", openPanel);
     let rendered = "\n\n0";
     const show = (): void => {
-      const status = board.get(this.app.workspace.getActiveFile()?.path ?? "");
+      const active = this.app.workspace.getActiveFile()?.path ?? "";
+      const status = active && isRemoteDeleted(active) ? { phase: "locked" as const, online: false, readOnly: false, others: 0, why: "deleted" as const } : board.get(active);
       const words = statusText(status);
       const tip = words === "" ? "" : statusTip(status ?? { phase: "local" });
       const live = status !== undefined && wordFor(status) === "Live" && !status.readOnly;
@@ -983,6 +983,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
     };
     const scheduleShow = deferDuringUntitled(this, show);
     this.register(board.subscribe(scheduleShow));
+    this.register(onRemoteDeleted(scheduleShow));
     this.registerEvent(this.app.workspace.on("file-open", scheduleShow));
     this.registerEvent(this.app.workspace.on("active-leaf-change", scheduleShow));
   }
@@ -990,6 +991,6 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
   private tellWhatCameIn(board: Board<Shown[]>, path: string, shown: Shown[] | null, words?: string): ((words: string) => void) | void {
     board.set(path, shown);
     if (shown === null) return;
-    return showNoticeWithAction(words ?? cameInWords(changesIn(shown)), "See changes", () => showChanges(this.app, shown));
+    return showNoticeWithAction(words ?? cameInWords(changesIn(shown)), "See changes", () => { if (board.get(path) === shown) board.set(path, null); showChanges(this.app, shown); });
   }
 }

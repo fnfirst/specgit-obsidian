@@ -49,6 +49,7 @@ export interface StatusGroupMember {
   name: string;
   deletedHere?: boolean;
   bringIn?: boolean;
+  noTakeOut?: boolean;
   reason?: string;
 }
 

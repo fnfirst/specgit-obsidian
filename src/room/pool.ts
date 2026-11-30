@@ -8,7 +8,7 @@ export const LINGER_MS = 15_000;
 
 export const RETRY_AFTER_MS = 5_000;
 
-const RETIRED_TTL_MS = 10 * 60_000;
+const RETIRED_TTL_MS = 15 * 60_000;
 const MAX_RETIRED = 500;
 
 interface Entry {
@@ -36,6 +36,8 @@ export class RoomPool {
     private readonly tokens: PoolTokens,
     private readonly now: () => number = Date.now,
     private readonly isActive?: (ref: DocumentRef) => boolean,
+    private readonly wasRecentlyClosed?: (ref: DocumentRef) => boolean,
+    private readonly draftHooks?: { hasOpenDraft?: (ref: DocumentRef) => boolean; onCreatedClosed?: (ref: DocumentRef) => void },
   ) {
     RoomPool.activePools.add(this);
   }
@@ -163,14 +165,14 @@ export class RoomPool {
 
   private newRoom(ref: DocumentRef): Room {
     const key = keyOf(ref);
-    const create = this.isRetired(key);
+    const create = this.draftHooks?.hasOpenDraft?.(ref) !== true && (this.isRetired(key) || this.wasRecentlyClosed?.(ref) === true);
     const ask = this.tokens.askForBridge as (doc: DocumentRef, options?: { session?: string | null; active?: boolean }) => Promise<unknown>;
     return new Room(
       ref,
       this.open,
       this.identity(),
       (session) => ask.call(this.tokens, ref, { session, ...(this.isActive?.(ref) ? { active: true } : {}) }),
-      create ? { create: true, onCreated: () => this.retiredPaths.delete(key) } : {},
+      create ? { create: true, onCreated: () => { this.retiredPaths.delete(key); this.draftHooks?.onCreatedClosed?.(ref); } } : {},
     );
   }
 

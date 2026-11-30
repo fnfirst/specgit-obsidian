@@ -972,7 +972,14 @@ export class ChangesModel {
       this.unreadAsking.reset();
       if (waitingUnflushedSha) this.lookLater(1_500);
     }
-    const lookedDeleted = this.deps.cache.deleted().filter((gone) => !gone.localOnly || this.hasPendingDraftDelete(gone.path));
+    const lookedDeleted = this.deps.cache.deleted().filter((gone) => {
+      if (gone.localOnly && !this.hasPendingDraftDelete(gone.path)) return false;
+      if (gone.base === null && !repoFiles.has(gone.path) && !this.hasPendingDraftDelete(gone.path) && !this.wasDeletedLocally(gone.path)) {
+        const activeKind = this.deps.cache.lifecycle.entries().get(gone.path)?.active?.kind;
+        if (activeKind === "superseded" || activeKind === "retired") return false;
+      }
+      return true;
+    });
     const looked: Looked = { files: scanned.files, repo: repoFiles, deleted: lookedDeleted, rows, ...(drafts ? { drafts } : {}) };
     bindLookedInboundRename(looked, (from, to) => this.noteInboundDraftRename(from, to));
     this.lookListeners.forEach((listener) => listener(looked));
@@ -1082,7 +1089,7 @@ export class ChangesModel {
   }
 
   isOwnWrite(path: string): boolean {
-    return this.deps.cache.isCopied(path);
+    return this.deps.cache.isCopied(path) || this.deps.isOwnWrite?.(path) === true;
   }
 
   hasRepoFile(path: string): boolean {
@@ -1579,8 +1586,17 @@ export class ChangesModel {
     return value;
   }
 
+  hasOpenDraft(path: string): boolean {
+    return this.draftFor(path) !== undefined || this.theirReview(path) !== undefined;
+  }
+
   wasRecentlyClosedDraft(path: string): boolean {
+    if (this.hasOpenDraft(path)) return false;
     return this.deps.cache.wasRecentlyAbandonedDraft(path);
+  }
+
+  clearRecentlyClosedDraft(path: string): void {
+    this.deps.cache.clearAbandonedDraftTombstone(path);
   }
 
   private sanitizeStatusForDoomedDraft(path: string, review: ReviewStatus): ReviewStatus {

@@ -11,7 +11,7 @@ import type { Shown } from "../disk/regions";
 import { stripBom, toLf, withBomAndEol } from "../disk/line-endings";
 import { buildReviewRequest, mergeFile } from "../disk/structured-merge";
 import type { ReviewPayload } from "../editor/services";
-import { CasePathIndex, casePathKey, type DocumentRef, noteName } from "../mapping";
+import { CasePathIndex, casePathKey, type DocumentRef, fileName, noteName } from "../mapping";
 import { ACTION_MS } from "../notices";
 import type { Activity } from "./activity";
 import { rewriteCanvasFileRefsOnRename } from "./canvas-rename";
@@ -539,7 +539,7 @@ export class Inbound {
     return (await this.openReview(path, doc)) === "none" ? true : this.notFree(path, sha);
   }
 
-  private async free(path: string, doc: DocumentRef, sha: string): Promise<boolean> {
+  private async free(path: string, doc: DocumentRef, sha: string, allowOpenReview = false): Promise<boolean> {
     const { ports } = this.ctx;
     const why = NOTE_PHASE_POLICY[ports.phaseOf(path)].blocksInbound ? "live" : (await ports.vault.hasUnsavedText(path)) ? "typing" : null;
     if (why !== null) {
@@ -563,6 +563,7 @@ export class Inbound {
       return this.notFree(path, sha);
     }
     this.deferredUnsaved.delete(path);
+    if (allowOpenReview) return true;
     const review = await this.openReview(path, doc);
     if (review === "none") return true;
     if (review === "open") {
@@ -693,7 +694,7 @@ export class Inbound {
     if (entry && !this.opening.has(path) && this.followsDraft(looked, path, doc, entry)) {
       return this.settled(path, sha);
     }
-    if (!(await this.free(path, doc, sha))) return;
+    if (!(await this.free(path, doc, sha, entry === undefined))) return;
     const batched = this.texts.get(sha);
     const main: MainFile = batched !== undefined ? { kind: "file", text: batched, sha } : await this.readMain(doc);
     if (main.kind !== "file" || !this.ctx.current()) return this.wait(path, sha);
@@ -960,7 +961,7 @@ export class Inbound {
     this.caseIndex.removeFile(path, (dir) => ports.vault.exists(dir));
     ports.forgetDelete(path);
     this.settled(path, null);
-    if (!liveDeleted) said.trashed.push(noteName(path));
-    else if (ports.deletesForGood?.() === true) said.trashedSpecgit.push(noteName(path));
+    if (!liveDeleted) said.trashed.push(fileName(path));
+    else if (ports.deletesForGood?.() === true) said.trashedSpecgit.push(fileName(path));
   }
 }

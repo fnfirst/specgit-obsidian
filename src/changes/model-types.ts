@@ -110,4 +110,5 @@ export interface ChangesDeps {
   prefetchBlobs?: (reads: ReadonlyArray<{ doc: DocumentRef; sha: string }>) => Promise<void>;
   refreshIgnore?: () => Promise<void>;
   isIgnored?: (path: string) => boolean;
+  isOwnWrite?: (path: string) => boolean;
 }

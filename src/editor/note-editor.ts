@@ -638,8 +638,8 @@ export class NoteEditor implements PluginValue {
       case "review":
         return void this.chooseWhatToKeep(outcome);
       case "bind":
-        this.bindTo(room, outcome.text, outcome.notice, outcome.kept, outcome.git, outcome.base);
-        if (outcome.remoteSynced && this.ref) this.saveRemoteResolution(room, this.path, this.ref, outcome.text, outcome.base);
+        this.bindTo(room, outcome.text, outcome.notice, outcome.kept, outcome.git, outcome.base, outcome.fromRemote === true);
+        if (outcome.remoteSynced && this.ref) this.saveRemoteResolution(room, this.path, this.ref, outcome.text, outcome.base, outcome.fromRemote === true && !room.bridgeBehind);
         return;
     }
   }
@@ -720,7 +720,7 @@ export class NoteEditor implements PluginValue {
     this.bindTo(room, verdict.applied, null, false, undefined, outcome.base);
   }
 
-  private saveRemoteResolution(room: Room, path: string, ref: DocumentRef, text: string, base: string | null): void {
+  private saveRemoteResolution(room: Room, path: string, ref: DocumentRef, text: string, base: string | null, bestEffort = false): void {
     if (!this.services.saveResolved) return;
     this.resolvingRemote = true;
     void Promise.resolve(this.services.saveResolved(path, ref, text))
@@ -736,7 +736,7 @@ export class NoteEditor implements PluginValue {
       })
       .catch(() => {
         this.resolvingRemote = false;
-        if (!this.destroyed && this.room === room) this.markBehind();
+        if (!bestEffort && !this.destroyed && this.room === room) this.markBehind();
       });
   }
 

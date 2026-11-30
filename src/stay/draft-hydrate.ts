@@ -331,8 +331,11 @@ export async function runDraftCreate(input: {
   const { path, doc, draft, ports, activity, state } = input;
   const there = await input.readDraft(path, doc, draft);
   if (there === null) return false;
-  activity.ownWrite(path);
-  const made = await ports.vault.create(path, there.text);
+  const made = await activity.during(
+    [path],
+    () => ports.vault.create(path, there.text),
+    (outcome) => (outcome === "created" ? { [path]: gitBlobShaOfText(there.text) } : null),
+  );
   if (made !== "created") {
     activity.notWritten(path);
     if (made === "exists" && !ports.vault.exists(path)) {
@@ -441,6 +444,7 @@ export async function runDraftEnd(input: {
   tellConflict: (path: string, blob: string | null) => void;
   writeText: (path: string, mine: string, target: string, options: { confirmed?: boolean; notifyOnFail?: boolean }) => Promise<{ ok: true; text: string; changed: boolean } | { ok: false }>;
   clearOwnBlobs?: (path: string) => void;
+  isLiveDeleted?: (path: string) => boolean;
   settled: (path: string) => void;
   clearConflict: (path: string) => void;
   onResolved?: (path: string) => void;
@@ -493,11 +497,12 @@ export async function runDraftEnd(input: {
   ports.agreed(path, null);
   input.clearOwnBlobs?.(path);
   input.endedMemo.delete(path);
-  if (kind === "end-own" && discarded) input.holds.holdEnded(path, gitBlobShaOfText(wrote.text));
+  const alreadyDeleted = input.isLiveDeleted?.(path) === true;
+  if (kind === "end-own" && discarded && !alreadyDeleted) input.holds.holdEnded(path, gitBlobShaOfText(wrote.text));
   input.settled(path);
   input.clearConflict(path);
   input.onResolved?.(path);
-  if (kind === "restore" && wrote.changed) ports.notify(DRAFT_SAID.discarded(noteName(path)));
+  if (kind === "restore" && wrote.changed && !alreadyDeleted) ports.notify(DRAFT_SAID.discarded(noteName(path)));
   if (choose && !wrote.changed) ports.notify(CHOOSE_MATCHED);
   if (!wrote.changed) input.markRescan();
   return wrote.changed;

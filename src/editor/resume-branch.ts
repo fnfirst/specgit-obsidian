@@ -64,7 +64,7 @@ export function reconcileRemoteBranch(input: {
     const moved = !sameText(remoteText, roomText) || remote.rewritten || (remote.saverBehind && !sameText(editor, remoteText));
     if (moved) {
       if (sameText(editor, remoteText)) {
-        if (!sameText(roomText, remoteText)) return { kind: "take-remote", text: remoteText, notifyUpdated: false };
+        if (!sameText(roomText, remoteText)) return readOnly ? { kind: "behind" } : { kind: "take-remote", text: remoteText, notifyUpdated: false };
         return remote.saverBehind ? { kind: "behind" } : { kind: "none" };
       }
       const matchesBase = base !== null && sameText(editor, base);

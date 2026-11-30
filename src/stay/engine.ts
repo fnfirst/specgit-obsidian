@@ -43,6 +43,7 @@ export class StayConnected {
   private again = false;
   private hydratingDrafts = false;
   private yieldRequested = false;
+  private pendingMore = false;
   private readonly pendingHiddenDrafts = new Set<string>();
   private readonly pendingHiddenReviews = new Set<string>();
   private copying: { generation: number; paths: Set<string>; lower: Set<string> } | null = null;
@@ -171,7 +172,7 @@ export class StayConnected {
     this.activity.onRename = (from, to) => {
       this.roomWrites.renamed(from, to);
       this.ownBlobs.renamed(from, to);
-      this.draftIn?.noteLocalRename(from, to);
+      this.noteLocalRename(from, to);
     };
     this.attachments.restore();
     this.ports.lookAgain();
@@ -261,7 +262,7 @@ export class StayConnected {
     this.heardLater.clear();
     this.pendingHiddenDrafts.clear();
     this.pendingHiddenReviews.clear();
-    this.hydratingDrafts = this.yieldRequested = this.startedOutbound = this.startedEdits = this.gitChecked = this.gitMovedAtStart = false;
+    this.hydratingDrafts = this.yieldRequested = this.pendingMore = this.startedOutbound = this.startedEdits = this.gitChecked = this.gitMovedAtStart = false;
     this.heardAwaitingLook.clear();
     this.heardAwaitingRetries.clear();
     this.notices.clear();
@@ -581,7 +582,11 @@ export class StayConnected {
   private async pass(): Promise<void> {
     const generation = this.generation;
     const looked = this.looked;
-    if (!looked || !this.ports.signedIn() || this.ports.personBusy()) return;
+    if (!looked || !this.ports.signedIn()) return;
+    if (this.ports.personBusy()) {
+      if (this.pendingMore) this.sooner("drafts", MORE_MS, () => this.ports.lookAgain());
+      return;
+    }
     this.roomWrites.prune(looked, (path) => (NOTE_PHASE_POLICY[this.ports.phaseOf(path)].hasLiveRoom ? "live" : "local"));
     const { data } = this.state;
     if (data.seen === null || data.baseline === null) {
@@ -677,6 +682,7 @@ export class StayConnected {
         this.away = null;
       }
     }
+    if (shown) this.pendingMore = unfinished;
     const settlingInbound = changed > 0 || rescan || unfinished;
     if (!settlingInbound) {
       this.firstLook.report(this.ports);
@@ -802,7 +808,14 @@ export class StayConnected {
   isPendingInboundRenameTarget(path: string): boolean { return this.on && this.holds.isPendingRenameTarget(path); }
   refreshBurstNotice(path?: string): void { this.burstNotice = syncBurstNoticeHandle(this.looked, this.state.data, this.burstPaths, this.burstNotice, path); }
   clearHoldFor(path: string): void { this.holds.clearHoldFor(path); this.notices.hide(path, "reopened-deleted"); this.refreshBurstNotice(path); }
-  noteLocalRename(from: string, to: string): void { this.draftIn?.noteLocalRename(from, to); }
+  noteLocalRename(from: string, to: string): void {
+    this.draftIn?.noteLocalRename(from, to);
+    this.holds.clearHoldFor(to);
+    const key = changeKey({ kind: "new", path: to });
+    this.retryAt.delete(key);
+    this.tries.delete(key);
+    this.laterTries.delete(key);
+  }
 
   private conflictKey(looked: Looked, path: string): string {
     const entry = looked.files.get(path);

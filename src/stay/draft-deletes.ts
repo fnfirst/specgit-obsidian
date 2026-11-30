@@ -1,5 +1,5 @@
 import type { Looked } from "../changes/model";
-import { type DocumentRef, noteName } from "../mapping";
+import { type DocumentRef, fileName, noteName } from "../mapping";
 import { ACTION_MS } from "../notices";
 import type { DraftContext } from "./draft-inbound";
 import { heldDeletesWords, trashedWords } from "./inbound";
@@ -42,7 +42,7 @@ export class DraftDeletes {
     }
     if (gone !== null) {
       this.known.set(path, gone.deletedAt);
-      if (kind !== "end-own") this.toTrash.set(path, { sha, name: noteName(path) });
+      if (kind !== "end-own") this.toTrash.set(path, { sha, name: fileName(path) });
       else this.keep(looked, path, gone.deletedAt);
       return;
     }
