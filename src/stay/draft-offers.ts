@@ -148,8 +148,8 @@ export class TeammateOffers {
     return [...this.initialOffered];
   }
 
-  drop(path: string, options?: { keepTold?: boolean }): void {
-    this.accepted.delete(path);
+  drop(path: string, options?: { keepTold?: boolean; keepAccepted?: boolean }): void {
+    if (options?.keepAccepted !== true) this.accepted.delete(path);
     if (!this.remove(path, options?.keepTold === true)) return;
     this.syncNotice(false);
   }

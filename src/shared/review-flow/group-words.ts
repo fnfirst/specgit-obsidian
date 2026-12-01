@@ -22,6 +22,7 @@ export const GROUP_BUSY_WORDS = {
   stop: "Stopping…",
   rename: "Renaming…",
   resolve: "Settling…",
+  check: "Checking with GitHub…",
   abandon: "Stopping the review…",
 } as const;
 
@@ -90,6 +91,34 @@ export const nothingToGroupWords = (names: readonly string[], needs: 1 | 2): str
   `${nameList(names)} ${names.length === 1 ? "is" : "are"} the same as the version in GitHub. ${needs === 2 ? "A group needs two files that have changes." : "There is nothing in them to add to the group."}`;
 
 export const DELETE_CANT_JOIN = "A deleted file can't join a group. Publish the delete, or leave it unchecked.";
+
+const fileOf = (path: string): string => path.split("/").pop() ?? path;
+
+export const fileNamesWords = (paths: readonly string[]): string => {
+  const names = paths.map(fileOf);
+  if (names.length <= 2) return names.join(" and ");
+  return `${names.slice(0, 2).join(", ")}, and ${names.length - 2} more`;
+};
+
+export const groupConflictWords = (paths: readonly string[]): string => `${fileNamesWords(paths)} changed on GitHub too. Choose what to keep, and the group carries on.`;
+
+export const groupNotInVaultWords = (paths: readonly string[]): string =>
+  paths.length === 1
+    ? `${fileOf(paths[0]!)} isn't in this vault. Open it on specgit.com to choose what to keep.`
+    : `${fileNamesWords(paths)} aren't in this vault. Open them on specgit.com to choose what to keep.`;
+
+export const GROUP_SETTLE_DONE_TITLE = "Group caught up";
+
+export const groupSettleDoneWords = (paths: readonly string[]): string =>
+  `Your ${paths.length === 1 ? "pick" : "picks"} for ${fileNamesWords(paths)} ${paths.length === 1 ? "is" : "are"} in. The other files weren't touched.`;
+
+export const GROUP_SAVED_TITLE = "Your pick is saved";
+
+export const GROUP_SAVED_WORDS = "GitHub is still checking the group. This list updates when it's done.";
+
+export const GROUP_CAUGHT_UP_WORDS = "Every file in the group has the published changes.";
+
+export const groupSettleOpenWords = (files: number): string => `${files} ${files === 1 ? "file still needs" : "files still need"} a pick.`;
 
 export const unitLabel = (entry: { path: string; group?: { name: string; files: number } }, titleOf: (path: string) => string): string =>
   entry.group ? `${entry.group.name} (${entry.group.files} ${entry.group.files === 1 ? "file" : "files"})` : titleOf(entry.path);

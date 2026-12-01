@@ -1,5 +1,5 @@
 import type { CatchUpPreview, ItemOutcome } from "../shared/review-flow";
-import { groupControls, heldWords, HOLD_PICKS, ENDING_STOP, STATUS_RESOLVE } from "../shared/review-flow";
+import { conflictingMembers, groupControls, heldWords, HOLD_PICKS, ENDING_STOP, STATUS_RESOLVE } from "../shared/review-flow";
 import type { ActionAnswer, ConfirmQuestion, PanelAction, StatusNotice, StatusReviewer } from "../shared/status-panel";
 import type { BroughtDraft } from "../changes/bring-in";
 import { groupableRows } from "../changes/group-flows";
@@ -37,6 +37,7 @@ export type StatusFlows = Pick<
   | "renameGroup"
   | "preview"
   | "settleFromMain"
+  | "settleGroup"
 > & {
   publish: (...args: Parameters<ChangesFlows["publish"]>) => Promise<unknown>;
   closeHeldDraft?: (path: string) => Promise<boolean>;
@@ -78,6 +79,8 @@ export interface StatusPorts {
   done: (step: "submit" | "publish", id: string, publishedBefore?: ReadonlySet<string>) => boolean;
   refresh: () => Promise<void>;
   busy: () => boolean;
+  rowAfterLook?: (path: string) => Promise<ChangeRow | undefined>;
+  leftOutRow?: (path: string) => ChangeRow | undefined;
   toast: (title: string, description?: string) => void;
   notBrought: string;
 }
@@ -94,6 +97,13 @@ function actionRowsOf(ports: StatusPorts, units: Units, ids: readonly string[]):
     if (pinned) return [pinned];
   }
   return [];
+}
+
+async function submitRowsOf(ports: StatusPorts, units: Units, ids: readonly string[]): Promise<ChangeRow[]> {
+  const rows = actionRowsOf(ports, units, ids);
+  if (rows.length > 0 || ids.length !== 1 || !ports.rowAfterLook) return rows;
+  const looked = await ports.rowAfterLook(ids[0]!);
+  return looked ? [looked] : [];
 }
 
 async function askWhileOpen(
@@ -251,6 +261,10 @@ async function chooseForGroup(ports: StatusPorts, card: ChangeRow): Promise<void
   else if (picked === "stop") await ports.flows.stopEnding(card);
 }
 
+function settleGroup(ports: StatusPorts, card: ChangeRow, mode: "settle" | "catch-up"): Promise<void> | undefined {
+  return ports.busy() ? undefined : ports.flows.settleGroup(card, mode, (path) => ports.openInSpecgit(path));
+}
+
 const CHOOSE_MATCHED = "This note already matches GitHub. Nothing to resolve.";
 
 async function chooseForNote(ports: StatusPorts, path: string, row: ChangeRow | undefined): Promise<void> {
@@ -343,7 +357,14 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
         case "ungroup":
           return card ? void (await flows.ungroup(card)) : undefined;
         case "choose":
-          return card ? chooseForGroup(ports, card) : undefined;
+          if (!card) return undefined;
+          return action.settle === true ? settleGroup(ports, card, "settle") : chooseForGroup(ports, card);
+        case "catch-up":
+          return card ? settleGroup(ports, card, "catch-up") : undefined;
+        case "open-web": {
+          const away = card && conflictingMembers(card.group!.overview).find((path) => card.group!.overview.notInVault?.includes(path));
+          return away ? ports.openInSpecgit(away) : undefined;
+        }
         case "stop-review":
           return card ? flows.abandonGroup(card) : undefined;
         case "add-reviewer":
@@ -383,6 +404,10 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
           return path === null ? undefined : ports.copyLink(path);
         case "discard":
           return note ? flows.discard([note]) : undefined;
+        case "move-to-trash": {
+          const left = path === null ? undefined : ports.leftOutRow?.(path);
+          return left ? flows.discard([left]) : undefined;
+        }
         case "view-on-github":
         case "propose":
           return;
@@ -413,7 +438,7 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
       return path === null ? undefined : ports.showSince(path, action.on);
     }
     case "submit": {
-      const rows = actionRowsOf(ports, units, action.ids);
+      const rows = await submitRowsOf(ports, units, action.ids);
       if (rows.length === 0) return;
       await bulk(ports, rows, "submit", () => flows.submit(rows, action.reviewers, { asked: true }));
       ports.setReviewers(() => []);

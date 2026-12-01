@@ -217,9 +217,9 @@ export function LiveWho({ people, id, ctx }: { people: readonly (string | Status
   );
 }
 
-export function Edge({ when, more, open }: { when?: string; more: ReactNode; open?: boolean }) {
+export function Edge({ when, more, open, reserve }: { when?: string; more: ReactNode; open?: boolean; reserve?: boolean }) {
   return (
-    <span className={cx("sp-edge", !when && "sp-edge-no-when", !more && "sp-edge-no-more", Boolean(more) && open && "sp-edge-open")}>
+    <span className={cx("sp-edge", !when && !reserve && "sp-edge-no-when", !more && "sp-edge-no-more", Boolean(more) && open && "sp-edge-open")}>
       {when ? <span className="sp-when">{when}</span> : null}
       {more}
     </span>

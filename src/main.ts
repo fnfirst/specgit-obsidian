@@ -472,6 +472,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
       const row = changes.model.row(path) ?? changes.model.unchangedRow(path);
       return row?.review?.pr?.mergeableState === "dirty" || row?.group?.overview.mergeableState === "dirty";
     };
+    api.onWriteRefused = () => void changes.model.refresh();
     this.register(changes.model.subscribe(() => conflictChoiceListeners.forEach((listener) => listener())));
     let lastDrafts: ReadonlyMap<string, Draft> | null = null;
     comments.env.offline = { is: () => changes.model.offline(), subscribe: (listener) => changes.model.subscribe(listener) };
@@ -684,6 +685,8 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
       onStatus: (listener) => board.subscribe(listener),
       join: (path) => void joinNote(path),
       addToMyNote: (path) => this.stay?.addToMyNote(path),
+      offered: () => this.stay?.offered() ?? [],
+      panelOffer: changes.panelOffer,
       stayOn: () => this.config.stayConnected,
       settleFromMain: (path) => {
         const row = changes.model.row(path) ?? changes.model.unchangedRow(path);
@@ -716,8 +719,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
     };
     unsent = async () => {
       if (changes.model.state().phase !== "ready") await changes.model.refresh();
-      const { phase, rows } = changes.model.state();
-      return phase === "ready" ? rows.filter((row) => row.change.kind !== "new" || row.entry !== null).length : null;
+      return changes.model.state().phase === "ready" ? changes.model.unsentPaths().length : null;
     };
     deletedOnMain = (path) => this.stay?.isKept(path) === true;
 
@@ -821,7 +823,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
         void changes.model.refresh();
       },
       dialogs,
-      hasUnsentEdits: (path) => changes.model.row(path)?.change.kind !== undefined,
+      hasUnsentEdits: (path) => changes.model.hasUnsentChange(path),
       signals,
       unkeptSessionEnded,
       isRemoteDeleted: isRemoteDeletedPath,

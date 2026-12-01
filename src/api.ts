@@ -27,6 +27,7 @@ export interface ApiOptions {
   onGithubFastFail?: (retryAfterMs: number | undefined) => void;
   onGithubHealthy?: () => void;
   onOutdated?: (message: string) => void;
+  onWriteRefused?: () => void;
 }
 
 export function splitRepo(repo: string): { owner: string; repo: string } | null {
@@ -44,12 +45,14 @@ export class SpecgitApi {
   onGithubFastFail?: (retryAfterMs: number | undefined) => void;
   onGithubHealthy?: () => void;
   onOutdated?: (message: string) => void;
+  onWriteRefused?: () => void;
 
   constructor(private readonly options: ApiOptions) {
     this.server = normalizeServer(options.server);
     this.onGithubFastFail = options.onGithubFastFail;
     this.onGithubHealthy = options.onGithubHealthy;
     this.onOutdated = options.onOutdated;
+    this.onWriteRefused = options.onWriteRefused;
   }
 
   async call(method: "GET" | "POST", path: string, input: { query?: Record<string, string>; body?: unknown; signal?: AbortSignal; maxRetryAfterMs?: number; etag?: string } = {}): Promise<ApiAnswer> {
@@ -74,6 +77,7 @@ export class SpecgitApi {
     if (answer.status === 426 || answer.code === PLUGIN_OUTDATED_CODE) {
       this.onOutdated?.(answer.message ?? PLUGIN_OUTDATED_BANNER);
     }
+    if (method === "POST" && (answer.code === "forbidden" || answer.code === "not_found")) this.onWriteRefused?.();
     const fastFail = isFastFailResponse(response.headers, answer.body);
     const githubUnavailable = answer.status === 503 || answer.code === GITHUB_UNAVAILABLE_CODE || fastFail;
     const retryAfterMs =

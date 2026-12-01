@@ -2,6 +2,7 @@ import {
   draftWorkItems,
   groupEntry,
   groupHeld,
+  groupFix,
   groupWriters,
   heldKind,
   heldWords,
@@ -234,6 +235,8 @@ export interface GroupItemInput {
   editing?: boolean;
 }
 
+const GROUP_FIX_BUTTON = { conflict: "choose", absent: "open-web", behind: "catch-up" } as const;
+
 export function groupItemOf({ overview, entries, facts = null, rooms, viewer, now, editing }: GroupItemInput): StatusGroup {
   const unit = groupEntry(overview);
   const overviewAuthor = overview.authorLogin && overview.authorLogin !== "" ? overview.authorLogin : null;
@@ -267,15 +270,18 @@ export function groupItemOf({ overview, entries, facts = null, rooms, viewer, no
     overview.ending !== undefined;
   const lane: Lane | undefined = awaitingFacts && ownedByViewer && !teammate && !asksYou && state === "in-review" && !unresolvedGroupCold ? "publish" : undefined;
   const words = heldWords(overview);
+  const fix = groupFix(overview);
+  const button = heldKind(overview.hold) || overview.ending ? ("choose" as const) : fix ? GROUP_FIX_BUTTON[fix] : undefined;
   return {
     kind: "group",
     id: unitKey(unit),
     name: overview.name,
-    members: overview.paths.map((path) => ({ id: path, name: titleOf(path) })),
+    members: overview.paths.map((path) => ({ id: path, name: titleOf(path), ...(overview.notInVault?.includes(path) ? { notInVault: true } : {}) })),
     state,
     ...(lastCommitAt ? { when: timeAgo(lastCommitAt, now), changed: Date.parse(lastCommitAt) } : {}),
     ...(words ? { reason: words } : {}),
-    ...(heldKind(overview.hold) || overview.ending ? { button: "choose" as const } : {}),
+    ...(button ? { button } : {}),
+    ...(fix === "conflict" ? { settle: true as const } : {}),
     ...(overview.ending ? { ending: true } : {}),
     people: asYous(people, viewer),
     asksYou,

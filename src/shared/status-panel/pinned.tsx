@@ -5,12 +5,12 @@ import type { PinnedMenuItem, StatusPinned } from "./types";
 
 const RELOAD_WARNINGS = new Set([saverWaitingLine("no_lineage"), saverWaitingLine("uncompared")]);
 
-export type CardButton = "propose" | "submit" | "approve" | "ask-changes" | "publish";
+export type CardButton = "add" | "propose" | "submit" | "approve" | "ask-changes" | "publish";
 
 export const PINNED_MENU_LABEL: Record<PinnedMenuItem, string> = { "open-in-specgit": STATUS_CARD.openInSpecgit, "copy-link": STATUS_CARD.copyLink, discard: STATUS_ROW_MENU.discard, "view-on-github": STATUS_CARD.viewOnGitHub };
 
-export function cardButtons(pinned: Pick<StatusPinned, "state" | "asksYou" | "canApprove" | "publishable" | "propose" | "approveInSpecgit" | "local" | "nothingToSend">): CardButton[] {
-  if (pinned.local) return [];
+export function cardButtons(pinned: Pick<StatusPinned, "leftOut" | "state" | "asksYou" | "canApprove" | "publishable" | "propose" | "approveInSpecgit" | "local" | "nothingToSend">): CardButton[] {
+  if (pinned.local || pinned.leftOut) return [];
   const reviewer: CardButton[] | null = pinned.state === "in-review" && (pinned.asksYou || pinned.canApprove) ? (pinned.approveInSpecgit ? ["approve"] : ["approve", "ask-changes"]) : null;
   if (pinned.nothingToSend) return reviewer ?? [];
   const unsent = pinned.state === "draft" || pinned.state === "edited";
@@ -45,6 +45,8 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
   const buttons = ctx.readOnly ? [] : cardButtons(pinned);
   const label = (button: CardButton): string => {
     switch (button) {
+      case "add":
+        return pinned.leftOut?.add ?? "";
       case "propose":
         return runningLabel(ctx, "propose", statusProposeLabel(pinned.propose ?? ""));
       case "submit":
@@ -57,6 +59,34 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
         return STATUS_PINNED.askChanges;
     }
   };
+  if (pinned.leftOut) {
+    const { leftOut } = pinned;
+    return (
+      <section className="sp-pinned" data-testid="sp-pinned">
+        <div className="sp-card">
+          <div className="sp-pinned-head">
+            <span className="sp-name sp-grow">{pinned.name}</span>
+            <span className="sp-pill sp-pill-left-out">{leftOut.pill}</span>
+          </div>
+          <p className="sp-card-note" data-testid="sp-card-note">
+            {leftOut.line}
+          </p>
+          {ctx.readOnly ? (
+            <p className="sp-view-only">{STATUS_VIEW_ONLY}</p>
+          ) : (
+            <div className="sp-card-actions">
+              <button type="button" className="sp-btn sp-primary" disabled={buttonsOff(ctx)} onClick={() => onButton("add")}>
+                {leftOut.add}
+              </button>
+              <button type="button" className="sp-btn" disabled={buttonsOff(ctx)} onClick={() => ctx.act({ type: "pinned", action: "move-to-trash" })}>
+                {leftOut.trash}
+              </button>
+            </div>
+          )}
+        </div>
+      </section>
+    );
+  }
   return (
     <section className="sp-pinned" data-testid="sp-pinned">
       <div className="sp-card">

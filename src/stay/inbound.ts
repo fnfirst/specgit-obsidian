@@ -15,7 +15,7 @@ import { CasePathIndex, casePathKey, type DocumentRef, fileName, noteName } from
 import { ACTION_MS } from "../notices";
 import type { Activity } from "./activity";
 import { rewriteCanvasFileRefsOnRename } from "./canvas-rename";
-import { BRANCH_READ_CONCURRENCY, heldDeletesWords, NOTE_PHASE_POLICY, type NotePhasePolicy, prefetchBranchDrafts, READS_PER_PASS, trashedWords } from "./draft-batch";
+import { BRANCH_READ_CONCURRENCY, heldDeletesWords, holdsOpenDeletedNote, NOTE_PHASE_POLICY, type NotePhasePolicy, prefetchBranchDrafts, READS_PER_PASS, trashedWords } from "./draft-batch";
 import { notifyChoiceWithDedupe } from "./draft-hydrate";
 import { caseCollisionWords, StayHolds, vaultCaseIndex } from "./holds";
 import { BURST_FILES } from "./limits";
@@ -541,7 +541,7 @@ export class Inbound {
 
   private async free(path: string, doc: DocumentRef, sha: string, allowOpenReview = false): Promise<boolean> {
     const { ports } = this.ctx;
-    const why = NOTE_PHASE_POLICY[ports.phaseOf(path)].blocksInbound ? "live" : (await ports.vault.hasUnsavedText(path)) ? "typing" : null;
+    const why = NOTE_PHASE_POLICY[ports.phaseOf(path)].blocksInbound || holdsOpenDeletedNote(ports, path) ? "live" : (await ports.vault.hasUnsavedText(path)) ? "typing" : null;
     if (why !== null) {
       if (this.opening.has(path) && why === "live" && ports.phaseOf(path) === "live") {
         if (await ports.vault.hasUnsavedText(path)) {

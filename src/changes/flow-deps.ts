@@ -34,6 +34,7 @@ export interface Dialogs {
   choose(options: { title: string; confirmLabel: string; cancelLabel: string } & DialogWords): Promise<boolean | null>;
   alert(options: { title: string; href?: string | null; hrefLabel?: string } & DialogWords): Promise<void>;
   toast(title: string, description?: string): void;
+  toastWithAction?(title: string, description: string | undefined, label: string, run: () => void): void;
   askNote(options: { title: string; description: string; label: string; placeholder: string; confirmLabel: string; required: string }): Promise<string | null>;
   pickReviewer(candidates: readonly Reviewer[], description: string): Promise<Reviewer | null>;
 }

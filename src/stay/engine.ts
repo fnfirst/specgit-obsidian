@@ -430,6 +430,7 @@ export class StayConnected {
       this.looked?.drafts?.byPath.has(path) === true ||
       this.state.data.committed.includes(changeKey({ kind: "new", path }));
     if (!tracked) return;
+    this.draftInbound(() => this.on).noteLocalDelete(path);
     (this.state.data.deletedLocally ??= {})[path] = this.ports.now();
     this.saveSoon();
   }

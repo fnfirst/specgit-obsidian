@@ -2,6 +2,7 @@ import type { Looked } from "../changes/model";
 import { type DocumentRef, fileName, noteName } from "../mapping";
 import { ACTION_MS } from "../notices";
 import type { DraftContext } from "./draft-inbound";
+import { holdsOpenDeletedNote } from "./draft-batch";
 import { heldDeletesWords, trashedWords } from "./inbound";
 import { BURST_FILES } from "./limits";
 import { changeKey } from "./outbound";
@@ -34,14 +35,13 @@ export class DraftDeletes {
 
   async absentMain(path: string, doc: DocumentRef, sha: string, looked: Looked, kind: "settle" | "restore" | "end-own"): Promise<void> {
     const { ports } = this.ctx;
-    const gone = this.known.has(path) ? { deletedAt: this.known.get(path)! } : await ports.wasDeleted(doc);
+    const gone = await this.ask(path, doc);
     if (!this.ctx.current()) return;
     if (gone === "unknown") {
       this.host.wait(path);
       return;
     }
     if (gone !== null) {
-      this.known.set(path, gone.deletedAt);
       if (kind !== "end-own") this.toTrash.set(path, { sha, name: fileName(path) });
       else this.keep(looked, path, gone.deletedAt);
       return;
@@ -50,6 +50,14 @@ export class DraftDeletes {
     this.ctx.clearOwnBlobs?.(path);
     this.host.forgetEnded(path);
     this.host.settled(path);
+  }
+
+  async ask(path: string, doc: DocumentRef): Promise<{ deletedAt: number } | null | "unknown"> {
+    const known = this.known.get(path);
+    if (known !== undefined) return { deletedAt: known };
+    const gone = await this.ctx.ports.wasDeleted(doc);
+    if (gone !== null && gone !== "unknown") this.known.set(path, gone.deletedAt);
+    return gone;
   }
 
   keep(looked: Looked, path: string, deletedAt: number): void {
@@ -99,6 +107,10 @@ export class DraftDeletes {
     for (const path of allowed) {
       if (!this.ctx.current()) break;
       const one = this.toTrash.get(path)!;
+      if (holdsOpenDeletedNote(ports, path)) {
+        this.host.wait(path);
+        continue;
+      }
       activity.ownWrite(path);
       if (!(await ports.vault.trash(path, one.sha))) {
         activity.notWritten(path);

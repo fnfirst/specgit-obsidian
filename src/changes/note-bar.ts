@@ -9,13 +9,13 @@ export interface BarLine {
   action: { label: string; run: () => void };
 }
 
-export function barLines(row: AwareRow | undefined, live: boolean, doing: { join: () => void; add: () => void }, panelShown: boolean, choice?: { words: string; label: string; run: () => void }): BarLine[] {
+export function barLines(row: AwareRow | undefined, live: boolean, doing: { join: () => void; add: () => void }, panelShown: boolean, choice?: { words: string; label: string; run: () => void }, panelOffersAdd = false): BarLine[] {
   const lines: BarLine[] = [];
   if (choice) lines.push({ kind: "choice", words: `${choice.words} ${choice.label}.`, action: { label: choice.label, run: choice.run } });
   if (row?.who && !live && !panelShown) lines.push({ kind: "live", words: noteBarLive(row.who.names, row.who.many), action: { label: JOIN, run: doing.join } });
   const draft = row?.draft;
   const draftWho = !draft || draft.inNote !== false ? "" : !draft.mine ? draft.others : (draft.lastOther ?? "");
-  if (draftWho !== "") lines.push({ kind: "draft", words: noteBarDraft(draftWho, draftWho.includes(" and ") || draftWho.includes(", ")), action: { label: ADD_TO_MY_NOTE, run: doing.add } });
+  if (draftWho !== "" && !(panelShown && panelOffersAdd)) lines.push({ kind: "draft", words: noteBarDraft(draftWho, draftWho.includes(" and ") || draftWho.includes(", ")), action: { label: ADD_TO_MY_NOTE, run: doing.add } });
   return lines;
 }
 

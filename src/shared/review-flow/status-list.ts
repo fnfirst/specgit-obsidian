@@ -1,18 +1,54 @@
 import { REVIEW_STAGES, reviewStage, waitsOnViewer, type ChangeSetEntry, type ReviewStage } from "./change-set";
 import { describePublishBlock } from "./publish-policy";
 import type { PrMergeableState, PrReviewDecision } from "./pr-info";
-import { classifyOutside, GROUP_BRANCH_PREFIX, type GroupOverview } from "./groups";
+import { classifyOutside, GROUP_BRANCH_PREFIX, heldKind, type GroupOverview } from "./groups";
 import { draftWorkItems, type InFlightResponse, openedBy } from "./in-flight";
 import { sameLogin } from "./people";
 import { endingWaitsForPick, endingWords } from "./ending";
-import { HOLD_PICKS } from "./group-words";
+import { groupConflictWords, groupNotInVaultWords, HOLD_PICKS } from "./group-words";
 import { entryReviewState, type ReviewState } from "./review-state";
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
-export function heldWords(
-  group: Pick<GroupOverview, "hold" | "mergeableState"> & { holdUnread?: boolean; holdOthers?: number; conflictPaths?: readonly string[]; ending?: GroupOverview["ending"]; holdPaths?: readonly string[]; paths?: readonly string[] },
-): string | null {
+export type HeldGroup = Pick<GroupOverview, "hold" | "mergeableState"> & {
+  holdUnread?: boolean;
+  holdOthers?: number;
+  conflictPaths?: readonly string[];
+  ending?: GroupOverview["ending"];
+  holdPaths?: readonly string[];
+  paths?: readonly string[];
+  notInVault?: readonly string[];
+};
+
+export const conflictingMembers = (group: Pick<HeldGroup, "mergeableState" | "conflictPaths" | "paths">): string[] => {
+  if (group.mergeableState !== "dirty") return [];
+  const named = group.conflictPaths ?? [];
+  const members = group.paths;
+  return members ? named.filter((path) => members.includes(path)) : [...named];
+};
+
+export const behindMembers = (group: Pick<HeldGroup, "hold" | "holdPaths">): string[] => (group.hold === "behind" ? [...(group.holdPaths ?? [])] : []);
+
+export type GroupFix = "conflict" | "absent" | "behind";
+
+export function groupFix(group: Pick<HeldGroup, "hold" | "mergeableState" | "conflictPaths" | "paths" | "notInVault" | "ending">): GroupFix | null {
+  if (group.ending || heldKind(group.hold)) return null;
+  const conflicting = conflictingMembers(group);
+  if (conflicting.length > 0) return conflicting.every((path) => group.notInVault?.includes(path)) ? "absent" : "conflict";
+  return group.hold === "behind" ? "behind" : null;
+}
+
+export type GroupSettleEnd = { kind: "open"; files: number } | { kind: "held"; words: string } | { kind: "saved" } | { kind: "quiet" };
+
+export function groupSettleEnd(group: HeldGroup, picked: readonly string[], wrote: boolean): GroupSettleEnd {
+  const waiting = new Set([...conflictingMembers(group), ...behindMembers(group)].filter((path) => !group.notInVault?.includes(path) && !picked.includes(path)));
+  if (waiting.size > 0) return { kind: "open", files: waiting.size };
+  const words = group.hold === null && !group.ending ? null : heldWords(group);
+  if (words !== null) return { kind: "held", words };
+  return wrote ? { kind: "saved" } : { kind: "quiet" };
+}
+
+export function heldWords(group: HeldGroup): string | null {
   if (group.ending && !endingWaitsForPick(group)) return endingWords(group.ending);
   if (group.hold === "overlap") return "Changed on GitHub and here. Pick which to keep.";
   if (group.hold === "outside") {
@@ -24,6 +60,9 @@ export function heldWords(
     const added = about.kind === "members" ? "" : about.kind === "others" ? "A file outside the group changed on GitHub." : about.others === 1 ? "A file outside the group changed there too." : "Files outside the group changed there too.";
     return `${[gone, added].filter(Boolean).join(" ")} ${HOLD_PICKS.mine} leaves that change out of this group. It stays in the pull request's history on GitHub.`;
   }
+  const fix = groupFix(group);
+  if (fix === "conflict") return groupConflictWords(conflictingMembers(group).filter((path) => !group.notInVault?.includes(path)));
+  if (fix === "absent") return groupNotInVaultWords(conflictingMembers(group));
   if (group.hold === "behind") {
     const named = group.holdPaths ?? [];
     if (named.length === 0) return "The published version of a file here changed. Catch it up to publish.";
@@ -32,8 +71,6 @@ export function heldWords(
     return `The published version of ${files} changed. Catch ${named.length === 1 ? "it" : "them"} up to publish.`;
   }
   if (group.mergeableState !== "dirty") return null;
-  const named = group.conflictPaths ?? [];
-  if (named.length > 0) return `The published version of ${named.length === 1 ? "this file" : `${named.length} of these files`} changed too (${named.slice(0, 3).map((p) => p.split("/").pop()).join(", ")}${named.length > 3 ? ", and more" : ""}). Take ${named.length === 1 ? "it" : "them"} out, catch up with the published version, and add ${named.length === 1 ? "it" : "them"} back.`;
   return "Resolve the conflict to publish.";
 }
 

@@ -23,6 +23,11 @@ export const NOTE_PHASE_POLICY: Readonly<Record<NotePhase, NotePhasePolicy>> = {
   locked: { hasLiveRoom: false, blocksInbound: false, blocksInboundAllowLive: false, allowsStayOutbound: false },
 };
 
+export const holdsOpenDeletedNote = (ports: { statusOf?(path: string): { phase: NotePhase; why?: string } | undefined }, path: string): boolean => {
+  const status = ports.statusOf?.(path);
+  return status?.phase === "locked" && status.why === "deleted";
+};
+
 export const READS_PER_PASS = 40;
 export const BRANCH_READ_CONCURRENCY = 5;
 

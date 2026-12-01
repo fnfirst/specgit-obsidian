@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  GROUP_BUSY_WORDS,
   GROUP_CARD,
   STATUS_GROUP_MEMBER_DELETED,
   STATUS_GROUP_MENU,
@@ -19,7 +20,7 @@ import {
 import { ChevronIcon } from "./icons";
 import { buttonsOff, Check, cx, Edge, Faces, LiveWho, MoreButton, Pill, type Ctx } from "./shared";
 import { DRAW_LIMIT, pillRepeatsChip, type Entry } from "./logic";
-import type { Lane, StatusDoc, StatusGroup, StatusRowButton } from "./types";
+import type { GroupAction, Lane, StatusDoc, StatusGroup, StatusRowButton } from "./types";
 
 const ROW_MENU_ORDER: readonly StatusRowMenuItem[] = ["open", "show-changes", "see-github", "see-difference", "submit-only", "publish-only", "add-reviewer", "move-back", "discard", "stop-review", "view-on-github", "bring-in"];
 const VIEW_ONLY_MENU: readonly StatusRowMenuItem[] = ["open", "show-changes", "see-github", "see-difference", "view-on-github"];
@@ -104,14 +105,16 @@ export const groupMenuLabel = (item: StatusGroupMenuItem): string => STATUS_GROU
 export const isViewOnlyRowMenuItem = (item: StatusRowMenuItem): boolean => VIEW_ONLY_MENU.includes(item);
 export const isViewOnlyGroupMenuItem = (item: StatusGroupMenuItem): boolean => item === "view-on-github";
 
-export function RowButton({ button, id, ctx, group, ending }: { button: StatusRowButton; id: string; ctx: Ctx; group?: boolean; ending?: boolean }) {
+const isGroupButton = (button: StatusRowButton): button is GroupAction & StatusRowButton => button === "choose" || button === "catch-up" || button === "open-web";
+
+export function RowButton({ button, id, ctx, group, ending, settle, checking }: { button: StatusRowButton; id: string; ctx: Ctx; group?: boolean; ending?: boolean; settle?: boolean; checking?: boolean }) {
   const saving = button === "save-now" && ctx.savingPaths?.has(id) === true;
-  const label = saving ? STATUS_RUNNING["save-held"] : STATUS_ROW_BUTTONS[button];
+  const label = checking ? GROUP_BUSY_WORDS.check : saving ? STATUS_RUNNING["save-held"] : STATUS_ROW_BUTTONS[button];
   const tip = button === "join" ? { picture: "join" as const, name: label, line: STATUS_TIPS.join } : null;
   const key = `${id}:button:${button}`;
   const stops = group === true && ending === true && button === "choose";
   return (
-    <button type="button" className="sp-btn sp-row-button" disabled={saving || (stops ? ctx.offline : buttonsOff(ctx))} {...(tip ? ctx.tips.bind(key, tip) : {})} onClick={() => ctx.act(group && button === "choose" ? { type: "group", id, action: "choose" } : { type: "row", id, action: button })}>
+    <button type="button" className="sp-btn sp-row-button" disabled={saving || checking === true || (stops ? ctx.offline : buttonsOff(ctx))} {...(tip ? ctx.tips.bind(key, tip) : {})} onClick={() => ctx.act(group && isGroupButton(button) ? { type: "group", id, action: button, ...(settle && button === "choose" ? { settle: true as const } : {}) } : { type: "row", id, action: button })}>
       {label}
     </button>
   );
@@ -135,14 +138,14 @@ function Name({ doc, ctx }: { doc: StatusDoc; ctx: Ctx }) {
   );
 }
 
-const FIX_BUTTONS: readonly StatusRowButton[] = ["join", "catch-up", "choose", "resolve", "save-now", "resume-sync"];
+const FIX_BUTTONS: readonly StatusRowButton[] = ["join", "catch-up", "choose", "open-web", "resolve", "save-now", "resume-sync"];
 
 export function Row({ entry, ctx, lane }: { entry: Entry; ctx: Ctx; lane: Lane }) {
   const doc = entry.item as StatusDoc;
   const menu = rowMenuItems(doc, ctx);
   const more = menuIsWorthDrawing(menu) ? <MoreButton id={doc.id} name={doc.name} ctx={ctx} /> : null;
   const when = ctx.ageNow != null && doc.changed ? timeAgo(new Date(doc.changed).toISOString(), ctx.ageNow) : doc.when;
-  const edge = <Edge when={when} more={more} open={ctx.openMenuId === doc.id} />;
+  const edge = <Edge when={when} more={more} open={ctx.openMenuId === doc.id} reserve />;
   const fix = !ctx.readOnly && doc.button && FIX_BUTTONS.includes(doc.button) ? doc.button : null;
   const button = fix ? <RowButton button={fix} id={doc.id} ctx={ctx} /> : null;
   const check = <Check item={doc} ctx={ctx} />;
@@ -158,7 +161,7 @@ export function Row({ entry, ctx, lane }: { entry: Entry; ctx: Ctx; lane: Lane }
           {check}
           <Name doc={doc} ctx={ctx} />
           {entry.live ? <LiveWho people={doc.here ?? []} id={doc.id} ctx={ctx} /> : null}
-          {doc.when || more ? edge : null}
+          {edge}
         </div>
         <div className={cx("sp-line sp-line-2", !boxed && "sp-line-flush")}>
           {pill}
@@ -176,7 +179,7 @@ export function Row({ entry, ctx, lane }: { entry: Entry; ctx: Ctx; lane: Lane }
         {entry.live ? <LiveWho people={doc.here ?? []} id={doc.id} ctx={ctx} /> : doc.reason ? <span className="sp-reason">{statusClipReason(doc.reason)}</span> : <Faces people={doc.people} id={doc.id} kind={doc.asksYou ? "asked" : "worked"} ctx={ctx} />}
         {pill ? <span className="sp-pill-slot">{pill}</span> : null}
         {button}
-        {doc.when || more ? edge : null}
+        {fix === "join" && !when && !more ? null : edge}
       </div>
     </li>
   );
@@ -364,7 +367,7 @@ export function GroupCard({ entry, ctx, lane }: { entry: Entry; ctx: Ctx; lane: 
   const rest = group.members.length - shown;
   const checkable = !ctx.readOnly && ctx.checkables.has(group.id);
   const boxed = ctx.boxes || checkable;
-  const button = !ctx.readOnly && group.button && FIX_BUTTONS.includes(group.button) ? <RowButton button={group.button} id={group.id} ctx={ctx} group {...(group.ending ? { ending: true } : {})} /> : null;
+  const button = !ctx.readOnly && group.button && FIX_BUTTONS.includes(group.button) ? <RowButton button={group.button} id={group.id} ctx={ctx} group {...(group.ending ? { ending: true } : {})} {...(group.settle ? { settle: true } : {})} {...(group.checking ? { checking: true } : {})} /> : null;
   const deletedMembers = group.members.filter((member) => member.deletedHere);
   const deletedSummary = deletedMembers.length > 0 ? statusGroupMembersDeleted(deletedMembers.length) : null;
   const hasSecondLine = Boolean(button || deletedSummary);

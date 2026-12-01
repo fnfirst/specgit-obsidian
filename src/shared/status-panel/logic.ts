@@ -76,6 +76,16 @@ export interface Layout {
   empty: boolean;
 }
 
+export function foldsOnScreen(model: Pick<StatusPanelModel, "cardOnly" | "loading" | "loadFailed">, layout: Pick<Layout, "empty">, singleOpen: boolean, chip: StatusChipKey): boolean {
+  if (model.cardOnly || model.loading || model.loadFailed) return false;
+  return layout.empty || (!singleOpen && chip === "all");
+}
+
+export function offeredFoldDrawn(model: Pick<StatusPanelModel, "folds" | "cardOnly" | "loading" | "loadFailed" | "readOnly">, layout: Pick<Layout, "empty">, singleOpen: boolean, chip: StatusChipKey): boolean {
+  const offered = model.folds?.some((fold) => fold.id === "offered" && fold.count > 0) === true;
+  return offered && !model.readOnly && foldsOnScreen(model, layout, singleOpen, chip);
+}
+
 const isHeldDoc = (entry: Entry): boolean => entry.item.kind === "doc" && entry.item.state === "held";
 const byChange = (entries: readonly Entry[]): Entry[] =>
   [...entries].sort((a, b) => Number(b.needs) - Number(a.needs) || Number(isHeldDoc(b)) - Number(isHeldDoc(a)) || (b.item.changed ?? 0) - (a.item.changed ?? 0));
@@ -95,7 +105,7 @@ export function layoutOf(model: StatusPanelModel): Layout {
   };
   const openGroup = pinned?.groupId ? model.items.find((item) => item.kind === "group" && item.id === pinned.groupId) : undefined;
   if (openGroup) add(openGroup, true, true);
-  else if (pinned) {
+  else if (pinned && !pinned.leftOut) {
     const matchingDoc = model.items.find((item): item is StatusDoc => item.kind === "doc" && item.id === pinned.id);
     const matchingButton = matchingDoc?.button && matchingDoc.state === pinned.state ? matchingDoc.button : undefined;
     add(

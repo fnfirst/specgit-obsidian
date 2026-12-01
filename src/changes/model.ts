@@ -256,7 +256,13 @@ export class ChangesModel {
     const answer: InFlightResponse = { base: "", paths: {}, pathsKnown: false, groups: this.groupsRead.overviews };
     this.pending = stillPending(answer, this.pending, this.now());
     const shown = applyPending(answer, this.pending).groups ?? {};
-    return Object.fromEntries(Object.entries(shown).map(([branch, one]) => [branch, { ...one, paths: one.paths.map(vault), holdPaths: one.holdPaths.map(vault) }]));
+    return Object.fromEntries(
+      Object.entries(shown).map(([branch, one]) => {
+        const paths = one.paths.map(vault);
+        const missing = paths.filter((path) => !this.vaultHas(path));
+        return [branch, { ...one, paths, holdPaths: one.holdPaths.map(vault), ...(one.conflictPaths ? { conflictPaths: one.conflictPaths.map(vault) } : {}), ...(missing.length > 0 ? { notInVault: missing } : {}) }];
+      }),
+    );
   }
 
   private groupRow(group: StatusGroup, byPath: ReadonlyMap<string, ChangeRow>): ChangeRow | null {
@@ -2309,6 +2315,41 @@ export class ChangesModel {
 
   row(path: string): ChangeRow | undefined {
     return this.lookups().rows.get(path);
+  }
+
+  foreignOrigin(path: string): string | null {
+    return this.isForeign(path) ? this.deps.cache.foreignOrigin(path) : null;
+  }
+
+  isForeign(path: string): boolean {
+    const state = this.vault()?.files.get(path)?.state;
+    return state?.kind === "leftOut" && state.why === "foreign";
+  }
+
+  adoptForeign(path: string): void {
+    this.deps.cache.clearForeign([path]);
+  }
+
+  leftOutRow(path: string): ChangeRow | undefined {
+    const doc = this.deps.documentFor(path);
+    const file = this.vault()?.files.get(path);
+    if (!doc || !file || !this.isForeign(path)) return undefined;
+    const change: LocalChange = { kind: "new", path, sha: file.sha ?? "", repoSha: null, mainMoved: false, base: null, baseUnknown: false };
+    return { change, doc, review: null, entry: null, unit: draftEntry(change) };
+  }
+
+  private editedOnMain(path: string): boolean {
+    return this.deps.editedHere?.().has(path) === true && this.deps.documentFor(path) !== null && this.hasRepoFile(path);
+  }
+
+  unsentPaths(): string[] {
+    const paths = new Set(this.current.rows.filter((row) => row.change.kind !== "new" || row.entry !== null).map((row) => row.change.path));
+    for (const path of this.deps.editedHere?.() ?? []) if (this.editedOnMain(path)) paths.add(path);
+    return [...paths];
+  }
+
+  hasUnsentChange(path: string): boolean {
+    return this.row(path)?.change.kind !== undefined || this.editedOnMain(path);
   }
 
   saverOf(path: string): SaverStatus | null {

@@ -320,7 +320,7 @@ export class NoteEditor implements PluginValue {
       this.reconnectingFromFallback = false;
       this.clearLocalHold();
       this.connect(ref, { reconnecting });
-    } else if (!wanted && (this.phase !== "local" || this.room !== null) && this.phase !== "off") {
+    } else if (!wanted && (this.phase !== "local" || this.room !== null) && this.phase !== "off" && !(this.documentDeleted && this.phase === "locked")) {
       this.clearLocalHold();
       this.disconnect();
     } else if (this.phase === "local") this.report();

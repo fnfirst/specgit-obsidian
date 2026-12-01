@@ -25,6 +25,7 @@ export interface GroupOverview {
   holdOthers?: number;
   paths: string[];
   conflictPaths?: string[];
+  notInVault?: string[];
   ending?: EndingProgress;
 }
 

@@ -29,14 +29,33 @@ export type StatusListScope = { readonly kind: "repo"; readonly repo: string } |
 
 export const STATUS_ACTIVE_ON_BOARD = "Active on this board";
 
-export function statusActiveInRepo(repo: string): string | null {
+function statusRepoShort(repo: string): string | null {
   if (typeof repo !== "string") return null;
   const raw = repo.trim();
   const trimmed = raw.replace(/\/+$/, "");
   if (raw.endsWith("/") && !trimmed.includes("/")) return null;
   const slash = trimmed.lastIndexOf("/");
   const short = (slash >= 0 ? trimmed.slice(slash + 1) : trimmed).trim();
+  return short || null;
+}
+
+export function statusActiveInRepo(repo: string): string | null {
+  const short = statusRepoShort(repo);
   return short ? `Active in ${short}` : null;
+}
+
+export function statusLeftOutWords(from: string, to: string): { pill: string; line: string; add: string; trash: string } {
+  const fromShort = statusRepoShort(from);
+  const toShort = statusRepoShort(to);
+  const same = fromShort === null || toShort === null || fromShort === toShort;
+  const fromName = same ? String(from).trim() : fromShort;
+  const toName = same ? String(to).trim() : toShort;
+  return {
+    pill: `Not in ${toName}`,
+    line: `This note is from ${fromName} and isn't part of ${toName}.`,
+    add: `Add to ${toName}`,
+    trash: "Move to trash",
+  };
 }
 
 export function statusScopeHeading(scope?: StatusListScope | null): string | null {
@@ -127,6 +146,7 @@ export const STATUS_ROW_BUTTONS = {
   choose: "Choose what to keep…",
   "catch-up": "Catch up",
   open: "Open",
+  "open-web": "Open on specgit.com",
   resolve: "Resolve…",
   "save-now": "Save now",
   "resume-sync": "Resume sync",

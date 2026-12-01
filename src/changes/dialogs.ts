@@ -4,7 +4,7 @@ import { buttonRow, SpecgitModal } from "../brand/modal";
 import { safeExternalUrl } from "../links";
 import { Face } from "../people/face";
 import type { Reviewer } from "../review/review-api";
-import { showNotice } from "../notices";
+import { showNotice, showNoticeWithAction } from "../notices";
 import { noticeText } from "../review/words";
 import type { ConfirmQuestion } from "../shared/status-panel";
 import { type DialogWords, dialogText, type Dialogs } from "./flow-deps";
@@ -219,6 +219,7 @@ export function obsidianDialogs(app: App, reportThis: (title: string, descriptio
         new AskModal(app, { ...options, server: currentServer(), confirmLabel: "OK", alertOnly: true, reportThis: () => reportThis(options.title, dialogText(options) || undefined) }, () => resolve()).open();
       }),
     toast: (title, description) => showNotice(noticeText(title, description)),
+    toastWithAction: (title, description, label, run) => void showNoticeWithAction(noticeText(title, description), label, run, true),
     askNote: (options) => new Promise((resolve) => new NoteModal(app, options, resolve).open()),
     pickReviewer: (candidates, description) => new Promise((resolve) => new ReviewerModal(app, candidates, description, resolve).open()),
   };

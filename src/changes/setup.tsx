@@ -32,6 +32,7 @@ import { writeIfHolds } from "./guarded-write";
 import { openNote } from "./open-note";
 import { keepGitBase } from "./main-base";
 import { DISCARD } from "./discard-words";
+import { lookBeforeDiscard } from "./look-first";
 import { fileAttachmentLinks } from "./attachment-links";
 import type { AttachmentQuery, Dialogs } from "./flow-deps";
 import { ChangesFlows } from "./flows";
@@ -147,13 +148,14 @@ function ignoreAdapterOf(vault: { adapter?: unknown }): IgnoreAdapter | null {
   };
 }
 
-export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { model: ChangesModel; flows: ChangesFlows; review: ReviewApi; settingsChanged: () => void; attachments: () => AttachmentMemory; liveFiles: LiveFiles; sentBase: (path: string, doc: DocumentRef, since?: number, signal?: AbortSignal) => Promise<string | null> | null; live: { heard: (event: LiveEvent) => void; catchUp: (first?: boolean) => void } } {
+export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { model: ChangesModel; flows: ChangesFlows; review: ReviewApi; panelOffer: { drawn: () => boolean; subscribe: (listener: () => void) => () => void }; settingsChanged: () => void; attachments: () => AttachmentMemory; liveFiles: LiveFiles; sentBase: (path: string, doc: DocumentRef, since?: number, signal?: AbortSignal) => Promise<string | null> | null; live: { heard: (event: LiveEvent) => void; catchUp: (first?: boolean) => void } } {
   const { app } = plugin;
   const repo = (): string => deps.settings().repo;
   const folder = (): string => normalizeFolder(deps.settings().folder);
   const mapped = (path: string): DocumentRef | null => fileFor(deps.settings(), path);
   const review = new ReviewApi(deps.api, deps.binary);
   const sentText = new Map<string, SentRecord>();
+  const dirtyPaths = new Set<string>();
   const heldCommits = new Set<string>();
   const placeKey = (): string => `${repo()}\n${folder()}`;
   let lookedAt = placeKey();
@@ -164,9 +166,14 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
       const left = current;
       left?.cache.flush();
       sentText.clear();
+      dirtyPaths.clear();
       heldCommits.clear();
       const cache = new FileCache(key, { load: (name) => app.loadLocalStorage(name) as unknown, save: (name, value) => app.saveLocalStorage(name, value) });
-      if (left) cache.inherit(new Map([...left.cache.foreignFiles(), ...left.cache.matchedFiles()]));
+      if (left) {
+        const leftRepo = left.key.split("\n")[0] ?? "";
+        cache.inherit(left.cache.foreignFiles(), (path) => left.cache.foreignOrigin(path) ?? "");
+        cache.inherit(left.cache.matchedFiles(), () => leftRepo);
+      }
       current = { key, cache, mirror: new MirrorClient(deps.api, repo(), folder(), { load: (name) => app.loadLocalStorage(name) as unknown, save: (name, value) => app.saveLocalStorage(name, value) }), attachments: new AttachmentMemory(key, { load: (name) => app.loadLocalStorage(name) as unknown, save: (name, value) => app.saveLocalStorage(name, value) }) };
     }
     return current;
@@ -177,6 +184,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
   const vaultIgnore = new VaultIgnore(ignoreAdapterOf(app.vault));
   const isOwnWrite = (path: string): boolean => deps.isOwnWrite?.(path) === true || isPluginOwnWrite(plugin, path);
   const model = new ChangesModel({
+    editedHere: () => dirtyPaths,
     prefetchBlobs: async (reads) => {
       if (!deps.gitBlobs) return;
       const missing: Array<{ doc: DocumentRef; sha: string }> = [];
@@ -333,6 +341,14 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
   };
   const vault = guardedVault(app);
   const since = new SinceView();
+  const settleText = async (path: string): Promise<void> => {
+    const saves: Array<Promise<unknown>> = [];
+    app.workspace.iterateAllLeaves((leaf) => {
+      const view = leaf.view as { file?: { path: string } | null; save?: () => unknown };
+      if (view?.file?.path === path && typeof view.save === "function") saves.push(Promise.resolve(view.save()).catch(() => undefined));
+    });
+    await Promise.all(saves);
+  };
   const liveText = (path: string): string | null => {
     let found: string | null = null;
     app.workspace.iterateAllLeaves((leaf) => {
@@ -352,7 +368,6 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     });
     return found;
   };
-  const dirtyPaths = new Set<string>();
   const flows = new ChangesFlows({
     review,
     model,
@@ -463,6 +478,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     ...(deps.isPendingInboundRenameTarget ? { isPendingInboundRenameTarget: deps.isPendingInboundRenameTarget } : {}),
     ...(deps.isRemoteDeleted ? { isRemoteDeleted: deps.isRemoteDeleted } : {}),
     isLocallyDirty: (path) => dirtyPaths.has(path),
+    settleText,
     isLive: (path) => deps.isLive(path),
     ...(deps.stayOn ? { stayOn: deps.stayOn } : {}),
     ...(deps.isPaused ? { isPaused: deps.isPaused } : {}),
@@ -711,12 +727,16 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     unquiet();
     void model.refresh();
   });
+  const discardAll = async (): Promise<void> => {
+    await lookBeforeDiscard(model, settleText, DISCARD.busy);
+    await flows.discard(model.state().rows);
+  };
   plugin.addCommand({
     id: "discard-all",
     name: DISCARD.command,
     checkCallback: (checking) => {
       if (model.state().busy) return false;
-      if (!checking) void flows.discard(model.state().rows);
+      if (!checking) void discardAll();
       return true;
     },
   });
@@ -750,6 +770,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     model,
     flows,
     review,
+    panelOffer: { drawn: status.offerDrawn, subscribe: status.onOfferDrawn },
     liveFiles,
     sentBase,
     attachments: () => placed().attachments,

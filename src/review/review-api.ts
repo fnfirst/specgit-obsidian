@@ -355,8 +355,8 @@ export class ReviewApi {
     }
   }
 
-  catchUp(doc: DocumentRef, expectMain: string): Promise<StepResult> {
-    return this.send("/api/docs/catch-up", doc, { expectMain });
+  catchUp(doc: DocumentRef, expectMain: string | null, branch?: string): Promise<StepResult> {
+    return this.send("/api/docs/catch-up", doc, { expectMain, ...(branch === undefined ? {} : { branch }) });
   }
 
   mergePreview(doc: DocumentRef, ours: string, theirs: string, holds?: string, signal?: AbortSignal): Promise<StepResult> {

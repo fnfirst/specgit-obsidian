@@ -11,6 +11,8 @@ export interface NoteBarSetup {
   onStatus: (listener: () => void) => () => void;
   join: (path: string) => void;
   addToMyNote: (path: string) => void;
+  offered?: () => readonly string[];
+  panelOffer?: { drawn: () => boolean; subscribe: (listener: () => void) => () => void };
   stayOn?: () => boolean;
   settleFromMain?: (path: string) => void;
 }
@@ -46,7 +48,7 @@ export function setUpNoteBar(plugin: Plugin, deps: NoteBarSetup): void {
                 else deps.settleFromMain?.(path);
               },
             };
-      const lines = barLines(row, deps.isLive(path), { join: () => deps.join(path), add: () => deps.addToMyNote(path) }, panelShown, choice);
+      const lines = barLines(row, deps.isLive(path), { join: () => deps.join(path), add: () => deps.addToMyNote(path) }, panelShown, choice, deps.panelOffer?.drawn() === true && deps.offered?.().includes(path) === true);
       if (lines.length > 0) anyBar = true;
       if (lines.length === 0 && (cm.state.field(noteBar, false)?.length ?? 0) === 0) return;
       showBar(cm, lines);
@@ -56,6 +58,7 @@ export function setUpNoteBar(plugin: Plugin, deps: NoteBarSetup): void {
   const refresh = coalesceDuringUntitled(plugin, runRefresh, "microtask");
   plugin.register(deps.model.subscribe(refresh));
   plugin.register(deps.onStatus(refresh));
+  if (deps.panelOffer) plugin.register(deps.panelOffer.subscribe(refresh));
   plugin.registerEvent(workspace.on("active-leaf-change", refresh));
   plugin.registerEvent(workspace.on("layout-change", refresh));
   plugin.registerEvent(workspace.on("resize", refresh));

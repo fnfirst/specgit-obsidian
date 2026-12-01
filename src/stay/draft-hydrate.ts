@@ -646,7 +646,7 @@ export async function checkDraftEnded(input: {
   waitEnd: (retryAfterMs?: number) => void;
   settled: () => void;
   noteOwnBlob?: (path: string, sha: string) => void;
-  keepClosed: (looked: Looked, path: string, unnamed: boolean, closedMeta?: { pr?: string; blob?: string }) => boolean;
+  keepClosed: (looked: Looked, path: string, doc: DocumentRef, unnamed: boolean, closedMeta?: { pr?: string; blob?: string }) => Promise<boolean>;
 }): Promise<{ done: true; changed: boolean } | { done: false; ended: Ended; answer: Case }> {
   const { path, doc, looked, entry, seen, phase, ports } = input;
   if (entry && input.renames.moving(looked, path, entry)) {
@@ -682,7 +682,7 @@ export async function checkDraftEnded(input: {
   input.heardEndPaths.delete(path);
   if (end === "closed" || end === "closedUnnamed" || ((phase === "live" || entry?.sent === undefined) && (end === "discarded" || end === "none"))) {
     const closedMeta = { ...(seen?.prNumber != null ? { pr: `${seen.group ? "group" : "pr"}:${seen.prNumber}` } : seen?.branch ? { pr: seen.branch } : {}), ...(seen?.blob ? { blob: seen.blob } : {}) };
-    return { done: true, changed: input.keepClosed(looked, path, true, closedMeta) };
+    return { done: true, changed: await input.keepClosed(looked, path, doc, true, closedMeta) };
   }
   const ended: Ended = end === "published" ? "published" : "discarded";
   const answer = draftCase({ ...input.baseInput, ended });

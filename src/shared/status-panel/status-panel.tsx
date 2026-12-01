@@ -35,7 +35,7 @@ import {
 } from "../review-flow";
 import { CloseIcon } from "./icons";
 import { FoldRow } from "./folds";
-import { DRAW_LIMIT, asksBeforeSubmit, checkablesOf, isSoleOpen, layoutOf, loginsOf, selectionOf, type Checkable, type Entry, type Layout } from "./logic";
+import { DRAW_LIMIT, asksBeforeSubmit, checkablesOf, foldsOnScreen, isSoleOpen, layoutOf, loginsOf, offeredFoldDrawn, selectionOf, type Checkable, type Entry, type Layout } from "./logic";
 import { ConfirmDialog, MenuPopover, placeMenu, type OpenMenu } from "./overlays";
 import { PINNED_MENU_LABEL, PinnedCard, cardButtons, type CardButton } from "./pinned";
 import { GroupCard, Row, groupMenuItems, groupMenuLabel, isViewOnlyGroupMenuItem, isViewOnlyRowMenuItem, memberMenuId, rowMenuItems, rowMenuLabel } from "./rows";
@@ -233,6 +233,13 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
   useEffect(() => {
     if (chip !== chipRaw) setChip("all");
   }, [chip, chipRaw]);
+  const offerDrawn = offeredFoldDrawn(model, layout, singleOpen, chip);
+  const offeredCount = model.folds?.find((fold) => fold.id === "offered")?.count ?? 0;
+  const reportOffer = host.offeredFold;
+  useEffect(() => {
+    reportOffer?.(offerDrawn);
+  }, [reportOffer, offerDrawn, offeredCount]);
+  useEffect(() => () => reportOffer?.(false), [reportOffer]);
   const [checkedRaw, setCheckedRaw] = useState<ReadonlySet<string>>(() => new Set(model.checked));
   const [shownAll, setShownAll] = useState<ReadonlySet<string>>(() => new Set());
   const [step, setStep] = useState<{ ids: readonly string[]; documents: number } | null>(() => (model.start?.step ? { ids: [...model.checked], documents: model.checked.length } : null));
@@ -517,7 +524,7 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
   const onCardButton = (button: CardButton) => {
     if (offRef.current) return;
     const id = layout.pinned?.id ?? "";
-    if (button === "submit") setStep({ ids: [id], documents: 1 });
+    if (button === "submit" || button === "add") setStep({ ids: [id], documents: 1 });
     else if (button === "approve") act({ type: "approve", ids: [id] });
     else if (button === "publish") act({ type: "publish", ids: [id] });
     else if (button === "propose") act({ type: "pinned", action: "propose" });
@@ -708,7 +715,7 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
   };
 
   const foldRows =
-    model.folds && model.folds.length > 0 ? (
+    model.folds && model.folds.length > 0 && foldsOnScreen(model, layout, singleOpen, chip) ? (
       <div className="sp-folds">
         {model.folds.map((fold) => (
           <FoldRow key={fold.id} fold={fold} ctx={ctx} />
@@ -781,7 +788,7 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
           </>
         ) : layout.empty ? (
           <>
-            <p className="sp-state">{STATUS_EMPTY}</p>
+            {layout.pinned?.leftOut ? card : <p className="sp-state">{STATUS_EMPTY}</p>}
             {foldRows}
           </>
         ) : singleOpen ? (

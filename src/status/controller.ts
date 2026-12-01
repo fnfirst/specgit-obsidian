@@ -2,6 +2,7 @@ import { type CatchUpPreview, TRY_AGAIN } from "../shared/review-flow";
 import type { ActionAnswer, PanelAction, PanelHost, ReviewFacts, StatusNotice, StatusReviewer } from "../shared/status-panel";
 import { comparedOf, onGitHubFiles, type VaultStates } from "../changes/vault-state";
 import { type Built, panelModelFromVault, type VaultPanelBase, vaultPanelOf } from "./panel-model";
+import { rowAfterLook } from "../changes/look-first";
 import { runAction, type StatusFlows, type StatusPorts } from "./panel-actions";
 import type { ChangeRow, ChangesModel, ChangesPhase, ChangesState, Looked } from "../changes/model";
 import type { Dialogs } from "../changes/flow-deps";
@@ -57,6 +58,7 @@ export interface StatusEnv {
   isPendingInboundRenameTarget?: (path: string) => boolean;
   isRemoteDeleted?: (path: string) => boolean;
   isLocallyDirty?: (path: string) => boolean;
+  settleText?: (path: string) => Promise<void>;
   documentFor: (path: string) => DocumentRef | null;
   ask: PanelHost["confirm"];
   openMenu: PanelHost["openMenu"];
@@ -812,7 +814,8 @@ export class StatusController {
     const activeLearned = path !== null && model.isLearned?.(path) === true;
     const activePublished = path === null ? true : !this.isLocalOnlyNew(path) && (vault === null || typeof model.hasRepoFile !== "function" || model.hasRepoFile(path));
     const activeDirty = path !== null && this.env.isLocallyDirty?.(path) === true;
-    const key: unknown[] = [vaultBase, this.version, path, liveCapable, behind, statusSignature(status), activePeople, saverSignature(saver), stay, paused, hold, showChanges, unchangedSignature(unchanged), activeComments, activeLearned, draftsKnown, activePublished, activeDirty, activeLiveDelete, activeRemoteDeleted, this.checked, this.notice, githubStatus, this.reviewers, readOnly, plansUrl, joinKey, repo, outdated, hydratingDraftsCount, renameSig];
+    const activeLeftOutFrom = path !== null && !this.isLocalOnlyNew(path) ? (model.foreignOrigin?.(path) ?? undefined) : undefined;
+    const key: unknown[] = [vaultBase, this.version, path, liveCapable, behind, statusSignature(status), activePeople, saverSignature(saver), stay, paused, hold, showChanges, unchangedSignature(unchanged), activeComments, activeLearned, draftsKnown, activePublished, activeDirty, activeLeftOutFrom, activeLiveDelete, activeRemoteDeleted, this.checked, this.notice, githubStatus, this.reviewers, readOnly, plansUrl, joinKey, repo, outdated, hydratingDraftsCount, renameSig];
     if (this.built && this.built.key.length === key.length && this.built.key.every((one, at) => one === key[at])) {
       this.lastView = view;
       return this.built.value;
@@ -835,7 +838,7 @@ export class StatusController {
       stay,
       ...(this.env.isPaused ? { isPaused: this.env.isPaused } : {}),
       openComments: (one) => this.env.openComments(one),
-      active: path ? { path, status, behind, people: liveCapable ? (view?.state.people ?? null) : null, liveCapable, ...(outdated ? { outdated: true } : {}), ...(saver ? { saver } : {}), ...(activeDirty ? { dirty: true } : {}) } : null,
+      active: path ? { path, status, behind, people: liveCapable ? (view?.state.people ?? null) : null, liveCapable, ...(outdated ? { outdated: true } : {}), ...(saver ? { saver } : {}), ...(activeDirty ? { dirty: true } : {}), ...(activeLeftOutFrom !== undefined ? { leftOutFrom: activeLeftOutFrom } : {}) } : null,
       showChanges,
       checked: this.checked,
       notice: this.notice,
@@ -861,9 +864,24 @@ export class StatusController {
     this.checked = ids;
   }
 
+  private offerOnScreen = false;
+  private readonly offerListeners = new Set<() => void>();
+  private readonly reportOffer = (drawn: boolean): void => {
+    this.offerOnScreen = drawn;
+    this.offerListeners.forEach((listener) => listener());
+  };
+
+  offerDrawn = (): boolean => this.offerOnScreen;
+
+  onOfferDrawn = (listener: () => void): (() => void) => {
+    this.offerListeners.add(listener);
+    return () => void this.offerListeners.delete(listener);
+  };
+
   get host(): PanelHost {
     return {
       noun: "note",
+      offeredFold: this.reportOffer,
       openUrl: this.env.note.openUrl,
       ...(this.env.openMenu ? { openMenu: this.env.openMenu } : {}),
       ...(this.env.ask ? { confirm: this.env.ask } : {}),
@@ -936,6 +954,8 @@ export class StatusController {
         return env.model.refresh();
       },
       busy: () => env.model.state().busy,
+      leftOutRow: (path) => env.model.leftOutRow(path),
+      ...(env.settleText ? { rowAfterLook: (path: string) => rowAfterLook(env.model, path, env.settleText!) } : {}),
       toast: (title, description) => env.dialogs.toast(title, description),
       notBrought: TRY_AGAIN,
     };

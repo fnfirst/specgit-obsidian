@@ -50,6 +50,7 @@ export interface StatusGroupMember {
   deletedHere?: boolean;
   bringIn?: boolean;
   noTakeOut?: boolean;
+  notInVault?: boolean;
   reason?: string;
 }
 
@@ -65,6 +66,8 @@ export interface StatusGroup extends StatusPeople {
   check?: CheckKind;
   hasChanges?: boolean;
   button?: StatusRowButton;
+  settle?: true;
+  checking?: true;
   tipPeople?: readonly string[];
   editing?: boolean;
   here?: readonly (string | StatusPerson)[];
@@ -123,6 +126,7 @@ export interface StatusPinned extends StatusPeople {
   openComments?: number;
   autoPublish?: boolean;
   approved?: boolean;
+  leftOut?: { pill: string; line: string; add: string; trash: string };
   plugin?: { connected: boolean; joining?: boolean; people?: number; action?: PluginLiveAction };
 }
 
@@ -142,12 +146,12 @@ export interface StatusFoldItem {
 }
 
 export type RowAction = StatusRowMenuItem | StatusRowButton;
-export type GroupAction = StatusGroupMenuItem | "choose";
-export type PinnedAction = "add-reviewer" | "catch-up" | "ask-changes" | "choose" | "connect-live" | "disconnect" | "open-in-specgit" | "copy-link" | "discard" | "view-on-github" | "propose";
+export type GroupAction = StatusGroupMenuItem | "choose" | "catch-up" | "open-web";
+export type PinnedAction = "add-reviewer" | "catch-up" | "ask-changes" | "choose" | "connect-live" | "disconnect" | "open-in-specgit" | "copy-link" | "discard" | "view-on-github" | "propose" | "move-to-trash";
 
 export type PanelAction =
   | { type: "row"; id: string; action: RowAction }
-  | { type: "group"; id: string; action: GroupAction }
+  | { type: "group"; id: string; action: GroupAction; settle?: true }
   | { type: "pinned"; action: PinnedAction }
   | { type: "fold"; id: StatusFold["id"] }
   | { type: "show-changes"; on: boolean }
@@ -233,4 +237,5 @@ export interface PanelHost {
   openMenu?: (items: readonly PanelMenuItem[], anchor: HTMLElement) => void;
   confirm?: (question: ConfirmQuestion, signal?: AbortSignal) => Promise<string>;
   openUrl?: (url: string) => void;
+  offeredFold?: (drawn: boolean) => void;
 }

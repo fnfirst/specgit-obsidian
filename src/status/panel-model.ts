@@ -28,6 +28,7 @@ import { writersOf } from "../changes/aware";
 import { withViewerSavePaths } from "../changes/batch-reviews";
 import { type DocumentRef, noteName, pathKind } from "../mapping";
 import { placeUnder } from "../changes/vault-state";
+import { leftOutPinned } from "./left-out-card";
 import { phaseOf, type NoteStatus } from "../status";
 import {
   classifyLocalHold,
@@ -81,7 +82,7 @@ export interface PanelInput {
   mtimeOf?: (path: string) => number | undefined;
   linked: string;
   plansUrl: string;
-  active?: { path: string; status: NoteStatus | null; behind: boolean; people?: number | null; saver?: SaverStatus | null; liveCapable?: boolean; outdated?: boolean; dirty?: boolean } | null;
+  active?: { path: string; status: NoteStatus | null; behind: boolean; people?: number | null; saver?: SaverStatus | null; liveCapable?: boolean; outdated?: boolean; dirty?: boolean; leftOutFrom?: string } | null;
   showChanges: boolean;
   checked: readonly string[];
   notice: StatusNotice | null;
@@ -762,8 +763,9 @@ export function panelModelFromVault(base: VaultPanelBase, input: ActivePanelInpu
 
   const offline = state.phase === "offline";
   const waitingForDrafts = state.phase === "ready" && input.draftsKnown === false;
-  const pinned = active && !waitingForDrafts ? pinnedOf(input, active, activeHold, ownDoc, base.rowByPath, base.groupByPath, base.groupItemByPath, base.factsOf, units.rows, base.isPublishedChanged) : null;
+  const built = active && !waitingForDrafts ? pinnedOf(input, active, activeHold, ownDoc, base.rowByPath, base.groupByPath, base.groupItemByPath, base.factsOf, units.rows, base.isPublishedChanged) : null;
   const repo = input.repo?.trim() ?? "";
+  const pinned = built && active?.leftOutFrom !== undefined ? leftOutPinned(built, active.leftOutFrom, repo) : built;
   const scope = !repo ? undefined : openPath !== null && pathKind(openPath) === "board" ? ({ kind: "board" } as const) : ({ kind: "repo", repo } as const);
   const running = state.doing?.kind;
   const savingPaths =

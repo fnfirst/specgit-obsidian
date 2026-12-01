@@ -109,6 +109,7 @@ export class DraftInbound {
   private readonly locallyRetiredRenames = new Map<string, RetiredInboundSource>();
   private readonly seenDrafts = new Map<string, SeenDraftEntry>();
   private readonly heardEndPaths = new Set<string>();
+  private readonly deletedHere = new Set<string>();
   private readonly branchRemovedChecked = new Map<string, { tag: string; result: "present" | "removed" }>();
   private readonly reopenedTold = new Map<string, string>();
   private readonly pausedRenameConflicts = new Map<string, { to: string; draft: Draft }>();
@@ -188,6 +189,7 @@ export class DraftInbound {
   isRetired(path: string): boolean { return this.retiredInboundSources.has(path); }
   noteHeardEnd(path: string): void { this.heardEndPaths.add(path); }
   forgetSeen(path: string): void { this.seenDrafts.delete(path); this.heardEndPaths.delete(path); }
+  noteLocalDelete(path: string): void { this.deletedHere.add(path); }
   pathsForBranch(branch: string, looked: Looked | null): string[] { return collectBranchPaths(branch, looked, this.seenDrafts); }
   hydratingCount(looked: Looked | null): number {
     return countPendingHydration({ remaining: this.remainingHydration, looked, ports: this.ctx.ports, isRetired: (p) => this.isRetired(p), isDeletedLocally: (p) => this.isDeletedLocally(p), isCaseHeld: (p) => this.holds.isCaseHeld(p), policyFor: (p, d) => this.policyFor(p, d), follows });
@@ -208,7 +210,7 @@ export class DraftInbound {
     this.abort.abort();
     this.offers.stop();
     for (const path of [...this.noticed]) this.clearConflict(path);
-    for (const map of [this.toldConflict, this.cleanMerges, this.attachmentsFor, this.attachmentWaits, this.unsaved, this.deferredUnsaved, this.crlfMiss, this.seenDrafts, this.heardEndPaths, this.branchRemovedChecked, this.reopenedTold, this.pausedRenameConflicts]) map.clear();
+    for (const map of [this.toldConflict, this.cleanMerges, this.attachmentsFor, this.attachmentWaits, this.unsaved, this.deferredUnsaved, this.crlfMiss, this.seenDrafts, this.heardEndPaths, this.deletedHere, this.branchRemovedChecked, this.reopenedTold, this.pausedRenameConflicts]) map.clear();
     this.remainingHydration = 0;
     this.batchOutage = false;
     this.batchOutageStrikes = 0;
@@ -637,6 +639,11 @@ export class DraftInbound {
       return false;
     }
     if (same !== undefined) {
+      if (same.sent === undefined && this.deletedHere.delete(path)) {
+        this.forgetSeen(path);
+        this.deletes.forget(path);
+        this.endedMemo.delete(path);
+      }
       if (this.ctx.state.data.deletedLocally?.[path] !== undefined) delete this.ctx.state.data.deletedLocally[path];
       this.holds.clearReopenedDeleted(path);
       if (this.reopenedTold.delete(path)) ports.choice?.(path, null);
@@ -783,7 +790,7 @@ export class DraftInbound {
         ready: (spend) => this.ready(path, spend), spendRead: () => { this.reads++; this.progressed = true; },
         wait: () => this.wait(path), waitEnd: (ms) => this.waitEnd(path, ms), settled: () => this.settled(path),
         ...(this.ctx.noteOwnBlob ? { noteOwnBlob: (p: string, s: string) => this.ctx.noteOwnBlob!(p, s) } : {}),
-        keepClosed: (l, p, u, m) => this.keepClosed(l, p, u, m),
+        keepClosed: (l, p, d, u, m) => this.keepClosed(l, p, d, u, m),
       });
       if (checked.done) return checked.changed;
       ended = checked.ended;
@@ -842,7 +849,7 @@ export class DraftInbound {
       this.offers.offer(path, looked.drafts?.byPath.get(path) ?? draft);
       return false;
     }
-    if (canDropOffer) this.offers.drop(path);
+    if (canDropOffer) this.offers.drop(path, { keepAccepted: readsDraft && draft !== null });
     if (answer.kind === "create" && this.caseIndex.collision(path) !== null) {
       this.holdCaseCollision(path, draft?.blob ?? draft?.branch ?? "");
       return false;
@@ -878,10 +885,16 @@ export class DraftInbound {
     return this.ctx.isLiveDeleted?.(path) === true || this.ctx.state.data.heldWhy?.[path] === "deleted" || this.ctx.state.data.deletedAt?.[path] !== undefined;
   }
 
-  private keepClosed(looked: Looked, path: string, unnamed: boolean, closedMeta?: { pr?: string; blob?: string }): boolean {
+  private async keepClosed(looked: Looked, path: string, doc: DocumentRef, unnamed: boolean, closedMeta?: { pr?: string; blob?: string }): Promise<boolean> {
+    const gone = this.isAlreadyDeleted(path) ? true : await this.deletes.ask(path, doc);
+    if (!this.ctx.current()) return false;
+    if (gone === "unknown") {
+      this.wait(path);
+      return false;
+    }
     this.ctx.ports.agreed(path, null);
     this.ctx.clearOwnBlobs?.(path);
-    if (!this.isAlreadyDeleted(path) && this.holds.holdClosedElsewhere(looked, path, closedMeta)) this.closedNow.push({ name: noteName(path), unnamed });
+    if (gone === null && this.holds.holdClosedElsewhere(looked, path, closedMeta)) this.closedNow.push({ name: noteName(path), unnamed });
     this.settled(path);
     return false;
   }

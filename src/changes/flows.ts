@@ -57,6 +57,7 @@ import { PublishFlows } from "./publish-flows";
 import { ADD_REVIEWER_HERE, CHANGES_VIEW, DELETE_CONFIRM, DELETE_HELD_BACK, GONE_FROM_VAULT, partialReview, PUBLISHED_HERE, readOnlyRepo, REVIEW_REQUESTED_HERE, NOT_LIVE } from "../review/words";
 import { type AutoCommit, type AutoCommitOutcome, type Carried, DELETED_ON_GITHUB, failure, isDenied, isLimited, mapLimit, MOVED_AGAIN, MOVED_ATTEMPTS, names, NO_CHANGE_TITLE, noChangeWords, REVIEW_UNCHECKED, REVIEW_UNCHECKED_TITLE, type Sent, transientFailure, UNREADABLE } from "./flow-helpers";
 import { type GroupChange, GroupFlows, groupableRows } from "./group-flows";
+import { GroupSettle, type SettleMode } from "./group-settle";
 import { Discard } from "./discard";
 import { StopReview } from "./stop-review";
 import { ApproveFlows } from "./approve";
@@ -129,7 +130,9 @@ export class ChangesFlows {
 
   private readonly meter = { writes: 0 };
   private readonly groups: GroupFlows;
+  private readonly settling: GroupSettle;
   private readonly members: MemberSync;
+  private readonly settleSync: MemberSync;
   private readonly memory: SentMemory;
   private readonly catchUps: CatchUpFlows;
   private readonly publishing: PublishFlows;
@@ -142,7 +145,7 @@ export class ChangesFlows {
   constructor(deps: FlowDeps) {
     this.deps = { ...deps, review: this.watched(deps.review, deps.model) };
     this.memory = new SentMemory({ deps: this.deps, model: this.deps.model }, undefined, deps.sentText);
-    this.catchUps = new CatchUpFlows({ deps: this.deps, model: this.deps.model, memory: this.memory, busy: (work, doing) => this.busy(work, doing), alert: (options) => this.alert(options), send: (row, options) => this.send(row, options) });
+    this.catchUps = new CatchUpFlows({ deps: this.deps, model: this.deps.model, memory: this.memory, busy: (work, doing) => this.busy(work, doing), alert: (options) => this.alert(options), send: (row, options) => this.send(row, options), syncMember: (row) => this.settleSync.syncAll([row], "this group") });
     this.moving = new MoveFlows(this.deps);
     this.publishing = new PublishFlows({ deps: this.deps, sendUnit: (row) => this.sendUnit(row), alert: (options) => this.alert(options), refusal: (result, doc, fallback) => this.refusal(result, doc, fallback) });
     this.discarding = new Discard({
@@ -178,6 +181,7 @@ export class ChangesFlows {
       refusal: (result, doc, fallback) => this.refusal(result, doc, fallback),
     });
     this.members = new MemberSync({ deps: this.deps, backs: this.backs, memory: this.memory, send: (row) => this.send(row, { afresh: true }) });
+    this.settleSync = new MemberSync({ deps: this.deps, backs: this.backs, memory: this.memory, levelWithMain: false, send: (row) => this.send(row, { toReview: true, afresh: true }) });
     this.groups = new GroupFlows({
       deps: this.deps,
       model: this.deps.model,
@@ -189,6 +193,7 @@ export class ChangesFlows {
       memory: this.memory,
       takeBranchText: (row) => this.members.takeBranchText(row),
     });
+    this.settling = new GroupSettle({ deps: this.deps, model: this.deps.model, catchUps: this.catchUps, busy: (work, doing) => this.busy(work, doing) });
     this.deletes = new DraftDeleteController({
       deps: () => this.deps,
       stayOn: () => this.stayOnCheck?.() === true,
@@ -1302,6 +1307,10 @@ export class ChangesFlows {
 
   resolveGroup(group: ChangeRow, pick: "mine" | "theirs"): Promise<GroupChange> {
     return this.groups.resolveGroup(group, pick);
+  }
+
+  settleGroup(group: ChangeRow, mode: SettleMode, open?: (path: string) => void): Promise<void> {
+    return this.settling.settle(group, mode, open);
   }
 
   discard(asked: readonly ChangeRow[]): Promise<void> {

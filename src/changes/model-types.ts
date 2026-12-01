@@ -103,6 +103,7 @@ export interface ChangesDeps {
   deletedOnMain?(path: string): boolean;
   heldWhy?(path: string): string | null;
   isLive?(path: string): boolean;
+  editedHere?(): ReadonlySet<string>;
   activePath?(): string | null;
   place?(): string;
   now?(): number;

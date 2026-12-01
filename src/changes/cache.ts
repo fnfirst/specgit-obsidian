@@ -128,6 +128,7 @@ export class FileCache {
   private entries = new Map<string, CacheEntry>();
   private removed = new Map<string, Gone>();
   private foreign = new Map<string, string>();
+  private foreignFrom = new Map<string, string>();
   readonly lifecycle: DraftLifecycleStore;
   readonly snapshots = new DraftTextSnapshots();
   private readonly copied = new Map<string, { sha: string; at: number }>();
@@ -157,13 +158,14 @@ export class FileCache {
       const stored = this.state.load(this.key);
       const record =
         typeof stored === "object" && stored !== null
-          ? (stored as { files?: unknown; removed?: unknown; foreign?: unknown; copied?: unknown; draftLifecycle?: unknown; draftRenames?: unknown; retiredDraftSources?: unknown; recentlyAbandonedDrafts?: unknown })
+          ? (stored as { files?: unknown; removed?: unknown; foreign?: unknown; foreignFrom?: unknown; copied?: unknown; draftLifecycle?: unknown; draftRenames?: unknown; retiredDraftSources?: unknown; recentlyAbandonedDrafts?: unknown })
           : {};
       for (const [path, kept] of Object.entries((typeof record.copied === "object" && record.copied !== null ? record.copied : {}) as Record<string, unknown>)) {
         if (Array.isArray(kept) && typeof kept[0] === "string" && typeof kept[1] === "number") this.copied.set(path, { sha: kept[0], at: kept[1] });
       }
       for (const [path, entry] of Object.entries((record.files ?? {}) as Record<string, unknown>)) if (isEntry(entry)) this.entries.set(path, entry);
       for (const [path, sha] of Object.entries((typeof record.foreign === "object" && record.foreign !== null ? record.foreign : {}) as Record<string, unknown>)) if (typeof sha === "string") this.foreign.set(path, sha);
+      for (const [path, repo] of Object.entries((typeof record.foreignFrom === "object" && record.foreignFrom !== null ? record.foreignFrom : {}) as Record<string, unknown>)) if (typeof repo === "string" && repo !== "") this.foreignFrom.set(path, repo);
       this.lifecycle.load(record.draftLifecycle, record, new Set(this.entries.keys()));
       for (const gone of Array.isArray(record.removed) ? (record.removed as unknown[]) : []) {
         const candidate = gone as Partial<Gone> | null;
@@ -204,6 +206,7 @@ export class FileCache {
         files: Object.fromEntries(this.entries),
         removed: [...this.removed.values()],
         ...(this.foreign.size > 0 ? { foreign: Object.fromEntries(this.foreign) } : {}),
+        ...(this.foreign.size > 0 && this.foreignFrom.size > 0 ? { foreignFrom: Object.fromEntries([...this.foreignFrom].filter(([path]) => this.foreign.has(path))) } : {}),
         ...(this.copied.size > 0 ? { copied: Object.fromEntries([...this.copied].map(([path, one]) => [path, [one.sha, one.at]])) } : {}),
         ...(draftLifecycle ? { draftLifecycle } : {}),
       });
@@ -235,15 +238,22 @@ export class FileCache {
     return new Map([...this.entries].filter(([, entry]) => entry.base !== null).map(([path, entry]) => [path, entry.sha]));
   }
 
-  inherit(files: ReadonlyMap<string, string>): void {
+  inherit(files: ReadonlyMap<string, string>, from: (path: string) => string = () => ""): void {
     if (files.size === 0) return;
     for (const [path, sha] of files) {
       this.foreign.delete(path);
       this.foreign.set(path, sha);
+      const origin = from(path);
+      if (origin === "") this.foreignFrom.delete(path);
+      else this.foreignFrom.set(path, origin);
     }
     capMap(this.foreign, MAX_FOREIGN);
     this.dirty = true;
     this.save();
+  }
+
+  foreignOrigin(path: string): string | null {
+    return this.foreign.has(path) ? (this.foreignFrom.get(path) ?? null) : null;
   }
 
   foreignFiles(): ReadonlyMap<string, string> {
@@ -251,7 +261,10 @@ export class FileCache {
   }
 
   clearForeign(paths: Iterable<string>): void {
-    for (const path of paths) this.dirty = this.foreign.delete(path) || this.dirty;
+    for (const path of paths) {
+      this.foreignFrom.delete(path);
+      this.dirty = this.foreign.delete(path) || this.dirty;
+    }
   }
 
   deleted(): Gone[] {

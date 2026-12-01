@@ -13,7 +13,7 @@ export const SAID = {
   readOnly: "You can read this note but not change it. You don't have write access on GitHub.",
   diverged:
     "Some of your changes couldn't be shared, so this note is read-only. Click Disconnect, then Connect Live to add them.",
-  declined: "Working offline on this note. Nothing was changed.",
+  declined: "Nothing was changed, and you can choose what to keep when you Connect Live again.",
   refused: (name: string, why: "riff" | "schema"): string =>
     why === "schema"
       ? `A change to ${name} couldn't be kept because specgit.com can't show it. It was put back.`
