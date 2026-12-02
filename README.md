@@ -1,6 +1,6 @@
 # specgit for Obsidian
 
-**Edit notes live, auto-sync your vault, comment inline, and review or publish changes to your GitHub repository without thinking about Git.**
+**Real-time multiplayer collaboration and GitHub sync for Obsidian notes, Canvas boards, and Bases. Co-edit live with cursors, comment inline, auto-sync your vault, and review or publish pull requests without learning Git.**
 
 GitHub is a dependable home for an Obsidian vault: every edit has an author and a history, and engineers already work there. Keeping a vault in step across devices or using it for Obsidian team collaboration is where things break down. Concurrent edits collide, feedback gets scattered across tools, and publishing asks everyone to learn Git.
 
