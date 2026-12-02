@@ -2,25 +2,33 @@ import { useEffect, useRef, useState } from "react";
 import {
   GROUP_BUSY_WORDS,
   GROUP_CARD,
+  STATUS_CARD,
   STATUS_GROUP_MEMBER_DELETED,
   STATUS_GROUP_MENU,
   STATUS_LABELS,
   STATUS_ROW_BUTTONS,
+  STATUS_PILL_WORDS,
   STATUS_ROW_MENU,
   STATUS_RUNNING,
   STATUS_TIPS,
   statusClipReason,
   statusGroupCount,
+  statusGroupMark,
   statusGroupMembersDeleted,
+  statusGroupSubmit,
+  statusPillMenuLabel,
   statusShowMore,
+  statusStepLabel,
+  statusWho,
+  type StatusStepButton,
   timeAgo,
   type StatusGroupMenuItem,
   type StatusRowMenuItem,
 } from "../review-flow";
 import { ChevronIcon } from "./icons";
-import { buttonsOff, Check, cx, Edge, Faces, LiveWho, MoreButton, Pill, type Ctx } from "./shared";
-import { DRAW_LIMIT, pillRepeatsChip, type Entry } from "./logic";
-import type { GroupAction, Lane, StatusDoc, StatusGroup, StatusRowButton } from "./types";
+import { buttonsOff, Check, cx, Edge, Faces, LiveWho, MoreButton, Pill, pillTip, StepPill, stepMenu, type Ctx, type PillStep } from "./shared";
+import { DRAW_LIMIT, loginsOf, pillRepeatsChip, type Entry } from "./logic";
+import type { GroupAction, Lane, PanelAction, StatusDoc, StatusGroup, StatusGroupMember, StatusRowButton } from "./types";
 
 const ROW_MENU_ORDER: readonly StatusRowMenuItem[] = ["open", "show-changes", "see-github", "see-difference", "submit-only", "publish-only", "add-reviewer", "move-back", "discard", "stop-review", "view-on-github", "bring-in"];
 const VIEW_ONLY_MENU: readonly StatusRowMenuItem[] = ["open", "show-changes", "see-github", "see-difference", "view-on-github"];
@@ -72,6 +80,16 @@ export function rowMenuItems(doc: StatusDoc, ctx: Pick<Ctx, "noun" | "readOnly">
   });
 }
 
+const OPEN_NOTE_MENU_LABELS: readonly string[] = [STATUS_ROW_MENU.open, STATUS_CARD.openInSpecgit, STATUS_CARD.copyLink, ...ROW_MENU_ORDER.slice(1).map((item) => STATUS_ROW_MENU[item])];
+
+export function menuInOrder<T extends { label: string }>(items: readonly T[]): T[] {
+  const place = (item: T): number => {
+    const at = OPEN_NOTE_MENU_LABELS.indexOf(item.label);
+    return at < 0 ? OPEN_NOTE_MENU_LABELS.length : at;
+  };
+  return items.map((item, index) => ({ item, index })).sort((a, b) => place(a.item) - place(b.item) || a.index - b.index).map((one) => one.item);
+}
+
 export const menuIsWorthDrawing = (items: readonly StatusRowMenuItem[]): boolean => items.some((item) => item !== "open");
 
 export const rowMenuLabel = (item: StatusRowMenuItem): string => STATUS_ROW_MENU[item];
@@ -101,20 +119,58 @@ export function groupMenuItems(group: Pick<StatusGroup, "state" | "hasReview" | 
   return (Object.keys(STATUS_GROUP_MENU) as StatusGroupMenuItem[]).filter((item) => wanted.includes(item));
 }
 export const memberMenuId = (member: string): string => `member:${member}`;
-export const groupMenuLabel = (item: StatusGroupMenuItem): string => STATUS_GROUP_MENU[item];
+export const groupMenuLabel = (item: StatusGroupMenuItem, name?: string): string => (item === "submit-only" && name ? statusGroupSubmit(name) : STATUS_GROUP_MENU[item]);
 export const isViewOnlyRowMenuItem = (item: StatusRowMenuItem): boolean => VIEW_ONLY_MENU.includes(item);
 export const isViewOnlyGroupMenuItem = (item: StatusGroupMenuItem): boolean => item === "view-on-github";
 
 const isGroupButton = (button: StatusRowButton): button is GroupAction & StatusRowButton => button === "choose" || button === "catch-up" || button === "open-web";
+
+interface StepOf {
+  button: StatusRowButton;
+  id: string;
+  ctx: Ctx;
+  group?: boolean;
+  ending?: boolean;
+  settle?: boolean;
+  checking?: boolean;
+}
+
+const stepAction = ({ button, id, group, settle }: StepOf): PanelAction => (group && isGroupButton(button) ? { type: "group", id, action: button, ...(settle && button === "choose" ? { settle: true as const } : {}) } : { type: "row", id, action: button });
+
+const stepOff = ({ button, id, ctx, group, ending, checking }: StepOf, live = false): boolean => {
+  const now = live ? ctx.now() : ctx;
+  const saving = button === "save-now" && ctx.savingPaths?.has(id) === true;
+  const stops = group === true && ending === true && button === "choose";
+  return saving || checking === true || (stops ? now.offline : buttonsOff(now));
+};
+
+function pillStep(of: StepOf, name: string, word: string, reason: string | null | undefined, who: readonly string[]): PillStep {
+  const off = stepOff(of);
+  const saving = of.button === "save-now" && of.ctx.savingPaths?.has(of.id) === true;
+  const label = of.checking ? GROUP_BUSY_WORDS.check : saving ? STATUS_RUNNING["save-held"] : statusStepLabel(of.button as StatusStepButton, name, statusWho(who));
+  const menuId = `${of.id}:step`;
+  return {
+    menuId,
+    label: statusPillMenuLabel(word, name),
+    items: stepMenu(of.button === "join" ? STATUS_TIPS.join : reason, {
+      label,
+      ...(off ? { disabled: true } : {}),
+      run: () => {
+        if (stepOff(of, true)) return;
+        of.ctx.act(stepAction(of));
+      },
+    }),
+  };
+}
 
 export function RowButton({ button, id, ctx, group, ending, settle, checking }: { button: StatusRowButton; id: string; ctx: Ctx; group?: boolean; ending?: boolean; settle?: boolean; checking?: boolean }) {
   const saving = button === "save-now" && ctx.savingPaths?.has(id) === true;
   const label = checking ? GROUP_BUSY_WORDS.check : saving ? STATUS_RUNNING["save-held"] : STATUS_ROW_BUTTONS[button];
   const tip = button === "join" ? { picture: "join" as const, name: label, line: STATUS_TIPS.join } : null;
   const key = `${id}:button:${button}`;
-  const stops = group === true && ending === true && button === "choose";
+  const of: StepOf = { button, id, ctx, ...(group ? { group } : {}), ...(ending ? { ending } : {}), ...(settle ? { settle } : {}), ...(checking ? { checking } : {}) };
   return (
-    <button type="button" className="sp-btn sp-row-button" disabled={saving || checking === true || (stops ? ctx.offline : buttonsOff(ctx))} {...(tip ? ctx.tips.bind(key, tip) : {})} onClick={() => ctx.act(group && isGroupButton(button) ? { type: "group", id, action: button, ...(settle && button === "choose" ? { settle: true as const } : {}) } : { type: "row", id, action: button })}>
+    <button type="button" className="sp-btn sp-row-button" disabled={stepOff(of)} {...(tip ? ctx.tips.bind(key, tip) : {})} onClick={() => ctx.act(stepAction(of))}>
       {label}
     </button>
   );
@@ -143,40 +199,34 @@ const FIX_BUTTONS: readonly StatusRowButton[] = ["join", "catch-up", "choose", "
 export function Row({ entry, ctx, lane }: { entry: Entry; ctx: Ctx; lane: Lane }) {
   const doc = entry.item as StatusDoc;
   const menu = rowMenuItems(doc, ctx);
-  const more = menuIsWorthDrawing(menu) ? <MoreButton id={doc.id} name={doc.name} ctx={ctx} /> : null;
+  const more = menuIsWorthDrawing(menu) || (ctx.openNoteItems?.(doc.id).length ?? 0) > 0 ? <MoreButton id={doc.id} name={doc.name} ctx={ctx} /> : null;
   const when = ctx.ageNow != null && doc.changed ? timeAgo(new Date(doc.changed).toISOString(), ctx.ageNow) : doc.when;
   const edge = <Edge when={when} more={more} open={ctx.openMenuId === doc.id} reserve />;
   const fix = !ctx.readOnly && doc.button && FIX_BUTTONS.includes(doc.button) ? doc.button : null;
-  const button = fix ? <RowButton button={fix} id={doc.id} ctx={ctx} /> : null;
   const check = <Check item={doc} ctx={ctx} />;
-  const boxed = ctx.boxes || (!ctx.readOnly && ctx.checkables.has(doc.id));
-  const dropPill = !!doc.state && pillRepeatsChip(lane, doc.state, doc.asksYou);
-  const pill = doc.state && !dropPill ? <Pill state={doc.state} tipPeople={doc.tipPeople} reason={doc.reason} asksYou={doc.asksYou} autoPublish={doc.autoPublish} approved={doc.approved} id={doc.id} ctx={ctx} /> : null;
+  const dropPill = !!doc.state && !fix && pillRepeatsChip(lane, doc.state, doc.asksYou);
+  const step: PillStep | null = fix && doc.state ? pillStep({ button: fix, id: doc.id, ctx }, doc.name, STATUS_PILL_WORDS[doc.state], doc.reason ?? pillTip(doc.state, doc.tipPeople, undefined, doc.asksYou, doc.autoPublish, doc.approved)?.line, loginsOf(doc.here)) : null;
+  const button = fix && !step ? <RowButton button={fix} id={doc.id} ctx={ctx} /> : null;
+  const pill = doc.state && !dropPill ? <Pill state={doc.state} tipPeople={doc.tipPeople} reason={doc.reason} asksYou={doc.asksYou} autoPublish={doc.autoPublish} approved={doc.approved} id={doc.id} ctx={ctx} {...(step ? { step } : {})} /> : null;
   const classes = cx("sp-row", entry.open && "sp-row-open", entry.needs && "sp-row-needs", flashClass(doc.id, ctx));
-  if (fix && fix !== "join") {
-    const conflict = doc.state === "changed-in-both";
-    return (
-      <li className={cx(classes, "sp-row-two", conflict && "sp-row-conflict")} data-row-id={doc.id}>
-        <div className="sp-line">
-          {check}
-          <Name doc={doc} ctx={ctx} />
-          {entry.live ? <LiveWho people={doc.here ?? []} id={doc.id} ctx={ctx} /> : null}
-          {edge}
-        </div>
-        <div className={cx("sp-line sp-line-2", !boxed && "sp-line-flush")}>
-          {pill}
-          {doc.reason ? <span className="sp-reason">{statusClipReason(doc.reason)}</span> : conflict ? null : <Faces people={doc.people} id={doc.id} kind={doc.asksYou ? "asked" : "worked"} ctx={ctx} />}
-          {button}
-        </div>
-      </li>
-    );
-  }
+  const conflict = doc.state === "changed-in-both";
+  const middle = entry.live ? (
+    <LiveWho people={doc.here ?? []} id={doc.id} ctx={ctx} />
+  ) : step ? (
+    doc.reason || conflict ? null : (
+      <Faces people={doc.people} id={doc.id} kind={doc.asksYou ? "asked" : "worked"} ctx={ctx} />
+    )
+  ) : doc.reason ? (
+    <span className="sp-reason">{statusClipReason(doc.reason)}</span>
+  ) : (
+    <Faces people={doc.people} id={doc.id} kind={doc.asksYou ? "asked" : "worked"} ctx={ctx} />
+  );
   return (
     <li className={cx(classes, "sp-row-one", entry.live && "sp-row-live")} data-row-id={doc.id}>
       <div className="sp-line">
         {check}
         <Name doc={doc} ctx={ctx} />
-        {entry.live ? <LiveWho people={doc.here ?? []} id={doc.id} ctx={ctx} /> : doc.reason ? <span className="sp-reason">{statusClipReason(doc.reason)}</span> : <Faces people={doc.people} id={doc.id} kind={doc.asksYou ? "asked" : "worked"} ctx={ctx} />}
+        {middle}
         {pill ? <span className="sp-pill-slot">{pill}</span> : null}
         {button}
         {fix === "join" && !when && !more ? null : edge}
@@ -367,10 +417,24 @@ export function GroupCard({ entry, ctx, lane }: { entry: Entry; ctx: Ctx; lane: 
   const rest = group.members.length - shown;
   const checkable = !ctx.readOnly && ctx.checkables.has(group.id);
   const boxed = ctx.boxes || checkable;
-  const button = !ctx.readOnly && group.button && FIX_BUTTONS.includes(group.button) ? <RowButton button={group.button} id={group.id} ctx={ctx} group {...(group.ending ? { ending: true } : {})} {...(group.settle ? { settle: true } : {})} {...(group.checking ? { checking: true } : {})} /> : null;
+  const fix = !ctx.readOnly && group.button && FIX_BUTTONS.includes(group.button) ? group.button : null;
+  const step: PillStep | null = fix ? pillStep({ button: fix, id: group.id, ctx, group: true, ...(group.ending ? { ending: true } : {}), ...(group.settle ? { settle: true } : {}), ...(group.checking ? { checking: true } : {}) }, group.name, STATUS_PILL_WORDS[group.state], group.reason ?? pillTip(group.state, group.tipPeople, undefined, undefined, group.autoPublish, group.approved)?.line, loginsOf(group.here)) : null;
   const deletedMembers = group.members.filter((member) => member.deletedHere);
   const deletedSummary = deletedMembers.length > 0 ? statusGroupMembersDeleted(deletedMembers.length) : null;
-  const hasSecondLine = Boolean(button || deletedSummary);
+  const hasSecondLine = Boolean(deletedSummary);
+  const resolvable = (member: StatusGroupMember): boolean => member.deletedHere === true && !ctx.readOnly;
+  const memberStep = (member: StatusGroupMember): PillStep => ({
+    menuId: `${memberMenuId(member.id)}:step`,
+    label: statusPillMenuLabel(STATUS_PILL_WORDS.held, member.name),
+    items: stepMenu(member.reason ?? STATUS_GROUP_MEMBER_DELETED, {
+      label: statusStepLabel("resolve", member.name),
+      ...(buttonsOff(ctx) ? { disabled: true } : {}),
+      run: () => {
+        if (buttonsOff(ctx.now())) return;
+        ctx.resolveMember?.(group.id, member);
+      },
+    }),
+  });
   const listId = `${group.id}-members`;
   const count = statusGroupCount(group.members.length, ctx.noun);
   const groupMore = groupMenuItems(group, ctx).length > 0 ? <MoreButton id={group.id} name={group.name} ctx={ctx} /> : null;
@@ -391,20 +455,19 @@ export function GroupCard({ entry, ctx, lane }: { entry: Entry; ctx: Ctx; lane: 
               <span className="sp-name" title={group.name}>
                 {group.name}
               </span>
-              {hasMembers ? <span className="sp-group-count">{group.members.length}</span> : null}
+              {hasMembers ? <span className="sp-group-count">{statusGroupMark(group.members.length)}</span> : null}
             </>
           )}
-          {pillRepeatsChip(lane, group.state) ? null : (
+          {pillRepeatsChip(lane, group.state) && !step ? null : (
             <span className="sp-pill-slot">
-              <Pill state={group.state} tipPeople={group.tipPeople} reason={group.reason} autoPublish={group.autoPublish} approved={group.approved} id={group.id} ctx={ctx} />
+              <Pill state={group.state} tipPeople={group.tipPeople} reason={group.reason} autoPublish={group.autoPublish} approved={group.approved} id={group.id} ctx={ctx} {...(step ? { step } : {})} />
             </span>
           )}
           <Edge when={ctx.ageNow != null && group.changed ? timeAgo(new Date(group.changed).toISOString(), ctx.ageNow) : group.when} more={groupMore} open={ctx.openMenuId === group.id} />
         </div>
         {hasSecondLine ? (
-          <div className={cx("sp-line sp-line-2", !boxed && "sp-line-flush")}>
-            {deletedSummary ? <span className="sp-reason">{deletedSummary}</span> : null}
-            {button}
+          <div className={cx("sp-line sp-line-note", !boxed && "sp-line-flush")}>
+            <span className="sp-reason">{deletedSummary}</span>
           </div>
         ) : null}
       </div>
@@ -415,12 +478,8 @@ export function GroupCard({ entry, ctx, lane }: { entry: Entry; ctx: Ctx; lane: 
               <button type="button" className="sp-name-link" onClick={() => ctx.act({ type: "row", id: member.id, action: "open" })}>
                 {member.name}
               </button>
-              {member.deletedHere || member.reason ? <span className="sp-member-note">{statusClipReason(member.reason ?? STATUS_GROUP_MEMBER_DELETED)}</span> : null}
-              {member.deletedHere && !ctx.readOnly ? (
-                <button type="button" className="sp-btn sp-row-button sp-member-resolve" disabled={buttonsOff(ctx)} onClick={() => ctx.resolveMember?.(group.id, member)}>
-                  {STATUS_ROW_BUTTONS.resolve}
-                </button>
-              ) : null}
+              {resolvable(member) ? null : member.deletedHere || member.reason ? <span className="sp-member-note">{statusClipReason(member.reason ?? STATUS_GROUP_MEMBER_DELETED)}</span> : null}
+              {resolvable(member) ? <StepPill className="sp-pill-held sp-member-resolve" text={STATUS_PILL_WORDS.held} step={memberStep(member)} ctx={ctx} /> : null}
               {!ctx.readOnly && (member.bringIn === true || !member.noTakeOut) ? <MoreButton id={memberMenuId(member.id)} name={member.name} ctx={ctx} disabled={buttonsOff(ctx)} open={(anchor) => ctx.memberMenuFor(group.id, member.id, anchor)} /> : null}
             </li>
           ))}

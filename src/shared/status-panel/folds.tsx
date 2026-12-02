@@ -1,11 +1,11 @@
 import { useState } from "react";
-import { STATUS_FOLDS, STATUS_ROW_MENU, statusFoldProgress, statusFoldRow, statusShowMore } from "../review-flow";
+import { STATUS_FOLD_STEP, STATUS_FOLDS, STATUS_ROW_MENU, statusFoldMenuLabel, statusFoldProgress, statusFoldRow, statusShowMore } from "../review-flow";
 import { DRAW_LIMIT } from "./logic";
 import { ChevronIcon } from "./icons";
-import { buttonsOff, cx, MoreButton, type Ctx } from "./shared";
+import { buttonsOff, cx, MoreButton, StepPill, stepMenu, type Ctx } from "./shared";
 import type { StatusFold } from "./types";
 
-const FOLD_WORDS: Record<StatusFold["id"], { label: string; button: string; subtitle?: string }> = { "not-here": STATUS_FOLDS.notHere, newer: STATUS_FOLDS.newer, deleted: STATUS_FOLDS.deleted, offered: STATUS_FOLDS.offered };
+const FOLD_WORDS: Record<StatusFold["id"], { label: string; button: string; why: string }> = { "not-here": STATUS_FOLDS.notHere, newer: STATUS_FOLDS.newer, deleted: STATUS_FOLDS.deleted, offered: STATUS_FOLDS.offered };
 
 export const foldOpenId = (fold: StatusFold["id"]): string => `fold:${fold}`;
 
@@ -16,6 +16,21 @@ export function FoldRow({ fold, ctx }: { fold: StatusFold; ctx: Ctx }) {
   const heading = statusFoldRow(words.label, fold.count);
   const items = fold.items && fold.items.length > 0 ? fold.items : null;
   const listId = `sp-fold-${fold.id}-items`;
+  const stepLabel = fold.id === "offered" ? STATUS_FOLD_STEP.offered(fold.count) : STATUS_FOLD_STEP[fold.id](fold.count, ctx.noun);
+  const off = buttonsOff(ctx) || !!fold.progress;
+  const menuId = `${foldOpenId(fold.id)}:step`;
+  const step = {
+    menuId,
+    label: statusFoldMenuLabel(heading),
+    items: stepMenu(words.why, {
+      label: stepLabel,
+      ...(off ? { disabled: true } : {}),
+      run: () => {
+        if (buttonsOff(ctx.now()) || fold.progress) return;
+        ctx.act({ type: "fold", id: fold.id });
+      },
+    }),
+  };
   return (
     <div>
       <div className="sp-fold-line">
@@ -25,14 +40,9 @@ export function FoldRow({ fold, ctx }: { fold: StatusFold; ctx: Ctx }) {
           </button>
         ) : null}
         <span className="sp-fold-text">
-          <span className="sp-name">{fold.progress ? statusFoldProgress(fold.progress.done, fold.progress.total) : heading}</span>
-          {!fold.progress && words.subtitle ? <span className="sp-fold-subtitle">{words.subtitle}</span> : null}
+          <span className="sp-name">{fold.progress ? statusFoldProgress(fold.progress.done, fold.progress.total) : words.label}</span>
         </span>
-        {!ctx.readOnly ? (
-          <button type="button" className="sp-btn" disabled={buttonsOff(ctx) || !!fold.progress} onClick={() => ctx.act({ type: "fold", id: fold.id })}>
-            {words.button}
-          </button>
-        ) : null}
+        {ctx.readOnly ? <span className="sp-pill">{fold.count}</span> : <StepPill className="sp-pill-fold" text={String(fold.count)} step={step} ctx={ctx} />}
       </div>
       {items && open ? (
         <ul className="sp-members sp-members-flush" id={listId} aria-label={heading}>

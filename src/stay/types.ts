@@ -51,6 +51,7 @@ export interface StayPorts {
   isRemoteDeleted?(path: string): boolean;
   disconnected(doc: DocumentRef): boolean;
   wasDeletedLocally?(path: string): boolean;
+  keptOpenAfterDelete?(path: string, prNumber: number | null): boolean;
   deletesForGood?(): boolean;
   yieldChunk?(): Promise<void>;
   gitFile(doc: DocumentRef): Promise<MainFile>;
@@ -86,7 +87,7 @@ export interface StayPorts {
   createGroup(rows: ChangeRow[]): Promise<{ outcome: "made" | "limited" | "failed"; writes: number; retryAfterMs?: number }>;
   diagnose(what: string): void;
   aware(): boolean;
-  notify(message: string, action?: { label: string; run: () => void }, options?: { lasting?: boolean; onDismiss?: () => void; durationMs?: number }): NoticeHandle | void;
+  notify(message: string, action?: { label: string; run: () => void }, options?: { lasting?: boolean; pinned?: boolean; onDismiss?: () => void; durationMs?: number }): NoticeHandle | void;
   holdsChanged?(): void;
   choice?(path: string, choice: { words: string; label: string; run: () => void } | null): void;
   heldDeletes?(offer: { count: number; move: () => void } | null): void;

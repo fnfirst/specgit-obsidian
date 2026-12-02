@@ -29,6 +29,7 @@ export interface CatchUpAsked {
   picked?: () => void;
   quiet?: boolean;
   landed?: (took: boolean) => void;
+  conflicted?: () => void;
   groupBranch?: string;
 }
 
@@ -118,7 +119,7 @@ export class CatchUpFlows {
         return false;
       }
       const mine = (await this.deps.readText(row.change.path)) ?? "";
-      const merged = preview.merge === "clean" ? await this.commitClean(row, preview) : await this.commitChosen(row, preview, mine, options.picked);
+      const merged = preview.merge === "clean" ? await this.commitClean(row, preview, options) : await this.commitChosen(row, preview, mine, options.picked);
       if (merged === null) return false;
       return this.land(row, preview.mainBlob, mine, merged, options);
     }, { words: CATCH_UP_HERE.busy, paths: [row.change.path] });
@@ -188,9 +189,13 @@ export class CatchUpFlows {
     }, doing);
   }
 
-  private async commitClean(row: ChangeRow, preview: Behind): Promise<{ text: string; summary: string; commit?: string } | null> {
+  private async commitClean(row: ChangeRow, preview: Behind, options: CatchUpAsked): Promise<{ text: string; summary: string; commit?: string } | null> {
     const done = await this.deps.review.catchUp(row.doc, preview.mainBlob);
     const result = done.ok ? (done.body.result as { kind?: string; source?: string; commitSha?: string; changes?: { summary: string } } | undefined) : undefined;
+    if (result?.kind === "conflicts") {
+      options.conflicted?.();
+      return null;
+    }
     if (!done.ok || !result || result.kind !== "caught_up" || result.source === undefined) {
       await this.host.alert({ title: result?.kind === "main_moved" ? CATCH_UP.toastMoved.title : CATCH_UP_HERE.failed, description: result?.kind === "main_moved" ? CATCH_UP.toastMoved.description : done.ok ? CATCH_UP.failedBody : failure(done, CATCH_UP.failedBody) });
       return null;

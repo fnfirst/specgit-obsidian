@@ -7,7 +7,7 @@ import type { ChangeRow } from "../changes/model";
 import type { ChangesFlows } from "../changes/flows";
 import type { NoteChoice } from "../changes/awareness";
 import type { Reviewer } from "../review/review-api";
-import { sameLogin } from "../shared/review-flow";
+import { BUSY_WORDS, sameLogin } from "../shared/review-flow";
 import { comparedOf, type VaultFile } from "../changes/vault-state";
 import { noteName } from "../mapping";
 import { staleClosedReviewWords } from "../changes/words";
@@ -79,7 +79,7 @@ export interface StatusPorts {
   done: (step: "submit" | "publish", id: string, publishedBefore?: ReadonlySet<string>) => boolean;
   refresh: () => Promise<void>;
   busy: () => boolean;
-  rowAfterLook?: (path: string) => Promise<ChangeRow | undefined>;
+  rowAfterLook?: (path: string, doing?: { words: string; adopt: false }) => Promise<ChangeRow | undefined>;
   leftOutRow?: (path: string) => ChangeRow | undefined;
   toast: (title: string, description?: string) => void;
   notBrought: string;
@@ -99,10 +99,13 @@ function actionRowsOf(ports: StatusPorts, units: Units, ids: readonly string[]):
   return [];
 }
 
-async function submitRowsOf(ports: StatusPorts, units: Units, ids: readonly string[]): Promise<ChangeRow[]> {
+async function rowsAfterLook(ports: StatusPorts, units: Units, ids: readonly string[], doing?: { words: string; adopt: false }): Promise<ChangeRow[]> {
   const rows = actionRowsOf(ports, units, ids);
-  if (rows.length > 0 || ids.length !== 1 || !ports.rowAfterLook) return rows;
-  const looked = await ports.rowAfterLook(ids[0]!);
+  if (rows.length > 0 || ids.length !== 1) return rows;
+  const left = doing ? ports.leftOutRow?.(ids[0]!) : undefined;
+  if (left) return [left];
+  if (!ports.rowAfterLook) return rows;
+  const looked = await ports.rowAfterLook(ids[0]!, doing);
   return looked ? [looked] : [];
 }
 
@@ -438,7 +441,7 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
       return path === null ? undefined : ports.showSince(path, action.on);
     }
     case "submit": {
-      const rows = await submitRowsOf(ports, units, action.ids);
+      const rows = await rowsAfterLook(ports, units, action.ids);
       if (rows.length === 0) return;
       await bulk(ports, rows, "submit", () => flows.submit(rows, action.reviewers, { asked: true }));
       ports.setReviewers(() => []);
@@ -500,10 +503,11 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
       return void (await flows.renameGroup(card, action.name));
     }
     case "add-reviewer": {
-      const rows = rowsOf(units, action.ids);
-      const first = rows[0] ?? pinnedUnit(ports);
+      const looked = await rowsAfterLook(ports, units, action.ids, { words: BUSY_WORDS["ask-review"], adopt: false });
+      const first = looked[0] ?? pinnedUnit(ports);
       if (!first) return;
-      const picked = await flows.submitPlan(rows.length > 0 ? rows : [first]).pickReviewer();
+      const rows = looked.length > 0 ? looked : [first];
+      const picked = await flows.submitPlan(rows).pickReviewer();
       if (picked) ports.setReviewers((was) => (was.some((one) => one.login === picked.login) ? was : [...was, asReviewer(picked)]));
       return;
     }

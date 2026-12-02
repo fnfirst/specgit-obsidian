@@ -322,6 +322,7 @@ export async function runDraftCreate(input: {
   state: StayState;
   caseIndex: CasePathIndex;
   awaiting: Map<string, { sent: string; to: string | null; agreed?: string }>;
+  created: () => void;
   readDraft: (path: string, doc: DocumentRef, draft: Draft) => Promise<Extract<BranchFile, { kind: "file" }> | null>;
   holdCaseCollision: (path: string, key: string) => void;
   wait: (path: string) => void;
@@ -349,6 +350,7 @@ export async function runDraftCreate(input: {
   state.data.committed.push(changeKey({ kind: "new", path }));
   input.awaiting.set(path, { sent: there.sha, to: draftKey(draft), agreed: gitBlobShaOfText(there.text) });
   input.settled(path);
+  input.created();
   await input.attachments(path, doc, draft, true, there.text);
   return true;
 }
@@ -597,26 +599,24 @@ export function collectBranchPaths(
   return [...out];
 }
 
-export function countPendingHydration(input: {
-  remaining: number;
+export function pendingHydrationPaths(input: {
   looked: Looked | null;
   ports: Pick<StayPorts, "documentFor" | "vault" | "login">;
-  isRetired: (path: string) => boolean;
+  isRetired: (path: string, draft: Draft) => boolean;
   isDeletedLocally: (path: string) => boolean;
   isCaseHeld: (path: string) => boolean;
   policyFor: (path: string, draft: Pick<Draft, "blob">) => import("./draft-state").StayDrafts;
   follows: typeof import("./draft-state").follows;
-}): number {
-  if (input.remaining > 0) return input.remaining;
+}): Set<string> {
+  const paths = new Set<string>();
   const drafts = input.looked?.drafts;
-  if (!drafts) return 0;
-  let count = 0;
+  if (!drafts) return paths;
   for (const [path, draft] of drafts.byPath) {
     if (draft.blob === null || input.ports.documentFor(path) === null || input.ports.vault.exists(path) || input.looked!.repo.has(path)) continue;
-    if (input.isRetired(path) || input.isDeletedLocally(path) || input.isCaseHeld(path) || input.looked!.deleted.some((g) => g.path === path)) continue;
-    if (input.follows(draft, input.ports.login(), undefined, input.policyFor(path, draft))) count++;
+    if (input.isRetired(path, draft) || input.isDeletedLocally(path) || input.isCaseHeld(path) || input.looked!.deleted.some((g) => g.path === path)) continue;
+    if (input.follows(draft, input.ports.login(), undefined, input.policyFor(path, draft))) paths.add(path);
   }
-  return count;
+  return paths;
 }
 
 export async function checkDraftEnded(input: {
@@ -816,4 +816,25 @@ export async function draftLeftAlone(input: {
     }
   }
   return entry && (await ports.vault.hasUnsavedText(path)) ? "unsaved" : null;
+}
+
+export async function isOpenOnGitHub(input: {
+  doc: DocumentRef;
+  draft: Draft;
+  ports: StayPorts;
+  isCurrent: () => boolean;
+  ready: () => boolean;
+  spendRead: () => void;
+  waitEnd: (retryAfterMs?: number) => void;
+  retryAfterMs: number | undefined;
+  path: string;
+}): Promise<boolean> {
+  if (input.ports.keptOpenAfterDelete?.(input.path, input.draft.prNumber) === true) return false;
+  if (!input.ready()) return false;
+  input.spendRead();
+  const end = await input.ports.reviewEnd(input.doc, input.draft.inGroup === true, input.draft.prNumber);
+  if (!input.isCurrent()) return false;
+  if (end === "open") return true;
+  input.waitEnd(end === "unknown" ? input.retryAfterMs : undefined);
+  return false;
 }

@@ -7,7 +7,7 @@ import { type Case, draftCase, type Draft, draftKey, type Ended, type FileFacts,
 import type { BranchFile, MainFile } from "../auth/git-copy";
 import { DraftDeletes } from "./draft-deletes";
 import { runConcurrent } from "./draft-batch";
-import { applyAwaitingRecords, type AwaitingRecord, checkDraftEnded, collectBranchPaths, countPendingHydration, draftLeftAlone, handleRemovedOnBranchCheck, notifyChoiceWithDedupe, pruneDraftPassMaps, pruneStaleDraftKeys, resolvePausedRenameConflict, runDraftCreate, runDraftEnd, runDraftMergeOrClassify, runDraftTake, runSettleDraftNow, type SeenDraftEntry, syncDraftAttachments } from "./draft-hydrate";
+import { applyAwaitingRecords, type AwaitingRecord, checkDraftEnded, collectBranchPaths, pendingHydrationPaths, draftLeftAlone, handleRemovedOnBranchCheck, isOpenOnGitHub, notifyChoiceWithDedupe, pruneDraftPassMaps, pruneStaleDraftKeys, resolvePausedRenameConflict, runDraftCreate, runDraftEnd, runDraftMergeOrClassify, runDraftTake, runSettleDraftNow, type SeenDraftEntry, syncDraftAttachments } from "./draft-hydrate";
 import { TeammateOffers } from "./draft-offers";
 import { captureRetiredInboundSource, DraftRenames, isFreshDraftAtRetired, isRenameSourceOfOtherDraft, RENAME_HOLD_MS, type RetiredInboundSource } from "./draft-renames";
 import type { End } from "./ends";
@@ -26,7 +26,6 @@ export const RECENT_MS = 5_000;
 export const ENDED_AFTER_MS = 60_000;
 export const UNLEVEL_ENDED_WAITS_MS = [10_000, 20_000, 40_000, 80_000, 120_000] as const;
 export const UNSAVED_WAITS_MS = [5_000, 10_000, 20_000, 40_000] as const;
-
 export const TRANSIT_MS = 2_000;
 
 const CHOOSE_MATCHED = "This note already matches GitHub. Nothing to resolve.";
@@ -101,7 +100,6 @@ export class DraftInbound {
   private batchOutageStrikes = 0;
   private emptyCutStrikes = 0;
   private chunkCutPaths = new Set<string>();
-  private remainingHydration = 0;
   private chunkAttachments: Array<() => Promise<void>> | null = null;
   private known: (sha: string) => string | undefined = () => undefined;
   private readonly awaiting = new Map<string, AwaitingRecord>();
@@ -191,8 +189,12 @@ export class DraftInbound {
   forgetSeen(path: string): void { this.seenDrafts.delete(path); this.heardEndPaths.delete(path); }
   noteLocalDelete(path: string): void { this.deletedHere.add(path); }
   pathsForBranch(branch: string, looked: Looked | null): string[] { return collectBranchPaths(branch, looked, this.seenDrafts); }
-  hydratingCount(looked: Looked | null): number {
-    return countPendingHydration({ remaining: this.remainingHydration, looked, ports: this.ctx.ports, isRetired: (p) => this.isRetired(p), isDeletedLocally: (p) => this.isDeletedLocally(p), isCaseHeld: (p) => this.holds.isCaseHeld(p), policyFor: (p, d) => this.policyFor(p, d), follows });
+  private isLocallyRetiredFor(path: string, draft: Draft): boolean {
+    const retired = this.locallyRetiredRenames.get(path);
+    return retired !== undefined && this.ctx.ports.now() - retired.at < RETIRED_DRAFT_TTL_MS && !isFreshDraftAtRetired(retired, draft);
+  }
+  hydratingPaths(looked: Looked | null): Set<string> {
+    return pendingHydrationPaths({ looked, ports: this.ctx.ports, isRetired: (p, d) => this.isRetired(p) || this.isLocallyRetiredFor(p, d), isDeletedLocally: (p) => this.isDeletedLocally(p), isCaseHeld: (p) => this.holds.isCaseHeld(p), policyFor: (p, d) => this.policyFor(p, d), follows });
   }
   evictRetiredOnHeard(path: string, sha?: string): boolean {
     const retired = this.retiredInboundSources.get(path);
@@ -211,7 +213,6 @@ export class DraftInbound {
     this.offers.stop();
     for (const path of [...this.noticed]) this.clearConflict(path);
     for (const map of [this.toldConflict, this.cleanMerges, this.attachmentsFor, this.attachmentWaits, this.unsaved, this.deferredUnsaved, this.crlfMiss, this.seenDrafts, this.heardEndPaths, this.deletedHere, this.branchRemovedChecked, this.reopenedTold, this.pausedRenameConflicts]) map.clear();
-    this.remainingHydration = 0;
     this.batchOutage = false;
     this.batchOutageStrikes = 0;
     this.emptyCutStrikes = 0;
@@ -403,7 +404,6 @@ export class DraftInbound {
     let changed = 0;
     if (!drafts) {
       this.holds.setPendingRenameTargets(new Map());
-      this.remainingHydration = 0;
       return { changed, rescan: this.rescan, more: false, wake: null, heldFrom: this.deferredRenameSources, busyPaths: finalizeDraftBusy(busy, { awaitingAtStart, awaiting: this.awaiting.keys(), endedKeys: this.endedMemo.keys() }) };
     }
     this.holds.pruneCaseCollisions(looked, this.caseIndex);
@@ -438,7 +438,6 @@ export class DraftInbound {
         if (chunkSkip.has(path)) continue;
         if (await this.one(looked, path, drafts.byPath.get(path) ?? null, drafts.level)) {
           changed++;
-          if (this.remainingHydration > 0) this.remainingHydration--;
         }
         if (!this.chunkCutPaths.has(path)) drained.add(path);
       }
@@ -460,7 +459,6 @@ export class DraftInbound {
         break;
       }
     }
-    this.remainingHydration = this.cut ? this.chunkCutPaths.size : 0;
     changed += await this.deletes.flush(looked);
     this.offers.tell(drafts);
     this.tellClosed();
@@ -545,7 +543,6 @@ export class DraftInbound {
     if (draftsPerPass === 0) return;
     const { asked, deferred, targets } = await admitDraftReads({ looked, paths, ...(ordered ? { ordered } : {}), drafts, skip, ports, transitMs: TRANSIT_MS, draftsPerPass, textsPerPass, cleanMerges: this.cleanMerges, factsOf: (path) => this.facts(looked, path), policyFor: (path, draft) => this.policyFor(path, draft), hasCollision: (path) => this.caseIndex.collision(path) !== null, isHeldMeet: (kind, path, entry) => this.isHeldMeet(kind, path, entry), isReady: (path) => this.ready(path, false), isTold: (path, blob) => this.told(path, blob), isEditHeld: (path, sha) => this.holds.isEditHeld(path, sha), isLeftAlone: (path) => this.leftAlone(looked, path, { quietWake: true }) });
     this.draftsDeferred = deferred;
-    this.remainingHydration = targets.length + deferred.size;
     if (batched) {
       if (asked.length > 0 && this.ctx.current()) {
         this.draftTexts = await ports.draftTexts!(asked);
@@ -659,7 +656,7 @@ export class DraftInbound {
       this.branchRemovedChecked.delete(path);
       this.ctx.notices?.hide(path, "removed-on-branch");
     }
-    if (draft !== null && draft.blob === null && same !== undefined && !ports.disconnected(doc) && this.ctx.isLiveDeleted?.(path) !== true && (same.sent !== undefined || phase === "live" || this.seenDrafts.has(path)) && !this.renames.moving(looked, path, same)) {
+    if (draft !== null && draft.blob === null && level && same !== undefined && !ports.disconnected(doc) && this.ctx.isLiveDeleted?.(path) !== true && (same.sent !== undefined || phase === "live" || this.seenDrafts.has(path)) && !this.renames.moving(looked, path, same)) {
       const handled = await handleRemovedOnBranchCheck({ path, doc, draft, looked, ports, holds: this.holds, ...(this.ctx.notices ? { notices: this.ctx.notices } : {}), checked: this.branchRemovedChecked, isCurrent: () => this.ctx.current(), ready: () => this.ready(path, true), spendRead: () => { this.reads++; this.progressed = true; }, wait: () => this.wait(path), settled: () => this.settled(path) });
       if (handled) return false;
     }
@@ -797,6 +794,7 @@ export class DraftInbound {
       answer = checked.answer;
     }
     if (answer.kind === "hold-deleted" && draft !== null) {
+      if (this.ctx.state.data.heldWhy?.[path] !== "reopenedAfterDelete" && !(await isOpenOnGitHub({ path, doc, draft, ports, isCurrent: () => this.ctx.current(), ready: () => this.ready(path), spendRead: () => { this.reads++; this.progressed = true; }, waitEnd: (ms) => this.waitEnd(path, ms), retryAfterMs: this.endsRetryAfterMs }))) return false;
       const tag = draftKey(draft) ?? draft.blob ?? draft.branch;
       this.holds.holdReopenedDeleted(path);
       if (this.reopenedTold.get(path) !== tag) {
@@ -864,7 +862,7 @@ export class DraftInbound {
         case "take":
           return await this.take(path, doc, looked, draft!, knownMine);
         case "create":
-          return await this.create(path, doc, draft!);
+          return await this.create(path, doc, looked, draft!);
         case "merge":
         case "meet":
           return await this.mergeOrClassify(path, doc, looked, draft!, knownMine);
@@ -955,8 +953,8 @@ export class DraftInbound {
     return runDraftTake({ path, doc, looked, draft, ...(knownMine !== undefined ? { knownMine } : {}), ports: this.ctx.ports, readDraft: (p, d, dr) => this.readDraft(p, d, dr), writeText: (p, m, t) => this.writeText(p, m, t), agreeDraft: (p, e, a) => this.agreeDraft(p, e, a), settled: (p) => this.settled(p), clearConflict: (p) => this.clearConflict(p), ...(this.ctx.onResolved ? { onResolved: (p: string) => this.ctx.onResolved!(p) } : {}), attachments: (p, d, dr, r, k) => this.attachments(p, d, dr, r, k) });
   }
 
-  private create(path: string, doc: DocumentRef, draft: Draft): Promise<boolean> {
-    return runDraftCreate({ path, doc, draft, ports: this.ctx.ports, activity: this.ctx.activity, state: this.ctx.state, caseIndex: this.caseIndex, awaiting: this.awaiting, readDraft: (p, d, dr) => this.readDraft(p, d, dr), holdCaseCollision: (p, k) => this.holdCaseCollision(p, k), wait: (p) => this.wait(p), settled: (p) => this.settled(p), attachments: (p, d, dr, r, k) => this.attachments(p, d, dr, r, k) });
+  private create(path: string, doc: DocumentRef, looked: Looked, draft: Draft): Promise<boolean> {
+    return runDraftCreate({ path, doc, draft, created: () => this.renames.tellSiblingRename(looked, path, draft), ports: this.ctx.ports, activity: this.ctx.activity, state: this.ctx.state, caseIndex: this.caseIndex, awaiting: this.awaiting, readDraft: (p, d, dr) => this.readDraft(p, d, dr), holdCaseCollision: (p, k) => this.holdCaseCollision(p, k), wait: (p) => this.wait(p), settled: (p) => this.settled(p), attachments: (p, d, dr, r, k) => this.attachments(p, d, dr, r, k) });
   }
 
   private readBase(path: string, doc: DocumentRef, entry: Pick<CacheEntry, "sent" | "base"> | undefined, draft: Pick<Draft, "branch" | "prNumber" | "inGroup">, countRead = false): Promise<string | null> {

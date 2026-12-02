@@ -112,6 +112,11 @@ const isRemovedBy = (draft: Draft, from: string): boolean => draft.removes?.get(
 const isSameDraftIdentity = (a: Pick<Draft, "branch" | "prNumber">, b: Pick<Draft, "branch" | "prNumber">): boolean =>
   (a.branch !== "" && b.branch !== "" && a.branch === b.branch) || (a.prNumber !== null && b.prNumber !== null && a.prNumber === b.prNumber);
 
+const listedAsOtherDraft = (byPath: ReadonlyMap<string, Draft>, from: string, draft: Pick<Draft, "branch" | "prNumber">): boolean => {
+  const there = byPath.get(from);
+  return there !== undefined && !isSameDraftIdentity(there, draft);
+};
+
 const hasConcurrentDraft = (looked: Looked, byPath: ReadonlyMap<string, Draft>, from: string, draft: Pick<Draft, "branch" | "prNumber">): boolean => {
   if (!looked.repo.has(from)) return false;
   const fromDraft = byPath.get(from);
@@ -157,7 +162,7 @@ const isSafeByteOnlyDraftRename = (
   login: string,
   phase: NotePhase,
 ): boolean => {
-  if (isBoilerplateBlob(draft.blob) || byPath.has(from) || looked.repo.has(from)) return false;
+  if (isBoilerplateBlob(draft.blob) || listedAsOtherDraft(byPath, from, draft) || looked.repo.has(from)) return false;
   if (draft.removes !== undefined && draft.removes.has(from) && draft.removes.get(from) !== null) return false;
   if (matchesDraftIdentity(entry, draft)) return true;
   if (!looked.drafts?.level || !isOwnDraftAuthor(draft, login)) return false;
@@ -388,7 +393,7 @@ export class DraftRenames {
     if (known !== undefined) return ports.documentFor(to)?.path === known.path;
     if (isRenamedFrom(draft, from, to)) return true;
     if (isRemovedBy(draft, from)) return draft.blob === null || bytesMatch(entry, draft.blob);
-    if (matchesDraftIdentity(entry, draft) && !byPath.has(from)) return true;
+    if (matchesDraftIdentity(entry, draft) && !listedAsOtherDraft(byPath, from, draft)) return true;
     if (draft.blob === null) return looked.drafts?.level === true && isOwnDraftAuthor(draft, ports.login()) && entry.sent !== undefined && !byPath.has(from);
     if (isBoilerplateBlob(draft.blob)) return false;
     if (bytesMatch(entry, draft.blob)) {
@@ -429,6 +434,17 @@ export class DraftRenames {
       this.host.holdRenamedKept(looked, from);
       this.host.settled(from);
       out.paths.add(from);
+    }
+  }
+
+  tellSiblingRename(looked: Looked, to: string, draft: Draft): void {
+    const { ports, state } = this.ctx;
+    if (draft.inGroup === true) return;
+    for (const [from, entry] of looked.files) {
+      if (from === to || entry.sha === draft.blob || !matchesDraftIdentity(entry, draft) || ports.inGroup(from) || ports.documentFor(from) === null) continue;
+      const token = looked.repo.get(from) ?? state.data.seen?.[from] ?? draft.branch;
+      if (state.noteRenameTold(from, to, token, ports.now())) ports.notify(DRAFT_SAID.renameKept(noteName(from), noteName(to), true));
+      return;
     }
   }
 
@@ -856,7 +872,8 @@ export class DraftRenames {
     }
     let toText: string | null | undefined;
     for (const [from, entry] of candidates) {
-      const removed = isRenamedFrom(draft, from, to) || isRemovedBy(draft, from);
+      const sameReview = entry.sha === at.sha && matchesDraftIdentity(entry, draft);
+      const removed = isRenamedFrom(draft, from, to) || isRemovedBy(draft, from) || sameReview;
       const provenDraftRename = !looked.repo.has(from) && toDoc !== null && this.knownRenames.get(from)?.path === toDoc.path;
       if (from === to || (!removed && !provenDraftRename) || paths.has(from) || ports.inGroup(from) || hasConcurrentDraft(looked, byPath, from, draft)) continue;
       if (entry.sha !== at.sha) {
@@ -871,7 +888,7 @@ export class DraftRenames {
       if (!fromDoc || !follows(draft, ports.login(), undefined, ports.policy()) || !clean) continue;
       const probed = await this.probeAbsent(from, fromDoc, draft.branch);
       if (!this.ctx.current()) return 0;
-      if (probed !== "absent" || (await this.host.leftAlone(looked, from)) !== null) continue;
+      if (probed !== "absent" || (await this.host.leftAlone(looked, from, { allowLive: true })) !== null) continue;
       activity.ownWrite(from);
       if (!(await ports.vault.trash(from, entry.sha))) {
         activity.notWritten(from);
@@ -885,6 +902,7 @@ export class DraftRenames {
       this.ctx.clearOwnBlobs?.(from);
       this.host.forgetEnded(from);
       this.host.settled(from);
+      if (sameReview && !isRenamedFrom(draft, from, to) && !isRemovedBy(draft, from)) ports.notify(DRAFT_SAID.renamed(noteName(from), noteName(to)));
       paths.add(from);
       return 1 + updatedCanvases;
     }

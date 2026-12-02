@@ -1,3 +1,4 @@
+import type { CopyProgress } from "../changes/copy-tally";
 import { type CatchUpPreview, TRY_AGAIN } from "../shared/review-flow";
 import type { ActionAnswer, PanelAction, PanelHost, ReviewFacts, StatusNotice, StatusReviewer } from "../shared/status-panel";
 import { comparedOf, onGitHubFiles, type VaultStates } from "../changes/vault-state";
@@ -17,6 +18,7 @@ import { isNotLive, phaseOf } from "../status";
 import { outdatedRooms } from "../room/outdated";
 import { catchUpQuestion, collectReviewNumbers, ControllerTrackers, OptimisticRenames, saverSignature, SinceView, statusSignature, unchangedSignature } from "./controller-state";
 import { DraftHold, HELD_RECHECK_MS } from "./draft-hold";
+import { UncomputedRechecks } from "./uncomputed-recheck";
 import { isModelReviewOpen, isOfflineHold } from "./held-rows";
 import type { GithubStatusReader } from "./github-status";
 
@@ -53,6 +55,7 @@ export interface StatusEnv {
   addOffered?: () => void;
   inVault: (path: string) => boolean;
   hydratingDraftsCount?: () => number;
+  copyProgress?: () => CopyProgress | null;
   wasEverInVault?: (path: string) => boolean;
   isRetiredRenameSource?: (path: string) => boolean;
   isPendingInboundRenameTarget?: (path: string) => boolean;
@@ -92,6 +95,7 @@ export class StatusController {
   private limitedUntil = 0;
   private fullRefreshPending = false;
   private pendingRefresh = new Set<number>();
+  private readonly uncomputed: UncomputedRechecks;
   private draftSigs = new Map<number, string>();
   private lastChoices = new Set<string>();
   private wasBusy = false;
@@ -131,6 +135,7 @@ export class StatusController {
     this.lastModelVault = env.model.vault();
     this.draftSigs = this.currentDraftSigs() ?? new Map<number, string>();
     this.lastChoices = new Set(this.lastModelState.choices.keys());
+    this.uncomputed = new UncomputedRechecks({ fact: (n) => this.facts.get(n), flightPaths: () => env.model.flightAnswer?.()?.paths, setTimer: (run, ms) => this.setTimer(run, ms), clearTimer: (h) => this.clearTimer(h), read: (n) => void this.read(false, [n]), disposed: () => this.disposed });
     this.holds = new DraftHold({
       now: this.now,
       repo: () => env.repo(),
@@ -160,6 +165,7 @@ export class StatusController {
     this.draftSigs.clear();
     this.lastChoices.clear();
     this.cancelRetry();
+    this.uncomputed.clear();
     this.holds.clear();
     this.trackers.clear();
     this.renames.clear();
@@ -191,7 +197,7 @@ export class StatusController {
   }
 
   private shouldRead(prNumber: number): boolean {
-    return this.holds.has(prNumber) || this.facts.get(prNumber)?.isDraft === false || this.facts.get(prNumber)?.mergeableState === "dirty";
+    return this.holds.has(prNumber) || this.facts.get(prNumber)?.isDraft === false || this.facts.get(prNumber)?.mergeableState === "dirty" || this.uncomputed.leansOnFlightDirty(prNumber);
   }
 
   private numbers(): number[] {
@@ -319,6 +325,8 @@ export class StatusController {
     if (this.vaultBuilt.key[4] !== (this.env.offered?.().length ?? 0)) return true;
     if (this.vaultBuilt.key[5] !== this.env.viewer() || this.vaultBuilt.key[6] !== this.env.folder()) return true;
     if (this.vaultBuilt.key[9] !== (this.env.hydratingDraftsCount?.() ?? 0)) return true;
+    const nowCopying = this.env.copyProgress?.() ?? null;
+    if (this.vaultBuilt.key[12] !== (nowCopying === null ? "" : `${nowCopying.done}/${nowCopying.total}`)) return true;
     for (const [id, prev] of this.vaultBuilt.value.holdById) if (model.holdOf(id) !== prev) return true;
     for (const [id, prev] of this.vaultBuilt.value.liveDeleteById) if ((typeof model.liveDeleteState === "function" ? model.liveDeleteState(id) : null) !== prev) return true;
     for (const [id, prev] of this.vaultBuilt.value.remoteDeletedById) if ((this.env.isRemoteDeleted?.(id) === true) !== prev) return true;
@@ -552,6 +560,7 @@ export class StatusController {
         }
         this.facts = kept;
         this.holds.reconcile(this.facts, next, startedSeq);
+        this.uncomputed.watch(numbers);
         this.changed();
       }
     })()
@@ -673,6 +682,8 @@ export class StatusController {
     const linked = this.env.folder();
     const stay = view ? view.state.stay : this.env.stayOn?.() === true;
     const hydratingDraftsCount = this.env.hydratingDraftsCount?.() ?? 0;
+    const copyProgress = this.env.copyProgress?.() ?? null;
+    const copyKey = copyProgress === null ? "" : `${copyProgress.done}/${copyProgress.total}`;
     const offered = this.env.offered?.().length ?? 0;
     const active = this.activeFile(view);
     const path = active?.path ?? null;
@@ -694,7 +705,7 @@ export class StatusController {
     const activeLiveDelete = path !== null && typeof model.liveDeleteState === "function" ? model.liveDeleteState(path) : null;
     const activeRemoteDeleted = path !== null && this.env.isRemoteDeleted?.(path) === true;
     this.trackCurrentFlight();
-    const vaultKey: unknown[] = [rawState, this.facts, this.vaultVersion, vault, offered, viewer, linked, this.editing, this.trackers.flightSignature(), hydratingDraftsCount, stay, renameSig];
+    const vaultKey: unknown[] = [rawState, this.facts, this.vaultVersion, vault, offered, viewer, linked, this.editing, this.trackers.flightSignature(), hydratingDraftsCount, stay, renameSig, copyKey];
     let learnedExpired = false;
     if (this.vaultBuilt !== null) {
       for (const one of this.vaultBuilt.value.learnedProtected) {
@@ -815,7 +826,7 @@ export class StatusController {
     const activePublished = path === null ? true : !this.isLocalOnlyNew(path) && (vault === null || typeof model.hasRepoFile !== "function" || model.hasRepoFile(path));
     const activeDirty = path !== null && this.env.isLocallyDirty?.(path) === true;
     const activeLeftOutFrom = path !== null && !this.isLocalOnlyNew(path) ? (model.foreignOrigin?.(path) ?? undefined) : undefined;
-    const key: unknown[] = [vaultBase, this.version, path, liveCapable, behind, statusSignature(status), activePeople, saverSignature(saver), stay, paused, hold, showChanges, unchangedSignature(unchanged), activeComments, activeLearned, draftsKnown, activePublished, activeDirty, activeLeftOutFrom, activeLiveDelete, activeRemoteDeleted, this.checked, this.notice, githubStatus, this.reviewers, readOnly, plansUrl, joinKey, repo, outdated, hydratingDraftsCount, renameSig];
+    const key: unknown[] = [vaultBase, this.version, path, liveCapable, behind, statusSignature(status), activePeople, saverSignature(saver), stay, paused, hold, showChanges, unchangedSignature(unchanged), activeComments, activeLearned, draftsKnown, activePublished, activeDirty, activeLeftOutFrom, activeLiveDelete, activeRemoteDeleted, this.checked, this.notice, githubStatus, this.reviewers, readOnly, plansUrl, joinKey, repo, outdated, hydratingDraftsCount, renameSig, copyKey];
     if (this.built && this.built.key.length === key.length && this.built.key.every((one, at) => one === key[at])) {
       this.lastView = view;
       return this.built.value;
@@ -830,6 +841,7 @@ export class StatusController {
       isLive: (one) => this.env.isLive(one),
       draftsKnown,
       ...(hydratingDraftsCount > 0 ? { hydratingDraftsCount } : {}),
+      ...(copyProgress ? { copyProgress } : {}),
       ...(this.env.isPendingInboundRenameTarget ? { isPendingInboundRenameTarget: this.env.isPendingInboundRenameTarget } : {}),
       ...(this.env.isRemoteDeleted ? { isRemoteDeleted: this.env.isRemoteDeleted } : {}),
       isDraftNewer: (one) => this.trackers.isDraftNewer(one),
@@ -955,7 +967,7 @@ export class StatusController {
       },
       busy: () => env.model.state().busy,
       leftOutRow: (path) => env.model.leftOutRow(path),
-      ...(env.settleText ? { rowAfterLook: (path: string) => rowAfterLook(env.model, path, env.settleText!) } : {}),
+      ...(env.settleText ? { rowAfterLook: (path: string, doing?: { words: string; adopt: false }) => rowAfterLook(env.model, path, env.settleText!, doing, doing?.adopt) } : {}),
       toast: (title, description) => env.dialogs.toast(title, description),
       notBrought: TRY_AGAIN,
     };

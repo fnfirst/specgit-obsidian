@@ -94,8 +94,15 @@
   border-radius: var(--sp-radius);
   background: none;
   text-align: start;
-  white-space: nowrap;
   cursor: pointer;
+}
+.sp-menu-why {
+  max-width: 28em;
+  padding: 5px 10px 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--sp-border);
+  color: var(--sp-muted);
+  font-size: 0.9em;
 }
 .sp-menu-item:hover,
 .sp-menu-item:focus-visible {

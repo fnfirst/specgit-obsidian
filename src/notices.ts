@@ -119,7 +119,16 @@ export type NoticeHandle = ((message: string) => void) & {
   reset?(message: string): void;
 };
 
-export function showNoticeWithAction(message: string, label: string, run: () => void, lasting = false, key?: string, onDismiss?: () => void): NoticeHandle {
+const lastsUntilDismissed = (lasting: boolean, pinned: boolean): boolean => lasting && (pinned || !awareNotices);
+
+export interface NoticeOptions {
+  key?: string;
+  onDismiss?: () => void;
+  pinned?: boolean;
+}
+
+export function showNoticeWithAction(message: string, label: string, run: () => void, wantsLasting = false, { key, onDismiss, pinned = false }: NoticeOptions = {}): NoticeHandle {
+  const lasting = lastsUntilDismissed(wantsLasting, pinned);
   const duration = lasting ? 0 : ACTION_MS;
   let words: HTMLElement | null = null;
   let current: Notice;
@@ -191,7 +200,8 @@ export function showNoticeWithAction(message: string, label: string, run: () => 
   return update;
 }
 
-export function showNoticeWithActions(message: string, actions: ReadonlyArray<{ label: string; run: () => void }>, lasting = true, key?: string, onDismiss?: () => void): { shown(): boolean; hide(): void } {
+export function showNoticeWithActions(message: string, actions: ReadonlyArray<{ label: string; run: () => void }>, wantsLasting = true, { key, onDismiss, pinned = false }: NoticeOptions = {}): { shown(): boolean; hide(): void } {
+  const lasting = lastsUntilDismissed(wantsLasting, pinned);
   replaceKeyed(key);
   let closed = false;
   const notice: Notice = new Notice(

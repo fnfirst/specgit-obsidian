@@ -1,6 +1,6 @@
 import { type App, TFile } from "obsidian";
-import { gitBlobShaOfText } from "../changes/blob-sha";
 import { sameBaseText } from "../changes/same-base";
+import { mayTrash } from "./trash-guard";
 import { hasPathCaseCollision, isVaultTarget, type VaultPathEntry } from "../mapping";
 import { sameCanvasText } from "../shared/review-flow";
 import type { OnWindow } from "../windows";
@@ -616,7 +616,7 @@ export function guardedVault(app: App): GuardedVault {
     trash: async (path, expectedSha) => {
       const file = fileAt(path);
       const current = file ? await readRaw(file) : null;
-      if (!file || current === null || gitBlobShaOfText(current) !== expectedSha || heldInPane(path, current)) return false;
+      if (!file || !mayTrash(current, expectedSha, () => heldInPane(path, current ?? ""))) return false;
       try {
         await fileManager.trashFile(file);
         return true;

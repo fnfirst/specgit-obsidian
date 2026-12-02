@@ -8,6 +8,7 @@ export type CheckKind = "submit" | "approve" | "publish";
 
 export interface StatusPerson {
   login: string;
+  name?: string;
   avatarUrl?: string;
 }
 
@@ -196,7 +197,8 @@ export interface StatusPanelModel {
   rateLimited?: string | null;
   busy?: boolean;
   running?: StatusRunning;
-  hydratingCount?: number;
+  copying?: { done: number; total: number };
+  countsIncomplete?: boolean;
   savingPaths?: ReadonlySet<string>;
   groupsOff?: boolean;
   cardOnly?: boolean;
@@ -221,6 +223,7 @@ export interface StatusPanelModel {
 
 export interface PanelMenuItem {
   label: string;
+  reason?: true;
   danger?: boolean;
   disabled?: boolean;
   run: () => void;

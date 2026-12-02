@@ -1,4 +1,5 @@
-import type { App } from "obsidian";
+import type { App, EventRef } from "obsidian";
+import { docKey, documentFor, type DocumentRef, type MappingSettings } from "../mapping";
 
 export const BACKGROUND_RELEASE_MS = 25_000;
 
@@ -83,4 +84,73 @@ export function evictHiddenEditors(
     evicted++;
   }
   return evicted;
+}
+
+interface Rooms {
+  activeRefs(): DocumentRef[];
+  heldRooms(): Array<{ room: string; ref: DocumentRef }>;
+  retryFull(): void;
+}
+
+interface Tokens {
+  askForBridge(doc: DocumentRef, options: { active?: boolean; visible?: boolean }): Promise<unknown>;
+}
+
+export class VisibilityReport {
+  private readonly reported = new Map<string, boolean>();
+
+  constructor(
+    private readonly app: App,
+    private readonly settings: () => MappingSettings,
+    private readonly rooms: () => Rooms,
+    private readonly tokens: () => Tokens,
+  ) {}
+
+  isActive(ref: DocumentRef): boolean {
+    const active = this.app.workspace.getActiveFile()?.path;
+    const doc = active && isPathActiveInWorkspace(this.app, active) ? documentFor(this.settings(), active) : null;
+    return doc !== null && docKey(doc) === docKey(ref);
+  }
+
+  private onScreen(): Set<string> {
+    const keys = new Set<string>();
+    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+      const path = (leaf.view as { file?: { path?: string } }).file?.path;
+      const doc = path === undefined ? null : documentFor(this.settings(), path);
+      if (path !== undefined && doc !== null && isPathVisibleInWorkspace(this.app, path) === true) keys.add(docKey(doc));
+    }
+    return keys;
+  }
+
+  watch(): EventRef[] {
+    return [this.app.workspace.on("layout-change", () => this.check()), this.app.workspace.on("active-leaf-change", () => this.check())];
+  }
+
+  held(): Array<{ room: string; visible: boolean }> {
+    const visible = this.onScreen();
+    return this.rooms().heldRooms().slice(0, 50).map(({ room, ref }) => ({ room, visible: visible.has(docKey(ref)) }));
+  }
+
+  visibleOf(doc: DocumentRef): boolean {
+    const visible = this.onScreen().has(docKey(doc));
+    this.reported.set(docKey(doc), visible);
+    return visible;
+  }
+
+  check(): void {
+    const visible = this.onScreen();
+    const held = new Set<string>();
+    for (const ref of this.rooms().activeRefs()) {
+      const key = docKey(ref);
+      held.add(key);
+      const now = visible.has(key);
+      if (this.reported.get(key) === now) continue;
+      this.reported.set(key, now);
+      void this.tokens()
+        .askForBridge(ref, { visible: now, ...(this.isActive(ref) ? { active: true } : {}) })
+        .catch(() => undefined)
+        .then(() => this.rooms().retryFull());
+    }
+    for (const key of [...this.reported.keys()]) if (!held.has(key)) this.reported.delete(key);
+  }
 }

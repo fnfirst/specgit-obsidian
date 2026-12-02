@@ -46,6 +46,8 @@ export class Room {
   private ready = false;
   private destroyed = false;
   private lastSeen = "";
+  private capEvicted = false;
+  private capGapSeen = false;
   private present = false;
   private replacement: Room | null = null;
   private vouchedText: string | null = null;
@@ -193,7 +195,13 @@ export class Room {
   }
 
   get bridgeReason(): BridgeReason | null {
-    return this.bridgeRequests.reason;
+    return this.capEvicted ? "full" : this.bridgeRequests.reason;
+  }
+
+  evictedByCap(): void {
+    this.capEvicted = true;
+    this.capGapSeen = false;
+    this.refresh();
   }
 
   get bridgeBehind(): boolean {
@@ -395,6 +403,10 @@ export class Room {
     this.own.sweep();
     const synced = this.transport?.synced ?? false;
     const fresh = isFresh(this.doc, this.awareness);
+    if (this.capEvicted) {
+      if (!fresh) this.capGapSeen = true;
+      else if (this.capGapSeen && synced) this.capEvicted = false;
+    }
     const clearHint = (synced && fresh) || this.stopped !== null || this.startOver || this.readOnly;
     this.bridgeRequests.missing(synced && !fresh && this.stopped === null && !this.startOver && !this.readOnly, clearHint);
     if (!this.ready && synced && fresh) {

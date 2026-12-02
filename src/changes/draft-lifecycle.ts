@@ -14,6 +14,7 @@ export interface DraftCloseHooks {
 export interface CloseDoomedResult {
   outcome: "done" | "retry";
   closed: boolean;
+  keptOpen?: { renamedTo: string | null };
 }
 
 export interface LateRetiredClose {
@@ -417,6 +418,17 @@ export async function closeOneDoomedDraft(
     deps.model.finishDoomedDraft(path);
     return { outcome: "done", closed: false };
   }
+  if (activeInfo.kind === "live-delete" && deps.renamedTo) {
+    const moved = await deps.renamedTo(doc).catch(() => null);
+    if (moved !== null && moved !== "unknown" && moved.path !== doc.path) {
+      if (!deps.model.doomedDraftFor(path) || isNewerRecreatedSave(null)) {
+        deps.model.finishDoomedDraft(path);
+        return { outcome: "done", closed: false };
+      }
+      deps.model.cancelLiveDelete(path);
+      return { outcome: "done", closed: false, keptOpen: { renamedTo: deps.model.vaultPathFor(moved.path) } };
+    }
+  }
   const expectPr = statusPrNum ?? undefined;
   const closedKey = expectPr !== undefined ? `pr:${expectPr}` : null;
   const discovered: DoomedDraftRef = {
@@ -435,10 +447,15 @@ export async function closeOneDoomedDraft(
   let closed: Awaited<ReturnType<FlowDeps["review"]["abandon"]>>;
   let abandonedOk = false;
   try {
-    closed = await deps.review.abandon(doc, undefined, expectPr);
+    closed = await deps.review.abandon(doc, undefined, expectPr, activeInfo.kind === "live-delete" ? { onlyIfLastCommitMine: true } : undefined);
     abandonedOk = Boolean(closed.ok || closed.status === 404);
   } finally {
     resolveAbandon(abandonedOk);
+  }
+  if (!closed.ok && closed.status === 409 && closed.code === "review_changed" && activeInfo.kind === "live-delete") {
+    deps.model.cancelLiveDelete(path);
+    deps.model.noteKeptOpen(path, statusPrNum);
+    return { outcome: "done", closed: false, keptOpen: { renamedTo: null } };
   }
   if (!closed.ok && closed.status !== 404) {
     if (closed.status === 0 || closed.status === 429 || closed.status >= 500) return { outcome: "retry", closed: false };

@@ -33,6 +33,9 @@ export interface AuthSetupOptions {
   pendingSteps?: (doc: DocumentRef) => readonly AskedStep[];
   confirmServer?: (host: string) => Promise<boolean>;
   onOutdated?: (message: string) => void;
+  visibleOf?: (doc: DocumentRef) => boolean;
+  heldOf?: () => ReadonlyArray<{ room: string; visible: boolean }>;
+  onEvicted?: (rooms: readonly string[]) => void;
 }
 
 export const SIGN_IN_NOT_KEPT_NOTICE =
@@ -154,6 +157,7 @@ export function setUpAuth(plugin: Plugin, options: AuthSetupOptions = {}): AuthS
           notify("You'll stay signed in on this computer.");
         },
         true,
+        { pinned: true },
       );
     } else {
       notifyUntilDismissed(SIGN_IN_NOT_KEPT_NOTICE);
@@ -166,6 +170,9 @@ export function setUpAuth(plugin: Plugin, options: AuthSetupOptions = {}): AuthS
     transport: obsidianTransport,
     ...(options.pendingSteps ? { pendingSteps: options.pendingSteps } : {}),
     ...(options.onOutdated ? { onOutdated: options.onOutdated } : {}),
+    ...(options.visibleOf ? { visibleOf: options.visibleOf } : {}),
+    ...(options.heldOf ? { heldOf: options.heldOf } : {}),
+    ...(options.onEvicted ? { onEvicted: options.onEvicted } : {}),
   });
   const binary = new SpecgitBinaryFetch({
     server,

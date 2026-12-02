@@ -488,7 +488,7 @@ export class FileCache {
     return this.lifecycle.retiredSources();
   }
 
-  retiredSourceEntries(): ReadonlyMap<string, { at: number; doomed: DoomedDraftRef | null }> {
+  retiredSourceEntries(): ReadonlyMap<string, { at: number; doomed: DoomedDraftRef | null; target: string | null }> {
     return this.lifecycle.retiredSourceEntries();
   }
 
@@ -556,6 +556,16 @@ export class FileCache {
       this.dirty = true;
       this.save();
     }
+  }
+
+  noteKeptOpen(path: string, prNumber: number | null): void {
+    this.lifecycle.noteKeptOpen(path, prNumber);
+    this.dirty = true;
+    this.save();
+  }
+
+  wasKeptOpen(path: string, prNumber: number | null): boolean {
+    return this.lifecycle.wasKeptOpen(path, prNumber);
   }
 
   wasLocallyDeleted(path: string): boolean {

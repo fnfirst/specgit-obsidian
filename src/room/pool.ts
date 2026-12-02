@@ -65,6 +65,20 @@ export class RoomPool {
     return count;
   }
 
+  heldRooms(): Array<{ room: string; ref: DocumentRef }> {
+    const held: Array<{ room: string; ref: DocumentRef }> = [];
+    for (const entry of this.entries.values()) if (entry.holders > 0 && entry.room.name !== null) held.push({ room: entry.room.name, ref: entry.room.ref });
+    return held;
+  }
+
+  evictedByServer(names: readonly string[]): void {
+    for (const entry of this.entries.values()) if (entry.room.name !== null && names.includes(entry.room.name)) entry.room.evictedByCap();
+  }
+
+  retryFull(): void {
+    for (const entry of this.entries.values()) if (entry.room.bridgeReason === "full") entry.room.nudgeBridge(true);
+  }
+
   activeRefs(): DocumentRef[] {
     const active: DocumentRef[] = [];
     for (const entry of this.entries.values()) if (entry.holders > 0) active.push(entry.room.ref);

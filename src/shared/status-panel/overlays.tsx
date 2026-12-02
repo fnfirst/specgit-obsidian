@@ -11,10 +11,10 @@ export interface OpenMenu {
 
 const ITEM_HEIGHT = 36;
 
-export function placeMenu(root: HTMLElement | null, anchor: HTMLElement, count: number): Pick<OpenMenu, "right" | "top" | "bottom"> {
+export function placeMenu(root: HTMLElement | null, anchor: HTMLElement, count: number, flush = false): Pick<OpenMenu, "right" | "top" | "bottom"> {
   const box = root ? root.getBoundingClientRect() : { left: 0, top: 0, right: 0, width: 0, height: 4000 };
   const rect = anchor.getBoundingClientRect();
-  const right = Math.max(4, box.width - (rect.right - box.left));
+  const right = flush ? 8 : Math.max(4, box.width - (rect.right - box.left));
   const below = rect.bottom - box.top + 2;
   const view = anchor.ownerDocument.defaultView?.innerHeight ?? box.top + box.height;
   if (rect.bottom + 2 + count * ITEM_HEIGHT + 8 > view && rect.top > count * ITEM_HEIGHT) return { right, bottom: box.height - (rect.top - box.top) + 2 };
@@ -54,7 +54,11 @@ export function MenuPopover({ menu, onClose }: { menu: OpenMenu; onClose: () => 
         }
       }}
     >
-      {menu.items.map((item) => (
+      {menu.items.map((item) => item.reason ? (
+        <div key={item.label} role="none" className="sp-menu-why">
+          {item.label}
+        </div>
+      ) : (
         <button
           key={item.label}
           type="button"

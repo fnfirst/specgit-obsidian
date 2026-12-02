@@ -1,4 +1,4 @@
-import { ALL_SELECTED, applyPending, AskAgain, CHANGE_GRACE_MS, type ChangeSetEntry, type GroupOverview, type InFlightChange, type InFlightResponse, isGroupBranch, isSelected, type PendingChange, type PublishQuota, sameLogin, stillPending, expectArrival, forgetJoined, freshSelectionMemory, keepSelection, reviewSections, reviewStage, selectableUnits, selectAllKeys, selectionUnits, settleArrivals, type SavesTo, type SelectionMemory, withSelection, selectKeys, selectOnlyKey, type StatusGroup, statusUnits, unitKey } from "../shared/review-flow";
+import { ALL_SELECTED, applyPending, AskAgain, CHANGE_GRACE_MS, type ChangeSetEntry, type GroupOverview, type InFlightChange, type InFlightResponse, isGroupBranch, isSelected, mergeHoldingInFlight, type PendingChange, type PublishQuota, sameLogin, stillPending, expectArrival, forgetJoined, freshSelectionMemory, keepSelection, reviewSections, reviewStage, selectableUnits, selectAllKeys, selectionUnits, settleArrivals, type SavesTo, type SelectionMemory, withSelection, selectKeys, selectOnlyKey, type StatusGroup, statusUnits, unitKey } from "../shared/review-flow";
 import { isHiddenPath, LISTED_FILE } from "../mapping";
 import type { GroupsRead, PresenceRead, ReviewStatus } from "../review/review-api";
 import { Awareness, awareLayout, type AwareLine, type HeldDeletes, type NoteChoice, withChoice } from "./awareness";
@@ -79,8 +79,10 @@ interface VerifyTarget {
   downgraded?: boolean;
 }
 
-function flightOf(groups: GroupsRead): { paths: NonNullable<GroupsRead["paths"]>; stale: boolean; overviews: ReadonlyMap<string, GroupOverview>; saves?: SavesTo; asOf?: number } | null {
-  return groups.kind !== "unknown" && groups.kind !== "rate_limited" && groups.paths ? { paths: groups.paths, stale: groups.stale === true, overviews: new Map(groups.kind === "groups" ? Object.entries(groups.overviews) : []), ...(groups.saves ? { saves: groups.saves } : {}), ...(groups.asOf === undefined ? {} : { asOf: groups.asOf }) } : null;
+type Flight = { paths: NonNullable<GroupsRead["paths"]>; stale: boolean; unscanned?: number; overviews: ReadonlyMap<string, GroupOverview>; saves?: SavesTo; asOf?: number };
+
+function flightOf(groups: GroupsRead): Flight | null {
+  return groups.kind !== "unknown" && groups.kind !== "rate_limited" && groups.paths ? { paths: groups.paths, stale: groups.stale === true, ...(groups.unscanned !== undefined ? { unscanned: groups.unscanned } : {}), overviews: new Map(groups.kind === "groups" ? Object.entries(groups.overviews) : []), ...(groups.saves ? { saves: groups.saves } : {}), ...(groups.asOf === undefined ? {} : { asOf: groups.asOf }) } : null;
 }
 
 const nameOf =(path: string) => path.split("/").pop() ?? path;
@@ -164,7 +166,7 @@ export class ChangesModel {
   }
 
   private quota: PublishQuota | null = null;
-  private flight: { paths: NonNullable<GroupsRead["paths"]>; stale: boolean; overviews: ReadonlyMap<string, GroupOverview>; saves?: SavesTo; asOf?: number } | null = null;
+  private flight: Flight | null = null;
   private draftsChecked = false;
   private levelAt: number | null = null;
   private attachmentShas: ReadonlyMap<string, string> | null = null;
@@ -374,7 +376,7 @@ export class ChangesModel {
     return this.deps.groups();
   }
 
-  private readFlight(groups: GroupsRead): { paths: NonNullable<GroupsRead["paths"]>; stale: boolean; overviews: ReadonlyMap<string, GroupOverview>; saves?: SavesTo; asOf?: number } | null {
+  private readFlight(groups: GroupsRead): Flight | null {
     const raw = flightOf(groups);
     this.rawFlight = raw;
     const closedGuards = this.deps.cache.lifecycle.closedGuards();
@@ -383,20 +385,33 @@ export class ChangesModel {
     for (const [vaultPath, closed] of closedGuards) {
       const repoPath = this.deps.documentFor(vaultPath)?.path ?? vaultPath;
       const entries = raw.paths[repoPath];
-      if (!entries) {
-        if (!raw.stale) this.deps.cache.lifecycle.deleteClosedGuard(vaultPath);
-        continue;
-      }
+      if (!entries) continue;
       const filtered = entries.filter((one) => !matchesClosedDraftGuard(closed, one));
-      if (filtered.length === entries.length) {
-        if (!raw.stale) this.deps.cache.lifecycle.deleteClosedGuard(vaultPath);
-        continue;
-      }
+      if (filtered.length === entries.length) continue;
       nextPaths ??= { ...raw.paths };
       if (filtered.length > 0) nextPaths[repoPath] = filtered;
       else delete nextPaths[repoPath];
     }
     return nextPaths ? { ...raw, paths: nextPaths } : raw;
+  }
+
+  private holding = false;
+
+  private keepFuller(next: Flight | null): Flight | null {
+    const prev = this.flight;
+    if (!next || !prev) {
+      this.holding = false;
+      return next;
+    }
+    if ((next.unscanned ?? 0) === 0 && this.levelAt !== null && this.now() - this.levelAt >= DETAIL_TTL_MS) {
+      this.holding = false;
+      return next;
+    }
+    const asResponse =(one: Flight): InFlightResponse => ({ base: "", paths: one.paths, groups: Object.fromEntries(one.overviews), stale: one.stale, ...(one.unscanned === undefined ? {} : { unscanned: one.unscanned }) });
+    const { merged, holding } = mergeHoldingInFlight(asResponse(prev), asResponse(next));
+    this.holding = holding;
+    if (!holding) return next;
+    return { ...next, paths: merged.paths, overviews: new Map(Object.entries(merged.groups ?? {})) };
   }
 
   async checkNow(about: { added?: number } = {}): Promise<void> {
@@ -410,7 +425,7 @@ export class ChangesModel {
       this.enterRateLimit(groups.retryAfterMs, {}, "groups");
       return;
     }
-    const flight = this.readFlight(groups);
+    const flight = this.keepFuller(this.readFlight(groups));
     if (flight) {
       this.flight = flight;
       this.draftsChecked = true;
@@ -702,7 +717,7 @@ export class ChangesModel {
       this.quota = groups.publishQuota ?? null;
     }
     if (groups.kind !== "rate_limited") {
-      this.flight = this.readFlight(groups);
+      this.flight = this.keepFuller(this.readFlight(groups));
       this.draftsChecked = groups.kind !== "unknown";
       if (this.flight && (!this.flight.stale || this.levelAt === null)) this.levelAt = this.now();
       if (groups.kind !== "unknown") {
@@ -861,11 +876,19 @@ export class ChangesModel {
       const retiredDoomed = retired.doomed;
       if (retiredDoomed === null) continue;
       let matchedLateFlush = false;
+      const successorShas = new Set<string>();
+      if (retired.target !== null) {
+        const successor = scanned.files.get(retired.target);
+        if (successor?.sha) successorShas.add(successor.sha);
+        const successorSent = cache.get(retired.target)?.sent;
+        if (successorSent) successorShas.add(successorSent);
+      }
       const match = rawEntries?.find((one) => {
         if (!one.isReviewBranch || !isSoleViewerDraftEntry(one, login)) return false;
         if (closed && matchesClosedDraftGuard(closed, one)) return false;
         if (retiredDoomed.prNumber === null && retiredDoomed.branch === null) {
-          return retiredDoomed.sha !== null && typeof one.docBlobSha === "string" && one.docBlobSha === retiredDoomed.sha;
+          if (typeof one.docBlobSha !== "string" || one.docBlobSha === "") return false;
+          return one.docBlobSha === retiredDoomed.sha || (successorShas.size > 0 && successorShas.has(one.docBlobSha));
         }
         if (retiredDoomed.branch !== null && one.branch !== retiredDoomed.branch) return false;
         const onePr = typeof one.prNumber === "number" && one.prNumber > 0 ? one.prNumber : null;
@@ -1520,6 +1543,14 @@ export class ChangesModel {
     return this.deps.cache.liveDeleteState(path);
   }
 
+  noteKeptOpen(path: string, prNumber: number | null): void {
+    this.deps.cache.noteKeptOpen(path, prNumber);
+  }
+
+  wasKeptOpen(path: string, prNumber: number | null): boolean {
+    return this.deps.cache.wasKeptOpen(path, prNumber);
+  }
+
   wasDeletedLocally(path: string): boolean {
     return this.deps.cache.wasLocallyDeleted(path);
   }
@@ -2071,7 +2102,7 @@ export class ChangesModel {
     if (limited !== null) return { rows, limited };
     if (wanted.length > LOOK_BUDGET) this.lookLater(FILL_IN_MS);
     else if (this.flight) {
-      const wait = this.asking.after({ stale: this.flight.stale });
+      const wait = this.asking.after({ stale: this.flight.stale && !((this.flight.unscanned ?? 0) > 0), ...(this.flight.unscanned === undefined ? {} : { unscanned: this.flight.unscanned }) }, this.holding);
       if (wait !== null) this.lookLater(wait);
     } else if (!this.draftsChecked || changes.some((change) => !this.statuses.has(change.path))) this.lookLater(RETRY_MS);
     return { rows, limited: null };
@@ -2181,7 +2212,7 @@ export class ChangesModel {
         this.enterRateLimit(groups.retryAfterMs, {}, "groups");
         return rows.map((row) => ({ ...row, unchecked: true }));
       }
-      const asked = this.readFlight(groups);
+      const asked = this.keepFuller(this.readFlight(groups));
       if (asked) {
         this.flight = asked;
         this.draftsChecked = true;
@@ -2378,6 +2409,6 @@ export class ChangesModel {
       const here = this.vaultPathFor(path);
       if (this.deps.documentFor(here) !== null && !isHiddenPath(here)) paths[here] = flight.paths[path]!;
     }
-    return { base: "", paths, groups: this.vaultOverviews() ?? {} };
+    return { base: "", paths, groups: this.vaultOverviews() ?? {}, ...(flight.stale ? { stale: true } : {}), ...((flight.unscanned ?? 0) > 0 ? { unscanned: flight.unscanned } : {}) };
   }
 }

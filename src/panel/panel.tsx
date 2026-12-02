@@ -13,6 +13,7 @@ import { FILE_WORDS, outsideFolderWords } from "../pick/words";
 import { type PanelModel, type PanelState, REMOTE_DELETED_STATUS, type TabId } from "./model";
 import { NEVER, useWatch } from "./use-watch";
 import { NOT_LIVE } from "../review/words";
+import { shownIn } from "../presence";
 import { outdatedRooms } from "../room/outdated";
 import type { StatusView } from "../status/controller";
 
@@ -119,7 +120,7 @@ export function Panel({ model, actions, badges = NO_BADGES, comments }: { model:
   const statusTab = tab === "status" ? mine?.contents({ state, actions }).status : null;
   return (
     <div class="specgit-panel">
-      <Header state={state} actions={actions} />
+      <Header state={state} actions={actions} cardShowsPeople={tab === "status" && statusTab != null} />
       <Tabs ids={ids} tab={tab} tabs={ALL_TABS} select={model.selectTab} badges={shown} />
       <div class={`specgit-panel-body${statusTab ? " specgit-panel-body-status" : ""}`} role="tabpanel" id={`${ids}-panel`} aria-labelledby={`${ids}-tab-${tab}`}>
         {tab === "status" && limited !== null && (
@@ -284,7 +285,7 @@ function effectiveStatusOf(state: PanelState): PanelState["status"] {
   return state.status?.phase === "locked" && state.status.why === "deleted" ? state.status : REMOTE_DELETED_STATUS;
 }
 
-function Header({ state, actions }: { state: PanelState; actions: PanelActions }) {
+function Header({ state, actions, cardShowsPeople }: { state: PanelState; actions: PanelActions; cardShowsPeople: boolean }) {
   const { note } = state;
   const effectiveStatus = effectiveStatusOf(state);
   const word = effectiveStatus ? wordFor(effectiveStatus) : "Local";
@@ -295,7 +296,7 @@ function Header({ state, actions }: { state: PanelState; actions: PanelActions }
       tools={<StayControl on={state.stay} set={actions.setStayConnected} />}
       bar={note && <StatePill word={word} status={effectiveStatus} />}
     >
-      {note ? noteLines(state, actions, outdated) : state.file ? <FileBlock file={state.file} actions={actions} /> : <NoNote elsewhere={state.elsewhere} repo={state.repo} folder={state.folder} />}
+      {note ? noteLines(state, actions, outdated, cardShowsPeople) : state.file ? <FileBlock file={state.file} actions={actions} /> : <NoNote elsewhere={state.elsewhere} repo={state.repo} folder={state.folder} />}
     </Top>
   );
 }
@@ -335,14 +336,14 @@ function NoNote({ elsewhere, repo, folder }: { elsewhere: PanelState["elsewhere"
   );
 }
 
-function noteLines(state: PanelState, actions: PanelActions, outdated: string | null): ComponentChildren {
+function noteLines(state: PanelState, actions: PanelActions, outdated: string | null, cardShowsPeople: boolean): ComponentChildren {
   const effectiveStatus = effectiveStatusOf(state);
   const phase = phaseOf(effectiveStatus);
   const choosingBehind = effectiveStatus?.choosing === true && effectiveStatus?.why === "behind";
   const readOnly = phase === "live" && effectiveStatus?.readOnly === true;
   const teammates =
-    phase === "live"
-      ? (effectiveStatus?.here ?? []).map((one) => one.login || one.name).filter((name): name is string => Boolean(name && name.trim() !== ""))
+    phase === "live" && !cardShowsPeople
+      ? (effectiveStatus?.here ?? []).map((one) => shownIn(one) || one.login).filter((name): name is string => Boolean(name && name.trim() !== ""))
       : [];
   if (!isNotLive(phase) && !choosingBehind && !readOnly && teammates.length === 0) return null;
   return (

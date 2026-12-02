@@ -28,6 +28,7 @@ import { gitBlobSha } from "../changes/blob-sha";
 import { replaceAttachment } from "./replace-attachment";
 import { isLeftOutKind, leftOutKinds } from "../changes/left-out";
 import { copyingWords } from "../pick/words";
+import { CopyTally, type CopyProgress } from "../changes/copy-tally";
 import { showNotice, showNoticeWithAction, showProgress } from "../notices";
 import { type ReviewApi, reviewIsOpen } from "../review/review-api";
 import { ENDING_WRITES_PER_HOUR } from "../shared/review-flow";
@@ -96,6 +97,7 @@ export interface StayHandle {
   heldWhy(path: string): string | null;
   isLaunchHeld(path: string): boolean;
   hydratingDraftsCount(): number;
+  copyProgress(): CopyProgress | null;
   isRetiredRenameSource(path: string): boolean;
   isPendingInboundRenameTarget(path: string): boolean;
   clearHoldFor(path: string): void;
@@ -241,6 +243,12 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     result: Promise<CopyInResult>;
   }
   let job: CopyJob | null = null;
+  const tally = new CopyTally();
+  let toastSet: ((text: string) => void) | null = null;
+  const sampleCopy = (): CopyProgress | null => {
+    tally.drafts(engine?.hydratingDraftPaths() ?? new Set<string>());
+    return tally.progress();
+  };
   const nothing = (): CopyInResult => ({ created: 0, attachments: 0, existed: 0, gone: 0, left: 0, unreadable: [], skipped: [], leftOut: leftOutKinds([]), stopped: null });
   const copyNotesIn = async (files: readonly CopyInFile[], isCurrent: () => boolean = () => true, skipped: readonly string[] = []): Promise<CopyInResult> => {
     if (files.length === 0 && skipped.length === 0) return nothing();
@@ -259,8 +267,11 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     const mine: CopyJob = { key, active: true, wanted: [isCurrent], result: Promise.resolve(nothing()) };
     mine.result = (async (): Promise<CopyInResult> => {
       let copiedNow = 0;
-      deps.model.copying({ done: 0, total: files.length });
-      const shown = showProgress(copyingWords(0, files.length));
+      tally.main(0, files.length);
+      const first = sampleCopy() ?? { done: 0, total: files.length };
+      deps.model.copying(first);
+      const shown = showProgress(copyingWords(first.done, first.total));
+      toastSet = (text) => shown.set(text);
       try {
         const plan = await planFor(files);
         const copying: CopyInPorts = {
@@ -282,8 +293,10 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
           clock: () => performance.now(),
           current: () => mine.wanted.some((wanted) => wanted()),
           progress: (done, total) => {
-            shown.set(copyingWords(done, total));
-            deps.model.copying({ done, total });
+            tally.main(done, total);
+            const now = sampleCopy() ?? { done, total };
+            shown.set(copyingWords(now.done, now.total));
+            deps.model.copying(now);
           },
         };
         const result = await copyIn(copying, plan.files, skipped, { ...plan.options, top });
@@ -292,6 +305,8 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
         return result;
       } finally {
         mine.active = false;
+        tally.mainEnded();
+        toastSet = null;
         shown.hide();
         try {
           await deps.model.refresh();
@@ -416,6 +431,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     ...(deps.isRemoteDeleted ? { isRemoteDeleted: deps.isRemoteDeleted } : {}),
     disconnected: (doc) => deps.connections.isDisconnected(doc),
     ...(typeof deps.model.wasDeletedLocally === "function" ? { wasDeletedLocally: (path: string) => deps.model.wasDeletedLocally(path) } : {}),
+    ...(typeof deps.model.wasKeptOpen === "function" ? { keptOpenAfterDelete: (path: string, prNumber: number | null) => deps.model.wasKeptOpen(path, prNumber) } : {}),
     deletesForGood: () => deletesForGood(app),
     yieldChunk: () => new Promise<void>((resolve) => window.setTimeout(resolve, 16)),
     gitFile: deps.gitFile,
@@ -476,7 +492,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
       else deps.model.learnSent(path, agreement.sent, agreement.to as ReviewKey | null, { ...(agreement.agreed === undefined ? {} : { agreed: agreement.agreed }), ...(agreement.commit === undefined ? {} : { commit: agreement.commit }) });
     },
     agreedAs: (path, agreed) => deps.model.learnAgreed(path, agreed),
-    notify: (message, action, options) => (action ? showNoticeWithAction(message, action.label, action.run, options?.lasting === true, undefined, options?.onDismiss) : showNotice(message, options?.lasting === true, undefined, options?.onDismiss, options?.durationMs)),
+    notify: (message, action, options) => (action ? showNoticeWithAction(message, action.label, action.run, options?.lasting === true, { ...(options?.onDismiss ? { onDismiss: options.onDismiss } : {}), pinned: options?.pinned === true }) : showNotice(message, options?.lasting === true, undefined, options?.onDismiss, options?.durationMs)),
     holdsChanged: () => {
       deps.model.redraw?.();
       deps.connections.defaultsChanged();
@@ -766,6 +782,11 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     isLaunchHeld: (path) =>
       engine ? engine.isLaunchHeld(path) : new StayHolds(new StayState(place(), localState, undefined, undefined, quietWaitMs), activity, ports).isLaunchHeld(lastLooked, path),
     hydratingDraftsCount: () => engine?.hydratingDraftsCount() ?? 0,
+    copyProgress: () => {
+      const now = sampleCopy();
+      if (now !== null) toastSet?.(copyingWords(now.done, now.total));
+      return now;
+    },
     isRetiredRenameSource: (path) => engine?.isRetiredRenameSource(path) === true,
     isPendingInboundRenameTarget: (path) => engine?.isPendingInboundRenameTarget(path) === true,
     clearHoldFor: (path) => engine?.clearHoldFor(path),

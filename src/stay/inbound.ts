@@ -374,7 +374,7 @@ export class Inbound {
     const { ports } = this.ctx;
     const permanentDeleted = (permanent && said.trashed.length > 0) || said.trashedSpecgit.length > 0;
     const hasTrashed = said.trashed.length > 0 || said.trashedSpecgit.length > 0;
-    const noticeOptions = permanentDeleted ? { lasting: true } : hasTrashed ? { durationMs: ACTION_MS } : undefined;
+    const noticeOptions = permanentDeleted ? { lasting: true, pinned: true } : hasTrashed ? { durationMs: ACTION_MS } : undefined;
     if (ports.seeChanges && said.came.length) {
       ports.notify(
         message,

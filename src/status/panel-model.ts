@@ -1,4 +1,4 @@
-import { draftWorkItems, GROUP_BRANCH_PREFIX, GROUP_PRO_ONLY, inFlightEntries, isGroupBranch, isSomeoneElses, sameLogin, saverWaitingLine, STATUS_FOLDS, STATUS_GROUP_MEMBER_DELETED, STATUS_HELD_REASONS, type ChangeSetEntry, type GithubStatusSnapshot, type InFlightBranch, type InFlightResponse, type PrInfo, type SaverStatus } from "../shared/review-flow";
+import { draftWorkItems, GROUP_BRANCH_PREFIX, GROUP_PRO_ONLY, inFlightEntries, isGroupBranch, isIncompleteInFlight, isSomeoneElses, sameLogin, saverWaitingLine, STATUS_FOLDS, STATUS_GROUP_MEMBER_DELETED, STATUS_HELD_REASONS, type ChangeSetEntry, type GithubStatusSnapshot, type InFlightBranch, type InFlightResponse, type PrInfo, type SaverStatus } from "../shared/review-flow";
 import {
   asksYouOf,
   disambiguateDocTitles,
@@ -24,11 +24,13 @@ import {
   type StatusReviewer,
 } from "../shared/status-panel";
 import { type ChangeRow, type ChangesState, draftEntry } from "../changes/model";
+import type { CopyProgress } from "../changes/copy-tally";
 import { writersOf } from "../changes/aware";
 import { withViewerSavePaths } from "../changes/batch-reviews";
 import { type DocumentRef, noteName, pathKind } from "../mapping";
 import { placeUnder } from "../changes/vault-state";
 import { leftOutPinned } from "./left-out-card";
+import { shownIn } from "../presence";
 import { phaseOf, type NoteStatus } from "../status";
 import {
   classifyLocalHold,
@@ -70,6 +72,7 @@ export interface PanelInput {
   liveDeleteState?: (path: string) => LiveDeletePhase;
   wasDeletedLocally?: (path: string) => boolean;
   hydratingDraftsCount?: number;
+  copyProgress?: CopyProgress | null;
   wasEverInVault?: (path: string) => boolean;
   isRetiredRenameSource?: (path: string) => boolean;
   isPendingInboundRenameTarget?: (path: string) => boolean;
@@ -160,7 +163,7 @@ function ownListedOf(flight: InFlightResponse | null, viewer: string): Map<strin
 }
 
 function hereOf(status: NoteStatus | null): StatusPerson[] {
-  return (status?.here ?? []).flatMap((one) => ((one.login ?? one.name) === "" ? [] : [{ login: one.login ?? one.name, ...(one.picture ? { avatarUrl: one.picture } : {}) }]));
+  return (status?.here ?? []).flatMap((one) => ((one.login ?? one.name) === "" ? [] : [{ login: one.login ?? one.name, name: shownIn(one), ...(one.picture ? { avatarUrl: one.picture } : {}) }]));
 }
 
 export type VaultPanelInput = Pick<
@@ -208,6 +211,7 @@ export type ActivePanelInput = Pick<
   | "isLive"
   | "draftsKnown"
   | "hydratingDraftsCount"
+  | "copyProgress"
   | "isPendingInboundRenameTarget"
   | "isRemoteDeleted"
   | "isDraftNewer"
@@ -230,6 +234,7 @@ export type ActivePanelInput = Pick<
 
 export interface VaultPanelBase {
   readonly items: StatusItem[];
+  readonly countsIncomplete: boolean;
   readonly listedCount: number;
   readonly docsCount: number;
   readonly folds: StatusFold[];
@@ -662,6 +667,7 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
 
   return {
     items,
+    countsIncomplete: flight !== null && isIncompleteInFlight(flight),
     listedCount: listed.length,
     docsCount: docs.length + offlineNewer.length,
     folds,
@@ -781,7 +787,8 @@ export function panelModelFromVault(base: VaultPanelBase, input: ActivePanelInpu
     ...(offline && items.length === 0 && !pinned ? { loadFailed: true } : {}),
     ...(state.busy ? { busy: true } : {}),
     ...(running ? { running } : {}),
-    ...((input.hydratingDraftsCount ?? 0) > 0 ? { hydratingCount: input.hydratingDraftsCount } : {}),
+    ...(input.copyProgress ? { copying: input.copyProgress } : {}),
+    ...(base.countsIncomplete ? { countsIncomplete: true } : {}),
     ...(savingPaths ? { savingPaths } : {}),
     ...(state.groupsLocked ? { grouping: { reason: GROUP_PRO_ONLY.reason, link: { label: GROUP_PRO_ONLY.upgrade, href: input.plansUrl } } } : {}),
     ...(!state.groupsOn && !state.groupsLocked ? { groupsOff: true } : {}),

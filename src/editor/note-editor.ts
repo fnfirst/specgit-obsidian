@@ -275,7 +275,7 @@ export class NoteEditor implements PluginValue {
     }
     if (seamless && this.showsItsNote() && this.services.signedIn?.() !== false) {
       this.openGitBase(ref);
-      this.connect(ref);
+      this.connect(ref, { reconnecting: true });
       return;
     }
     this.moveTo("local");
@@ -537,6 +537,7 @@ export class NoteEditor implements PluginValue {
     }
     this.moveTo("joining");
     this.waitForRoom();
+    if (this.room?.bridgeReason === "full") later(() => this.roomChanged());
   }
 
   private fallBackToLocal(): void {

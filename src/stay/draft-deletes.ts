@@ -137,7 +137,7 @@ export class DraftDeletes {
       ports.notify(
         trashedWords(names, { permanent, ...(permanent ? { source: "specgit" as const } : {}) }),
         undefined,
-        permanent ? { lasting: true } : { durationMs: ACTION_MS },
+        permanent ? { lasting: true, pinned: true } : { durationMs: ACTION_MS },
       );
     }
     return removedCount;

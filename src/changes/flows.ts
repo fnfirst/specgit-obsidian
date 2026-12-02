@@ -225,6 +225,7 @@ export class ChangesFlows {
       if (!looked) return;
       this.flushReadySuperseded(looked);
       if (this.deletes.hasPendingSupersededRetries()) void this.deletes.retrySuperseded();
+      this.deletes.checkLateRenames();
       const lateRetired = this.deps.model.takeLateRetiredCloses();
       if (lateRetired.length > 0) void this.deletes.closeLateRetired(lateRetired);
       if (this.stayOnCheck?.() === true && this.deps.model.readyLiveDeletes().size > 0) void this.deletes.closeReadyLiveDeletes();

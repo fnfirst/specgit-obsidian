@@ -16,12 +16,13 @@ async function look(model: ChangesModel, path: string, settleText: SettleText, d
   return model.row(path);
 }
 
-export async function rowAfterLook(model: ChangesModel, path: string, settleText: SettleText): Promise<ChangeRow | undefined> {
+export async function rowAfterLook(model: ChangesModel, path: string, settleText: SettleText, doing: Omit<Doing, "paths"> = { words: BUSY_WORDS.submit, kind: "submit" }, adopt = true): Promise<ChangeRow | undefined> {
   if (model.row(path)) return undefined;
   const foreign = model.isForeign(path);
   if (!foreign && !model.hasUnsentChange(path)) return undefined;
+  if (foreign && !adopt) return undefined;
   if (foreign) model.adoptForeign(path);
-  return look(model, path, settleText, { words: BUSY_WORDS.submit, kind: "submit" });
+  return look(model, path, settleText, doing);
 }
 
 export async function lookBeforeDiscard(model: ChangesModel, settleText: SettleText, words: string): Promise<void> {

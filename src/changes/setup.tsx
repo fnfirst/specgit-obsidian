@@ -1,3 +1,4 @@
+import type { CopyProgress } from "./copy-tally";
 import type { SpecgitBinaryFetch } from "../auth/binary-fetch";
 import type { BlobsAnswer } from "../auth/git-copy";
 import { clientPollOffset, createPollGateFor, GROUP_PRO_ONLY, type LiveEvent, type PollSignals } from "../shared/review-flow";
@@ -93,6 +94,7 @@ export interface ChangesSetup {
   attachmentProblems?: (path: string, problems: ReadonlyArray<{ name: string; why: string }>) => void;
   heldWhy?: (path: string) => string | null;
   hydratingDraftsCount?: () => number;
+  copyProgress?: () => CopyProgress | null;
   wasEverInVault?: (path: string) => boolean;
   isRetiredRenameSource?: (path: string) => boolean;
   isPendingInboundRenameTarget?: (path: string) => boolean;
@@ -467,6 +469,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     bringInDraft: (path) => deps.bringInDraft?.(path) ?? Promise.resolve({ kind: "none" as const }),
     inVault: (path) => app.vault.getFileByPath(path) !== null,
     ...(deps.hydratingDraftsCount ? { hydratingDraftsCount: deps.hydratingDraftsCount } : {}),
+    ...(deps.copyProgress ? { copyProgress: deps.copyProgress } : {}),
     wasEverInVault: (path) =>
       deps.wasEverInVault
         ? deps.wasEverInVault(path)

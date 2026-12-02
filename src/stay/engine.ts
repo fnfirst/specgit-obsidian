@@ -804,7 +804,8 @@ export class StayConnected {
     }
     return this.holds.isLaunchHeld(this.looked, path);
   }
-  hydratingDraftsCount(): number { return this.on ? (this.draftIn?.hydratingCount(this.looked) ?? 0) : 0; }
+  hydratingDraftPaths(): Set<string> { return this.on ? (this.draftIn?.hydratingPaths(this.looked) ?? new Set<string>()) : new Set<string>(); }
+  hydratingDraftsCount(): number { return this.hydratingDraftPaths().size; }
   isRetiredRenameSource(path: string): boolean { return this.draftIn?.isRetired(path) === true; }
   isPendingInboundRenameTarget(path: string): boolean { return this.on && this.holds.isPendingRenameTarget(path); }
   refreshBurstNotice(path?: string): void { this.burstNotice = syncBurstNoticeHandle(this.looked, this.state.data, this.burstPaths, this.burstNotice, path); }

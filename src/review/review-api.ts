@@ -80,6 +80,7 @@ export type GroupsRead = (
 ) & {
   paths?: InFlightMap;
   stale?: true;
+  unscanned?: number;
   asOf?: number;
   saves?: SavesTo;
   canPush?: boolean;
@@ -218,7 +219,7 @@ export class ReviewApi {
       const asOf = typeof age === "number" && Number.isFinite(age) && age >= 0 ? { asOf: Date.now() - age } : {};
       const unscanned = typeof answer.body.unscanned === "number" && Number.isFinite(answer.body.unscanned) && answer.body.unscanned > 0 ? answer.body.unscanned : 0;
       const stale = answer.body.stale === true || unscanned > 0;
-      const rest = { ...paths, ...saves, ...known, ...asOf, ...(stale ? { stale: true as const } : {}) };
+      const rest = { ...paths, ...saves, ...known, ...asOf, ...(stale ? { stale: true as const } : {}), ...(unscanned > 0 ? { unscanned } : {}) };
       let snapshot: GroupsSnapshot;
       if (groups === undefined) {
         snapshot = { kind: "off", ...rest };
@@ -293,8 +294,8 @@ export class ReviewApi {
     return this.send("/api/docs/review", doc, { verdict, ...(note === undefined ? {} : { note }) }, GITHUB_DID_NOT_ACCEPT_REVIEW);
   }
 
-  abandon(doc: DocumentRef, step?: string, expectPr?: number): Promise<StepResult> {
-    return this.send("/api/docs/abandon", doc, { ...(step === undefined ? {} : { step }), ...(expectPr === undefined ? {} : { expectPr }) });
+  abandon(doc: DocumentRef, step?: string, expectPr?: number, options: { onlyIfLastCommitMine?: boolean } = {}): Promise<StepResult> {
+    return this.send("/api/docs/abandon", doc, { ...(step === undefined ? {} : { step }), ...(expectPr === undefined ? {} : { expectPr }), ...(options.onlyIfLastCommitMine ? { onlyIfLastCommitMine: true } : {}) });
   }
 
   rename(doc: DocumentRef, to: string, expectMain?: string | null): Promise<StepResult> {

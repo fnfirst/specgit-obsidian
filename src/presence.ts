@@ -53,6 +53,10 @@ export function otherPeople(awareness: Awareness): Here[] {
     });
 }
 
+const OBSIDIAN_SUFFIX = " in Obsidian";
+
+export const shownIn = (one: { name: string }): string => (one.name.endsWith(OBSIDIAN_SUFFIX) ? one.name.slice(0, -OBSIDIAN_SUFFIX.length) : one.name);
+
 export interface Here {
   name: string;
   login: string | null;

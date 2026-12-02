@@ -1,5 +1,6 @@
 import { uniqueNoteName } from "../mapping";
 import { ACTION_MS, type NoticeHandle } from "../notices";
+import { keptOpenChangedOnGithubWords } from "../shared/review-flow";
 import { gitBlobShaOfText } from "./blob-sha";
 import type { CacheEntry } from "./cache";
 import { closeOneDoomedDraft, closeOneRetiredDraft, type CloseDoomedResult, type DraftCloseHooks, type LateRetiredClose } from "./draft-lifecycle";
@@ -43,6 +44,7 @@ export interface DraftDeleteHost {
 }
 
 const OWN_DELETE_SUPPRESS_MS = 5_000;
+const LATE_RENAME_WATCH_MS = 2 * 60_000;
 
 const defaultSchedule = (fn: () => void, ms: number): (() => void) => {
   const id = window.setTimeout(fn, ms);
@@ -55,6 +57,7 @@ export class DraftDeleteController {
   private readonly pendingSupersededRetries = new Set<string>();
   private readonly undos = new Map<string, UndoDeleteRecord>();
   private readonly restoring = new Set<string>();
+  private readonly keptWatch = new Map<string, { doomed: DoomedDraftRef; until: number }>();
   private readonly suppressedDeletes = new Map<string, { depth: number; until: number }>();
   private retryingSuperseded = false;
   private closingRetired = false;
@@ -235,35 +238,64 @@ export class DraftDeleteController {
     return false;
   }
 
+  private renamedTargetIn(paths: NonNullable<ReturnType<FlowDeps["model"]["flightAnswer"]>>["paths"], skip: string, docPath: string, doomed: DoomedDraftRef | null, toVault: (repoPath: string) => string): string | null {
+    const knownPr = doomed?.prNumber ?? null;
+    const knownBranch = doomed?.branch ?? null;
+    for (const [repoPath, entries] of Object.entries(paths)) {
+      if (repoPath === skip) continue;
+      const matched = entries.some((one) => {
+        if (!one.isReviewBranch || one.changedStatus === "removed") return false;
+        if (knownPr !== null && one.prNumber === knownPr) return true;
+        if (knownBranch !== null && one.branch === knownBranch) return true;
+        return (
+          one.renamedFrom === docPath &&
+          (knownPr === null || one.prNumber === undefined || one.prNumber === knownPr) &&
+          (knownBranch === null || one.branch === knownBranch)
+        );
+      });
+      if (matched) return toVault(repoPath);
+    }
+    return null;
+  }
+
   private async findRenamedDraftTarget(path: string, record: UndoDeleteRecord | undefined, deps: FlowDeps): Promise<string | null> {
     const doc = deps.documentFor(path);
     if (!doc) return null;
     const doomed = record?.doomed ?? deps.model.doomedDraftFor(path)?.doomed ?? null;
-    const knownPr = doomed?.prNumber ?? null;
-    const knownBranch = doomed?.branch ?? null;
     const groups = await deps.review.groups(doc.repo).catch(() => null);
     const paths = groups && groups.kind !== "unknown" && groups.kind !== "rate_limited" ? groups.paths : deps.model.flightAnswer()?.paths;
     if (paths) {
-      for (const [repoPath, entries] of Object.entries(paths)) {
-        if (repoPath === doc.path) continue;
-        const matched = entries.some((one) => {
-          if (!one.isReviewBranch || one.changedStatus === "removed") return false;
-          if (knownPr !== null && one.prNumber === knownPr) return true;
-          if (knownBranch !== null && one.branch === knownBranch) return true;
-          return (
-            one.renamedFrom === doc.path &&
-            (knownPr === null || one.prNumber === undefined || one.prNumber === knownPr) &&
-            (knownBranch === null || one.branch === knownBranch)
-          );
-        });
-        if (matched) return deps.model.vaultPathFor(repoPath);
-      }
+      const found = this.renamedTargetIn(paths, doc.path, doc.path, doomed, (repoPath) => deps.model.vaultPathFor(repoPath));
+      if (found !== null) return found;
     }
     const moved = deps.renamedTo ? await deps.renamedTo(doc).catch(() => null) : null;
     if (moved && moved !== "unknown" && moved.path !== doc.path) {
       return deps.model.vaultPathFor(moved.path);
     }
     return null;
+  }
+
+  watchForLateRename(path: string, doomed: DoomedDraftRef | null, deps: FlowDeps): void {
+    if (doomed === null || (doomed.prNumber === null && doomed.branch === null) || deps.vault.exists(path)) return;
+    this.keptWatch.set(path, { doomed, until: this.now() + LATE_RENAME_WATCH_MS });
+  }
+
+  checkLateRenames(): void {
+    if (this.keptWatch.size === 0) return;
+    const deps = this.host.deps();
+    const paths = deps.model.flightAnswer()?.paths;
+    for (const [path, watch] of [...this.keptWatch]) {
+      if (this.now() >= watch.until || deps.vault.exists(path)) {
+        this.keptWatch.delete(path);
+        continue;
+      }
+      const doc = deps.documentFor(path);
+      if (!doc || !paths) continue;
+      const target = this.renamedTargetIn(paths, path, doc.path, watch.doomed, (vaultPath) => vaultPath);
+      if (target === null) continue;
+      this.keptWatch.delete(path);
+      deps.dialogs.toast(deletedDraftRenamedOnGithubWords(uniqueNoteName(path), uniqueNoteName(target)));
+    }
   }
 
   private async runLiveDeleteClose(path: string, deps: FlowDeps): Promise<CloseDoomedResult> {
@@ -301,6 +333,19 @@ export class DraftDeleteController {
         if (record) record.doomed = mergeDoomedRef(record.doomed, discovered);
       },
     });
+    if (result.outcome === "done" && result.keptOpen !== undefined) {
+      if (record && this.undos.get(path) === record) {
+        record.cancelTimer?.();
+        record.cancelTimer = null;
+        record.notice?.hide();
+        record.notice = null;
+        this.undos.delete(path);
+      }
+      const name = uniqueNoteName(path);
+      const target = result.keptOpen.renamedTo;
+      deps.dialogs.toast(target !== null ? deletedDraftRenamedOnGithubWords(name, uniqueNoteName(target)) : keptOpenChangedOnGithubWords(name));
+      return result;
+    }
     let closedLinked = false;
     if (result.outcome === "done" && !deps.vault.exists(path)) {
       for (const oldPath of linkedSources) {
@@ -336,6 +381,7 @@ export class DraftDeleteController {
           record.notice?.hide();
           record.notice = null;
           this.undos.delete(path);
+          this.watchForLateRename(path, record.doomed, deps);
         }
       } else {
         record.phase = "retry";
@@ -567,6 +613,7 @@ export class DraftDeleteController {
       record.notice?.hide();
     }
     this.undos.clear();
+    this.keptWatch.clear();
     this.suppressedDeletes.clear();
   }
 }

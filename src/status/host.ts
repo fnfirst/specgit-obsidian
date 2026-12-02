@@ -7,7 +7,7 @@ export const nativeHost = (app: App): Required<Pick<PanelHost, "openMenu" | "con
   openMenu: (items, anchor) =>
     void openMenu(
       anchor,
-      items.map((item) => ({ label: item.label, run: item.run, ...(item.danger ? { danger: true } : {}) })),
+      items.map((item) => ({ label: item.label, ...(item.reason ? {} : { run: item.run }), ...(item.danger ? { danger: true } : {}), ...(item.disabled ? { disabled: true } : {}) })),
       () => undefined,
     ),
   confirm: (question, signal) => askChoices(app, question, signal),

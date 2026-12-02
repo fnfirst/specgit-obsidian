@@ -1,4 +1,4 @@
-import { CATCH_UP, type CatchUpPreview, isGroupBranch, isViewersBranch, sameLogin, withViewerSaveEntries, type InFlightBranch, type InFlightResponse, type SaverStatus } from "../shared/review-flow";
+import { CATCH_UP, type CatchUpPreview, isGroupBranch, isIncompleteInFlight, isViewersBranch, sameLogin, withViewerSaveEntries, type InFlightBranch, type InFlightResponse, type SaverStatus } from "../shared/review-flow";
 import type { ReviewFacts } from "../shared/status-panel";
 import type { Dialogs } from "../changes/flow-deps";
 import type { ChangeRow, ChangesState, Looked } from "../changes/model";
@@ -289,7 +289,7 @@ export function statusSignature(status: NoteStatus | null): string {
   const why = status?.why ?? "";
   const here = status?.here;
   if (!here || here.length === 0) return why ? `${phase}\0${why}` : phase;
-  return `${phase}\0${why}\0${here.map((one) => `${one.login ?? one.name}\u0001${one.picture ?? ""}`).join("\0")}`;
+  return `${phase}\0${why}\0${here.map((one) => `${one.login ?? one.name}\u0001${one.name}\u0001${one.picture ?? ""}`).join("\0")}`;
 }
 
 export function unchangedSignature(row: ChangeRow | undefined): string {
@@ -389,9 +389,12 @@ export class ControllerTrackers {
           seen !== undefined &&
           ((blob !== null && seen.blob !== null && blob !== seen.blob) ||
             (headSha !== null && seen.headSha !== null && headSha !== seen.headSha) ||
-            (commitAt !== null && seen.commitAt !== null && commitAt !== seen.commitAt));
-        if (blobChanged || seenChanged) {
+            (commitAt !== null && seen.commitAt !== null && Date.parse(commitAt) > Date.parse(seen.commitAt)));
+        const blobKnown = sent !== null && blob !== null;
+        if (blobKnown ? blobChanged : seenChanged) {
           this.newerMissingDrafts.add(path);
+        } else if (blobKnown) {
+          this.newerMissingDrafts.delete(path);
         } else if (!seen) {
           this.seenDraftHeads.set(path, { blob: sent ?? blob, commitAt, headSha });
         }
@@ -401,7 +404,7 @@ export class ControllerTrackers {
     for (const path of [...this.newerMissingDrafts]) {
       if (!activePaths.has(path) || (vaultHas(path) && isPaused?.(path) !== true)) this.newerMissingDrafts.delete(path);
     }
-    this.lastFlightSig = sigParts.sort().join("\n");
+    this.lastFlightSig = `${sigParts.sort().join("\n")}${isIncompleteInFlight(flight) ? "\nincomplete" : ""}`;
   }
 
   isDraftNewer(path: string): boolean {

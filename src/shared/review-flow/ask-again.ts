@@ -1,6 +1,7 @@
 export const ASK_AGAIN_MAX = 6;
 export const ASK_AGAIN_MS = 1_200;
 export const UNSCANNED_AGAIN_MS = 5_000;
+export const HOLD_AGAIN_MS = 15_000;
 
 export interface AnswerLevel {
   stale?: boolean;
@@ -15,7 +16,8 @@ export const isLevel = (answer: AnswerLevel): boolean => answer.stale !== true &
 export class AskAgain {
   private asked = 0;
 
-  after(answer: AnswerLevel): number | null {
+  after(answer: AnswerLevel, holding = false): number | null {
+    if (!isLevel(answer) && this.asked >= ASK_AGAIN_MAX && holding) return HOLD_AGAIN_MS;
     if (isLevel(answer) || this.asked >= ASK_AGAIN_MAX) {
       this.asked = 0;
       return null;

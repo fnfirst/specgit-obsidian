@@ -17,7 +17,7 @@ export interface DoomedDraftRef {
 
 export type ActiveDraftLifecycle =
   | { kind: "superseded"; target: string; doomed: DoomedDraftRef | null; recreated: boolean }
-  | { kind: "retired"; at: number; doomed?: DoomedDraftRef | null; inbound?: boolean }
+  | { kind: "retired"; at: number; doomed?: DoomedDraftRef | null; inbound?: boolean; target?: string }
   | {
       kind: "live-delete";
       at: number;
@@ -37,6 +37,7 @@ export interface ClosedDraftGuard {
 export interface LocallyDeletedDraft {
   prNumber: number | null;
   at: number;
+  kept?: true;
 }
 
 export interface PathDraftLifecycle {
@@ -48,9 +49,9 @@ export interface PathDraftLifecycle {
 
 export interface PersistedDraftLifecycle {
   superseded?: Record<string, { target: string; doomed?: DoomedDraftRef | null; recreated?: boolean }>;
-  retired?: Record<string, number | { at: number; doomed?: DoomedDraftRef | null }>;
+  retired?: Record<string, number | { at: number; doomed?: DoomedDraftRef | null; target?: string }>;
   tombstones?: Record<string, number>;
-  locallyDeleted?: Record<string, { prNumber?: number | null; at: number }>;
+  locallyDeleted?: Record<string, { prNumber?: number | null; at: number; kept?: true }>;
 }
 
 export interface LegacyLifecycleFields {
@@ -161,9 +162,10 @@ export class DraftLifecycleStore {
               ? (entry as { at: number }).at
               : null;
         const doomed = typeof entry === "object" && entry !== null ? parseDoomed((entry as { doomed?: unknown }).doomed) : null;
+        const target = typeof entry === "object" && entry !== null && typeof (entry as { target?: unknown }).target === "string" && (entry as { target: string }).target !== "" ? (entry as { target: string }).target : null;
         if (at !== null && path !== "" && !present.has(path) && now - at < RETIRED_DRAFT_TTL_MS) {
           const rec = this.ensure(path);
-          if (!rec.active) rec.active = { kind: "retired", at, ...(doomed ? { doomed } : {}) };
+          if (!rec.active) rec.active = { kind: "retired", at, ...(doomed ? { doomed } : {}), ...(target !== null ? { target } : {}) };
         }
       }
       for (const [path, at] of Object.entries((typeof persisted.tombstones === "object" && persisted.tombstones !== null ? persisted.tombstones : {}) as Record<string, unknown>)) {
@@ -173,10 +175,10 @@ export class DraftLifecycleStore {
       }
       for (const [path, entry] of Object.entries((typeof persisted.locallyDeleted === "object" && persisted.locallyDeleted !== null ? persisted.locallyDeleted : {}) as Record<string, unknown>)) {
         if (path === "" || present.has(path) || typeof entry !== "object" || entry === null) continue;
-        const item = entry as { prNumber?: unknown; at?: unknown };
+        const item = entry as { prNumber?: unknown; at?: unknown; kept?: unknown };
         if (typeof item.at !== "number") continue;
         const prNumber = typeof item.prNumber === "number" && Number.isInteger(item.prNumber) && item.prNumber > 0 ? item.prNumber : null;
-        this.ensure(path).locallyDeleted = { prNumber, at: item.at };
+        this.ensure(path).locallyDeleted = { prNumber, at: item.at, ...(item.kept === true ? { kept: true as const } : {}) };
       }
       capMap(this.records, MAX_LIFECYCLE);
       return;
@@ -222,7 +224,7 @@ export class DraftLifecycleStore {
         };
         hasSuperseded = true;
       } else if (record.active?.kind === "retired" && !record.active.inbound && now - record.active.at < RETIRED_DRAFT_TTL_MS) {
-        retired[path] = record.active.doomed ? { at: record.active.at, doomed: record.active.doomed } : record.active.at;
+        retired[path] = record.active.doomed || record.active.target ? { at: record.active.at, ...(record.active.doomed ? { doomed: record.active.doomed } : {}), ...(record.active.target ? { target: record.active.target } : {}) } : record.active.at;
         hasRetired = true;
       }
       if (record.tombstoneAt !== undefined && now - record.tombstoneAt < REVIEW_TOMBSTONE_TTL_MS) {
@@ -233,6 +235,7 @@ export class DraftLifecycleStore {
         locallyDeleted[path] = {
           ...(record.locallyDeleted.prNumber !== null ? { prNumber: record.locallyDeleted.prNumber } : {}),
           at: record.locallyDeleted.at,
+          ...(record.locallyDeleted.kept === true ? { kept: true as const } : {}),
         };
         hasLocallyDeleted = true;
       }
@@ -376,6 +379,16 @@ export class DraftLifecycleStore {
     return true;
   }
 
+  noteKeptOpen(path: string, prNumber: number | null): void {
+    const rec = this.ensure(path);
+    rec.locallyDeleted = { prNumber: prNumber ?? rec.locallyDeleted?.prNumber ?? null, at: rec.locallyDeleted?.at ?? this.now(), kept: true };
+  }
+
+  wasKeptOpen(path: string, prNumber: number | null): boolean {
+    const kept = this.records.get(path)?.locallyDeleted;
+    return kept?.kept === true && (prNumber === null || kept.prNumber === null || kept.prNumber === prNumber);
+  }
+
   cancelLiveDelete(path: string): boolean {
     const record = this.records.get(path);
     if (record?.active?.kind !== "live-delete") return false;
@@ -413,7 +426,8 @@ export class DraftLifecycleStore {
         ? (rec.active.doomed ?? null)
         : null;
     const mergedDoomed = mergeDoomed(prevDoomed, doomed);
-    rec.active = { kind: "retired", at: this.now(), ...(mergedDoomed ? { doomed: mergedDoomed } : {}), ...(inbound ? { inbound: true } : {}) };
+    const target = rec.active?.kind === "superseded" || rec.active?.kind === "retired" ? rec.active.target : undefined;
+    rec.active = { kind: "retired", at: this.now(), ...(mergedDoomed ? { doomed: mergedDoomed } : {}), ...(inbound ? { inbound: true } : {}), ...(target ? { target } : {}) };
     return true;
   }
 
@@ -609,11 +623,11 @@ export class DraftLifecycleStore {
     return out;
   }
 
-  retiredSourceEntries(): Map<string, { at: number; doomed: DoomedDraftRef | null }> {
-    const out = new Map<string, { at: number; doomed: DoomedDraftRef | null }>();
+  retiredSourceEntries(): Map<string, { at: number; doomed: DoomedDraftRef | null; target: string | null }> {
+    const out = new Map<string, { at: number; doomed: DoomedDraftRef | null; target: string | null }>();
     for (const [path, record] of this.records) {
       if (record.active?.kind === "retired" && !record.active.inbound) {
-        out.set(path, { at: record.active.at, doomed: record.active.doomed ?? null });
+        out.set(path, { at: record.active.at, doomed: record.active.doomed ?? null, target: record.active.target ?? null });
       }
     }
     return out;
@@ -701,13 +715,6 @@ export class DraftLifecycleStore {
       out.set(path, record.closed);
     }
     return out;
-  }
-
-  deleteClosedGuard(path: string): void {
-    const record = this.records.get(path);
-    if (!record?.closed) return;
-    delete record.closed;
-    this.pruneEmpty(path);
   }
 
   wasRecentlyClosed(path: string): boolean {

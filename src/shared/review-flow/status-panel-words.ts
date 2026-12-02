@@ -73,6 +73,7 @@ export const STATUS_CHIPS = {
   drafts: "Drafts",
   others: "With others",
 } as const;
+export const STATUS_COUNTS_LOADING = "Still loading.";
 export const STATUS_CHIP_TIPS = {
   approve: "Reviews in this repository that ask you.",
   publish: "Your reviews ready to publish in this repository.",
@@ -116,14 +117,24 @@ export const statusPeopleHere = (count: number): string => `${count} ${count ===
 
 export const statusFoldRow = (heading: string, count: number): string => `${heading} · ${count}`;
 export const STATUS_FOLDS = {
-  notHere: { label: "Not in this vault", button: "Bring into this vault" },
-  newer: { label: "Newer on GitHub", button: "Bring in" },
-  deleted: { label: "Deleted on GitHub", button: "Move to trash" },
-  offered: { label: "Changes you can add", button: "Add", subtitle: "Open before Stay connected turned on." },
+  notHere: { label: "Not in this vault", button: "Bring into this vault", why: "On GitHub, not in this vault yet." },
+  newer: { label: "Newer on GitHub", button: "Bring in", why: "GitHub has newer text for these." },
+  deleted: { label: "Deleted on GitHub", button: "Move to trash", why: "Deleted on GitHub, still in this vault." },
+  offered: { label: "Changes you can add", button: "Add", why: "Open before Stay connected turned on." },
 } as const;
+export const STATUS_FOLD_STEP = {
+  "not-here": (count: number, noun: StatusNoun): string => `Bring ${count} ${statusPlural(noun, count)} into this vault`,
+  newer: (count: number, noun: StatusNoun): string => `Bring in ${count} newer ${statusPlural(noun, count)}`,
+  deleted: (count: number, noun: StatusNoun): string => `Move ${count} ${statusPlural(noun, count)} to trash`,
+  offered: (count: number): string => `Add ${count} ${count === 1 ? "change" : "changes"}`,
+} as const;
+export const statusFoldMenuLabel = (heading: string): string => `${heading}, options`;
 export const statusFoldProgress = (done: number, total: number): string => `Copying ${done} of ${total}…`;
 export const statusShowMore = (count: number): string => `Show ${count} more`;
 export const statusGroupCount = (count: number, noun: StatusNoun): string => counted(count, noun);
+export const statusGroupMark = (count: number): string => `· ${count}`;
+const GROUP_NAME_MAX = 28;
+export const statusGroupSubmit = (name: string): string => `Submit ${name.length <= GROUP_NAME_MAX ? name : name.slice(0, GROUP_NAME_MAX - 1).trimEnd()}…`;
 export const STATUS_GROUP_MEMBER_DELETED = "Deleted here, still in group";
 export const statusGroupMembersDeleted = (count: number): string =>
   count === 1 ? STATUS_GROUP_MEMBER_DELETED : `${count} deleted here, still in group`;
@@ -152,6 +163,21 @@ export const STATUS_ROW_BUTTONS = {
   "resume-sync": "Resume sync",
 } as const;
 export type StatusRowButton = keyof typeof STATUS_ROW_BUTTONS;
+
+const STEP_NAME_MAX = 48;
+const stepName = (name: string): string => (name.length <= STEP_NAME_MAX ? name : `${name.slice(0, STEP_NAME_MAX - 1).trimEnd()}…`);
+export const STATUS_STEP_MENU = {
+  choose: (name: string): string => `Choose what to keep in ${stepName(name)}…`,
+  "catch-up": (name: string): string => `Catch up ${stepName(name)}`,
+  join: (name: string, who: string): string => (who ? `Join ${who} in ${stepName(name)}` : `Join ${stepName(name)}`),
+  "open-web": (name: string): string => `Open ${stepName(name)} on specgit.com`,
+  resolve: (name: string): string => `Resolve ${stepName(name)}…`,
+  "save-now": (name: string): string => `Save ${stepName(name)} now`,
+  "resume-sync": (name: string): string => `Resume sync for ${stepName(name)}`,
+} as const;
+export type StatusStepButton = keyof typeof STATUS_STEP_MENU;
+export const statusStepLabel = (button: StatusStepButton, name: string, who = ""): string => (button === "join" ? STATUS_STEP_MENU.join(name, who) : STATUS_STEP_MENU[button](name));
+export const statusPillMenuLabel = (pill: string, name: string): string => `${pill}, ${name} options`;
 
 export const STATUS_HELD_REASONS = {
   deletedHereStillOnGitHub: "Deleted here. Still on GitHub.",
@@ -249,7 +275,7 @@ export const statusApproveLabel = (count: number, openOne: boolean, noun: Status
 export const statusProposeLabel = (upstream: string): string => `Propose to ${upstream}`;
 export type StatusRunning = "submit" | "approve" | "publish" | "propose" | "save-held";
 export const STATUS_RUNNING: Record<StatusRunning, string> = { submit: BUSY_WORDS.submit, approve: BUSY_WORDS.approve, publish: BUSY_WORDS.publish, propose: "Proposing…", "save-held": "Saving…" };
-export const statusHydrating = (count: number, noun: StatusNoun): string => `Copying ${counted(count, noun)} to this vault…`;
+export const statusCopying = (done: number, total: number, noun: StatusNoun): string => `Copying ${done} of ${counted(total, noun)}…`;
 export const STATUS_VIEW_ONLY = "View only";
 export const statusDiscard = (count: number, noun: StatusNoun): string => `Discard changes to ${counted(count, noun)}…`;
 

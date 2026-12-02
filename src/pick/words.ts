@@ -1,4 +1,5 @@
 import type { FileKind, NoteFile, PathKind, Place } from "../mapping";
+import { statusCopying } from "../shared/review-flow";
 import { type LeftOut, leftOutTotal } from "../changes/left-out";
 
 export const CHOOSE_REPOSITORY = "Choose repository";
@@ -79,7 +80,7 @@ export function leftOutWords(left: LeftOut): string {
   return left.image > 0 ? `${said} A file a note uses comes in with the note when the note is copied.` : said;
 }
 
-export const copyingWords = (done: number, total: number): string => `Copying notes in… ${done} of ${total}`;
+export const copyingWords = (done: number, total: number): string => statusCopying(done, total, "note");
 
 export const switchTitle = (to: string): string => `Switch to ${to}?`;
 export const switchQuestion = (from: string, unsent: number | null): string =>

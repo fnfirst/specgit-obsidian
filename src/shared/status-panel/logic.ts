@@ -11,6 +11,8 @@ const LANE_OF_KIND: Record<CheckKind, Lane> = { approve: "approve", publish: "pu
 export const loginsOf = (people: readonly (string | StatusPerson)[] | undefined): string[] =>
   (people ?? []).map((one) => (typeof one === "string" ? one : one.login)).filter((login) => login !== "you");
 
+export const shownName = (one: StatusPerson): string => (one.name !== undefined && one.name.trim() !== "" ? one.name : one.login);
+
 export function laneOf(item: { lane?: Lane; check?: CheckKind; state?: StatusDoc["state"]; asksYou?: boolean; teammate?: boolean; draft?: boolean; hasReview?: boolean; here?: readonly unknown[] }): Lane {
   if (item.lane) return item.lane;
   if (item.check) return LANE_OF_KIND[item.check];

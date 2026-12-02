@@ -27,7 +27,7 @@ import { noteUrl, openExternalUrl } from "./links";
 import { ReadingBars } from "./cursors/reading";
 import { liveEditor } from "./editor/extension";
 import { RemoteBranchTracker } from "./editor/resume-branch";
-import { isPathActiveInWorkspace, isPathVisibleInWorkspace } from "./editor/visibility";
+import { isPathVisibleInWorkspace, VisibilityReport } from "./editor/visibility";
 import { docKey, documentFor, type DocumentRef, fileFor, isRepoName, normalizeFolder, placeOf } from "./mapping";
 import { setUpOnboard } from "./onboard/setup";
 import { setUpPick } from "./pick/setup";
@@ -97,10 +97,12 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
       this.stay?.settingsChanged();
     };
     let askCustomServer: ((host: string) => Promise<boolean>) | null = null;
+    const visibility: VisibilityReport = new VisibilityReport(this.app, () => this.config, () => rooms, () => tokens);
     const { auth, tokens, gitCopy, roomPeople, binary, signIn, unkeptSessionEnded } = setUpAuth(this, {
       server: this.config.server,
       pendingSteps: (doc) => ownRestarts.asking(docKey(doc)),
       onOutdated: handleOutdated,
+      visibleOf: (doc) => visibility.visibleOf(doc), onEvicted: (names) => rooms.evictedByServer(names), heldOf: () => visibility.held(),
       confirmServer: async (host) => {
         if (this.device.isTrustedServer(host)) return true;
         if (!askCustomServer) return false;
@@ -125,26 +127,21 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
     const sockets = new SocketPool();
     let clearChosenOn = (_doc: DocumentRef): void => undefined;
     const backgroundParked = new Set<string>();
-    const isActiveDoc = (ref: DocumentRef): boolean => {
-      const active = this.app.workspace.getActiveFile()?.path;
-      if (!active || !isPathActiveInWorkspace(this.app, active)) return false;
-      const doc = documentFor(this.config, active);
-      return doc !== null && docKey(doc) === docKey(ref);
-    };
     let wasRecentlyClosedDraft = (_doc: DocumentRef): boolean => false;
     let hasOpenDraftFor = (_doc: DocumentRef): boolean => false;
     let clearRecentlyClosedDraft = (_doc: DocumentRef): void => undefined;
     const rooms = new RoomPool(
-      hocuspocusTransport(sockets, tokens, Date.now, isActiveDoc),
+      hocuspocusTransport(sockets, tokens, Date.now, (ref) => visibility.isActive(ref)),
       () => identityFrom(this.config),
-      (note) => { tokens.leave(note); if (!backgroundParked.delete(docKey(note)) && this.config.stayConnected && !rooms.hasActive(note)) clearChosenOn(note); },
+      (note) => { tokens.leave(note); if (!backgroundParked.delete(docKey(note)) && this.config.stayConnected && !rooms.hasActive(note)) clearChosenOn(note); rooms.retryFull(); },
       tokens,
       Date.now,
-      isActiveDoc,
+      (ref) => visibility.isActive(ref),
       (ref) => wasRecentlyClosedDraft(ref),
       { hasOpenDraft: (ref) => hasOpenDraftFor(ref), onCreatedClosed: (ref) => clearRecentlyClosedDraft(ref) },
     );
     this.rooms = rooms;
+    for (const event of visibility.watch()) this.registerEvent(event);
     const board = new StatusBoard();
     const cameIn = new Board<Shown[]>();
     const deferredNew = new Map<string, string>();
@@ -247,7 +244,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
           if (path !== undefined) board.markTold(path);
         },
         notifyActions: (message, actions, path, lasting) => {
-          const shown = showNoticeWithActions(message, actions, lasting);
+          const shown = showNoticeWithActions(message, actions, lasting, { pinned: lasting });
           if (path !== undefined) board.markTold(path);
           return shown;
         },
@@ -429,6 +426,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
       conflictResolved: (path) => this.stay?.conflictResolved(path),
       heldWhy: (path) => this.stay?.heldWhy(path) ?? null,
       hydratingDraftsCount: () => this.stay?.hydratingDraftsCount() ?? 0,
+      copyProgress: () => this.stay?.copyProgress() ?? null,
       isRetiredRenameSource: (path) => this.stay?.isRetiredRenameSource(path) === true,
       isPendingInboundRenameTarget: (path) => this.stay?.isPendingInboundRenameTarget(path) === true,
       isRemoteDeleted: (path) => isRemoteDeletedPath(path),

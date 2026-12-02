@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { anonymousDisplayName, STATUS_CONTROL_TIPS, STATUS_LABELS, STATUS_NO_STEP, STATUS_PILL_WORDS, STATUS_RUNNING, STATUS_TIPS, statusLiveWho, STATUS_OTHER_STEP, statusOtherStepLine, statusWho, type StatusPillState } from "../review-flow";
+import { anonymousDisplayName, faceInitials, STATUS_CONTROL_TIPS, STATUS_LABELS, STATUS_NO_STEP, STATUS_PILL_WORDS, STATUS_RUNNING, STATUS_TIPS, statusLiveWho, STATUS_OTHER_STEP, statusOtherStepLine, statusWho, type StatusPillState } from "../review-flow";
 import { loginsOf, type Checkable } from "./logic";
 import type { Tips, TipContent } from "./tips";
 import { DotsIcon } from "./icons";
@@ -28,7 +28,9 @@ export interface Ctx {
   memberMenuFor: (group: string, member: string, anchor: HTMLElement) => void;
   resolveMember?: (group: string, member: StatusGroupMember) => void;
   openItems: (items: readonly PanelMenuItem[], anchor: HTMLElement, id: string) => void;
+  openNoteItems?: (id: string) => readonly PanelMenuItem[];
   act: (action: PanelAction) => void;
+  now: () => Pick<Ctx, "offline" | "busy">;
 }
 
 export const cx = (...names: (string | false | null | undefined)[]): string => names.filter(Boolean).join(" ");
@@ -54,8 +56,9 @@ export function pillTip(state: StatusPillState, tipPeople: readonly string[] = [
       return { picture: "ladder", lit: null, name, line: reason ?? "" };
     case "offline":
       return { picture: "ladder", lit: null, name, line: reason ?? STATUS_TIPS.offline };
-    case "published":
     case "deleted":
+      return reason ? { picture: "ladder", lit: null, name, line: reason } : null;
+    case "published":
       return null;
     default: {
       const _exhaustive: never = state;
@@ -64,8 +67,36 @@ export function pillTip(state: StatusPillState, tipPeople: readonly string[] = [
   }
 }
 
-export function Pill({ state, tipPeople, reason, asksYou, autoPublish, approved, id, ctx }: { state: StatusPillState; tipPeople?: readonly string[]; reason?: string; asksYou?: boolean; autoPublish?: boolean; approved?: boolean; id: string; ctx: Ctx }) {
+export interface PillStep {
+  menuId: string;
+  items: readonly PanelMenuItem[];
+  label: string;
+}
+
+export const stepMenu = (reason: string | null | undefined, step: Omit<PanelMenuItem, "run"> & { run: () => void }): PanelMenuItem[] => [...(reason ? [{ label: reason, reason: true as const, run: () => undefined }] : []), step];
+
+export function StepPill({ className, text, step, ctx }: { className: string; text: string; step: PillStep; ctx: Ctx }) {
+  return (
+    <button
+      type="button"
+      className={`sp-pill sp-pill-step ${className}`}
+      aria-haspopup="menu"
+      aria-expanded={ctx.openMenuId === step.menuId}
+      aria-label={step.label}
+      data-sp-menu={step.menuId}
+      onClick={(event) => {
+        ctx.tips.hide();
+        ctx.openItems(step.items, event.currentTarget, step.menuId);
+      }}
+    >
+      {text}
+    </button>
+  );
+}
+
+export function Pill({ state, tipPeople, reason, asksYou, autoPublish, approved, id, ctx, step }: { state: StatusPillState; tipPeople?: readonly string[]; reason?: string; asksYou?: boolean; autoPublish?: boolean; approved?: boolean; id: string; ctx: Ctx; step?: PillStep }) {
   const word = STATUS_PILL_WORDS[state];
+  if (step) return <StepPill className={`sp-pill-${state}`} text={word} step={step} ctx={ctx} />;
   const tip = pillTip(state, tipPeople, reason, asksYou, autoPublish, approved);
   if (!tip) return <span className={`sp-pill sp-pill-${state}`}>{word}</span>;
   const key = `${id}:pill:${state}`;
@@ -182,8 +213,8 @@ export function MoreButton({ id, name, ctx, disabled, open }: { id: string; name
   );
 }
 
-export function Face({ login, url }: { login: string; url?: string }) {
-  return url ? <img className="sp-face" src={url} alt="" /> : <span className="sp-face sp-face-letter" aria-hidden="true">{login.slice(0, 1).toUpperCase()}</span>;
+export function Face({ login, url, name }: { login: string; url?: string; name?: string }) {
+  return url ? <img className="sp-face" src={url} alt="" /> : <span className="sp-face sp-face-letter" aria-hidden="true">{name ? faceInitials(name) : login.slice(0, 1).toUpperCase()}</span>;
 }
 
 export function othersOf(people: readonly (string | StatusPerson)[]): StatusPerson[] {

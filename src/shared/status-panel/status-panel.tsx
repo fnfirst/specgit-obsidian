@@ -5,6 +5,7 @@ import {
   GROUP_CARD,
   STATUS_BAR,
   STATUS_CHIPS,
+  STATUS_COUNTS_LOADING,
   STATUS_EMPTY,
   STATUS_FAILED,
   STATUS_LABELS,
@@ -24,7 +25,7 @@ import {
   githubStatusTone,
   statusBulkResult,
   statusDiscard,
-  statusHydrating,
+  statusCopying,
   statusScopeHeading,
   statusShowMore,
   statusApproveLabel,
@@ -38,7 +39,7 @@ import { FoldRow } from "./folds";
 import { DRAW_LIMIT, asksBeforeSubmit, checkablesOf, foldsOnScreen, isSoleOpen, layoutOf, loginsOf, offeredFoldDrawn, selectionOf, type Checkable, type Entry, type Layout } from "./logic";
 import { ConfirmDialog, MenuPopover, placeMenu, type OpenMenu } from "./overlays";
 import { PINNED_MENU_LABEL, PinnedCard, cardButtons, type CardButton } from "./pinned";
-import { GroupCard, Row, groupMenuItems, groupMenuLabel, isViewOnlyGroupMenuItem, isViewOnlyRowMenuItem, memberMenuId, rowMenuItems, rowMenuLabel } from "./rows";
+import { GroupCard, Row, groupMenuItems, groupMenuLabel, isViewOnlyGroupMenuItem, isViewOnlyRowMenuItem, memberMenuId, menuInOrder, rowMenuItems, rowMenuLabel } from "./rows";
 import { boxesWait, buttonsOff, cx, runningLabel, type Ctx } from "./shared";
 import { stabilizeEntries, useStableListOrder } from "./stable-order";
 import { SubmitStep } from "./submit-step";
@@ -84,10 +85,7 @@ export function cardMenuItemsFor(
   const after = ownItems
     .filter((item) => item === "view-on-github")
     .map((item): PanelMenuItem => ({ label: PINNED_MENU_LABEL[item], run: () => callbacks.onPinned(item) }));
-  const hideList = options.cardOnly || options.singleOpen;
-  if (!hideList && !open.reviewMenu) return [...before, ...discardOwn, ...after];
   const ownNames = new Set<string>(ownItems);
-  const keepGitHub = options.singleOpen && !options.cardOnly && !open.reviewMenu;
   const buttons = options.readOnly ? [] : cardButtons(open);
   const ownStep = (item: StatusRowMenuItem): boolean =>
     item === "open" ||
@@ -99,7 +97,7 @@ export function cardMenuItemsFor(
   if (openEntry?.item.kind === "doc") {
     const row = openEntry.item;
     derived = rowMenuItems(row, { noun: options.noun, readOnly: options.readOnly })
-      .filter((item) => (keepGitHub || item !== "view-on-github") && !ownStep(item) && !ownNames.has(item))
+      .filter((item) => !ownStep(item) && !ownNames.has(item))
       .map((item): PanelMenuItem => {
         const mutating = !isViewOnlyRowMenuItem(item);
         return {
@@ -118,7 +116,7 @@ export function cardMenuItemsFor(
       .map((item): PanelMenuItem => {
         const mutating = !isViewOnlyGroupMenuItem(item);
         return {
-          label: groupMenuLabel(item),
+          label: groupMenuLabel(item, group.name),
           ...(options.busy && mutating ? { disabled: true } : {}),
           run: () => {
             if (options.busy && mutating) return;
@@ -127,7 +125,7 @@ export function cardMenuItemsFor(
         };
       });
   }
-  return [...before, ...derived, ...discardOwn, ...after];
+  return menuInOrder([...before, ...derived, ...discardOwn, ...after]);
 }
 
 function useCoarse(): boolean {
@@ -198,9 +196,9 @@ function Skeleton({ model, host }: { model: StatusPanelModel; host: PanelHost })
   return (
     <div className="sp-root" aria-busy="true" data-testid="sp-panel">
       <GithubStatusBand status={model.githubStatus} host={host} />
-      {(model.hydratingCount ?? 0) > 0 ? (
+      {model.copying ? (
         <div className="sp-band sp-hydrating" role="status" aria-live="polite" data-testid="sp-hydrating">
-          {statusHydrating(model.hydratingCount!, host.noun)}
+          {statusCopying(model.copying.done, model.copying.total, host.noun)}
         </div>
       ) : null}
       <div className="sp-list">
@@ -369,7 +367,7 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
     (items: readonly PanelMenuItem[], anchor: HTMLElement, id = "") => {
       if (items.length === 0) return;
       if (host.openMenu) host.openMenu(items, anchor);
-      else setMenu({ items, anchor, id, ...placeMenu(rootRef.current, anchor, items.length) });
+      else setMenu({ items, anchor, id, ...placeMenu(rootRef.current, anchor, items.length, items.some((item) => item.reason)) });
     },
     [host],
   );
@@ -377,6 +375,8 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
   const off = buttonsOff({ offline: !!model.offline, busy: !!model.busy });
   const offRef = useRef(off);
   offRef.current = off;
+  const nowRef = useRef({ offline: !!model.offline, busy: !!model.busy });
+  nowRef.current = { offline: !!model.offline, busy: !!model.busy };
 
   const runStepItem = useCallback(
     (item: string, id: string, documents: number, other: () => void) => {
@@ -387,11 +387,20 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
     },
     [act],
   );
+  const openNoteItems = useCallback(
+    (id: string): PanelMenuItem[] =>
+      layout.pinned?.id === id
+        ? (layout.pinned.menu ?? [])
+            .filter((item) => item === "open-in-specgit" || item === "copy-link")
+            .map((item): PanelMenuItem => ({ label: PINNED_MENU_LABEL[item], run: () => act({ type: "pinned", action: item }) }))
+        : [],
+    [act, layout.pinned],
+  );
   const itemsFor = useCallback(
     (id: string): PanelMenuItem[] => {
       const row = layout.entries.find((entry) => entry.item.id === id)?.item;
       if (row?.kind === "doc") {
-        return rowMenuItems(row, { noun, readOnly: !!model.readOnly }).map((item) => {
+        const own = rowMenuItems(row, { noun, readOnly: !!model.readOnly }).map((item): PanelMenuItem => {
           const mutating = !isViewOnlyRowMenuItem(item);
           return {
             label: rowMenuLabel(item),
@@ -403,12 +412,13 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
             },
           };
         });
+        return menuInOrder([...openNoteItems(id), ...own]);
       }
       if (row?.kind === "group") {
         return groupMenuItems(row, { readOnly: !!model.readOnly }).map((item: StatusGroupMenuItem) => {
           const mutating = !isViewOnlyGroupMenuItem(item);
           return {
-            label: groupMenuLabel(item),
+            label: groupMenuLabel(item, row.name),
             ...(off && mutating ? { disabled: true } : {}),
             run: () => {
               if (mutating && offRef.current) return;
@@ -463,6 +473,7 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
     tips,
     menuFor: (id, anchor) => openMenu(itemsFor(id), anchor, id),
     openItems: (items, anchor, id) => openMenu(items, anchor, id),
+    openNoteItems,
     memberMenuFor: (group, member, anchor) => {
       if (model.readOnly) return openMenu([], anchor, memberMenuId(member));
       const foundGroup = layout.entries.find((entry) => entry.item.kind === "group" && entry.item.id === group)?.item;
@@ -497,6 +508,7 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
     },
     resolveMember: (group, member) => void resolveMember(group, member),
     act,
+    now: () => nowRef.current,
   };
 
   const things: readonly Checkable[] = selection.checked;
@@ -725,7 +737,7 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
 
   const quiet = !hideList && checked.size > 0;
   const hasOpenRow = !hideList && !model.loading && !model.loadFailed && layout.all.some((entry) => entry.open && entry.item.kind === "doc");
-  const showCardReason = !hasOpenRow || layout.pinned?.state === "offline";
+  const showCardReason = !hasOpenRow && layout.pinned?.state !== "offline";
   const card = layout.pinned ? <PinnedCard pinned={layout.pinned} ctx={ctx} quiet={quiet} hasMore={cardMenu.length > 0} showReason={showCardReason} onButton={onCardButton} onMore={onCardMore} /> : null;
   const scopeHeading = layout.pinned && (layout.all.length > 0 || layout.live.length > 0) ? statusScopeHeading(model.scope) : null;
   const failed = (
@@ -752,9 +764,9 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
           {model.rateLimited}
         </div>
       ) : null}
-      {(model.hydratingCount ?? 0) > 0 ? (
+      {model.copying ? (
         <div className="sp-band sp-hydrating" role="status" aria-live="polite" data-testid="sp-hydrating">
-          {statusHydrating(model.hydratingCount!, noun)}
+          {statusCopying(model.copying.done, model.copying.total, noun)}
         </div>
       ) : null}
       {notice ? (
@@ -806,13 +818,13 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
               {chips.map((one) => {
                 const active = chip === one.key;
                 return (
-                  <button key={one.key} type="button" className={cx("sp-chip-btn", active && "sp-chip-on")} aria-pressed={active} {...(one.key === "approve" || one.key === "publish" || one.key === "drafts" ? tips.bind(`chip:${one.key}`, { name: one.label, line: STATUS_CHIP_TIPS[one.key] }) : one.key === "all" ? tips.bind("chip:all", STATUS_CONTROL_TIPS.all) : {})} onClick={() => pickChip(one.key)}>
+                  <button key={one.key} type="button" className={cx("sp-chip-btn", active && "sp-chip-on")} aria-pressed={active} {...(model.countsIncomplete && one.count !== undefined && one.key !== "all" ? tips.bind(`chip:${one.key}`, { name: one.label, line: STATUS_COUNTS_LOADING }) : one.key === "approve" || one.key === "publish" || one.key === "drafts" ? tips.bind(`chip:${one.key}`, { name: one.label, line: STATUS_CHIP_TIPS[one.key] }) : one.key === "all" ? tips.bind("chip:all", STATUS_CONTROL_TIPS.all) : {})} onClick={() => pickChip(one.key)}>
                     {one.key === "live" ? <span className="sp-live-dot" aria-hidden="true" /> : null}
                     <span>{one.label}</span>
                     {one.count !== undefined ? (
                       <>
                         {" "}
-                        <span className="sp-chip-count">{one.count}</span>
+                        <span className="sp-chip-count">{model.countsIncomplete ? `${one.count}+` : one.count}</span>
                       </>
                     ) : null}
                   </button>

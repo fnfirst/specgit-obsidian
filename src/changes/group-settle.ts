@@ -51,8 +51,9 @@ export class GroupSettle {
     const finished = await this.host.busy(async () => {
       for (const row of rows) {
         let chose = false;
-        const settled = await this.host.catchUps.settleFromMain(row, { asked: true, quiet: true, groupBranch: `${GROUP_BRANCH_PREFIX}${overview.id}`, picked: () => void (chose = true), landed: (took) => void (wrote++, took || unlanded.push(row.change.path)) });
-        if (!settled) return false;
+        let conflicted = false;
+        const settled = await this.host.catchUps.settleFromMain(row, { asked: true, quiet: true, groupBranch: `${GROUP_BRANCH_PREFIX}${overview.id}`, picked: () => void (chose = true), conflicted: () => void (conflicted = true), landed: (took) => void (wrote++, took || unlanded.push(row.change.path)) });
+        if (!settled && !conflicted) return false;
         if (chose) picked.push(row.change.path);
         this.host.model.setBusy(true, doing);
       }

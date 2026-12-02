@@ -1,5 +1,6 @@
-import { APPROVE_IN_SPECGIT, saverWaitingLine, STATUS_CARD, STATUS_CONTROL_TIPS, STATUS_LABELS, STATUS_PINNED, STATUS_REVIEWER_MARK, STATUS_ROW_MENU, STATUS_TIPS, STATUS_VIEW_ONLY, statusApproveLabel, statusHere, statusPeopleHere, statusProposeLabel, statusPublishLabel, statusSubmitLabel } from "../review-flow";
+import { anonymousDisplayName, APPROVE_IN_SPECGIT, saverWaitingLine, STATUS_CARD, STATUS_CONTROL_TIPS, STATUS_LABELS, STATUS_PINNED, STATUS_REVIEWER_MARK, STATUS_ROW_MENU, STATUS_TIPS, STATUS_VIEW_ONLY, statusApproveLabel, statusHere, statusPeopleHere, statusProposeLabel, statusPublishLabel, statusSubmitLabel } from "../review-flow";
 import { CheckIcon, DotsIcon } from "./icons";
+import { shownName } from "./logic";
 import { buttonsOff, cx, Face, othersOf, Pill, runningLabel, type Ctx } from "./shared";
 import type { PinnedMenuItem, StatusPinned } from "./types";
 
@@ -90,7 +91,7 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
   return (
     <section className="sp-pinned" data-testid="sp-pinned">
       <div className="sp-card">
-        <div className="sp-pinned-head">
+        <div className={cx("sp-pinned-head", hasMore && "sp-pinned-head-more")}>
           <span className="sp-name sp-grow">{pinned.name}</span>
           <Pill state={pinned.state} tipPeople={pinned.tipPeople} reason={pinned.reason} asksYou={pinned.asksYou} autoPublish={pinned.autoPublish} approved={pinned.approved} id={pinned.id} ctx={ctx} />
           {hasMore ? (
@@ -145,12 +146,12 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
           <div className="sp-pinned-here">
             {here.length > 0 ? (
               <>
-                <span className="sp-faces">
+                <span className="sp-faces" tabIndex={0} role="group" aria-label={here.map((one) => anonymousDisplayName(shownName(one))).join(", ")} {...ctx.tips.bind(`${pinned.id}:faces`, { picture: "join", name: here.map((one) => anonymousDisplayName(shownName(one))).join(", "), line: STATUS_TIPS.live(here.length) })}>
                   {here.slice(0, 3).map((one) => (
-                    <Face key={one.login} login={one.login} url={one.avatarUrl} />
+                    <Face key={one.login} login={one.login} url={one.avatarUrl} name={one.name} />
                   ))}
                 </span>
-                <span className="sp-grow">{statusHere(here.map((one) => one.login))}</span>
+                <span className="sp-grow">{statusHere(here.map(shownName))}</span>
               </>
             ) : plugin && !plugin.connected && (plugin.people ?? 0) > 0 ? (
               <span className="sp-grow">{statusPeopleHere(plugin.people ?? 0)}</span>
