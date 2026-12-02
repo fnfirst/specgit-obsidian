@@ -2,9 +2,9 @@
 
 **Edit notes live, auto-sync your vault, comment inline, and review or publish changes to your GitHub repository without thinking about Git.**
 
-GitHub is a dependable home for an Obsidian vault: every edit has an author and a history, and engineers already work there. Keeping a vault in step across devices or writing in it with a team is where things break down. Concurrent edits collide, feedback gets scattered across tools, and publishing asks everyone to learn Git.
+GitHub is a dependable home for an Obsidian vault: every edit has an author and a history, and engineers already work there. Keeping a vault in step across devices or using it for Obsidian team collaboration is where things break down. Concurrent edits collide, feedback gets scattered across tools, and publishing asks everyone to learn Git.
 
-[specgit.com](https://specgit.com) already gives individuals and teams a visual editor for Obsidian vaults in the browser, keeping your Markdown, Canvas boards, and Bases files intact. This plugin brings the best of specgit inside Obsidian on desktop and phone, connecting everyday actions (saving, commenting, and publishing) directly to how GitHub works (commits, pull request review threads, and merges). Teammates can join you from their own Obsidian app, from a browser on specgit.com, or through a connected agent, while your GitHub repository stays the source of truth.
+[specgit.com](https://specgit.com) already gives individuals and teams a visual editor for Obsidian vaults in the browser, keeping your Markdown, Canvas boards, and Bases files intact. This plugin brings live multiplayer editing and GitHub vault sync inside Obsidian on desktop and phone, connecting everyday actions (saving, commenting, and publishing) directly to how GitHub works (commits, pull request review threads, and merges). Teammates can join you from their own Obsidian app, from a browser on specgit.com, or through a connected agent, while your GitHub repository stays the source of truth.
 
 The plugin is free and open source (MIT), specgit includes a Free plan, and Zero Content Retention means we never keep a copy of your documents or comments.
 
@@ -55,11 +55,13 @@ If your vault isn't on GitHub yet, choose **Put this vault on GitHub** from the 
 
 ## Get started
 
-1. Open **Settings → Community plugins**, search for `specgit`, install it, and turn it on.
+1. Install [specgit from Obsidian Community plugins](https://community.obsidian.md/plugins/specgit), or open **Settings → Community plugins**, search for `specgit`, install it, and turn it on.
 2. Open **Settings → specgit** and select **Sign in**. Your browser opens specgit to confirm with GitHub and returns you to Obsidian.
 3. Select **Choose repository** to pick an existing GitHub repository and confirm the matching vault folder, or select **Put this vault on GitHub** to create a new one. Notes outside the linked folder are never touched.
 4. If the repository has notes missing from your vault, select **Copy them in** (existing files are never overwritten).
 5. Open a note and select **Connect Live** in the specgit panel (open it from the ribbon icon or the **Open specgit** command).
+
+To try specgit in a browser without an account first, open the playgrounds at [specgit.com/try](https://specgit.com/try) (Markdown editor) or [specgit.com/try/canvas](https://specgit.com/try/canvas) (Canvas board). You can also swap `github.com` for `specgit.com` in a GitHub file URL (`specgit.com/<owner>/<repo>/blob/...`) to open a Markdown note, Canvas board, or Bases file in specgit.
 
 ![The specgit panel before signing in, showing a short welcome and a Sign in button](docs/images/welcome.png)
 
@@ -73,13 +75,13 @@ The panel uses Obsidian's native colors and typography across light mode, dark m
 
 ## Requirements and plans
 
-- **Account required:** you sign in with GitHub to use specgit.
+- **Account required:** you sign in with GitHub to use specgit with a repository (the browser playgrounds need no account).
 - **Payment optional:** the plugin is free and open source, and specgit includes a Free plan.
 - **GitHub repository:** your notes live in a GitHub repository you can edit (read-only repositories open live in read-only mode), or one created with **Put this vault on GitHub**.
 
 | Plan | Price | Includes |
 | --- | --- | --- |
-| **Free** | $0 | Unlimited collaborators, 1 repository, 5 publishes a month |
+| **Free** | $0 | Unlimited collaborators, 1 repository, 5 publishes a month, Canvas boards, Bases files, the free MIT Obsidian plugin, and MCP access to read documents and comment |
 | **Pro** | $8/seat/month ($6.40/seat/month billed yearly) | Unlimited repositories, unlimited publishes, **Group together** |
 | **Pro Plus** | $16/seat/month ($12.80/seat/month billed yearly) | Everything in Pro, plus $10/month of agent usage per seat on specgit.com |
 
