@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { STATUS_RESOLVE } from "../review-flow";
 import type { ConfirmQuestion, PanelMenuItem } from "./types";
 
 export interface OpenMenu {
@@ -21,7 +22,7 @@ export function placeMenu(root: HTMLElement | null, anchor: HTMLElement, count: 
   return { right, top: below };
 }
 
-export function MenuPopover({ menu, onClose }: { menu: OpenMenu; onClose: () => void }) {
+export function MenuPopover({ menu, onClose, restoreFocus }: { menu: OpenMenu; onClose: () => void; restoreFocus?: (el: HTMLElement) => void }) {
   const list = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     (list.current?.querySelector<HTMLElement>("[role=menuitem]:not(:disabled)") ?? list.current?.querySelector<HTMLElement>("[role=menuitem]"))?.focus();
@@ -50,7 +51,7 @@ export function MenuPopover({ menu, onClose }: { menu: OpenMenu; onClose: () => 
         } else if (event.key === "Escape" || event.key === "Tab") {
           event.preventDefault();
           onClose();
-          menu.anchor.focus();
+          (restoreFocus ?? ((el: HTMLElement) => el.focus()))(menu.anchor);
         }
       }}
     >
@@ -81,13 +82,26 @@ export function MenuPopover({ menu, onClose }: { menu: OpenMenu; onClose: () => 
 export function ConfirmDialog({ question, onChoose }: { question: ConfirmQuestion; onChoose: (id: string) => void }) {
   const box = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
-    box.current?.querySelector<HTMLElement>("button")?.focus();
+    box.current?.querySelector<HTMLElement>(".sp-primary, button")?.focus();
   }, []);
+  const hasCancel = question.choices.some((choice) => choice.id === "" || choice.id === "cancel" || choice.label === STATUS_RESOLVE.cancel);
   return (
-    <div className="sp-scrim" onKeyDown={(event) => event.key === "Escape" && onChoose("")}>
+    <div
+      className="sp-scrim"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onChoose("");
+      }}
+      onKeyDown={(event) => event.key === "Escape" && onChoose("")}
+    >
       <div ref={box} role="dialog" aria-modal="true" aria-label={question.title} className="sp-dialog">
         <p className="sp-dialog-title">{question.title}</p>
+        {question.body ? <p className="sp-dialog-body">{question.body}</p> : null}
         <div className="sp-dialog-buttons">
+          {!hasCancel ? (
+            <button type="button" className="sp-btn" onClick={() => onChoose("")}>
+              {STATUS_RESOLVE.cancel}
+            </button>
+          ) : null}
           {question.choices.map((choice) => (
             <button key={choice.id} type="button" className={choice.primary ? "sp-btn sp-primary" : "sp-btn"} onClick={() => onChoose(choice.id)}>
               {choice.label}

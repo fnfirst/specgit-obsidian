@@ -29,6 +29,7 @@ export interface ReviewFacts {
   state: "open" | "closed" | "merged";
   mergeable?: boolean | null;
   mergeableState: PrMergeableState | null;
+  headSha?: string | null;
   behind?: boolean;
   reviewDecision: PrReviewDecision | null;
   requestedReviewers: readonly string[];
@@ -43,6 +44,7 @@ export interface ReviewDetail {
   merged?: boolean;
   mergeable?: boolean | null;
   mergeableState?: PrMergeableState | null;
+  headSha?: string | null;
   behind?: boolean;
   reviewPolicy?: { reviewDecision?: PrReviewDecision | null } | null;
   requestedReviewers?: readonly string[] | null;
@@ -58,6 +60,7 @@ export function factsFromDetail(detail: ReviewDetail): ReviewFacts {
     state: detail.merged || detail.state === "merged" ? "merged" : detail.state === "closed" ? "closed" : "open",
     ...(detail.mergeable === undefined ? {} : { mergeable: detail.mergeable }),
     mergeableState: detail.mergeable === false ? "dirty" : (detail.mergeableState ?? null),
+    ...(detail.headSha === undefined ? {} : { headSha: detail.headSha }),
     behind: detail.behind === true,
     reviewDecision: detail.reviewPolicy?.reviewDecision ?? null,
     requestedReviewers: [...(detail.requestedReviewers ?? reviewers.filter((one) => one.state === "requested").map((one) => one.login))],
@@ -96,6 +99,10 @@ export function pillOf(input: PillInput): StatusPillState {
 
 const basename = (path: string): string => path.split("/").pop() ?? path;
 const titleOf = (path: string): string => basename(path).replace(/\.[^./]+$/, "");
+const folderOf = (path: string): string => {
+  const slash = path.lastIndexOf("/");
+  return slash > 0 ? path.slice(0, slash) : "";
+};
 
 export function asksYouOf(entry: ChangeSetEntry, facts: ReviewFacts | null | undefined, viewer: string): boolean {
   if (!facts || facts.state !== "open" || facts.isDraft) return false;
@@ -257,7 +264,8 @@ export function groupItemOf({ overview, entries, facts = null, rooms, viewer, no
   const writers = groupWriters(entries);
   const owners = [merged?.authorLogin ?? null, overviewAuthor, ...entryAuthors, ...writers].filter((login): login is string => login !== null && login !== "");
   const teammate = viewer !== "" && !asksYou && owners.length > 0 && !owners.some((login) => sameLogin(login, viewer));
-  const lastCommitAt = [...entries].map((one) => one.lastCommitAt).sort().at(-1);
+  let lastCommitAt: string | undefined;
+  for (const one of entries) if (lastCommitAt === undefined || one.lastCommitAt > lastCommitAt) lastCommitAt = one.lastCommitAt;
   const people = asksYou && merged?.authorLogin ? [merged.authorLogin] : writers;
   const here = new Map<string, StatusPerson>();
   for (const path of overview.paths) for (const one of rooms?.get(path) ?? []) if (!here.has(one.login.toLowerCase())) here.set(one.login.toLowerCase(), one);
@@ -272,11 +280,12 @@ export function groupItemOf({ overview, entries, facts = null, rooms, viewer, no
   const words = heldWords(overview);
   const fix = groupFix(overview);
   const button = heldKind(overview.hold) || overview.ending ? ("choose" as const) : fix ? GROUP_FIX_BUTTON[fix] : undefined;
+  const notInVault = overview.notInVault && overview.notInVault.length > 0 ? new Set(overview.notInVault) : null;
   return {
     kind: "group",
     id: unitKey(unit),
     name: overview.name,
-    members: overview.paths.map((path) => ({ id: path, name: titleOf(path), ...(overview.notInVault?.includes(path) ? { notInVault: true } : {}) })),
+    members: overview.paths.map((path) => ({ id: path, name: titleOf(path), ...(notInVault?.has(path) ? { notInVault: true } : {}) })),
     state,
     ...(lastCommitAt ? { when: timeAgo(lastCommitAt, now), changed: Date.parse(lastCommitAt) } : {}),
     ...(words ? { reason: words } : {}),
@@ -349,14 +358,33 @@ export function disambiguateDocTitles(items: readonly StatusItem[]): StatusItem[
     }
     bases.add(base);
   }
-  const colliding = new Set<string>();
-  for (const [stem, bases] of basesByStem) if (bases.size >= 2) colliding.add(stem);
-  if (colliding.size === 0) return [...items];
-  return items.map((item) => {
-    if (item.kind !== "doc") return item;
-    const stem = titleOf(item.id);
-    if (!colliding.has(stem) || item.name !== stem) return item;
-    return { ...item, name: basename(item.id) };
+  const collidingExt = new Set<string>();
+  for (const [stem, bases] of basesByStem) if (bases.size >= 2) collidingExt.add(stem);
+  const renamed = collidingExt.size === 0
+    ? items
+    : items.map((item) => {
+        if (item.kind !== "doc") return item;
+        const stem = titleOf(item.id);
+        if (!collidingExt.has(stem) || item.name !== stem) return item;
+        return { ...item, name: basename(item.id) };
+      });
+  const nameCounts = new Map<string, number>();
+  for (const item of renamed) {
+    if (item.kind !== "doc") continue;
+    nameCounts.set(item.name, (nameCounts.get(item.name) ?? 0) + 1);
+  }
+  let hasDupNames = false;
+  for (const count of nameCounts.values()) {
+    if (count >= 2) {
+      hasDupNames = true;
+      break;
+    }
+  }
+  if (!hasDupNames) return [...renamed];
+  return renamed.map((item) => {
+    if (item.kind !== "doc" || item.folder || (nameCounts.get(item.name) ?? 0) < 2) return item;
+    const folder = folderOf(item.id);
+    return folder ? { ...item, folder } : item;
   });
 }
 

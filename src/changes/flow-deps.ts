@@ -85,7 +85,7 @@ export interface FlowDeps {
   deleted?(path: string, at: number): void;
   deletedAt?(path: string): number | null;
   restored?(path: string): void;
-  conflictResolved?(path: string): void;
+  conflictResolved?(path: string, head?: string): void;
   publishedBranch: string;
   budget?: () => Budget;
   deleteCloseDelayMs?: number;

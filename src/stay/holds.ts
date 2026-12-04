@@ -33,6 +33,8 @@ export interface HoldPorts {
 }
 
 const heldKeyForPath = (key: string, path: string): boolean => key.startsWith(`new|${path}|`) || key.startsWith(`renamed|${path}|`);
+export const MOVE_QUIET_MS = 2_000;
+const MOVE_LANDED_MS = 10_000;
 const LAUNCH_HOLD_REASONS: ReadonlySet<string> = new Set(["closed", "baseline", "flurry"]);
 
 export class StayHolds {
@@ -45,6 +47,8 @@ export class StayHolds {
   private baselineCache: { ref: readonly string[]; length: number; set: Set<string> } | null = null;
   private readonly pausedRenames = new Map<string, string>();
   private readonly pendingRenameTargets = new Map<string, { from: string; paused: boolean }>();
+  private readonly pendingMoves = new Map<string, { to: string; since: number; landedAt: number | null }>();
+  private readonly verdictMoves = new Map<string, { from: string | null; since: number }>();
 
   constructor(
     private readonly state: StayState,
@@ -207,6 +211,85 @@ export class StayHolds {
     this.pendingRenameTargets.clear();
     for (const [to, next] of targets) this.pendingRenameTargets.set(to, next);
     this.noteChanged();
+  }
+
+  pendingMoveSignature(): string { return this.quietMovePaths(this.ports.now()); }
+
+  private quietMovePaths(now: number): string {
+    const quiet: string[] = [];
+    for (const [from, move] of this.pendingMoves) if (move.landedAt !== null || now - move.since < MOVE_QUIET_MS) quiet.push(from, move.to);
+    for (const [to, move] of this.verdictMoves) if (now - move.since < MOVE_QUIET_MS) quiet.push(to, ...(move.from === null ? [] : [move.from]));
+    return quiet.sort().join("|");
+  }
+
+  setVerdictMoves(moves: ReadonlyArray<{ from: string | null; to: string }>): number | null {
+    const now = this.ports.now();
+    const before = this.quietMovePaths(now);
+    const next = new Map<string, { from: string | null; since: number }>();
+    for (const { from, to } of moves) next.set(to, { from, since: this.verdictMoves.get(to)?.since ?? now });
+    this.verdictMoves.clear();
+    for (const [to, move] of next) this.verdictMoves.set(to, move);
+    if (this.quietMovePaths(now) !== before) this.noteChanged();
+    return this.nextMoveQuietEnd();
+  }
+
+  setPendingMoves(moves: ReadonlyArray<{ from: string; to: string }>): void {
+    const now = this.ports.now();
+    const before = this.quietMovePaths(now);
+    const next = new Map<string, { to: string; since: number; landedAt: number | null }>();
+    for (const [from, move] of this.pendingMoves) if (move.landedAt !== null && now - move.landedAt < MOVE_LANDED_MS) next.set(from, move);
+    for (const { from, to } of moves) {
+      const prev = this.pendingMoves.get(from);
+      next.set(from, { to, since: prev?.to === to ? prev.since : now, landedAt: null });
+    }
+    this.pendingMoves.clear();
+    for (const [from, move] of next) this.pendingMoves.set(from, move);
+    if (this.quietMovePaths(now) !== before) this.noteChanged();
+  }
+
+  landPendingMove(from: string): void {
+    const move = this.pendingMoves.get(from);
+    if (move === undefined || move.landedAt !== null) return;
+    move.landedAt = this.ports.now();
+    this.noteChanged();
+  }
+
+  confirmLandedMoves(files: ReadonlyMap<string, unknown>): void {
+    let changed = false;
+    for (const [from, move] of [...this.pendingMoves]) {
+      if (move.landedAt !== null && files.has(move.to) && !files.has(from)) changed = this.pendingMoves.delete(from) || changed;
+    }
+    if (changed) this.noteChanged();
+  }
+
+  isPendingMovePair(from: string, to: string): boolean {
+    return this.pendingMoves.get(from)?.to === to;
+  }
+
+  isPendingMovePath(path: string): boolean {
+    const now = this.ports.now();
+    for (const [from, move] of this.pendingMoves) {
+      if ((from === path || move.to === path) && (move.landedAt !== null || now - move.since < MOVE_QUIET_MS)) return true;
+    }
+    for (const [to, move] of this.verdictMoves) {
+      if ((to === path || move.from === path) && now - move.since < MOVE_QUIET_MS) return true;
+    }
+    return false;
+  }
+
+  nextMoveQuietEnd(): number | null {
+    const now = this.ports.now();
+    let soonest: number | null = null;
+    for (const move of this.pendingMoves.values()) {
+      if (move.landedAt !== null) continue;
+      const left = move.since + MOVE_QUIET_MS - now;
+      if (left > 0 && (soonest === null || left < soonest)) soonest = left;
+    }
+    for (const move of this.verdictMoves.values()) {
+      const left = move.since + MOVE_QUIET_MS - now;
+      if (left > 0 && (soonest === null || left < soonest)) soonest = left;
+    }
+    return soonest;
   }
 
   holdClosedElsewhere(looked: Looked, path: string, closedMeta?: { pr?: string; blob?: string }): boolean {

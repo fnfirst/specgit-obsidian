@@ -5,8 +5,16 @@ import { retryAfterFromError } from "../api/retry-after";
 import { GIT_PROVIDER, NOTE_BRANCH } from "../auth/config";
 
 export const ADDED_KEPT = 2_000;
+export const MAX_SNAPSHOT_FILES = 5_000;
 export const DEFAULT_MIRROR_PAUSE_MS = 60_000;
 export const MAX_MIRROR_RETRY_AFTER_MS = 60 * 60_000;
+
+interface PersistedMirrorSnapshot {
+  version: number;
+  headSha: string | null;
+  etag: string | null;
+  files: Array<[string, string]>;
+}
 
 export interface MirrorFile {
   path: string;
@@ -71,9 +79,12 @@ export class MirrorClient {
   private version: number | null = null;
   private files = new Map<string, string>();
   private headSha: string | null = null;
+  private etag: string | null = null;
   private added = new Map<string, number>();
   private pausedUntil = 0;
   private pausedCount = 0;
+  private snapshotDirty = false;
+  private readonly snapshotKey: string;
 
   constructor(
     private readonly api: SpecgitApi,
@@ -81,13 +92,62 @@ export class MirrorClient {
     private readonly folder: string,
     private readonly state?: LocalState,
     private readonly now: () => number = Date.now,
+    private readonly snapshotState?: LocalState,
   ) {
-    this.key = `specgit-mirror-added-${hashText(`${repo}\n${folder}`)}`;
+    const placeHash = hashText(`${repo}\n${folder}`);
+    this.key = `specgit-mirror-added-${placeHash}`;
+    this.snapshotKey = `specgit-mirror-snapshot-${placeHash}`;
     try {
       const stored = state?.load(this.key);
       if (Array.isArray(stored)) {
         this.kept = new Map(stored.flatMap((one: unknown): Array<[string, number]> => (Array.isArray(one) && typeof one[0] === "string" && typeof one[1] === "number" ? [[one[0], one[1]]] : [])));
       }
+    } catch {
+      void 0;
+    }
+    this.loadSnapshot();
+  }
+
+  private loadSnapshot(): void {
+    if (!this.snapshotState) return;
+    try {
+      const raw = this.snapshotState.load(this.snapshotKey);
+      if (typeof raw !== "object" || raw === null) return;
+      const snap = raw as Partial<PersistedMirrorSnapshot>;
+      if (typeof snap.version !== "number" || !Number.isInteger(snap.version) || snap.version < 0 || !Array.isArray(snap.files)) return;
+      if (snap.headSha !== null && typeof snap.headSha !== "string") return;
+      if (snap.etag !== null && snap.etag !== undefined && typeof snap.etag !== "string") return;
+      if (snap.files.length > MAX_SNAPSHOT_FILES) return;
+      const files = new Map<string, string>();
+      for (const entry of snap.files) {
+        if (!Array.isArray(entry) || typeof entry[0] !== "string" || typeof entry[1] !== "string") return;
+        files.set(entry[0], entry[1]);
+      }
+      this.version = snap.version;
+      this.headSha = snap.headSha;
+      this.etag = typeof snap.etag === "string" && snap.etag !== "" ? snap.etag : null;
+      this.files = files;
+      if (this.kept.size > 0) {
+        this.added = new Map([...this.kept].filter(([path]) => this.files.has(path)));
+        this.kept = new Map();
+      }
+    } catch {
+      void 0;
+    }
+  }
+
+  private saveSnapshot(): void {
+    if (!this.snapshotState || !this.snapshotDirty || this.version === null) return;
+    this.snapshotDirty = false;
+    if (this.files.size > MAX_SNAPSHOT_FILES) return;
+    try {
+      const payload: PersistedMirrorSnapshot = {
+        version: this.version,
+        headSha: this.headSha,
+        etag: this.etag,
+        files: [...this.files.entries()],
+      };
+      this.snapshotState.save(this.snapshotKey, payload);
     } catch {
       void 0;
     }
@@ -107,22 +167,26 @@ export class MirrorClient {
   async moved(): Promise<boolean> {
     if (this.now() < this.pausedUntil) return false;
     const before = this.version;
-    const state = await this.read();
+    const state = await this.read({ fresh: true });
     return state.kind === "files" && state.version !== before;
   }
 
-  async read(): Promise<MirrorState> {
+  async read(options: { fresh?: boolean } = {}): Promise<MirrorState> {
     const named = splitRepo(this.repo);
     if (!named) return { kind: "unknown", status: null };
     const started = this.now();
     if (started < this.pausedUntil) {
       return { kind: "rate_limited", retryAfterMs: clampMirrorRetry(this.pausedUntil - started) };
     }
-    const query: Record<string, string> = { branch: NOTE_BRANCH, folder: "", fresh: "1" };
+    const query: Record<string, string> = { branch: NOTE_BRANCH, folder: "", ...(options.fresh === true ? { fresh: "1" } : {}) };
     if (this.version !== null) query.since = String(this.version);
     let answer;
     try {
-      answer = await this.api.call("GET", `/api/repos/${GIT_PROVIDER}/${named.owner}/${named.repo}/changes`, { query, maxRetryAfterMs: MAX_MIRROR_RETRY_AFTER_MS });
+      answer = await this.api.call("GET", `/api/repos/${GIT_PROVIDER}/${named.owner}/${named.repo}/changes`, {
+        query,
+        ...(this.version !== null && this.etag !== null ? { etag: this.etag } : {}),
+        maxRetryAfterMs: MAX_MIRROR_RETRY_AFTER_MS,
+      });
     } catch (error) {
       const retryAfterMs = retryAfterFromError(error, MAX_MIRROR_RETRY_AFTER_MS);
       if (retryAfterMs !== undefined) {
@@ -141,6 +205,16 @@ export class MirrorClient {
       this.pausedUntil = this.now() + pauseMs;
       return { kind: "rate_limited", retryAfterMs };
     }
+    if ((answer.notModified === true || answer.status === 304) && this.version !== null) {
+      this.pausedUntil = 0;
+      this.pausedCount = 0;
+      if (answer.etag && answer.etag !== this.etag) {
+        this.etag = answer.etag;
+        this.snapshotDirty = true;
+        this.saveSnapshot();
+      }
+      return { kind: "files", version: this.version, files: new Map(this.files), headSha: this.headSha, added: new Set(this.added.keys()) };
+    }
     const body = answer.body;
     if (answer.status !== 200 || !body || typeof body.version !== "number") return { kind: "unknown", status: answer.status };
     const now = this.now();
@@ -152,10 +226,12 @@ export class MirrorClient {
     }
     this.pausedUntil = 0;
     this.pausedCount = 0;
+    let filesChanged = false;
     if (Array.isArray(body.files)) {
       if (!body.files.every(isFile)) return { kind: "unknown", status: answer.status };
       const before = this.files;
       this.files = new Map((body.files).map((file) => [this.vaultPath(file.path), file.sha]));
+      filesChanged = true;
       const was = new Map([...this.kept, ...this.added]);
       const next = new Map([...was].filter(([path]) => this.files.has(path)));
       for (const path of this.files.keys()) if (!next.has(path) && before.size > 0 && !before.has(path)) next.set(path, this.now());
@@ -164,11 +240,21 @@ export class MirrorClient {
       this.kept = new Map();
     } else if (Array.isArray(body.changes)) {
       if (!body.changes.every(isChange)) return { kind: "unknown", status: answer.status };
-      for (const change of body.changes) this.apply(change);
+      for (const change of body.changes) {
+        if (change.added.length > 0 || change.modified.length > 0 || change.removed.length > 0 || change.renamed.length > 0) filesChanged = true;
+        this.apply(change);
+      }
+    }
+    const nextHeadSha = typeof body.headSha === "string" ? body.headSha : null;
+    const nextEtag = typeof answer.etag === "string" && answer.etag !== "" ? answer.etag : null;
+    if (filesChanged || this.version !== body.version || this.headSha !== nextHeadSha || this.etag !== nextEtag) {
+      this.snapshotDirty = true;
     }
     this.version = body.version;
+    this.etag = nextEtag;
     this.remember();
-    this.headSha = typeof body.headSha === "string" ? body.headSha : null;
+    this.headSha = nextHeadSha;
+    this.saveSnapshot();
     return { kind: "files", version: body.version, files: new Map(this.files), headSha: this.headSha, added: new Set(this.added.keys()) };
   }
 

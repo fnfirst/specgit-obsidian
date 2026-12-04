@@ -85,7 +85,13 @@ export class Awareness {
       if (this.lastRead && this.now() - this.lastRead.at < PRESENCE_REUSE_MS) return this.lastRead.read;
     } else if (this.inflight) await this.inflight.catch(() => undefined);
     const generation = this.generation;
-    const asked = ask().then(
+    let pending: Promise<PresenceRead>;
+    try {
+      pending = ask();
+    } catch {
+      return { kind: "unknown" };
+    }
+    const asked = Promise.resolve(pending).then(
       (read) => {
         if (read.kind !== "unknown" && generation === this.generation) this.lastRead = { read, at: this.now() };
         return read;

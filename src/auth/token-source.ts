@@ -1,11 +1,11 @@
-import { retryAfterFromResponse } from "../api/retry-after";
+import { isFastFailResponse, retryAfterFromResponse } from "../api/retry-after";
 import { safeRealtimeUrl } from "../links";
 import type { DocumentRef } from "../mapping";
 import type { AskedStep, RoomSteps, RoomToken, TokenSource } from "../token-source";
 import { type Bearer, withBearer } from "./bearer";
 import { GIT_PROVIDER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, VERSION_HEADER } from "./config";
 import { DELETED_WORDS, DOCUMENT_DELETED_CODE } from "../deleted-words";
-import { AuthError, NETWORK_MESSAGE, ROOM_ENDED_MESSAGE, SIGNED_OUT_MESSAGE } from "./errors";
+import { AuthError, GITHUB_RECONNECT_CODE, GITHUB_RECONNECT_MESSAGE, NETWORK_MESSAGE, ROOM_ENDED_MESSAGE, SIGNED_OUT_MESSAGE } from "./errors";
 import { jsonObject, type Transport } from "./transport";
 import { GITHUB_UNAVAILABLE_CODE } from "../shared/review-flow";
 
@@ -16,6 +16,8 @@ export interface TokenSourceOptions {
   transport: Transport;
   pendingSteps?: (doc: DocumentRef) => readonly AskedStep[];
   onOutdated?: (message: string) => void;
+  onGithubFastFail?: (retryAfterMs: number | undefined) => void;
+  onGithubHealthy?: () => void;
   visibleOf?: (doc: DocumentRef) => boolean;
   heldOf?: () => ReadonlyArray<{ room: string; visible: boolean }>;
   onEvicted?: (rooms: readonly string[]) => void;
@@ -58,6 +60,7 @@ interface Answer {
   reason: string | null;
   message: string | null;
   retryAfterMs?: number;
+  fastFail?: boolean;
 }
 
 export type BridgeReason = "full";
@@ -81,10 +84,14 @@ export class SpecgitTokenSource implements TokenSource {
   private readonly joinedAt = new Map<string, number>();
   private readonly retiredPaths = new Map<string, number>();
   private readonly now: () => number;
+  onGithubFastFail?: (retryAfterMs: number | undefined) => void;
+  onGithubHealthy?: () => void;
 
   constructor(private readonly options: TokenSourceOptions) {
     this.server = normalizeServer(options.server);
     this.now = options.now ?? Date.now;
+    this.onGithubFastFail = options.onGithubFastFail;
+    this.onGithubHealthy = options.onGithubHealthy;
   }
 
   private static keyOf(doc: DocumentRef): string {
@@ -101,6 +108,10 @@ export class SpecgitTokenSource implements TokenSource {
       if (oldest === undefined) break;
       this.retiredPaths.delete(oldest);
     }
+  }
+
+  unretire(doc: DocumentRef): void {
+    this.retiredPaths.delete(SpecgitTokenSource.keyOf(doc));
   }
 
   private isRetired(key: string): boolean {
@@ -177,16 +188,24 @@ export class SpecgitTokenSource implements TokenSource {
     if (evicted.length > 0) this.options.onEvicted?.(evicted);
     const error = typeof parsed?.error === "object" && parsed.error !== null ? (parsed.error as Record<string, unknown>) : null;
     const reason = typeof error?.code === "string" ? error.code : typeof parsed?.code === "string" ? parsed.code : null;
+    const fastFail = isFastFailResponse(response.headers, parsed);
+    const githubUnavailable = response.status === 503 || reason === GITHUB_UNAVAILABLE_CODE || fastFail;
     const retryAfterMs =
-      response.status === 429 || reason === "rate_limited" || response.status === 503 || reason === GITHUB_UNAVAILABLE_CODE
-        ? retryAfterFromResponse(response.headers, parsed)
+      response.status === 429 || reason === "rate_limited" || response.status >= 500 || githubUnavailable
+        ? retryAfterFromResponse(response.headers, parsed, this.now())
         : undefined;
+    if (fastFail || (response.status === 503 && reason === GITHUB_UNAVAILABLE_CODE)) {
+      this.onGithubFastFail?.(retryAfterMs);
+    } else if (response.status >= 200 && response.status < 300 && parsed !== null && parsed.stale !== true) {
+      this.onGithubHealthy?.();
+    }
     return {
       status: response.status,
       body: parsed,
       reason,
       message: typeof error?.message === "string" ? error.message : null,
       ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+      ...(fastFail ? { fastFail: true } : {}),
     };
   }
 
@@ -225,8 +244,13 @@ export class SpecgitTokenSource implements TokenSource {
       return new RoomTokenError("document_deleted", DELETED_WORDS.title, answer.status, answer.reason, typeof at === "number" && Number.isFinite(at) ? at : undefined);
     }
     if (answer.reason === ROOM_ENDED) return new RoomTokenError("room_ended", ROOM_ENDED_MESSAGE, answer.status, answer.reason);
+    if (answer.reason === GITHUB_RECONNECT_CODE) {
+      return new RoomTokenError("github_reconnect_needed", answer.message ?? GITHUB_RECONNECT_MESSAGE, answer.status, answer.reason);
+    }
     if (answer.status === 401) return new RoomTokenError("signed_out", SIGNED_OUT_MESSAGE, 401, answer.reason);
-    if (answer.status >= 500 || answer.status === 429 || answer.reason === "rate_limited") return new RoomTokenError("network", answer.message ?? NETWORK_MESSAGE, answer.status, answer.reason, undefined, answer.retryAfterMs);
+    if (answer.status >= 500 || answer.status === 429 || answer.reason === "rate_limited" || answer.fastFail) {
+      return new RoomTokenError("network", answer.message ?? NETWORK_MESSAGE, answer.status, answer.reason, undefined, answer.retryAfterMs);
+    }
     return new RoomTokenError("unexpected", answer.message ?? "specgit couldn't connect that note live just now.", answer.status, answer.reason);
   }
 }

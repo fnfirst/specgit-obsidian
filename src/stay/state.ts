@@ -1,4 +1,5 @@
 import type { LocalState } from "../disk/bases";
+import type { Looked } from "../changes/model-types";
 import { hashText } from "../hash";
 
 export const HOLD_REASONS = ["closed", "stopped", "ended", "closedElsewhere", "removedOnBranch", "reopenedAfterDelete", "flurry", "github", "tries", "deleted", "baseline"] as const;
@@ -39,6 +40,7 @@ export interface StayData {
   attachments?: Record<string, { problems: Array<{ name: string; why: string; server?: true }>; tries: number }>;
   gitMark?: StayGitMark;
   renameTold?: Record<string, number>;
+  conflictTold?: Record<string, string>;
 }
 
 export const ATTACHMENTS_KEPT = 100;
@@ -47,6 +49,7 @@ const WORDS_MAX = 300;
 
 export const TYPED_KEPT = 200;
 export const RENAME_TOLD_KEPT = 200;
+export const CONFLICT_TOLD_KEPT = 200;
 export const STAY_SAVE_DEBOUNCE_MS = 30_000;
 export const MAX_SEEN = 50_000;
 export const ENDED_OWN_KEPT = 500;
@@ -153,9 +156,11 @@ function read(stored: unknown): StayData {
   const gitMark = parsedMark !== undefined ? { gitMark: parsedMark } : {};
   const renamed = record.renameTold;
   const renameTold = typeof renamed === "object" && renamed !== null && !Array.isArray(renamed) && Object.values(renamed).every((at) => typeof at === "number" && Number.isFinite(at)) ? { renameTold: renamed as Record<string, number> } : {};
+  const told = record.conflictTold;
+  const conflictTold = typeof told === "object" && told !== null && !Array.isArray(told) && Object.values(told).every((pair) => typeof pair === "string") ? { conflictTold: told as Record<string, string> } : {};
   const baselinePending = record.baselinePending === true ? { baselinePending: true as const } : {};
   const out: StayData = { v: 1, baseline: isStrings(record.baseline) ? record.baseline : null, seen, guessed: isStrings(record.guessed) ? record.guessed : [], committed: isStrings(record.committed) ? record.committed : [], held: isStrings(record.held) ? record.held : [], kept: isStrings(record.kept) ? record.kept : [], burst: isStrings(record.burst) ? record.burst : [] };
-  Object.assign(out, baselinePending, heldShas, editsHeld, endedOwn, typed, roomWrote, ownBlobs, heldWhy, flurryUntil, deletedAt, deletedLocally, offerTold, offerDismissed, closedElsewhereMeta, caseHeld, attachments, gitMark, renameTold);
+  Object.assign(out, baselinePending, heldShas, editsHeld, endedOwn, typed, roomWrote, ownBlobs, heldWhy, flurryUntil, deletedAt, deletedLocally, offerTold, offerDismissed, closedElsewhereMeta, caseHeld, attachments, gitMark, renameTold, conflictTold);
   return out;
 }
 
@@ -166,6 +171,7 @@ export class StayState {
   private dirty = false;
   private pendingSave: (() => void) | null = null;
   private written: string;
+  private toldChecked = false;
 
   constructor(
     place: string,
@@ -195,6 +201,37 @@ export class StayState {
     return true;
   }
 
+  markConflictTold(path: string, local: string, other: string): boolean {
+    const told = (this.data.conflictTold ??= {});
+    const [was = "", before = ""] = (told[path] ?? "").split(/\|(.*)/s);
+    const unknown = (tag: string): boolean => tag.startsWith("branch|");
+    if (was === local && (before === other || unknown(before) || unknown(other))) return true;
+    delete told[path];
+    told[path] = `${local}|${other}`;
+    this.flush(true);
+    return false;
+  }
+
+  dropStaleConflictTold(looked: Looked): void {
+    const told = this.data.conflictTold;
+    if (this.toldChecked || told === undefined || looked.drafts === undefined) return;
+    this.toldChecked = true;
+    for (const [path, pair] of Object.entries(told)) {
+      const cut = pair.indexOf("|");
+      const main = looked.repo.get(path);
+      const draft = looked.drafts.byPath.get(path);
+      const others = [main, draft?.blob, draft && `branch|${draft.branch}`, main && `ended|${main}`];
+      if (looked.files.get(path)?.sha === pair.slice(0, cut) && (others.includes(pair.slice(cut + 1)) || (draft && !draft.blob))) continue;
+      this.forgetConflictTold(path);
+    }
+  }
+
+  forgetConflictTold(path: string): void {
+    if (this.data.conflictTold?.[path] === undefined) return;
+    delete this.data.conflictTold[path];
+    this.save();
+  }
+
   private prune(): void {
     capRecord(this.data.seen, MAX_SEEN);
     capByTimestamp(this.data.typed, TYPED_KEPT, (one) => one.at);
@@ -204,6 +241,7 @@ export class StayState {
     capByTimestamp(this.data.deletedAt, MAX_DELETED_AT, (at) => at);
     capByTimestamp(this.data.deletedLocally, MAX_DELETED_AT, (at) => at);
     capByTimestamp(this.data.renameTold, RENAME_TOLD_KEPT, (at) => at);
+    capRecord(this.data.conflictTold, CONFLICT_TOLD_KEPT);
   }
 
   save(): void {

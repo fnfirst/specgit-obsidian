@@ -69,6 +69,7 @@ export class GroupSettle {
     const wait = (): Promise<void> => this.host.deps.pause?.(AGREE_EVERY_MS) ?? new Promise((resume) => window.setTimeout(resume, AGREE_EVERY_MS));
     let said: GitHubSays = "unknown";
     for (let tries = 0; tries < AGREE_TRIES; tries++) {
+      review.invalidateDetails?.(repo, [prNumber]);
       const asked = await review.details(repo, [prNumber]);
       const detail = asked instanceof Map ? asked.get(prNumber) : undefined;
       said = detail === undefined || detail.mergeableState === "unknown" ? "unknown" : detail.mergeableState === "dirty" || detail.behind === true ? "conflict" : "clean";
@@ -79,7 +80,7 @@ export class GroupSettle {
   }
 
   private async report(id: string, outcome: SettleOutcome, open?: (path: string) => void): Promise<void> {
-    await this.host.model.refresh();
+    await this.host.model.refresh({ fresh: true });
     const now = this.host.model.state().groups.find((card) => card.group?.id === id)?.group?.overview;
     if (!now) return;
     const { dialogs } = this.host.deps;

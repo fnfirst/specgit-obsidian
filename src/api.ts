@@ -77,7 +77,7 @@ export class SpecgitApi {
     if (answer.status === 426 || answer.code === PLUGIN_OUTDATED_CODE) {
       this.onOutdated?.(answer.message ?? PLUGIN_OUTDATED_BANNER);
     }
-    if (method === "POST" && (answer.code === "forbidden" || answer.code === "not_found")) this.onWriteRefused?.();
+    if (method === "POST" && (answer.code === "forbidden" || answer.code === "read_only" || answer.code === "not_found")) this.onWriteRefused?.();
     const fastFail = isFastFailResponse(response.headers, answer.body);
     const githubUnavailable = answer.status === 503 || answer.code === GITHUB_UNAVAILABLE_CODE || fastFail;
     const retryAfterMs =

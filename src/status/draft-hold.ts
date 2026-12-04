@@ -9,6 +9,26 @@ interface HeldMove {
   at: number;
   seq: number;
   requestedReviewers?: readonly string[];
+  sawRead: boolean;
+  deferredByLimit: boolean;
+  deferredUntil?: number;
+  recheckedAfterLimit?: boolean;
+}
+
+const RATE_LIMIT_FLOOR_MS = 1_000;
+
+export function activeRateLimitUntil(
+  limitedUntil: number,
+  state: { phase: string; rateLimitedUntil?: number | null },
+  now: number,
+  fallbackMs: number,
+): number | null {
+  const modelUntil =
+    state.phase === "rate-limited"
+      ? Math.max(state.rateLimitedUntil ?? now + fallbackMs, now + Math.min(fallbackMs, RATE_LIMIT_FLOOR_MS))
+      : 0;
+  const until = Math.max(limitedUntil, modelUntil);
+  return until > now ? until : null;
 }
 
 export interface DraftHoldHost {
@@ -18,6 +38,8 @@ export interface DraftHoldHost {
   clearTimer: (handle: unknown) => void;
   recheck: (numbers: readonly number[]) => void;
   onChanged: () => void;
+  rateLimitedUntil?: () => number | null;
+  isReading?: () => boolean;
 }
 
 function uniqueLogins(logins: readonly string[]): string[] {
@@ -101,12 +123,27 @@ export class DraftHold {
     }
   }
 
+  private activeLimit(now: number): number | null {
+    const until = this.host.rateLimitedUntil?.() ?? null;
+    return until !== null && until > now ? until : null;
+  }
+
   private scheduleExpiry(): void {
     this.cancelExpiry();
     if (this.moves.size === 0) return;
     const now = this.host.now();
+    const limitUntil = this.activeLimit(now);
     let earliest = Number.POSITIVE_INFINITY;
-    for (const move of this.moves.values()) earliest = Math.min(earliest, move.at + CHANGE_GRACE_MS);
+    for (const move of this.moves.values()) {
+      const base = move.at + CHANGE_GRACE_MS;
+      const target =
+        limitUntil !== null && limitUntil > base
+          ? limitUntil
+          : move.deferredByLimit && !move.sawRead
+            ? Math.max(base, (move.deferredUntil ?? base) + CHANGE_GRACE_MS)
+            : base;
+      earliest = Math.min(earliest, target);
+    }
     const wait = Math.max(0, earliest - now) + 50;
     this.expiryTimer = this.host.setTimer(() => {
       this.expiryTimer = null;
@@ -132,7 +169,7 @@ export class DraftHold {
     }
     const now = this.host.now();
     const rawWas = this.moves.get(prNumber);
-    const was = rawWas && now - rawWas.at < CHANGE_GRACE_MS ? rawWas : undefined;
+    const was = rawWas && (now - rawWas.at < CHANGE_GRACE_MS || rawWas.deferredByLimit) ? rawWas : undefined;
     const sameSide = was !== undefined && was.isDraft === isDraft;
     const incoming = !isDraft && requestedReviewers && requestedReviewers.length > 0 ? uniqueLogins(requestedReviewers) : undefined;
     const asked = isDraft
@@ -142,7 +179,18 @@ export class DraftHold {
         : sameSide
           ? was.requestedReviewers
           : undefined;
-    const candidate: HeldMove = { isDraft, at: now, seq, ...(asked && asked.length > 0 ? { requestedReviewers: asked } : {}) };
+    const base = now + CHANGE_GRACE_MS;
+    const limitUntil = this.activeLimit(now);
+    const deferredByLimit = limitUntil !== null && limitUntil > base;
+    const candidate: HeldMove = {
+      isDraft,
+      at: now,
+      seq,
+      sawRead: false,
+      deferredByLimit,
+      ...(deferredByLimit ? { deferredUntil: limitUntil } : {}),
+      ...(asked && asked.length > 0 ? { requestedReviewers: asked } : {}),
+    };
     const existing = facts.get(prNumber);
     if (!was && !inFlightRead && existing && moveAgrees(existing, candidate)) return false;
     if (sameSide && sameReviewers(was.requestedReviewers, candidate.requestedReviewers)) return false;
@@ -163,26 +211,61 @@ export class DraftHold {
     }
     if (this.moves.size === 0) return false;
     const now = this.host.now();
+    const limitUntil = this.activeLimit(now);
+    const reading = this.host.isReading?.() === true;
     let dropped = false;
-    const staleExpired: number[] = [];
+    let extended = false;
+    const needRecheck: number[] = [];
     for (const [number, move] of [...this.moves]) {
-      const expired = now - move.at >= CHANGE_GRACE_MS;
       const known = settled?.get(number);
-      const agreed = settledSeq !== undefined && settledSeq > move.seq && known !== undefined && moveAgrees(known, move);
-      if (expired || agreed) {
-        if (expired && !agreed) {
-          const latest = known ?? facts.get(number);
-          if (settled === undefined && (!latest || !moveAgrees(latest, move))) staleExpired.push(number);
-        }
+      const postWriteSettled = settledSeq !== undefined && settledSeq > move.seq && known !== undefined;
+      if (postWriteSettled) move.sawRead = true;
+      const agreed = postWriteSettled && moveAgrees(known, move);
+      if (agreed) {
         this.moves.delete(number);
         dropped = true;
+        continue;
       }
+      const base = move.at + CHANGE_GRACE_MS;
+      if (limitUntil !== null && limitUntil > base) {
+        if (!move.deferredByLimit || limitUntil > (move.deferredUntil ?? 0)) extended = true;
+        move.deferredByLimit = true;
+        move.deferredUntil = Math.max(move.deferredUntil ?? 0, limitUntil);
+        move.sawRead = false;
+        move.recheckedAfterLimit = false;
+        if (now >= base) continue;
+      }
+      if (now < base) continue;
+      if (limitUntil !== null) {
+        if (!move.deferredByLimit || limitUntil > (move.deferredUntil ?? 0)) extended = true;
+        move.deferredByLimit = true;
+        move.deferredUntil = Math.max(move.deferredUntil ?? 0, limitUntil);
+        move.sawRead = false;
+        move.recheckedAfterLimit = false;
+        continue;
+      }
+      if ((move.deferredByLimit || reading) && !move.sawRead) {
+        const since = move.deferredUntil ?? base;
+        if (now - since < CHANGE_GRACE_MS) {
+          if (!reading && !move.recheckedAfterLimit) {
+            move.recheckedAfterLimit = true;
+            needRecheck.push(number);
+          }
+          continue;
+        }
+      }
+      const latest = known ?? facts.get(number);
+      if (settled === undefined && (!latest || !moveAgrees(latest, move))) needRecheck.push(number);
+      this.moves.delete(number);
+      dropped = true;
     }
     if (dropped) {
       if (this.moves.size === 0) this.cancelTimers();
       else this.scheduleExpiry();
+    } else if (extended) {
+      this.scheduleExpiry();
     }
-    if (staleExpired.length > 0) this.host.recheck(staleExpired);
+    if (needRecheck.length > 0) this.host.recheck(needRecheck);
     return dropped;
   }
 

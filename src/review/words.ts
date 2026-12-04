@@ -189,11 +189,12 @@ export function changesWords(context: ChangesContext): ChangesWords {
   }
 }
 
-export type NotLiveWhy = "read-only" | "revoked" | "unreachable" | "deleted" | "full" | "timeout" | "behind";
+export type NotLiveWhy = "read-only" | "revoked" | "github-reconnect" | "unreachable" | "deleted" | "full" | "timeout" | "behind";
 
 export const NOT_LIVE = {
   readOnly: (repo: string): string => `You can read ${repo} but not change it, so your edits stay in this vault. Ask an owner of the repository for write access.`,
   revoked: "specgit's sign-in to GitHub has stopped working. Sign in again to fix it.",
+  githubReconnect: "GitHub access needs to be reconnected in specgit Settings, then try again.",
   unreachable: "specgit can't connect to the live note right now. Your edits stay in this vault.",
   full: "Too many live notes are open. Close another note to connect this one.",
   timeout: "Taking longer to connect live. Stay connected is still saving your edits.",

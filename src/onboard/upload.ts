@@ -123,8 +123,10 @@ export class VaultUpload {
       try {
         entries.set(path, await this.hashEntry(path, size, plan));
       } catch (error) {
+        if (!deps.isCurrent()) return this.stopped();
         return this.leftOrFailed(path, error);
       }
+      if (!deps.isCurrent()) return this.stopped();
       deps.progress({ kind: "reading", done: entries.size, total: plan.files.length });
     }
     return plan;
@@ -212,6 +214,7 @@ export class VaultUpload {
       if (typeof plan === "string") return plan;
       const branch = await this.start(repo, plan);
       if (typeof branch === "string") return branch;
+      if (!this.deps.isCurrent()) return this.stopped();
       const paths = plan.files.map((file) => file.path);
       const send = paths.filter((path) => branch.files[path] !== entries.get(path)?.sha);
       const deletes = Object.keys(branch.files).filter((path) => !entries.has(path) && !GITHUB_TEMPLATE_FILES.includes(path));
@@ -247,10 +250,12 @@ export class VaultUpload {
     const sized = [...deletes.map((path) => ({ path, size: 0 })), ...send.map((path) => ({ path, size: entries.get(path)?.size ?? 0 }))];
     const removed = new Set(deletes);
     for (const part of packBinaryParts(sized)) {
+      if (!deps.isCurrent()) return this.stopped();
       const files: VaultPackEntry[] = [];
       const blobs: Array<Blob | Uint8Array> = [];
       let batchBytes = 0;
       for (const path of part) {
+        if (!deps.isCurrent()) return this.stopped();
         if (removed.has(path)) {
           files.push({ path, delete: true });
           continue;
@@ -259,14 +264,17 @@ export class VaultUpload {
         try {
           blob = path === ".gitignore" ? new TextEncoder().encode(plan.gitignore) : deps.readBlob ? await deps.readBlob(path) : await deps.read(path);
         } catch (error) {
+          if (!deps.isCurrent()) return this.stopped();
           return this.leftOrFailed(path, error);
         }
+        if (!deps.isCurrent()) return this.stopped();
         const blobSize = ArrayBuffer.isView(blob) ? blob.byteLength : blob.size;
         if (blobSize > VAULT_FILE_MAX_BYTES) {
           entries.delete(path);
           return "again";
         }
         const sha = await hashPayload(blob, (bytes) => deps.blobSha(bytes));
+        if (!deps.isCurrent()) return this.stopped();
         entries.set(path, { sha, size: blobSize });
         batchBytes += blobSize;
         if (blobs.length >= 1 && batchBytes > VAULT_PACK_MAX_BYTES) {
@@ -299,7 +307,7 @@ export class VaultUpload {
   }
 
   private async sendJsonParts(repo: string, plan: VaultPlan, from: string, send: string[], deletes: string[], matching: number): Promise<"sent" | "again" | "ended"> {
-    const { entries } = this;
+    const { deps, entries } = this;
     const state = { workHead: from, done: matching };
     const weights = [
       ...deletes.map((path) => ({ path, weight: vaultWeight("delete", 0) })),
@@ -310,17 +318,21 @@ export class VaultUpload {
     ];
     const removed = new Set(deletes);
     for (const part of packParts(weights)) {
+      if (!deps.isCurrent()) return this.stopped();
       const files: VaultFile[] = [];
       let sentCount = 0;
       for (const path of part) {
+        if (!deps.isCurrent()) return this.stopped();
         if (removed.has(path)) files.push({ path, delete: true });
         else {
           try {
             files.push(await this.fileOf(path, plan));
             sentCount++;
           } catch (error) {
+            if (!deps.isCurrent()) return this.stopped();
             return this.leftOrFailed(path, error);
           }
+          if (!deps.isCurrent()) return this.stopped();
         }
       }
       const asked = await this.request("add", { repo, workHead: state.workHead, files });

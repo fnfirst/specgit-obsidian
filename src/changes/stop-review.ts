@@ -103,12 +103,18 @@ export class StopReview {
         }
         if (failed) return this.host.alert({ title: STOP_REVIEW.failed, description: failure(failed, STOP_REVIEW.failed) });
         model.leftGroup(files.map((file) => file.path), wasChecked);
+        model.change({
+          kind: "gone",
+          prNumbers: overview.prNumber > 0 ? [overview.prNumber] : [],
+          paths: [],
+          groupIds: [id],
+        });
         for (const { row } of taken) {
           this.host.forget(row.change.path);
           model.learnSent(row.change.path, null);
           model.learn(row.change.path, { reviewBranch: null, pr: null });
         }
-        void model.refresh();
+        void model.refresh({ fresh: true });
         deps.dialogs.toast(STOP_REVIEW.done.title, STOP_REVIEW.done.description);
       },
       { words: STOP_REVIEW.busy, paths: files.map((file) => file.path) },

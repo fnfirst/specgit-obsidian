@@ -4,7 +4,7 @@ import type { SpecgitBinaryFetch } from "../auth/binary-fetch";
 import type { AuthEvent } from "../auth/session";
 import { MARK_ICON } from "../brand/mark";
 import { gitBlobSha } from "../changes/blob-sha";
-import { hashVaultBinary, readVaultBinaryBlob } from "../disk/vault-binary";
+import { hashVaultBinary, readVaultBinaryBlob, STREAM_HASH_THRESHOLD } from "../disk/vault-binary";
 import { openExternalUrl } from "../links";
 import { showNotice, showNoticeWithAction, showProgress } from "../notices";
 import { VaultOnboarding } from "./flow";
@@ -30,7 +30,7 @@ export interface OnboardSetupDeps {
 
 type Sized = { path: string; size: number };
 
-function vaultReads(app: App): Pick<UploadDeps, "listed" | "config" | "ownGitignore" | "read" | "hashFile" | "readBlob" | "configDir"> {
+export function vaultReads(app: App): Pick<UploadDeps, "listed" | "config" | "ownGitignore" | "read" | "hashFile" | "readBlob" | "configDir"> {
   const { vault } = app;
   const { adapter, configDir } = vault;
   const isVaultFile = (path: string): boolean => !path.startsWith(`${configDir}/`) && path !== ".gitignore";
@@ -50,7 +50,13 @@ function vaultReads(app: App): Pick<UploadDeps, "listed" | "config" | "ownGitign
       return new Uint8Array(file ? await vault.readBinary(file) : await adapter.readBinary(path));
     },
     hashFile: async (path, size) => (isVaultFile(path) ? hashVaultBinary(app, path, size) : gitBlobSha(await adapter.readBinary(path))),
-    readBlob: async (path) => (isVaultFile(path) ? readVaultBinaryBlob(app, path) : new Uint8Array(await adapter.readBinary(path))),
+    readBlob: async (path) => {
+      if (!isVaultFile(path)) return new Uint8Array(await adapter.readBinary(path));
+      const file = vault.getFileByPath(path);
+      if (!file) throw new Error("gone");
+      if (file.stat.size > STREAM_HASH_THRESHOLD) return readVaultBinaryBlob(app, path);
+      return new Uint8Array(await vault.readBinary(file));
+    },
   };
 }
 

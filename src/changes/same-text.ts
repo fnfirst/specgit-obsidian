@@ -68,41 +68,10 @@ export async function sameAsRepo(deps: SameTextDeps, path: string, doc: Document
   return sameFileText(path, theirs, text) ? "same" : "differs";
 }
 
+export { BLOB_CACHE_MAX, BlobCache } from "./blob-cache";
+
 export const SAME_PER_LOOK = 24;
-export const BLOB_CACHE_MAX = 200;
 const AT_ONCE = 4;
-
-export class BlobCache {
-  private readonly entries = new Map<string, string>();
-
-  constructor(private readonly max = BLOB_CACHE_MAX) {}
-
-  get(key: string): string | undefined {
-    const hit = this.entries.get(key);
-    if (hit === undefined) return undefined;
-    this.entries.delete(key);
-    this.entries.set(key, hit);
-    return hit;
-  }
-
-  has(key: string): boolean {
-    return this.entries.has(key);
-  }
-
-  set(key: string, value: string): void {
-    this.entries.delete(key);
-    this.entries.set(key, value);
-    while (this.entries.size > this.max) {
-      const oldest = this.entries.keys().next().value;
-      if (oldest === undefined) break;
-      this.entries.delete(oldest);
-    }
-  }
-
-  get size(): number {
-    return this.entries.size;
-  }
-}
 
 export interface SettleSameness {
   files: ReadonlyMap<string, CacheEntry>;

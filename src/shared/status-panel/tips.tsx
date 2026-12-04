@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { StatusPillState } from "../review-flow";
 import { positionCard } from "./place-card";
 
 const HOVER_MS = 500;
+const OVERLAYS = '[role="menu"], [role="dialog"], [aria-modal="true"], .menu, .modal-container';
+const overlayOpen = (anchor: HTMLElement): boolean => anchor.ownerDocument.querySelector(OVERLAYS) !== null;
+const LEAVE_MS = 180;
 const CARD_WIDTH = 264;
 
 export type TipPicture = "ladder" | "join" | "group" | "changes" | "held";
@@ -34,6 +37,7 @@ export interface TipHandlers {
   onPointerDown: (event: PointerLike) => void;
   onPointerUp: (event: PointerLike) => void;
   onPointerCancel: () => void;
+  onKeyDown: (event: { key: string }) => void;
   onFocus: (event: { currentTarget: HTMLElement }) => void;
   onBlur: () => void;
   "data-sp-tip": string;
@@ -46,19 +50,31 @@ export interface Tips {
   toggle: (anchor: HTMLElement, key: string, content: TipContent) => void;
   openAt: (anchor: HTMLElement, key: string, content: TipContent) => void;
   hide: () => void;
+  restoreFocus: (el: HTMLElement) => void;
+  restoreAfter: <T>(answer: Promise<T>, root: { current: HTMLElement | null }) => Promise<T>;
+  holdOpen: () => void;
+  scheduleClose: () => void;
 }
 
 export function useTips(rootRef: { current: HTMLElement | null }): Tips {
   const id = useId();
   const [open, setOpen] = useState<OpenTip | null>(null);
   const timer = useRef(0);
+  const leaveTimer = useRef(0);
+  const restoring = useRef(false);
   const pending = useRef<{ anchor: HTMLElement; key: string } | null>(null);
+
+  const clearLeave = useCallback(() => {
+    window.clearTimeout(leaveTimer.current);
+    leaveTimer.current = 0;
+  }, []);
 
   const hide = useCallback(() => {
     window.clearTimeout(timer.current);
+    clearLeave();
     pending.current = null;
     setOpen(null);
-  }, []);
+  }, [clearLeave]);
   useEffect(() => {
     if (open && (!open.anchor.isConnected || open.anchor.getAttribute("data-sp-tip") !== open.key)) hide();
     if (pending.current && (!pending.current.anchor.isConnected || pending.current.anchor.getAttribute("data-sp-tip") !== pending.current.key)) {
@@ -68,17 +84,55 @@ export function useTips(rootRef: { current: HTMLElement | null }): Tips {
   });
   const later = useCallback((ms: number, anchor: HTMLElement, key: string, run: () => void) => {
     window.clearTimeout(timer.current);
+    clearLeave();
     pending.current = { anchor, key };
     timer.current = window.setTimeout(() => {
       pending.current = null;
-      if (!anchor.isConnected || anchor.getAttribute("data-sp-tip") !== key) return;
+      if (!anchor.isConnected || anchor.getAttribute("data-sp-tip") !== key || overlayOpen(anchor)) return;
       run();
     }, ms);
-  }, []);
+  }, [clearLeave]);
   useEffect(() => () => {
     window.clearTimeout(timer.current);
+    window.clearTimeout(leaveTimer.current);
     pending.current = null;
   }, []);
+
+  const scheduleClose = useCallback(() => {
+    clearLeave();
+    leaveTimer.current = window.setTimeout(() => {
+      leaveTimer.current = 0;
+      setOpen((now) => (now?.pinned ? now : null));
+    }, LEAVE_MS);
+  }, [clearLeave]);
+
+  const restoreFocus = useCallback((el: HTMLElement) => {
+    restoring.current = true;
+    try {
+      el.focus();
+    } finally {
+      restoring.current = false;
+    }
+  }, []);
+
+  const restoreAfter = useCallback(
+    <T,>(answer: Promise<T>, root: { current: HTMLElement | null }): Promise<T> => {
+      const opener = root.current?.ownerDocument.activeElement as HTMLElement | null;
+      void answer.then(() => {
+        hide();
+        if (opener && opener.isConnected && root.current?.contains(opener)) restoreFocus(opener);
+      }, () => undefined);
+      return answer;
+    },
+    [hide, restoreFocus],
+  );
+
+  const dismiss = useCallback(() => {
+    window.clearTimeout(timer.current);
+    clearLeave();
+    pending.current = null;
+    setOpen((now) => (now?.pinned ? now : null));
+  }, [clearLeave]);
 
   const place = useCallback((anchor: HTMLElement, key: string, content: TipContent, pinned: boolean): OpenTip => ({ key, anchor, content, pinned }), []);
 
@@ -97,7 +151,12 @@ export function useTips(rootRef: { current: HTMLElement | null }): Tips {
       if (rootRef.current?.contains(event.target as Node | null)) hide();
     };
     window.addEventListener("scroll", onScroll, true);
+    const onClick = (event: Event) => {
+      if (!open.pinned && open.anchor.contains(event.target as Node | null)) hide();
+    };
+    window.addEventListener("click", onClick, true);
     return () => {
+      window.removeEventListener("click", onClick, true);
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("pointerdown", onDown, true);
       window.removeEventListener("scroll", onScroll, true);
@@ -109,6 +168,7 @@ export function useTips(rootRef: { current: HTMLElement | null }): Tips {
       "data-sp-tip": key,
       onPointerEnter: (event) => {
         if (event.pointerType === "touch") return;
+        clearLeave();
         const anchor = event.currentTarget;
         later(HOVER_MS, anchor, key, () => setOpen(place(anchor, key, content, false)));
       },
@@ -116,35 +176,53 @@ export function useTips(rootRef: { current: HTMLElement | null }): Tips {
         if (event.pointerType === "touch") return;
         window.clearTimeout(timer.current);
         pending.current = null;
-        setOpen((now) => (now?.pinned ? now : null));
+        if (content.link) scheduleClose();
+        else setOpen((now) => (now?.pinned ? now : null));
       },
-      onPointerDown: () => undefined,
+      onPointerDown: dismiss,
       onPointerUp: () => undefined,
       onPointerCancel: hide,
+      onKeyDown: (event) => {
+        if (event.key === "Enter" || event.key === " ") dismiss();
+      },
       onFocus: (event) => {
         const anchor = event.currentTarget;
-        if (anchor.matches(":focus-visible")) setOpen(place(anchor, key, content, false));
+        if (anchor.matches(":focus-visible") && !overlayOpen(anchor) && !restoring.current) {
+          clearLeave();
+          setOpen(place(anchor, key, content, false));
+        }
       },
       onBlur: () => {
         window.clearTimeout(timer.current);
         pending.current = null;
-        setOpen((now) => (now?.pinned ? now : null));
+        if (content.link) scheduleClose();
+        else setOpen((now) => (now?.pinned ? now : null));
       },
     }),
-    [hide, later, place],
+    [clearLeave, dismiss, hide, later, place, scheduleClose],
   );
 
   const toggle = useCallback(
     (anchor: HTMLElement, key: string, content: TipContent) => {
       window.clearTimeout(timer.current);
+      clearLeave();
       pending.current = null;
       setOpen((now) => (now?.pinned && now.key === key ? null : place(anchor, key, content, true)));
     },
-    [place],
+    [clearLeave, place],
   );
-  const openAt = useCallback((anchor: HTMLElement, key: string, content: TipContent) => setOpen(place(anchor, key, content, true)), [place]);
+  const openAt = useCallback(
+    (anchor: HTMLElement, key: string, content: TipContent) => {
+      clearLeave();
+      setOpen(place(anchor, key, content, true));
+    },
+    [clearLeave, place],
+  );
 
-  return { open, id, bind, toggle, openAt, hide };
+  return useMemo(
+    () => ({ open, id, bind, toggle, openAt, hide, restoreFocus, restoreAfter, holdOpen: clearLeave, scheduleClose }),
+    [open, id, bind, toggle, openAt, hide, restoreFocus, restoreAfter, clearLeave, scheduleClose],
+  );
 }
 
 const LADDER: readonly StatusPillState[] = ["draft", "in-review", "ready", "published"];
@@ -216,20 +294,57 @@ export function safeTipHref(raw: string): string | null {
   }
 }
 
-export function TipCard({ tip, id, root }: { tip: OpenTip; id: string; root: { current: HTMLElement | null } }) {
+export function TipCard({
+  tip,
+  id,
+  root,
+  onOpenUrl,
+  onPointerEnter,
+  onPointerLeave,
+}: {
+  tip: OpenTip;
+  id: string;
+  root: { current: HTMLElement | null };
+  onOpenUrl?: (url: string) => void;
+  onPointerEnter?: () => void;
+  onPointerLeave?: () => void;
+}) {
   const card = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (card.current) positionCard(card.current, tip.anchor, root.current);
   }, [tip, root]);
   const linkHref = tip.content.link ? safeTipHref(tip.content.link.href) : null;
+  const interactive = linkHref !== null;
   return (
-    <div ref={card} id={id} role="tooltip" className="sp-tip" data-sp-tip={tip.key} style={{ left: 0, top: 0, width: CARD_WIDTH }}>
+    <div
+      ref={card}
+      id={id}
+      role="tooltip"
+      className={interactive ? "sp-tip sp-tip-interactive" : "sp-tip"}
+      data-sp-tip={tip.key}
+      style={{ left: 0, top: 0, width: CARD_WIDTH }}
+      onPointerEnter={interactive ? onPointerEnter : undefined}
+      onPointerLeave={interactive ? onPointerLeave : undefined}
+    >
       {tip.content.picture ? <Picture content={tip.content} /> : null}
       <div className="sp-tip-name">{tip.content.name}</div>
       <p className="sp-tip-line">{tip.content.line}</p>
       {tip.content.reason ? <p className="sp-tip-reason">{tip.content.reason}</p> : null}
       {tip.content.link && linkHref !== null ? (
-        <a className="sp-tip-link" href={linkHref} target="_blank" rel="noopener noreferrer">
+        <a
+          className="sp-tip-link"
+          href={linkHref}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={
+            onOpenUrl
+              ? (event) => {
+                  event.preventDefault();
+                  onOpenUrl(linkHref);
+                }
+              : undefined
+          }
+        >
           {tip.content.link.label}
         </a>
       ) : null}

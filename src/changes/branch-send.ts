@@ -5,7 +5,7 @@ import { BRANCH_MOVED_AGAIN, DELETED_ON_GITHUB, headOf, MOVED_ATTEMPTS, type Sen
 import type { MainFile } from "../auth/git-copy";
 import type { FlowDeps } from "./flow-deps";
 import type { ChangeRow } from "./model";
-import { mergedWith } from "./note-merge";
+import { type MergeBase, mergedWith } from "./note-merge";
 import { sameFileText } from "./same-text";
 import type { SentMemory } from "./sent-memory";
 
@@ -24,12 +24,16 @@ export function behindOf(refused: Extract<StepResult, { ok: false }>, fallback: 
 
 export const sameAsVault = (path: string, branch: string, vault: string): boolean => toLf(branch) === toLf(vault) || sameFileText(path, branch, vault);
 
-async function forkText(deps: FlowDeps, row: ChangeRow, known: string | undefined): Promise<string | null> {
+async function forkBase(deps: FlowDeps, row: ChangeRow, known: string | undefined): Promise<MergeBase> {
   const branch = known ?? (await deps.review.status(row.doc))?.reviewBranch;
-  if (!branch) return null;
-  const seen = await deps.review.mergePreview(row.doc, branch, deps.publishedBranch);
-  const base = seen.ok ? (seen.body as { baseSource?: unknown } | null)?.baseSource : undefined;
-  return typeof base === "string" && base !== "" ? toLf(base) : null;
+  if (!branch) return { kind: "unknown" };
+  for (let read = 1; read <= 2; read++) {
+    const seen = await deps.review.mergePreview(row.doc, branch, deps.publishedBranch);
+    if (!seen.ok) continue;
+    const base = (seen.body as { baseSource?: unknown } | null)?.baseSource;
+    return typeof base === "string" && base !== "" ? { kind: "known", text: toLf(base) } : { kind: "absent" };
+  }
+  return { kind: "unknown" };
 }
 
 export interface Meeting {
@@ -84,7 +88,9 @@ export async function sendThroughBranch(
         if (plan.how === "from-fork" && from.level !== "level") mine = await from.level(text);
         if (mine === "unreadable") return { ok: false, unreadable: true, message: UNREADABLE(name) };
         if (mine === "deleted") return { ok: false, message: DELETED_ON_GITHUB(name) };
-        const merged = mine === null ? null : await mergedWith(deps, row, mine.text, there.text, plan.how === "merge" ? plan.base : await forkText(deps, row, from.branch), other);
+        const found = plan.how === "merge" ? plan.base : await forkBase(deps, row, from.branch);
+        const given = typeof found === "string" ? found : found.kind === "unknown" && other !== "github" ? ({ kind: "absent" } as const) : found;
+        const merged = mine === null ? null : await mergedWith(deps, row, mine.text, there.text, given, other);
         if (mine === null || merged === null) return { ok: false, held: true };
         body = merged;
         levelledWith = mine.with ?? null;

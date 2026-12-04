@@ -289,10 +289,11 @@ export function notifyOutboundRecorded(input: {
     const action = groupable >= 2 && ports.groupsOn() && !ports.groupsLocked() ? { label: STATUS_BAR.group, run: input.groupHeld } : undefined;
     if (plan.burst !== null) {
       for (const item of plan.hold) if (!item.atStart) burstPaths.add(item.path);
-      const count = burstPaths.size > 0 ? burstPaths.size : plan.burst;
-      const words = STAY_SAID.burst(count);
+      const heldNow = burstPaths.size;
+      const changedAtOnce = plan.burst;
+      const words = STAY_SAID.burst(Math.max(heldNow, changedAtOnce));
       if (burstNotice?.shown()) burstNotice.hide();
-      burstNotice = ports.notify(words, action, { lasting: true }) ?? null;
+      burstNotice = ports.notify(words, action, { lasting: true, pinned: true }) ?? null;
     } else if (burstNotice?.shown()) {
       for (const item of plan.hold) if (!item.atStart) burstPaths.add(item.path);
       burstNotice(STAY_SAID.burst(burstPaths.size));

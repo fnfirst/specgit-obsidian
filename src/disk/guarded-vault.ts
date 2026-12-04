@@ -487,11 +487,23 @@ export function guardedVault(app: App): GuardedVault {
   const { vault, workspace, fileManager } = app;
   const recentCompactCanvas = new Map<string, string>();
   const isCompactJson = (text: string): boolean => !/\r?\n/.test(stripBom(text).trimEnd());
+  const replacedByPlugin = new Map<string, string>();
+  const lagsBehindOwnWrite = (path: string, view: PaneView, disk: string): boolean => {
+    const replaced = replacedByPlugin.get(path);
+    if (replaced === undefined || view.editor === undefined) return false;
+    const shown = stripBom(view.editor.getValue());
+    if (shown === stripBom(toLf(disk))) {
+      replacedByPlugin.delete(path);
+      return false;
+    }
+    return shown === stripBom(replaced);
+  };
   const heldInPane = (path: string, disk: string, confirmed = false): boolean => {
     let held = false;
     workspace.iterateAllLeaves((leaf) => {
       const view = leaf.view as PaneView;
       if (view.file?.path !== path) return;
+      if (lagsBehindOwnWrite(path, view, disk)) return;
       if (viewHeld(view, disk, confirmed)) held = true;
     });
     return held;
@@ -544,6 +556,7 @@ export function guardedVault(app: App): GuardedVault {
         return vault.getFileByPath(path) ? "refused" : "gone";
       }
       if (refused) return "refused";
+      if (writtenText !== null && beforeText !== null && !/\.canvas$/i.test(path) && writtenText !== beforeText) replacedByPlugin.set(path, toLf(beforeText));
       if (writtenText !== null && beforeText !== null && /\.canvas$/i.test(path)) {
         const syncedText = writtenText;
         const priorText = beforeText;
@@ -600,6 +613,7 @@ export function guardedVault(app: App): GuardedVault {
       try {
         await ensureFolder(to);
         await vault.rename(file, to);
+        replacedByPlugin.delete(from);
         suppressCanvasRenameRewrite(app, from, to);
         for (const { view, disk } of cleanOpenCanvases) {
           cancelCanvasSave(view);
@@ -619,6 +633,7 @@ export function guardedVault(app: App): GuardedVault {
       if (!file || !mayTrash(current, expectedSha, () => heldInPane(path, current ?? ""))) return false;
       try {
         await fileManager.trashFile(file);
+        replacedByPlugin.delete(path);
         return true;
       } catch {
         return false;

@@ -69,6 +69,7 @@ export interface PanelComments {
 export interface RateLimitNotice {
   retryAfterMs: number | null;
   until: number | null;
+  tryAgain?: () => void;
 }
 
 export type TabContents = Partial<Record<TabId, ComponentChildren>>;
@@ -79,13 +80,42 @@ export interface PanelTabs {
   rateLimit?: () => RateLimitNotice | null;
 }
 
-function rateLimitWords(notice: RateLimitNotice): string {
-  const ms = notice.until !== null ? Math.max(0, notice.until - Date.now()) : (notice.retryAfterMs ?? 0);
+function rateLimitWords(notice: RateLimitNotice, now = Date.now()): string {
+  const ms = notice.until !== null ? Math.max(0, notice.until - now) : (notice.retryAfterMs ?? 0);
   if (ms >= 60_000) {
     const mins = Math.max(1, Math.round(ms / 60_000));
     return `GitHub asked specgit to slow down. Trying again in about ${mins} min. Your changes are kept.`;
   }
   return "GitHub asked specgit to slow down. Trying again in a moment. Your changes are kept.";
+}
+
+function RateLimitBanner({ notice, coldStart }: { notice: RateLimitNotice; coldStart: boolean }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const current = Date.now();
+    setNow(current);
+    if (notice.until === null || current >= notice.until) return;
+    const timer = window.setInterval(() => {
+      const next = Date.now();
+      setNow(next);
+      if (notice.until !== null && next >= notice.until) window.clearInterval(timer);
+    }, 1_000);
+    return () => window.clearInterval(timer);
+  }, [notice.until, notice.retryAfterMs]);
+  return (
+    <>
+      <p class="specgit-said" role="status" data-testid="rate-limit-banner">
+        {rateLimitWords(notice, now)}
+      </p>
+      {coldStart && notice.tryAgain && (
+        <div class="specgit-said-actions">
+          <button type="button" class="specgit-button" data-testid="rate-limit-try-again" onClick={notice.tryAgain}>
+            Try again
+          </button>
+        </div>
+      )}
+    </>
+  );
 }
 
 export function Panel({ model, actions, badges = NO_BADGES, comments }: { model: PanelModel; actions: PanelActions; badges?: TabBadges; comments: PanelComments }) {
@@ -123,11 +153,7 @@ export function Panel({ model, actions, badges = NO_BADGES, comments }: { model:
       <Header state={state} actions={actions} cardShowsPeople={tab === "status" && statusTab != null} />
       <Tabs ids={ids} tab={tab} tabs={ALL_TABS} select={model.selectTab} badges={shown} />
       <div class={`specgit-panel-body${statusTab ? " specgit-panel-body-status" : ""}`} role="tabpanel" id={`${ids}-panel`} aria-labelledby={`${ids}-tab-${tab}`}>
-        {tab === "status" && limited !== null && (
-          <p class="specgit-said" role="status" data-testid="rate-limit-banner">
-            {rateLimitWords(limited)}
-          </p>
-        )}
+        {tab === "status" && limited !== null && <RateLimitBanner notice={limited} coldStart={statusTab == null} />}
         {tab === "status" && note !== null && cameIn !== null && (
           <p class="specgit-said" role="status">
             <span>{cameInWords(cameIn)}</span>
@@ -177,6 +203,13 @@ function NotLiveWhy({ status, actions, outdated }: { status: PanelState["status"
         <>
           <p class="specgit-hint" data-testid="not-live-why">{NOT_LIVE.revoked}</p>
           <button type="button" class="specgit-button is-primary" onClick={actions.signIn}>{NOT_LIVE.signIn}</button>
+        </>
+      );
+    case "github-reconnect":
+      return (
+        <>
+          <p class="specgit-hint" data-testid="not-live-why">{NOT_LIVE.githubReconnect}</p>
+          <Retrying at={retryAt} disableUntil={bridgeRetryAt} tryNow={actions.tryNow} />
         </>
       );
     case "full":

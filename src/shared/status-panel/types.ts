@@ -108,6 +108,7 @@ export interface StatusPinned extends StatusPeople {
   tipPeople?: readonly string[];
   note?: string;
   warning?: string;
+  site?: { state: "building" | "ready" | "failed"; label: string; link: string | null; url: string | null; tip: string };
   groupId?: string;
   hasReview?: boolean;
   draft?: boolean;
@@ -129,6 +130,13 @@ export interface StatusPinned extends StatusPeople {
   approved?: boolean;
   leftOut?: { pill: string; line: string; add: string; trash: string };
   plugin?: { connected: boolean; joining?: boolean; people?: number; action?: PluginLiveAction };
+}
+
+export type StatusTarget = string;
+
+export interface StatusDoing {
+  target: StatusTarget;
+  words: string;
 }
 
 export type PinnedMenuItem = "open-in-specgit" | "copy-link" | "discard" | "view-on-github";
@@ -169,7 +177,7 @@ export type PanelAction =
   | { type: "fold-item"; fold: "newer"; id: string; action: "open" | "see-github" }
   | { type: "retry" };
 
-export type ActionAnswer = { groupId?: string } | void;
+export type ActionAnswer = { groupId?: string; stayed?: true } | void;
 
 export interface StatusNotice {
   done: number;
@@ -196,10 +204,10 @@ export interface StatusPanelModel {
   offline?: boolean;
   rateLimited?: string | null;
   busy?: boolean;
-  running?: StatusRunning;
+  doing?: StatusDoing;
+  failed?: boolean;
   copying?: { done: number; total: number };
   countsIncomplete?: boolean;
-  savingPaths?: ReadonlySet<string>;
   groupsOff?: boolean;
   cardOnly?: boolean;
   grouping?: {
@@ -218,7 +226,7 @@ export interface StatusPanelModel {
   githubStatus?: GithubStatusSnapshot | null;
   start?: PanelStart;
   onChecked?: (ids: readonly string[]) => void;
-  onAction: (action: PanelAction) => void | Promise<ActionAnswer>;
+  onAction: (action: PanelAction) => ActionAnswer | Promise<ActionAnswer>;
 }
 
 export interface PanelMenuItem {
@@ -231,6 +239,7 @@ export interface PanelMenuItem {
 
 export interface ConfirmQuestion {
   title: string;
+  body?: string;
   choices: readonly { id: string; label: string; primary?: boolean }[];
 }
 

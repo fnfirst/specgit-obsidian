@@ -1,7 +1,9 @@
+import { comparedOf, type VaultStates } from "../changes/vault-state";
+import { viewsOf } from "../changes/vault-since";
 import { CATCH_UP, type CatchUpPreview, isGroupBranch, isIncompleteInFlight, isViewersBranch, sameLogin, withViewerSaveEntries, type InFlightBranch, type InFlightResponse, type SaverStatus } from "../shared/review-flow";
 import type { ReviewFacts } from "../shared/status-panel";
 import type { Dialogs } from "../changes/flow-deps";
-import type { ChangeRow, ChangesState, Looked } from "../changes/model";
+import type { ChangeRow, ChangesModel, ChangesState, Looked } from "../changes/model";
 import { type DocumentRef, noteName } from "../mapping";
 import { CATCH_UP_HERE } from "../review/words";
 import { phaseOf, type NoteStatus } from "../status";
@@ -319,6 +321,10 @@ interface SeenDraftHead {
   headSha: string | null;
 }
 
+export function reviewNumbersAt(model: Pick<ChangesModel, "row" | "unchangedRow" | "flightAnswer">, path: string): Array<number | undefined> {
+  return [model.row(path)?.entry?.prNumber ?? model.unchangedRow(path)?.entry?.prNumber, ...(model.flightAnswer?.()?.paths[path] ?? []).map((one) => one.prNumber)];
+}
+
 export function viewerBranchOf(flight: InFlightResponse | null, path: string, viewer: string): InFlightBranch | null {
   const raw = flight?.paths[path];
   if (!raw || raw.length === 0) return null;
@@ -330,25 +336,177 @@ export function viewerBranchOf(flight: InFlightResponse | null, path: string, vi
   return null;
 }
 
+const SEEN_HEADS = 20;
+
+interface Landing {
+  head: string;
+  main: string | undefined;
+  before: ReadonlySet<string>;
+}
+
+class ConflictGate {
+  private readonly landed = new Map<number, Landing>();
+  private readonly seen = new Map<number, string[]>();
+
+  clear(): void {
+    this.landed.clear();
+    this.seen.clear();
+  }
+
+  landedAny(): boolean {
+    return this.landed.size > 0;
+  }
+
+  signature(): string {
+    return [...this.landed].map(([number, one]) => `${number}:${one.head}:${one.main ?? ""}`).join(",");
+  }
+
+  see(number: number, ...heads: ReadonlyArray<string | null | undefined>): void {
+    let list = this.seen.get(number);
+    for (const head of heads) {
+      if (typeof head !== "string" || head === "") continue;
+      if (list === undefined) {
+        list = [];
+        this.seen.set(number, list);
+      }
+      if (!list.includes(head)) list.push(head);
+    }
+    if (list !== undefined && list.length > SEEN_HEADS) list.splice(0, list.length - SEEN_HEADS);
+  }
+
+  land(number: number, head: string, main: string | undefined): void {
+    const before = new Set(this.seen.get(number) ?? []);
+    const again = this.landed.get(number);
+    if (again !== undefined && again.head === head) {
+      this.landed.set(number, { head, main: main ?? again.main, before: again.before });
+      return;
+    }
+    this.landed.set(number, { head, main, before });
+  }
+
+  admits(number: number, head: string | null | undefined, mainBlob?: string): boolean {
+    const landing = this.landed.get(number);
+    if (landing === undefined) return true;
+    if (typeof head === "string" && head !== "") {
+      if (head === landing.head && mainBlob !== undefined && mainBlob === landing.main) return false;
+      if (head === landing.head || !landing.before.has(head)) return true;
+    }
+    return mainBlob !== undefined && landing.main !== undefined && mainBlob !== landing.main;
+  }
+}
+
+export function draftSigsOf(flight: InFlightResponse | null | undefined): Map<number, string> | null {
+  const paths = flight?.paths;
+  if (!paths) return null;
+  const grouped = new Map<number, string[]>();
+  for (const path in paths) {
+    for (const one of paths[path]!) {
+      if (one.prNumber === undefined || one.prNumber <= 0) continue;
+      const list = grouped.get(one.prNumber);
+      const item = `${path}\0${one.docBlobSha ?? ""}\0${one.lastCommitAt ?? ""}`;
+      if (list) list.push(item);
+      else grouped.set(one.prNumber, [item]);
+    }
+  }
+  const sigs = new Map<number, string>();
+  for (const [number, list] of grouped) sigs.set(number, list.sort().join("\n"));
+  return sigs;
+}
+
+export function vaultConflictViews(
+  vault: VaultStates | null,
+  rowOf: (path: string) => ChangeRow | undefined,
+  trackers: ControllerTrackers,
+): { both: Set<string>; views: Map<string, readonly ("github" | "difference")[]> } {
+  const both = new Set<string>();
+  const views = new Map<string, readonly ("github" | "difference")[]>();
+  if (vault) {
+    for (const file of vault.files.values()) {
+      const compared = comparedOf(file.state);
+      if (compared?.kind !== "both") continue;
+      if (!compared.baseUnknown && !rowOf(file.path)?.entry) both.add(file.path);
+      views.set(file.path, viewsOf(compared).flatMap((one) => (one === "github" || one === "difference" ? [one] : [])));
+    }
+  }
+  for (const conflictPath of trackers.previewConflictPaths((one) => {
+    const prNumber = rowOf(one)?.entry?.prNumber;
+    return prNumber === undefined ? undefined : { prNumber };
+  })) {
+    both.add(conflictPath);
+  }
+  return { both, views };
+}
+
+export function isStepDone(state: ChangesState, step: "submit" | "publish", id: string, publishedBefore?: ReadonlySet<string>): boolean {
+  const row = id.startsWith("g:") ? state.groups.find((card) => `g:${card.group?.id}` === id) : state.rows.find((one) => one.change.path === id);
+  if (step === "publish") {
+    if (row === undefined) return true;
+    if (publishedBefore?.has(id)) return false;
+    return state.published.some((one) => one.change.path === id);
+  }
+  return row?.entry !== null && row?.entry !== undefined && !row.entry.isDraft;
+}
+
 export class ControllerTrackers {
   private readonly seenDraftHeads = new Map<string, SeenDraftHead>();
   private readonly newerMissingDrafts = new Set<string>();
   private readonly confirmedConflicts = new Map<number, string>();
   private readonly persistedBurstHolds = new Map<string, { hold: string; sha: string }>();
+  private restating: Set<string> | null = null;
+  private lastStay: boolean | null = null;
+  private looksSinceToggle = 0;
   private readonly previewConflicts = new Map<string, { prNumber: number; draftSig: string }>();
+  private readonly gate = new ConflictGate();
+  private readonly pendingConflictClear = new Map<string, number>();
+  private readonly lastFlightMergeable = new Map<number, string | null | undefined>();
   private lastFlightSig = "";
 
   clear(): void {
+    this.gate.clear();
     this.seenDraftHeads.clear();
     this.newerMissingDrafts.clear();
     this.confirmedConflicts.clear();
     this.persistedBurstHolds.clear();
+    this.restating = null;
     this.previewConflicts.clear();
+    this.pendingConflictClear.clear();
+    this.lastFlightMergeable.clear();
     this.lastFlightSig = "";
   }
 
   flightSignature(): string {
     return this.lastFlightSig;
+  }
+
+  noteLanded(numbers: ReadonlyArray<number | undefined>, head: string, main: string | undefined, then: () => void): void {
+    for (const number of new Set(numbers)) {
+      if (number === undefined || number <= 0) continue;
+      this.gate.land(number, head, main);
+      this.confirmedConflicts.delete(number);
+      for (const [path, one] of this.previewConflicts) if (one.prNumber === number) this.previewConflicts.delete(path);
+      for (const [path, pending] of this.pendingConflictClear) if (pending === number) this.pendingConflictClear.delete(path);
+    }
+    then();
+  }
+
+  gateSignature(): string {
+    return this.gate.signature();
+  }
+
+  gated(flight: InFlightResponse | null): InFlightResponse | null {
+    if (!flight || !this.gate.landedAny()) return flight;
+    let paths: Record<string, InFlightBranch[]> | null = null;
+    for (const path in flight.paths) {
+      const entries = flight.paths[path]!;
+      if (!entries.some((one) => this.droppedDirty(one))) continue;
+      if (paths === null) paths = { ...flight.paths };
+      paths[path] = entries.map((one) => (this.droppedDirty(one) ? { ...one, prMergeableState: null } : one));
+    }
+    return paths === null ? flight : { ...flight, paths };
+  }
+
+  private droppedDirty(one: InFlightBranch): boolean {
+    return one.prNumber !== undefined && one.prMergeableState === "dirty" && !this.gate.admits(one.prNumber, one.prMergeableHeadSha);
   }
 
   trackFlight(
@@ -358,19 +516,34 @@ export class ControllerTrackers {
     sentSha: ((path: string) => string | null) | undefined,
     draftSigs: ReadonlyMap<number, string>,
     isPaused?: (path: string) => boolean,
-  ): void {
+    keepPath?: (prNumber: number) => string | null,
+  ): { cleared: boolean; deferred: string[] } {
     if (!flight) {
       this.lastFlightSig = "";
-      return;
+      this.lastFlightMergeable.clear();
+      return { cleared: false, deferred: [] };
     }
     const activePaths = new Set<string>();
+    const activePrs = new Set<number>();
     const sigParts: string[] = [];
+    let cleared = false;
+    const deferred: string[] = [];
     for (const path in flight.paths) {
       const entry = viewerBranchOf(flight, path, viewer);
       if (!entry) continue;
       activePaths.add(path);
-      if (entry.prNumber !== undefined && entry.prNumber > 0 && entry.prMergeableState === "dirty") {
-        this.confirmedConflicts.set(entry.prNumber, draftSigs.get(entry.prNumber) ?? "");
+      if (entry.prNumber !== undefined && entry.prNumber > 0) {
+        activePrs.add(entry.prNumber);
+        this.gate.see(entry.prNumber, entry.prHeadSha, entry.prMergeableHeadSha);
+        const prevMergeable = this.lastFlightMergeable.get(entry.prNumber);
+        this.lastFlightMergeable.set(entry.prNumber, entry.prMergeableState);
+        if (entry.prMergeableState === "dirty") {
+          if (this.gate.admits(entry.prNumber, entry.prMergeableHeadSha)) this.confirmedConflicts.set(entry.prNumber, draftSigs.get(entry.prNumber) ?? "");
+        } else if (entry.prMergeableState === "clean" && prevMergeable !== "clean") {
+          if (this.clearConflictForPr(entry.prNumber, keepPath?.(entry.prNumber), (one) => deferred.push(one))) {
+            cleared = true;
+          }
+        }
       }
       const blob = entry.docBlobSha ?? null;
       const commitAt = entry.lastCommitAt ?? null;
@@ -399,92 +572,195 @@ export class ControllerTrackers {
           this.seenDraftHeads.set(path, { blob: sent ?? blob, commitAt, headSha });
         }
       }
-      sigParts.push(`${path}\0${blob ?? ""}\0${commitAt ?? ""}\0${headSha ?? ""}\0${entry.prMergeableState ?? ""}\0${this.newerMissingDrafts.has(path) ? "1" : "0"}`);
+      sigParts.push(`${path}\0${blob ?? ""}\0${commitAt ?? ""}\0${headSha ?? ""}\0${entry.prMergeableState ?? ""}\0${entry.prHeadSha ?? ""}\0${entry.prMergeableHeadSha ?? ""}\0${this.newerMissingDrafts.has(path) ? "1" : "0"}`);
     }
     for (const path of [...this.newerMissingDrafts]) {
       if (!activePaths.has(path) || (vaultHas(path) && isPaused?.(path) !== true)) this.newerMissingDrafts.delete(path);
     }
+    for (const prNumber of [...this.lastFlightMergeable.keys()]) {
+      if (!activePrs.has(prNumber)) this.lastFlightMergeable.delete(prNumber);
+    }
     this.lastFlightSig = `${sigParts.sort().join("\n")}${isIncompleteInFlight(flight) ? "\nincomplete" : ""}`;
+    return { cleared, deferred };
+  }
+
+  clearConflictForPr(prNumber: number, keepPath?: string | null, onDefer?: (path: string) => void): boolean {
+    let cleared = this.confirmedConflicts.delete(prNumber);
+    for (const [path, entry] of this.previewConflicts) {
+      if (entry.prNumber !== prNumber) continue;
+      if (keepPath !== undefined && keepPath !== null && path === keepPath) {
+        this.pendingConflictClear.set(path, prNumber);
+        onDefer?.(path);
+        continue;
+      }
+      this.previewConflicts.delete(path);
+      cleared = true;
+    }
+    return cleared;
+  }
+
+  takePendingConflictClear(path: string, prNumber: number): boolean {
+    const stored = this.pendingConflictClear.get(path);
+    if (stored === undefined) return false;
+    this.pendingConflictClear.delete(path);
+    if (stored === prNumber) return true;
+    if (this.previewConflicts.get(path)?.prNumber === stored) this.previewConflicts.delete(path);
+    return false;
+  }
+
+  clearPendingConflict(path: string): boolean {
+    const prNumber = this.pendingConflictClear.get(path);
+    if (prNumber === undefined) return false;
+    this.pendingConflictClear.delete(path);
+    this.clearPreviewConflict(path, prNumber);
+    return true;
+  }
+
+  flushPendingConflictClear(keepPath: string | null): boolean {
+    let flushed = false;
+    for (const [path, prNumber] of [...this.pendingConflictClear]) {
+      if (path === keepPath) continue;
+      this.pendingConflictClear.delete(path);
+      this.clearPreviewConflict(path, prNumber);
+      flushed = true;
+    }
+    return flushed;
   }
 
   isDraftNewer(path: string): boolean {
     return this.newerMissingDrafts.has(path);
   }
 
-  reconcileFact(number: number, fresh: ReviewFacts, draftSig: string): ReviewFacts {
+  reconcileFact(
+    number: number,
+    fresh: ReviewFacts,
+    draftSig: string,
+    onClear?: (deferredPath: string | null) => void,
+    keepPath?: string | null,
+  ): ReviewFacts {
+    this.gate.see(number, fresh.headSha);
+    if ((fresh.mergeableState === "dirty" || fresh.mergeable === false) && !this.gate.admits(number, fresh.headSha)) {
+      return { ...fresh, mergeable: null, mergeableState: "unknown" };
+    }
     if (fresh.mergeableState === "dirty" || fresh.mergeable === false) {
       this.confirmedConflicts.set(number, draftSig);
       return fresh.mergeableState === "dirty" ? fresh : { ...fresh, mergeableState: "dirty" };
     }
     if (fresh.mergeable === true || fresh.mergeableState === "clean") {
-      this.confirmedConflicts.delete(number);
+      let deferred: string | null = null;
+      const cleared = this.clearConflictForPr(number, keepPath, (one) => { deferred = one; });
+      if (cleared || deferred !== null) onClear?.(deferred);
       return fresh;
-    }
-    const rawState = fresh.mergeableState as string | null;
-    const uncomputed =
-      fresh.mergeable === null ||
-      rawState === "unknown" ||
-      rawState === null ||
-      (fresh.mergeable === undefined && (rawState === "behind" || rawState === "draft"));
-    if (uncomputed) {
-      const confirmedSig = this.confirmedConflicts.get(number);
-      if (confirmedSig !== undefined) {
-        if (confirmedSig === draftSig) return { ...fresh, mergeableState: "dirty" };
-        this.confirmedConflicts.delete(number);
-      }
     }
     return fresh;
   }
 
-  applyStickyFacts(facts: ReadonlyMap<number, ReviewFacts>, draftSigs: ReadonlyMap<number, string>): Map<number, ReviewFacts> {
+  private stickyFact(number: number, fact: ReviewFacts): ReviewFacts {
+    if ((fact.mergeableState === "dirty" || fact.mergeable === false) && !this.gate.admits(number, fact.headSha)) {
+      return { ...fact, mergeable: null, mergeableState: "unknown" };
+    }
+    if (fact.mergeableState === "dirty" || fact.mergeable === false) {
+      return fact.mergeableState === "dirty" ? fact : { ...fact, mergeableState: "dirty" };
+    }
+    if (fact.mergeable === true || fact.mergeableState === "clean") return fact;
+    const rawState = fact.mergeableState as string | null;
+    const uncomputed =
+      fact.mergeable === null ||
+      rawState === "unknown" ||
+      rawState === null ||
+      (fact.mergeable === undefined && (rawState === "behind" || rawState === "draft"));
+    if (uncomputed && this.hasConfirmedConflict(number)) {
+      return { ...fact, mergeableState: "dirty" };
+    }
+    return fact;
+  }
+
+  applyStickyFacts(facts: ReadonlyMap<number, ReviewFacts>): Map<number, ReviewFacts> {
     const out = new Map<number, ReviewFacts>();
     for (const [number, fact] of facts) {
-      out.set(number, this.reconcileFact(number, fact, draftSigs.get(number) ?? ""));
+      out.set(number, this.stickyFact(number, fact));
     }
     return out;
   }
 
-  hasConfirmedConflict(prNumber: number, draftSig: string): boolean {
-    const confirmedSig = this.confirmedConflicts.get(prNumber);
-    if (confirmedSig === undefined) return false;
-    if (confirmedSig === draftSig) return true;
-    this.confirmedConflicts.delete(prNumber);
+  hasConfirmedConflict(prNumber: number): boolean {
+    return this.confirmedConflicts.has(prNumber);
+  }
+
+  hasMovedConflictSig(path: string, prNumber: number, draftSig: string): boolean {
+    const confirmed = this.confirmedConflicts.get(prNumber);
+    if (confirmed !== undefined) return confirmed !== draftSig;
+    const preview = this.previewConflicts.get(path);
+    return preview !== undefined && preview.prNumber === prNumber && preview.draftSig !== draftSig;
+  }
+
+  hasAnyConflict(prNumber: number): boolean {
+    if (this.confirmedConflicts.has(prNumber)) return true;
+    for (const entry of this.previewConflicts.values()) {
+      if (entry.prNumber === prNumber) return true;
+    }
     return false;
   }
 
-  notePreviewConflict(path: string, prNumber: number, draftSig: string): void {
+  notePreviewConflict(path: string, prNumber: number, draftSig: string, stamp: { reviewTip?: string; mainBlob?: string } = {}): boolean {
+    this.pendingConflictClear.delete(path);
+    this.gate.see(prNumber, stamp.reviewTip);
+    if (!this.gate.admits(prNumber, stamp.reviewTip, stamp.mainBlob)) {
+      this.confirmedConflicts.delete(prNumber);
+      this.previewConflicts.delete(path);
+      return false;
+    }
     this.confirmedConflicts.set(prNumber, draftSig);
     this.previewConflicts.set(path, { prNumber, draftSig });
+    return true;
   }
 
   clearPreviewConflict(path: string, prNumber?: number): void {
+    this.pendingConflictClear.delete(path);
     if (prNumber !== undefined) this.confirmedConflicts.delete(prNumber);
     this.previewConflicts.delete(path);
   }
 
-  previewConflictPaths(rowOf: (path: string) => { prNumber?: number } | undefined, draftSigs: ReadonlyMap<number, string>): string[] {
+  previewConflictPaths(rowOf: (path: string) => { prNumber?: number } | undefined): string[] {
     const out: string[] = [];
-    for (const [path, { prNumber, draftSig }] of this.previewConflicts) {
+    for (const [path, { prNumber }] of this.previewConflicts) {
       const row = rowOf(path);
-      if (row?.prNumber === prNumber && (draftSigs.get(prNumber) ?? "") === draftSig) out.push(path);
+      if (row?.prNumber === prNumber) out.push(path);
     }
     return out;
+  }
+
+  stayState(stay: boolean): void {
+    if (this.lastStay === stay) return;
+    const turnedOn = this.lastStay === false && stay;
+    this.lastStay = stay;
+    this.looksSinceToggle = 0;
+    this.restating = turnedOn ? new Set(this.persistedBurstHolds.keys()) : null;
+  }
+
+  lookedOnce(): void {
+    if (this.restating === null) return;
+    this.looksSinceToggle += 1;
+    if (this.looksSinceToggle >= 2) this.restating = null;
   }
 
   effectiveHold(path: string, liveHold: string | null, stay: boolean, unsentSha: string | null): string | null {
     if (isBurstHold(liveHold)) {
       this.persistedBurstHolds.set(path, { hold: liveHold!, sha: unsentSha ?? "" });
+      this.restating?.delete(path);
       return liveHold;
     }
     if (liveHold !== null) {
       this.persistedBurstHolds.delete(path);
+      this.restating?.delete(path);
       return liveHold;
     }
-    if (!stay && unsentSha !== null) {
+    if (unsentSha !== null && (!stay || this.restating?.has(path) === true)) {
       const saved = this.persistedBurstHolds.get(path);
       if (saved && saved.sha === unsentSha) return saved.hold;
     }
     this.persistedBurstHolds.delete(path);
+    this.restating?.delete(path);
     return null;
   }
 }

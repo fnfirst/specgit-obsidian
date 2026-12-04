@@ -1,4 +1,4 @@
-import { Menu } from "obsidian";
+import { Menu, type MenuItem } from "obsidian";
 
 export interface MenuLine {
   label: string;
@@ -22,8 +22,10 @@ export function openMenu(under: HTMLElement, lines: ReadonlyArray<MenuLine | typ
     }
     menu.addItem((item) => {
       item.setTitle(line.label);
-      if (line.run === undefined) item.setIsLabel(true);
-      else item.onClick(line.run);
+      if (line.run === undefined) {
+        item.setIsLabel(true);
+        (item as MenuItem & { dom?: HTMLElement }).dom?.classList.add("specgit-menu-reason");
+      } else item.onClick(line.run);
       if (line.disabled === true) item.setDisabled(true);
       if (line.danger === true) item.setWarning(true);
     });

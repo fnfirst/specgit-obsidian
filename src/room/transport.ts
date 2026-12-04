@@ -1,6 +1,7 @@
 import { WebSocketStatus } from "@hocuspocus/provider";
 import type { Awareness } from "y-protocols/awareness";
 import type * as Y from "yjs";
+import { retryAfterFromError } from "../api/retry-after";
 import { AuthError } from "../auth/errors";
 import type { BridgeReason, RoomTokenAnswer } from "../auth/token-source";
 import type { DocumentRef } from "../mapping";
@@ -42,6 +43,7 @@ interface TokenEvents {
   outdated(message: string): void;
   steps(steps: RoomSteps | null): void;
   bridgeHint(hint: BridgeHint | null): void;
+  retryAfter(ms: number): void;
 }
 
 function hintOfToken(token: RoomTokenAnswer): BridgeHint | null {
@@ -77,6 +79,8 @@ function tokensFor(
       if (error instanceof AuthError && (error.code === "room_ended" || error.code === "signed_out")) on.startOver();
       if (error instanceof AuthError && error.code === "document_deleted") on.deleted();
       if (error instanceof AuthError && error.code === "plugin_outdated") on.outdated(error.message);
+      const waitMs = retryAfterFromError(error);
+      if (waitMs !== undefined) on.retryAfter(waitMs);
       throw error;
     }
     const sub = tokenSub(fresh.token);
@@ -125,6 +129,7 @@ class HocuspocusTransport implements Transport {
   private rejoining: number | null = null;
   private budgetSettle: number | null = null;
   private connectOnClose = false;
+  private pendingRetryAfterMs: number | null = null;
 
   constructor(
     private readonly provider: GuardedProvider,
@@ -134,10 +139,12 @@ class HocuspocusTransport implements Transport {
     private isReadOnly: boolean,
     private latestSteps: RoomSteps | null,
     private latestBridgeHint: BridgeHint | null = null,
+    private readonly random: () => number = Math.random,
   ) {
     provider.on("synced", () => {
       this.rejoins = 0;
       this.connectOnClose = false;
+      this.pendingRetryAfterMs = null;
       this.clearBudgetSettle();
       if (this.budgetRefused || this.budgetRejoins > 0) {
         this.budgetSettle = window.setTimeout(() => {
@@ -162,6 +169,7 @@ class HocuspocusTransport implements Transport {
     provider.on("authenticated", () => {
       this.refusal = null;
       this.connectOnClose = false;
+      this.pendingRetryAfterMs = null;
       this.changed();
     });
     provider.on("stateless", ({ payload }: { payload: string }) => {
@@ -216,6 +224,10 @@ class HocuspocusTransport implements Transport {
     if (hint === null && this.latestBridgeHint === null) return;
     this.latestBridgeHint = hint;
     this.changed();
+  }
+
+  setRetryAfter(ms: number): void {
+    this.pendingRetryAfterMs = ms;
   }
 
   setSteps(steps: RoomSteps | null): void {
@@ -279,6 +291,7 @@ class HocuspocusTransport implements Transport {
   }
 
   private end(): void {
+    this.pendingRetryAfterMs = null;
     this.stopRejoining();
     this.provider.detach();
   }
@@ -296,12 +309,15 @@ class HocuspocusTransport implements Transport {
     this.connectOnClose = false;
     socket.disconnect();
     const attempt = budget ? this.budgetRejoins++ : this.rejoins++;
+    const retryAfterMs = this.pendingRetryAfterMs;
+    this.pendingRetryAfterMs = null;
+    const wait = Math.max(rejoinDelay(attempt, this.random), retryAfterMs ?? 0);
     this.rejoining = window.setTimeout(() => {
       this.rejoining = null;
       if (!this.live) return;
       if (socket.status === WebSocketStatus.Connected) this.connectOnClose = true;
       void socket.connect();
-    }, rejoinDelay(attempt));
+    }, wait);
   }
 
   private clearBudgetSettle(): void {
@@ -322,6 +338,7 @@ export function hocuspocusTransport(
   tokens: TokenSource,
   now: () => number = Date.now,
   isActive?: (ref: DocumentRef) => boolean,
+  random: () => number = Math.random,
 ): OpenTransport {
   const source = tokens as ActiveTokenSource;
   return async (ref, doc, awareness, options) => {
@@ -344,12 +361,13 @@ export function hocuspocusTransport(
         outdated: (message) => transport?.stopForOutdated(message),
         steps: (steps) => transport?.setSteps(steps),
         bridgeHint: (hint) => transport?.setBridgeHint(hint),
+        retryAfter: (ms) => transport?.setRetryAfter(ms),
       },
       () => sessionSeedClaim(doc),
       isActive,
     );
     const provider = new ManagedProvider({ websocketProvider: lease.socket, name: first.room, document: doc, awareness, token });
-    transport = new HocuspocusTransport(provider, lease, first.room, doc, first.readOnly === true, first.steps ?? null, hintOfToken(first));
+    transport = new HocuspocusTransport(provider, lease, first.room, doc, first.readOnly === true, first.steps ?? null, hintOfToken(first), random);
     return transport;
   };
 }

@@ -1,6 +1,7 @@
 import { gitBlobShaOfText } from "../changes/blob-sha";
 import { agreedOf, clearSent, type CacheEntry } from "../changes/cache";
 import { matchedBase } from "../changes/merge-base";
+import { lineMergeConflicts } from "../changes/note-merge";
 import { unchangedHere } from "../changes/unchanged-here";
 import type { Looked } from "../changes/model";
 import type { MainFile } from "../auth/git-copy";
@@ -21,8 +22,9 @@ import { caseCollisionWords, StayHolds, vaultCaseIndex } from "./holds";
 import { BURST_FILES } from "./limits";
 import type { StayNoticeDedupe } from "./notice-dedupe";
 import { yieldQuiet } from "./outbound-pass";
+import type { NewFilePermit } from "./rename-verdicts";
 import { pairTrailingNewlineMoves, type PairedMove, trailingNewlineMatch } from "./text-match";
-import { CHOICE_WORDS, DRAFT_SAID } from "./words";
+import { CHOICE_WORDS, changedInBothWords, DRAFT_SAID } from "./words";
 import type { StayState } from "./state";
 import type { StayPorts } from "./types";
 import { BackoffWaits, WakeClock } from "./wait";
@@ -57,6 +59,7 @@ export interface InboundContext {
   quietWaitMs?: () => number;
   current(): boolean;
   onResolved?: (path: string) => void;
+  newFilePermit(path: string): NewFilePermit | null;
 }
 
 export interface InboundPass {
@@ -125,6 +128,7 @@ export class Inbound {
     this.deferredUnsaved.delete(path);
     this.cues.delete(path);
     this.dropChoice(path);
+    this.ctx.state.forgetConflictTold(path);
     this.announced.delete(path);
     this.reviewTold.delete(path);
     this.pendingRenames.delete(path);
@@ -177,6 +181,7 @@ export class Inbound {
     this.looked = looked;
     this.caseIndex = vaultCaseIndex(looked, this.ctx.ports.vault);
     this.holds.pruneCaseCollisions(looked, this.caseIndex);
+    this.holds.confirmLandedMoves(looked.files);
     const said: Said = { updated: [], merged: [], created: [], moved: [], trashed: [], trashedSpecgit: [], came: [] };
     const rawAdded = [...looked.repo].filter(([path, sha]) => seen[path] !== sha);
     const added: Array<[string, string]> = [];
@@ -207,6 +212,9 @@ export class Inbound {
     });
     const moves: PairedMove[] = [...exactMoves, ...nlMoves];
     const inMove = new Set(moves.flatMap((move) => [move.from, move.to]));
+    this.holds.setPendingMoves(moves);
+    const quietEnd = this.holds.nextMoveQuietEnd();
+    if (quietEnd !== null) this.wake.at(quietEnd);
     const deletes = removed.filter(([path]) => !inMove.has(path));
     const deleteTops = new Set(deletes.filter(([path]) => looked.files.has(path)).map(([path]) => topSegmentKey(path)));
     const deferredCaseAdds: Array<[string, string]> = [];
@@ -415,23 +423,32 @@ export class Inbound {
         this.announceLiveConflict(path, sha);
       }
     }
-    for (const path of [...this.cues.keys()]) if (!here.has(path)) this.cues.delete(path);
+    for (const path of [...this.cues.keys()]) {
+      if (here.has(path)) continue;
+      this.cues.delete(path);
+      this.ctx.state.forgetConflictTold(path);
+    }
     for (const path of [...this.choices]) if (!here.has(path)) this.dropChoice(path);
   }
 
   private readonly choices = new Set<string>();
 
-  private announceLiveConflict(path: string, sha: string): void {
-    if (this.declined.get(path) === sha || this.announced.get(path) === sha || this.reviewTold.get(path) === sha || this.deciding.has(path)) return;
+  private announceLiveConflict(path: string, sha: string, respectReviewTold = true): void {
+    if (this.declined.get(path) === sha || this.announced.get(path) === sha || (respectReviewTold && this.reviewTold.get(path) === sha) || this.deciding.has(path)) return;
     this.announced.set(path, sha);
     const cue = this.cues.get(path);
     if (cue) cue.told = true;
-    this.askChoice(path, CHOICE_WORDS.main, CHOICE_WORDS.choose, () => this.settleNow(path, sha), `${noteName(path)} changed in both your vault and GitHub. Choose what to keep.`);
+    this.askConflict(path, sha, () => this.settleNow(path, sha));
   }
 
-  private askChoice(path: string, words: string, label: string, run: () => void, notice: string, plain: string = notice): void {
+  private askConflict(path: string, sha: string, run: () => void): void {
+    const quiet = this.ctx.state.markConflictTold(path, this.looked?.files.get(path)?.sha ?? "", sha);
+    this.askChoice(path, CHOICE_WORDS.main, CHOICE_WORDS.choose, run, changedInBothWords(noteName(path)), undefined, quiet);
+  }
+
+  private askChoice(path: string, words: string, label: string, run: () => void, notice: string, plain: string = notice, quiet = false): void {
     this.choices.add(path);
-    notifyChoiceWithDedupe({ ports: this.ctx.ports, ...(this.ctx.notices ? { notices: this.ctx.notices } : {}), path, kind: "inbound-choice", words, label, run, notice, plain });
+    notifyChoiceWithDedupe({ ports: this.ctx.ports, ...(this.ctx.notices ? { notices: this.ctx.notices } : {}), path, kind: "inbound-choice", words, label, run, notice, plain, quiet });
   }
 
   private dropChoice(path: string): void {
@@ -444,7 +461,7 @@ export class Inbound {
     for (const [path, cue] of this.cues) {
       if (cue.told || now - cue.since < STUCK_MS || this.declined.get(path) === cue.sha || this.announced.get(path) === cue.sha || this.reviewTold.get(path) === cue.sha || this.deciding.has(path)) continue;
       cue.told = true;
-      this.askChoice(path, CHOICE_WORDS.main, CHOICE_WORDS.choose, () => this.settleNow(path, cue.sha), `${noteName(path)} was changed here and on GitHub, in the same place. Nothing was overwritten.`);
+      this.askConflict(path, cue.sha, () => this.settleNow(path, cue.sha));
     }
   }
 
@@ -586,16 +603,26 @@ export class Inbound {
     const row = looked.rows.find((one) => one.change.path === path);
     if (row?.review?.pr?.mergeableState === "clean" || this.isCleanDraftForMain(looked, path)) return;
     if (row?.review?.pr?.mergeableState === "dirty") return this.announceLiveConflict(path, sha);
-    const base = this.ctx.ports.baseText(path, entry.base);
-    if (base === null) return;
+    const ports = this.ctx.ports;
+    const base =
+      ports.baseText(path, entry.base) ??
+      (row?.review?.pr
+        ? await matchedBase(
+            entry.base,
+            (blob) => {
+              this.reads++;
+              return ports.blobText(doc, blob);
+            },
+            () => null,
+          )
+        : null);
+    if (base === null || !this.ctx.current()) return;
     const mine = await this.ctx.ports.vault.read(path);
     if (!this.ctx.current() || mine === null) return;
     const batched = this.texts.get(sha);
     const mainText = batched ?? (await this.readMain(doc).then((m) => (m.kind === "file" ? m.text : null)));
     if (!this.ctx.current() || mainText === null || mainText === undefined) return;
-    if (mergeFile(path, stripBom(base), stripBom(toLf(mine)), stripBom(toLf(mainText)), new Budget(400)).kind === "conflict") {
-      this.announceLiveConflict(path, sha);
-    }
+    if (lineMergeConflicts({ path, mine, theirs: mainText, base })) this.announceLiveConflict(path, sha);
   }
 
   private async readReview(doc: DocumentRef): ReturnType<StayPorts["reviewOf"]> {
@@ -731,8 +758,10 @@ export class Inbound {
     const { ports, activity } = this.ctx;
     await yieldQuiet(this.ctx);
     if (!this.ctx.current()) return this.wait(path, main.sha);
+    const permit = this.ctx.newFilePermit(path);
+    if (permit === null) return this.wait(path, main.sha);
     activity.ownWrite(path);
-    const made = await ports.vault.create(path, main.text);
+    const made = await ports.vault.create(path, main.text, permit);
     if (made === "exists" && !ports.vault.exists(path)) {
       activity.notWritten(path);
       return this.holdCaseCollision(path, main.sha);
@@ -823,11 +852,7 @@ export class Inbound {
   private askPerson(path: string, doc: DocumentRef, main: MainText, mine: string, review: ReviewPayload): void {
     if (this.declined.get(path) === main.sha || this.deciding.has(path)) return;
     if (!this.opening.has(path)) {
-      if (this.announced.get(path) === main.sha) return;
-      this.announced.set(path, main.sha);
-      const cue = this.cues.get(path);
-      if (cue) cue.told = true;
-      this.askChoice(path, CHOICE_WORDS.main, CHOICE_WORDS.choose, () => this.settleNow(path, main.sha), `${noteName(path)} was changed here and on GitHub, in the same place. Nothing was overwritten.`);
+      this.announceLiveConflict(path, main.sha, false);
       return;
     }
     this.opening.delete(path);
@@ -859,6 +884,9 @@ export class Inbound {
       }
     });
   }
+
+  isPendingMove(path: string): boolean { return this.holds.isPendingMovePath(path); }
+  isMovePair(from: string, to: string): boolean { return this.holds.isPendingMovePair(from, to); }
 
   private async move(move: PairedMove, said: Said): Promise<void> {
     const { ports, activity } = this.ctx;
@@ -912,6 +940,7 @@ export class Inbound {
     if (move.from !== move.to) ports.forgetDelete(move.from);
     this.settled(move.from, null);
     this.settled(move.to, move.sha);
+    this.holds.landPendingMove(move.from);
     said.moved.push({ from: noteName(move.from), to: noteName(move.to) });
   }
 

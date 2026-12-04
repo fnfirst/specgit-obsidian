@@ -6,6 +6,7 @@ import { Face } from "../people/face";
 import type { Reviewer } from "../review/review-api";
 import { showNotice, showNoticeWithAction } from "../notices";
 import { noticeText } from "../review/words";
+import { STATUS_RESOLVE } from "../shared/review-flow";
 import type { ConfirmQuestion } from "../shared/status-panel";
 import { type DialogWords, dialogText, type Dialogs } from "./flow-deps";
 
@@ -129,7 +130,18 @@ class ChoicesModal extends SpecgitModal {
   }
 
   override onOpen(): void {
+    if (this.question.body) this.contentEl.createEl("p", { text: this.question.body, cls: "specgit-dialog-text" });
     const row = buttonRow(this.contentEl);
+    const hasCancel = this.question.choices.some((choice) => choice.id === "" || choice.id === "cancel" || choice.label === STATUS_RESOLVE.cancel);
+    if (!hasCancel) {
+      row.addButton((button) => {
+        button.setButtonText(STATUS_RESOLVE.cancel).onClick(() => {
+          this.answered = "";
+          this.close();
+        });
+        button.buttonEl.addClass("mod-cancel");
+      });
+    }
     for (const choice of this.question.choices) {
       row.addButton((button) => {
         button.setButtonText(choice.label).onClick(() => {
@@ -137,6 +149,7 @@ class ChoicesModal extends SpecgitModal {
           this.close();
         });
         if (choice.primary) button.setCta();
+        else if (choice.id === "" || choice.id === "cancel") button.buttonEl.addClass("mod-cancel");
       });
     }
   }

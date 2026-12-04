@@ -1,4 +1,4 @@
-import { draftWorkItems, GROUP_BRANCH_PREFIX, GROUP_PRO_ONLY, inFlightEntries, isGroupBranch, isIncompleteInFlight, isSomeoneElses, sameLogin, saverWaitingLine, STATUS_FOLDS, STATUS_GROUP_MEMBER_DELETED, STATUS_HELD_REASONS, type ChangeSetEntry, type GithubStatusSnapshot, type InFlightBranch, type InFlightResponse, type PrInfo, type SaverStatus } from "../shared/review-flow";
+import { draftWorkItems, GROUP_BRANCH_PREFIX, GROUP_PRO_ONLY, inFlightEntries, isGroupBranch, isIncompleteInFlight, isSomeoneElses, sameLogin, saverWaitingLine, sitePreviewSite, STATUS_FOLDS, STATUS_GROUP_MEMBER_DELETED, STATUS_HELD_REASONS, type ChangeSetEntry, type GithubStatusSnapshot, type InFlightBranch, type InFlightResponse, type PrInfo, type SaverStatus, type SitePreview } from "../shared/review-flow";
 import {
   asksYouOf,
   disambiguateDocTitles,
@@ -6,6 +6,7 @@ import {
   groupItemOf,
   itemsFromInFlight,
   reviewerChips,
+  type Acting,
   type ActionAnswer,
   type DocExtra,
   type PanelAction,
@@ -29,6 +30,7 @@ import { writersOf } from "../changes/aware";
 import { withViewerSavePaths } from "../changes/batch-reviews";
 import { type DocumentRef, noteName, pathKind } from "../mapping";
 import { placeUnder } from "../changes/vault-state";
+import { doingOf } from "./doing-of";
 import { leftOutPinned } from "./left-out-card";
 import { shownIn } from "../presence";
 import { phaseOf, type NoteStatus } from "../status";
@@ -76,10 +78,12 @@ export interface PanelInput {
   wasEverInVault?: (path: string) => boolean;
   isRetiredRenameSource?: (path: string) => boolean;
   isPendingInboundRenameTarget?: (path: string) => boolean;
+  isPendingInboundMove?: (path: string) => boolean;
   isRemoteDeleted?: (path: string) => boolean;
   isDraftNewer?: (path: string) => boolean;
   repoShaOf?: (path: string) => string | null;
   stay?: boolean;
+  joinsByItself?: (path: string) => boolean;
   isPaused?: (path: string) => boolean;
   openComments: (path: string) => number;
   mtimeOf?: (path: string) => number | undefined;
@@ -90,11 +94,14 @@ export interface PanelInput {
   checked: readonly string[];
   notice: StatusNotice | null;
   githubStatus?: GithubStatusSnapshot | null;
+  sitePreview?: SitePreview | null;
   editingGroup: string | null;
   reviewers: readonly StatusReviewer[];
   readOnly: boolean;
   onAction: (action: PanelAction) => void | Promise<ActionAnswer>;
   onChecked?: (ids: readonly string[]) => void;
+  acting?: Acting | null;
+  failed?: boolean;
 }
 
 export interface Units {
@@ -191,6 +198,7 @@ export type VaultPanelInput = Pick<
   | "hydratingDraftsCount"
   | "wasEverInVault"
   | "isRetiredRenameSource"
+  | "isPendingInboundMove"
   | "isPendingInboundRenameTarget"
   | "isRemoteDeleted"
   | "isDraftNewer"
@@ -218,6 +226,7 @@ export type ActivePanelInput = Pick<
   | "isPublished"
   | "liveDeleteState"
   | "stay"
+  | "joinsByItself"
   | "isPaused"
   | "openComments"
   | "plansUrl"
@@ -226,10 +235,13 @@ export type ActivePanelInput = Pick<
   | "checked"
   | "notice"
   | "githubStatus"
+  | "sitePreview"
   | "reviewers"
   | "readOnly"
   | "onAction"
   | "onChecked"
+  | "acting"
+  | "failed"
 >;
 
 export interface VaultPanelBase {
@@ -448,7 +460,7 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
     };
   };
   const docs: StatusDoc[] = state.loose.flatMap((row) => {
-    if (input.isRetiredRenameSource?.(row.change.path) === true) return [];
+    if (input.isRetiredRenameSource?.(row.change.path) === true || input.isPendingInboundMove?.(row.change.path) === true) return [];
     loosePaths.add(row.change.path);
     looseByPath.set(row.change.path, row);
     return [drawn(row.change.path, fromChange(row))];
@@ -497,6 +509,8 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
     const item = groupItemOf({ overview, entries, facts: groupFacts, rooms, viewer, now, ...(input.editingGroup === groupId(overview.id) ? { editing: true } : {}) });
     const decoratedMembers = item.members.map((member) => {
       if (input.vaultHas(member.id)) return member;
+      const liveDel = input.liveDeleteState?.(member.id) ?? null;
+      if (liveDel === "armed" || liveDel === "closing") return { ...member, reason: STATUS_HELD_REASONS.closingDraft, noTakeOut: true as const };
       const deletedLocally = input.wasDeletedLocally?.(member.id) === true;
       const everInVault = input.wasEverInVault ? input.wasEverInVault(member.id) : true;
       const pendingInboundRename = input.isPendingInboundRenameTarget?.(member.id) === true;
@@ -558,7 +572,7 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
         },
       }).flatMap((item): StatusItem[] => {
         if (item.kind === "group") return [];
-        if (input.isRetiredRenameSource?.(item.id) === true) return [];
+        if (input.isRetiredRenameSource?.(item.id) === true || input.isPendingInboundMove?.(item.id) === true) return [];
         const branch = branches.get(item.id) ?? null;
         if (branch?.changedStatus === "unchanged") return [];
         const inVault = input.vaultHas(item.id);
@@ -773,23 +787,16 @@ export function panelModelFromVault(base: VaultPanelBase, input: ActivePanelInpu
   const repo = input.repo?.trim() ?? "";
   const pinned = built && active?.leftOutFrom !== undefined ? leftOutPinned(built, active.leftOutFrom, repo) : built;
   const scope = !repo ? undefined : openPath !== null && pathKind(openPath) === "board" ? ({ kind: "board" } as const) : ({ kind: "repo", repo } as const);
-  const running = state.doing?.kind;
-  const savingPaths =
-    state.busy &&
-    state.doing &&
-    (state.doing.kind === "save-held" || state.doing.words === "Saving…") &&
-    state.doing.paths.length > 0
-      ? new Set(state.doing.paths)
-      : undefined;
+  const doing = doingOf(state, input.acting, items, openPath);
   const model: StatusPanelModel = {
     ...(state.phase === "loading" || state.phase === "signed-out" || waitingForDrafts ? { loading: true } : {}),
     ...(offline ? { offline: true } : {}),
     ...(offline && items.length === 0 && !pinned ? { loadFailed: true } : {}),
     ...(state.busy ? { busy: true } : {}),
-    ...(running ? { running } : {}),
+    ...(doing ? { doing } : {}),
+    ...(input.failed ? { failed: true } : {}),
     ...(input.copyProgress ? { copying: input.copyProgress } : {}),
     ...(base.countsIncomplete ? { countsIncomplete: true } : {}),
-    ...(savingPaths ? { savingPaths } : {}),
     ...(state.groupsLocked ? { grouping: { reason: GROUP_PRO_ONLY.reason, link: { label: GROUP_PRO_ONLY.upgrade, href: input.plansUrl } } } : {}),
     ...(!state.groupsOn && !state.groupsLocked ? { groupsOff: true } : {}),
     ...(input.readOnly ? { readOnly: true } : {}),
@@ -925,8 +932,9 @@ function pinnedOf(
       ? undefined
       : (own?.check ?? (!groupedBehind ? groupItem?.check : undefined));
   const nothingToSend = outdated || remoteDeleted || closingDelete || (own?.teammate && !own.hasChanges) || (own === undefined && groupItem?.teammate && memberRow === null);
+  const joinsByItself = phase === "local" && !paused && input.stay === true && input.joinsByItself?.(path) === true;
   const pluginAction: PluginLiveAction | undefined =
-    phase === "joining"
+    phase === "joining" || joinsByItself
       ? undefined
       : phase === "live"
         ? input.stay === false
@@ -969,12 +977,13 @@ function pinnedOf(
     ...(reason ? { reason } : {}),
     ...(warning ? { warning } : {}),
     ...(own?.views ? { views: own.views } : {}),
+    ...(input.sitePreview ? { site: sitePreviewSite(input.sitePreview) } : {}),
     menu,
     ...(liveCapable && !outdated && !choosing && !remoteDeleted && status?.why !== "full"
       ? {
           plugin: {
-            connected: phase === "live" || phase === "joining",
-            joining: phase === "joining",
+            connected: phase === "live" || phase === "joining" || joinsByItself,
+            joining: phase === "joining" || joinsByItself,
             ...(pluginAction ? { action: pluginAction } : {}),
             ...(phase === "local" && (active.people ?? 0) > 0 ? { people: active.people! } : {}),
           },

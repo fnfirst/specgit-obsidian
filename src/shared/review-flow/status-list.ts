@@ -148,14 +148,17 @@ export function withReviewFacts(entry: ChangeSetEntry, facts: ReviewFactsLike): 
   const open = facts.state === "open";
   const stage = reviewStage({ isDraft: facts.isDraft, mergeableState: facts.mergeableState, autoMergeEnabled: facts.autoMergeEnabled });
   const policy = { reviewDecision: facts.reviewDecision, approvals: 0, requiredApprovals: null, requiresCodeOwnerReview: false };
+  const authorLogin = entry.authorLogin ?? facts.authorLogin;
+  const { ownerUnknown, ...rest } = entry;
   return {
-    ...entry,
+    ...rest,
+    ...(ownerUnknown && !authorLogin ? { ownerUnknown: true as const } : {}),
     isDraft: facts.isDraft,
     stage,
     block: open ? describePublishBlock(facts.mergeableState, policy, facts.autoMergeEnabled) : null,
     next: facts.isDraft ? "submit" : stage === "conflicts" ? null : "publish",
     requestedReviewers: [...facts.requestedReviewers],
-    authorLogin: entry.authorLogin ?? facts.authorLogin,
+    authorLogin,
   };
 }
 

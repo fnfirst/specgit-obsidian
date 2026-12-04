@@ -3,12 +3,12 @@ import type { ChangeLine } from "./catch-up-protocol";
 const places = (n: number) => (n === 1 ? "1 place" : `${n} places`);
 
 export const CATCH_UP = {
-  title: (base: string) => `Catch up with ${base}`,
-  done: (base: string) => `Caught up with ${base}`,
+  title: (_base?: string) => "Catch up with the published version",
+  done: (_base?: string) => "Caught up with the published version",
   behind: (kind: "document" | "board") => `The published version has changed since your review began. This ${kind === "board" ? "board" : "document"} is behind it.`,
   keeps: "Catching up adds those changes to your review. Everything in your review stays.",
   conflicts: (n: number) => `You and the published version both changed ${places(n)}. You'll choose what to keep.`,
-  button: (base: string) => `Catch up with ${base}`,
+  button: (_base?: string) => "Catch up",
   busy: "Catching up…",
   choose: "Choose what to keep…",
   inSpecgit: "Resolve in specgit",
@@ -30,7 +30,7 @@ export const CATCH_UP = {
   },
   was: (before: string) => `It said: ${before}`,
   stays: "Everything in your review is still here.",
-  toastDone: (summary: string, base: string) => ({ title: `Caught up with ${base}`, description: `${summary} Your edits are all still here.` }),
+  toastDone: (summary: string, _base?: string) => ({ title: "Caught up with the published version", description: `${summary} Your edits are all still here.` }),
   toastMoved: { title: "The published version changed again", description: "Here is what it changed now. Look it over, then catch up." },
   confirm: {
     title: "Catch up this review?",

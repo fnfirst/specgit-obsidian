@@ -3,7 +3,7 @@ import { changesIn, type Shown } from "../disk/regions";
 import { type DocumentRef, docKey, type FileKind, noteName, type PathKind, type Place } from "../mapping";
 import type { CopyInProgressState } from "../pick/flow";
 import { IDLE_AFTER_MS, IDLE_FOCUSED_AFTER_MS, type PollSignals } from "../shared/review-flow";
-import type { NoteStatus, StatusBoard } from "../status";
+import { type NotePhase, type NoteStatus, phaseOf, type StatusBoard } from "../status";
 
 export type TabId = "status" | "comments";
 
@@ -42,6 +42,7 @@ export interface PanelDeps {
   stayConnected(): boolean;
   peopleIn(doc: DocumentRef): Promise<number | null>;
   isLocalOnlyNew?: (path: string) => boolean;
+  joinsByItself?: (path: string, phase: NotePhase) => boolean;
   isRemoteDeleted?: (path: string) => boolean;
   now?: () => number;
   signals?: PollSignals;
@@ -226,7 +227,8 @@ export class PanelModel {
       case "note": {
         const rawStatus = this.deps.status.get(path) ?? null;
         const remoteDeleted = (rawStatus?.phase === "locked" && rawStatus.why === "deleted") || this.deps.isRemoteDeleted?.(path) === true;
-        const status = remoteDeleted ? (rawStatus?.phase === "locked" && rawStatus.why === "deleted" ? rawStatus : REMOTE_DELETED_STATUS) : rawStatus;
+        const joining = !remoteDeleted && this.deps.joinsByItself?.(path, phaseOf(rawStatus)) === true;
+        const status = remoteDeleted ? (rawStatus?.phase === "locked" && rawStatus.why === "deleted" ? rawStatus : REMOTE_DELETED_STATUS) : joining ? { online: false, readOnly: false, others: 0, here: [], ...rawStatus, phase: "joining" as const } : rawStatus;
         const shown = this.deps.cameIn.get(path);
         const people = status && status.phase !== "local" ? status.others : (this.asked.get(docKey(place.doc))?.people ?? null);
         return { ...vault, note: { path, name: noteName(path) }, status, people, cameIn: shown ? changesIn(shown) : null, ...(remoteDeleted ? { remoteDeleted: true } : {}) };

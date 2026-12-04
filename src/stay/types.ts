@@ -1,6 +1,7 @@
 import type { NoticeHandle } from "../notices";
 import type { Shown } from "../disk/regions";
 import type { GuardedVault } from "../disk/guarded-vault";
+import type { NewFilePermit } from "./rename-verdicts";
 import type { BranchFile, MainFile, RenamedTarget } from "../auth/git-copy";
 import type { AutoCommit, AutoCommitOutcome } from "../changes/flow-helpers";
 import type { Draft, StayDrafts } from "./draft-state";
@@ -13,7 +14,7 @@ import type { NotePhase, NoteStatus } from "../status";
 import type { GitObservation } from "./git-watch";
 import type { StayGitMark } from "./state";
 
-export type StayVault = GuardedVault;
+export type StayVault = Omit<GuardedVault, "create"> & { create(path: string, text: string, permit: NewFilePermit): ReturnType<GuardedVault["create"]> };
 
 export type Committed = AutoCommit;
 export type { AutoCommitOutcome };
@@ -90,6 +91,7 @@ export interface StayPorts {
   notify(message: string, action?: { label: string; run: () => void }, options?: { lasting?: boolean; pinned?: boolean; onDismiss?: () => void; durationMs?: number }): NoticeHandle | void;
   holdsChanged?(): void;
   choice?(path: string, choice: { words: string; label: string; run: () => void } | null): void;
+  resolved?(path: string, landing: { head: string }): void;
   heldDeletes?(offer: { count: number; move: () => void } | null): void;
   awareLine?(about: { added: number }): void;
   seeChanges?(shown: Shown[]): void;

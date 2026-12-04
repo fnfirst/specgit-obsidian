@@ -1,3 +1,4 @@
+import { STATUS_DOING } from "../shared/review-flow";
 import type { DialogWords, Point } from "./flow-deps";
 import type { ChangesPhase } from "./model";
 
@@ -5,7 +6,7 @@ export const DISCARD = {
   menu: "Discard my changes…",
   command: "Discard all local changes…",
   confirm: "Discard changes",
-  busy: "Discarding…",
+  busy: STATUS_DOING.discarding,
   footer: (files: number): string => `Discard changes to ${files} ${files === 1 ? "file" : "files"}…`,
 } as const;
 

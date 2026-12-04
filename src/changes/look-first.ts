@@ -8,8 +8,8 @@ async function look(model: ChangesModel, path: string, settleText: SettleText, d
   model.setBusy(true, { ...doing, paths: [path] });
   try {
     await settleText(path);
-    await model.refresh();
-    if (!model.row(path)) await model.refresh();
+    await model.refresh({ fresh: true });
+    if (!model.row(path)) await model.refresh({ fresh: true });
   } finally {
     model.setBusy(false);
   }

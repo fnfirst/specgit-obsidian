@@ -1,3 +1,4 @@
+import { isHydrationUnknown } from "./hydration-unknown";
 import type { Plugin } from "obsidian";
 import { gitBlobShaOfText } from "../changes/blob-sha";
 import type { ChangesFlows } from "../changes/flows";
@@ -93,13 +94,16 @@ export interface StayHandle {
   deletedOnGithub(path: string, at: number): void;
   deletedAt(path: string): number | null;
   restored(path: string): void;
-  conflictResolved(path: string): void;
+  conflictResolved(path: string, head?: string): void;
   heldWhy(path: string): string | null;
   isLaunchHeld(path: string): boolean;
   hydratingDraftsCount(): number;
   copyProgress(): CopyProgress | null;
   isRetiredRenameSource(path: string): boolean;
   isPendingInboundRenameTarget(path: string): boolean;
+  isPendingInboundMove(path: string): boolean;
+  isInboundMovePair(from: string, to: string): boolean;
+  pendingMoveSignature(): string;
   clearHoldFor(path: string): void;
   refreshBurstNotice(path?: string): void;
   attachmentProblems(path: string, problems: ReadonlyArray<{ name: string; why: string }>): void;
@@ -246,7 +250,8 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
   const tally = new CopyTally();
   let toastSet: ((text: string) => void) | null = null;
   const sampleCopy = (): CopyProgress | null => {
-    tally.drafts(engine?.hydratingDraftPaths() ?? new Set<string>());
+    const pending = engine ? engine.hydratingDraftPaths() : new Set<string>();
+    if (!isHydrationUnknown(pending)) tally.drafts(pending);
     return tally.progress();
   };
   const nothing = (): CopyInResult => ({ created: 0, attachments: 0, existed: 0, gone: 0, left: 0, unreadable: [], skipped: [], leftOut: leftOutKinds([]), stopped: null });
@@ -278,7 +283,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
           gitFile: (doc, at) => deps.gitFile(doc, at ?? undefined),
           ...(deps.gitBlobs ? { gitBlobs: deps.gitBlobs } : {}),
           ...(deps.gitAttachment ? { gitAttachment: (from, at, path) => deps.gitAttachment!(from, at ?? NOTE_BRANCH, path) } : {}),
-          create: (path, text) => vault.create(path, text),
+          create: (path, text) => (engine ? engine.createNew(path, text) : vault.create(path, text)),
           createBinary: guardedBinaryCreate(app),
           createBinaryStream: guardedBinaryCreateStream(app),
           agreed: (repoPath, sha) => deps.attachmentMemory?.().agree(repoPath, sha),
@@ -501,6 +506,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     awareLine: (about) => void deps.model.checkNow(about),
     heldDeletes: (offer) => deps.model.holdDeletes(offer),
     choice: (path, choice) => deps.model.offerChoice(path, choice),
+    resolved: (path, landing) => deps.model.resolved(path, landing),
     lookAgain,
     wakePromptly: (delayMs) => {
       deps.wakePromptly?.(delayMs);
@@ -773,7 +779,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     deletedOnGithub: (path, at) => engine?.deletedOnGithub(path, at),
     deletedAt: (path) => engine?.deletedAt(path) ?? null,
     restored: (path) => engine?.restored(path),
-    conflictResolved: (path) => engine?.conflictResolved(path),
+    conflictResolved: (path, head) => engine?.conflictResolved(path, head),
     heldWhy: (path) => {
       if (engine) return engine.heldWhy(path);
       const persisted = new StayState(place(), localState, undefined, undefined, quietWaitMs);
@@ -789,6 +795,9 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     },
     isRetiredRenameSource: (path) => engine?.isRetiredRenameSource(path) === true,
     isPendingInboundRenameTarget: (path) => engine?.isPendingInboundRenameTarget(path) === true,
+    isPendingInboundMove: (path) => engine?.pendingMoves?.isPendingMovePath(path) === true,
+    isInboundMovePair: (from, to) => engine?.pendingMoves?.isPendingMovePair(from, to) === true,
+    pendingMoveSignature: () => engine?.pendingMoves?.pendingMoveSignature() ?? "",
     clearHoldFor: (path) => engine?.clearHoldFor(path),
     refreshBurstNotice: (path) => engine?.refreshBurstNotice(path),
     attachmentProblems: (path, problems) => engine?.attachmentProblems(path, problems),
@@ -852,7 +861,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
           ...(deps.gitBlobsByOid ? { gitBlobsByOid: deps.gitBlobsByOid } : {}),
           branchFile: deps.branchFile,
           vaultPaths: () => app.vault.getFiles().map((file) => file.path),
-          create: (target, text) => activity.during([target], () => vault.create(target, text), (result) => (result === "created" ? { [target]: gitBlobShaOfText(text) } : null)),
+          create: (target, text) => activity.during([target], () => (engine ? engine.createNew(target, text) : vault.create(target, text)), (result) => (result === "created" ? { [target]: gitBlobShaOfText(text) } : null)),
           bringFor,
         },
         path,
@@ -879,3 +888,9 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     },
   };
 }
+
+export const pendingMoveHooks = (stay: () => StayHandle | null | undefined) => ({
+  isPendingInboundMove: (path: string): boolean => stay()?.isPendingInboundMove(path) === true,
+  isInboundMovePair: (from: string, to: string): boolean => stay()?.isInboundMovePair(from, to) === true,
+  pendingMoveSignature: (): string => stay()?.pendingMoveSignature() ?? "",
+});

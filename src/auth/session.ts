@@ -167,7 +167,7 @@ export class SpecgitAuth {
     return { [VERSION_HEADER]: this.options.version };
   }
 
-  private async tokenRequest(fields: Record<string, string>): Promise<{ ok: true; access: AccessToken; refresh: string } | { ok: false; status: number; error: string | null }> {
+  private async tokenRequest(fields: Record<string, string>): Promise<{ ok: true; access: AccessToken; refresh: string } | { ok: false; status: number; error: string | null; raced?: boolean }> {
     let response;
     try {
       response = await this.options.transport({
@@ -199,7 +199,11 @@ export class SpecgitAuth {
     }
     if (response.status >= 500) throw new AuthError("network", NETWORK_MESSAGE, response.status);
     if (response.status === 200) throw new AuthError("unexpected", "specgit answered in a way the plugin doesn't understand. Update specgit in Obsidian's Community plugins and try again.", 200);
-    return { ok: false, status: response.status, error: typeof body?.error === "string" ? body.error : null };
+    const error = typeof body?.error === "string" ? body.error : null;
+    const raced =
+      body?.raced === true ||
+      (error === "invalid_grant" && typeof body?.error_description === "string" && /just used/i.test(body.error_description));
+    return { ok: false, status: response.status, error, ...(raced ? { raced: true } : {}) };
   }
 
   private async trade(session: string, state: string): Promise<void> {
@@ -295,6 +299,7 @@ export class SpecgitAuth {
     const result = await this.tokenRequest({ grant_type: "refresh_token", refresh_token: refreshToken });
     if (this.options.storage.refreshToken() !== refreshToken) throw new AuthError("signed_out", SIGNED_OUT_MESSAGE);
     if (!result.ok) {
+      if (result.raced) throw new AuthError("network", NETWORK_MESSAGE, result.status);
       const permanent = result.status === 401 || result.status === 403 || (result.error !== null && PERMANENT_REFUSALS.has(result.error));
       if (permanent) {
         if (this.trading > 0) {

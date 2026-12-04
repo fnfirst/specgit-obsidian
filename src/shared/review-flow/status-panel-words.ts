@@ -1,4 +1,5 @@
 import { anonymousDisplayName } from "./dog-names";
+import { GROUP_BUSY_WORDS } from "./group-words";
 import { BUSY_WORDS, openCommentsWarning, PUBLISH_ONLY_THIS, SUBMIT_ONLY_THIS } from "./lifecycle-copy";
 
 export const STATUS_PILL_STATES = ["edited", "draft", "in-review", "changes-requested", "ready", "out-of-date", "held", "offline", "published", "changed-in-both", "deleted"] as const;
@@ -75,6 +76,7 @@ export const STATUS_CHIPS = {
 } as const;
 export const STATUS_COUNTS_LOADING = "Still loading.";
 export const STATUS_CHIP_TIPS = {
+  live: "Files someone is editing right now.",
   approve: "Reviews in this repository that ask you.",
   publish: "Your reviews ready to publish in this repository.",
   drafts: "Your unsubmitted changes in this repository.",
@@ -131,6 +133,7 @@ export const STATUS_FOLD_STEP = {
 export const statusFoldMenuLabel = (heading: string): string => `${heading}, options`;
 export const statusFoldProgress = (done: number, total: number): string => `Copying ${done} of ${total}…`;
 export const statusShowMore = (count: number): string => `Show ${count} more`;
+export const statusNewRows = (count: number): string => `${count} new`;
 export const statusGroupCount = (count: number, noun: StatusNoun): string => counted(count, noun);
 export const statusGroupMark = (count: number): string => `· ${count}`;
 const GROUP_NAME_MAX = 28;
@@ -260,6 +263,8 @@ export const STATUS_REASON_MAX = 60;
 export const statusClipReason = (reason: string): string => (reason.length <= STATUS_REASON_MAX ? reason : `${reason.slice(0, STATUS_REASON_MAX - 1).trimEnd()}…`);
 
 export const STATUS_SELECT_ALL = "Select all";
+export const statusBarCount = (documents: number, reviews: number): string =>
+  documents <= 0 || reviews <= 0 ? STATUS_SELECT_ALL : `${documents} selected · ${reviews} ${reviews === 1 ? "review" : "reviews"}`;
 export const STATUS_BAR = {
   group: "Group together",
   addTo: (count: number, name: string): string => `Add ${count} to ${name}`,
@@ -273,8 +278,9 @@ export const statusSubmitLabel = (count: number, openOne: boolean, noun: StatusN
 export const statusPublishLabel = (count: number, openOne: boolean, noun: StatusNoun): string => (count === 1 && openOne ? "Publish…" : `Publish ${counted(count, noun)}…`);
 export const statusApproveLabel = (count: number, openOne: boolean, noun: StatusNoun): string => (count === 1 && openOne ? "Approve" : `Approve ${counted(count, noun)}…`);
 export const statusProposeLabel = (upstream: string): string => `Propose to ${upstream}`;
-export type StatusRunning = "submit" | "approve" | "publish" | "propose" | "save-held";
-export const STATUS_RUNNING: Record<StatusRunning, string> = { submit: BUSY_WORDS.submit, approve: BUSY_WORDS.approve, publish: BUSY_WORDS.publish, propose: "Proposing…", "save-held": "Saving…" };
+export type StatusRunning = "submit" | "approve" | "publish" | "propose" | "save-held" | "group";
+export const STATUS_RUNNING: Record<StatusRunning, string> = { submit: BUSY_WORDS.submit, approve: BUSY_WORDS.approve, publish: BUSY_WORDS.publish, propose: "Proposing…", "save-held": "Saving…", group: GROUP_BUSY_WORDS.create };
+export const STATUS_DOING = { copying: "Copying…", bringingIn: "Bringing in…", discarding: "Discarding…", saving: STATUS_RUNNING["save-held"] } as const;
 export const statusCopying = (done: number, total: number, noun: StatusNoun): string => `Copying ${done} of ${counted(total, noun)}…`;
 export const STATUS_VIEW_ONLY = "View only";
 export const statusDiscard = (count: number, noun: StatusNoun): string => `Discard changes to ${counted(count, noun)}…`;
@@ -325,21 +331,31 @@ export const STATUS_LABELS = {
   selectAll: "Select all",
   more: (name: string): string => `More for ${name}`,
   close: "Close",
-  files: (name: string): string => `Documents in ${name}`,
+  files: (name: string, noun: StatusNoun = "document"): string => `${noun === "note" ? "Notes" : "Documents"} in ${name}`,
   showChanges: "Show changes",
 } as const;
 
 const peopleList = (logins: readonly string[]): string => statusWho(logins);
+const nonEmptyLogins = (logins: readonly string[]): readonly string[] => logins.filter((login) => login.trim() !== "");
 export const STATUS_TIPS = {
   edited: "Changed here only.",
   draft: "Not submitted yet.",
-  inReview: (logins: readonly string[]): string => `Waiting for ${peopleList(logins)}.`,
-  changesRequested: (logins: readonly string[]): string => `${peopleList(logins)} asked for changes.`,
+  inReview: (logins: readonly string[]): string => {
+    const named = nonEmptyLogins(logins);
+    return named.length === 0 ? "In review." : `Waiting for ${peopleList(named)}.`;
+  },
+  changesRequested: (logins: readonly string[]): string => {
+    const named = nonEmptyLogins(logins);
+    return named.length === 0 ? "Changes were requested." : `${peopleList(named)} asked for changes.`;
+  },
   ready: "Approved. Publish when you like.",
   readyUnblocked: "Nothing blocks publishing. Publish when you like.",
   outOfDate: "The published version changed.",
   offline: "Working offline on this note only.",
-  waitingForYou: (logins: readonly string[]): string => `${peopleList(logins)} ${logins.length > 1 ? "are" : "is"} waiting for you.`,
+  waitingForYou: (logins: readonly string[]): string => {
+    const named = nonEmptyLogins(logins);
+    return named.length === 0 ? "Waiting for your review." : `${peopleList(named)} ${named.length > 1 ? "are" : "is"} waiting for you.`;
+  },
   live: (count: number): string => (count > 1 ? "Are in it now." : "Is in it now."),
   worked: "Has worked on it.",
   asked: "Asked you.",
@@ -360,5 +376,15 @@ export const STATUS_CONTROL_TIPS = {
   disconnect: { name: "Disconnect", line: "Disconnect this note from live editing." },
   resumeSync: { name: "Resume sync", line: "Reconnect this note and merge any changes with GitHub." },
 } as const;
+
+export const statusControlSelectTip = (noun: StatusNoun = "note"): { name: string; line: string } => ({
+  name: STATUS_CONTROL_TIPS.select.name,
+  line: `Check ${statusPlural(noun, 2)} to act on them together.`,
+});
+
+export const statusControlMoreTip = (noun: StatusNoun = "note"): { name: string; line: string } => ({
+  name: STATUS_CONTROL_TIPS.more.name,
+  line: `Other things you can do with this ${noun}.`,
+});
 
 export { SAVER_PAUSED_LABEL, saverWaitingLine, type SaverReason, type SaverStatus, type SaverWaiting } from "./saver-words";

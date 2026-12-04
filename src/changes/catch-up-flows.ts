@@ -6,7 +6,8 @@ import { CATCH_UP, type CatchUpPreview } from "../shared/review-flow";
 import { CATCH_UP_HERE } from "../review/words";
 import type { Dialogs, FlowDeps } from "./flow-deps";
 import { failure, UNREADABLE, type Sent } from "./flow-helpers";
-import { mergedWith } from "./note-merge";
+import { matchedBase } from "./merge-base";
+import { lineMergeConflicts, mergedWith } from "./note-merge";
 import { inRepoEndings } from "./repo-endings";
 import type { SyncedAll } from "./member-sync";
 import type { ChangeRow, ChangesModel, Doing } from "./model";
@@ -73,8 +74,8 @@ export class CatchUpFlows {
         await this.deps.dialogs.alert({ title: CATCH_UP_HERE.failed, description: sent.message });
         return false;
       }
-      this.host.model.offerChoice(row.change.path, null);
-      this.deps.conflictResolved?.(row.change.path);
+      this.host.model.resolved(row.change.path, { ...(sent.commit === undefined ? {} : { head: sent.commit }), ...(sent.expectMain === null ? {} : { mainBlob: sent.expectMain }) });
+      this.deps.conflictResolved?.(row.change.path, sent.commit);
       const said = sent.inVault === false ? CATCH_UP_HERE.doneInReview : CATCH_UP_HERE.done;
       this.deps.dialogs.toast(said.title, said.description);
       return true;
@@ -98,6 +99,14 @@ export class CatchUpFlows {
     this.deps.conflictResolved?.(row.change.path);
     this.deps.dialogs.toast(CATCH_UP_HERE.done.title, CATCH_UP_HERE.done.description);
     return true;
+  }
+
+  async mergeWouldConflict(row: ChangeRow, preview: Behind): Promise<boolean | null> {
+    const mine = await this.deps.readText(row.change.path);
+    const theirs = await this.deps.gitBlob(row.doc, preview.mainBlob);
+    const base = await matchedBase(row.change.base, (sha) => this.deps.gitBlob(row.doc, sha), () => this.deps.baseText(row.change.path));
+    if (mine === null || theirs === null || base === null) return null;
+    return lineMergeConflicts({ path: row.change.path, mine, theirs, base }, this.deps.budget?.());
   }
 
   async conflictPlaces(row: ChangeRow, preview: Behind): Promise<number | null> {
@@ -138,8 +147,8 @@ export class CatchUpFlows {
     } else {
       took = await this.host.memory.writeAndRemember(row.change.path, mine, merged.text, merged.text, mainBlob, undefined, merged.commit);
     }
-    this.host.model.offerChoice(row.change.path, null);
-    if (took) this.deps.conflictResolved?.(row.change.path);
+    this.host.model.resolved(row.change.path, { ...(merged.commit === undefined ? {} : { head: merged.commit }), mainBlob });
+    if (took) this.deps.conflictResolved?.(row.change.path, merged.commit);
     options.landed?.(took);
     if (!options.quiet) {
       const said = took ? CATCH_UP_HERE.done : CATCH_UP_HERE.doneInReview;

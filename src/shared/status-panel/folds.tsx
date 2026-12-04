@@ -2,7 +2,7 @@ import { useState } from "react";
 import { STATUS_FOLD_STEP, STATUS_FOLDS, STATUS_ROW_MENU, statusFoldMenuLabel, statusFoldProgress, statusFoldRow, statusShowMore } from "../review-flow";
 import { DRAW_LIMIT } from "./logic";
 import { ChevronIcon } from "./icons";
-import { buttonsOff, cx, MoreButton, StepPill, stepMenu, type Ctx } from "./shared";
+import { buttonsOff, cx, DoingPill, doingFor, MoreButton, StepPill, stepMenu, type Ctx } from "./shared";
 import type { StatusFold } from "./types";
 
 const FOLD_WORDS: Record<StatusFold["id"], { label: string; button: string; why: string }> = { "not-here": STATUS_FOLDS.notHere, newer: STATUS_FOLDS.newer, deleted: STATUS_FOLDS.deleted, offered: STATUS_FOLDS.offered };
@@ -17,6 +17,7 @@ export function FoldRow({ fold, ctx }: { fold: StatusFold; ctx: Ctx }) {
   const items = fold.items && fold.items.length > 0 ? fold.items : null;
   const listId = `sp-fold-${fold.id}-items`;
   const stepLabel = fold.id === "offered" ? STATUS_FOLD_STEP.offered(fold.count) : STATUS_FOLD_STEP[fold.id](fold.count, ctx.noun);
+  const doing = doingFor(ctx, foldOpenId(fold.id));
   const off = buttonsOff(ctx) || !!fold.progress;
   const menuId = `${foldOpenId(fold.id)}:step`;
   const step = {
@@ -42,7 +43,7 @@ export function FoldRow({ fold, ctx }: { fold: StatusFold; ctx: Ctx }) {
         <span className="sp-fold-text">
           <span className="sp-name">{fold.progress ? statusFoldProgress(fold.progress.done, fold.progress.total) : words.label}</span>
         </span>
-        {ctx.readOnly ? <span className="sp-pill">{fold.count}</span> : <StepPill className="sp-pill-fold" text={String(fold.count)} step={step} ctx={ctx} />}
+        {ctx.readOnly ? <span className="sp-pill">{fold.count}</span> : doing !== undefined ? <DoingPill words={doing} /> : <StepPill className="sp-pill-fold" text={String(fold.count)} step={step} ctx={ctx} />}
       </div>
       {items && open ? (
         <ul className="sp-members sp-members-flush" id={listId} aria-label={heading}>

@@ -1,5 +1,5 @@
 import type { DocumentRef } from "../mapping";
-import { BLOB_CACHE_MAX, BlobCache } from "../changes/same-text";
+import { BLOB_CACHE_MAX, BlobCache } from "../changes/blob-cache";
 import { type Bearer, withBearer } from "./bearer";
 import { formatIfNoneMatch, parseEtagSha, type SpecgitBinaryFetch } from "./binary-fetch";
 import { GIT_PROVIDER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, VERSION_HEADER } from "./config";

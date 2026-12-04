@@ -25,6 +25,8 @@ export interface InFlightBranch {
   prIsDraft?: boolean;
   prAuthorLogin?: string | null;
   prMergeableState?: InFlightMergeableState | null;
+  prHeadSha?: string | null;
+  prMergeableHeadSha?: string | null;
   ownerLogin?: string;
   writers?: string[];
   boardNotes?: string[];

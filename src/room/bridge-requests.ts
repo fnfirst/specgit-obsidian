@@ -1,5 +1,25 @@
 import { retryAfterFromError } from "../api/retry-after";
+import { AuthError } from "../auth/errors";
 import type { BridgeReason } from "../auth/token-source";
+
+export function isTerminalBridgeError(error: unknown): boolean {
+  if (error instanceof AuthError) {
+    if (
+      error.code === "signed_out" ||
+      error.code === "document_deleted" ||
+      error.code === "plugin_outdated" ||
+      error.code === "room_ended" ||
+      error.status === 403
+    ) {
+      return true;
+    }
+  }
+  if (typeof error === "object" && error !== null) {
+    const detail = error as { code?: unknown; reason?: unknown; status?: unknown };
+    if (detail.reason === "forbidden" || detail.code === "forbidden" || detail.status === 403) return true;
+  }
+  return false;
+}
 
 export const BRIDGE_ASK_WAITS_MS: readonly number[] = [8_000, 2_000, 5_000, 10_000, 10_000, 10_000, 10_000, 10_000, 60_000];
 
@@ -110,6 +130,7 @@ export class BridgeRequests {
   stop(): void {
     this.stopped = true;
     this.clear();
+    this.told = 0;
     this.holdUntil = null;
   }
 
@@ -138,9 +159,14 @@ export class BridgeRequests {
       this.latestReason = reasonFrom(answer);
       this.holdUntil = this.told > 0 ? this.now() + this.told : null;
     } catch (error) {
-      this.told = retryAfterFromError(error, MOST_TOLD_S * 1000) ?? 0;
-      this.latestReason = null;
-      this.holdUntil = this.told > 0 ? this.now() + this.told : null;
+      if (isTerminalBridgeError(error)) {
+        this.stop();
+        this.latestReason = null;
+      } else {
+        this.told = retryAfterFromError(error, MOST_TOLD_S * 1000) ?? 0;
+        this.latestReason = null;
+        this.holdUntil = this.told > 0 ? this.now() + this.told : null;
+      }
     } finally {
       this.asking = false;
     }

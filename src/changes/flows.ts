@@ -306,7 +306,7 @@ export class ChangesFlows {
     if (during && this.lostAnswers > 0) {
       this.unsureTold = true;
       this.deps.dialogs.toast(LOST_ANSWER_TITLE, LOST_ANSWER_DESCRIPTION);
-      void this.model.refresh();
+      void this.model.refresh({ fresh: true });
       if (this.refusals === 0) return;
     }
     return this.deps.dialogs.alert(options);
@@ -333,7 +333,7 @@ export class ChangesFlows {
     } finally {
       if (this.lostAnswers > 0 && !this.unsureTold) this.deps.dialogs.toast(LOST_ANSWER_TITLE, LOST_ANSWER_DESCRIPTION);
       this.model.setBusy(false);
-      void this.model.refresh();
+      void this.model.refresh({ fresh: true });
       if (!this.drainingSaveHeld && this.saveHeldQueue.length > 0) void this.drainSaveHeldQueue();
     }
   }
@@ -627,7 +627,7 @@ export class ChangesFlows {
       }
       const inVault = await memory.accepted(change.path, text, outgoing, merged && main.kind === "file" && !options.toReview ? main.sha : levelledWith, saved.body);
       await this.deletes.closeSupersededFor(change.path, deps);
-      const said = !lenient && problems.length > 0 ? { attachments: ATTACHMENTS_SAID(problems) } : {};
+      const said = { ...(!lenient && problems.length > 0 ? { attachments: ATTACHMENTS_SAID(problems) } : {}), ...(typeof saved.body.commitSha === "string" && saved.body.commitSha !== "" ? { commit: saved.body.commitSha } : {}) };
       return inVault ? { ok: true, expectMain, ...said } : { ok: true, expectMain, inVault: false, ...said };
     }
     const deleted = deletedAtOf(saved);
@@ -879,7 +879,7 @@ export class ChangesFlows {
   private async groupThem(fresh: readonly ChangeRow[]): Promise<ChangeRow | null> {
     const made = await this.groups.createGroup(groupableRows(fresh));
     if (!made.ok) return null;
-    await this.model.refresh();
+    await this.model.refresh({ fresh: true });
     return this.model.state().groups.find((row) => row.group?.id === made.id) ?? null;
   }
 
@@ -930,7 +930,7 @@ export class ChangesFlows {
           }
         }
         if (!result.ok) problems.push(`${unitLabel(row.unit, () => noteName(row.change.path))}: ${failure(result, reviewers.length ? ASK_REVIEW_FAILED : SUBMIT_FAILED)}`);
-        else this.learnFrom(row, result.body);
+        else this.learnFrom(row, result.body, reviewers);
       }
       const partial = refused.length ? partialReview([...new Set(wereAsked)], [...new Set(refused)]) : null;
       const unchangedWords = noChangeWords(unchanged, unchanged.length === rows.length);
@@ -957,7 +957,7 @@ export class ChangesFlows {
       const one = await this.deps.review.requestReview(row.doc, [login]);
       if (one.ok) {
         asked.push(login);
-        this.learnFrom(row, one.body);
+        this.learnFrom(row, one.body, [login]);
       } else if (one.code === "reviewer_rejected") refused.push(login);
       else return null;
     }
@@ -969,11 +969,66 @@ export class ChangesFlows {
     return { asked, refused };
   }
 
-  private learnFrom(row: ChangeRow, body: Record<string, unknown>): void {
-    const pr = body.pr as (PrInfo & { headRef?: unknown }) | undefined;
-    if (!pr || typeof pr.number !== "number" || typeof pr.state !== "string" || pr.isDraft !== false) return;
-    this.model.learn(row.change.path, { reviewBranch: typeof pr.headRef === "string" ? pr.headRef : (row.review?.reviewBranch ?? null), pr });
+  private mergeReviewers(existing: readonly string[] | undefined, added: readonly string[] | undefined): string[] | undefined {
+    if (!added || added.length === 0) return existing ? [...existing] : undefined;
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const login of [...(existing ?? []), ...added]) {
+      const key = login.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(login);
+    }
+    return out;
+  }
+
+  private fallbackPrOf(row: ChangeRow): PrInfo | null {
+    if (row.review?.pr && row.review.pr.number > 0) return row.review.pr;
+    if (row.group && row.group.overview.prNumber > 0) {
+      return {
+        number: row.group.overview.prNumber,
+        url: row.group.overview.prUrl,
+        state: "open",
+        isDraft: false,
+        baseRef: "main",
+        authorLogin: row.entry?.authorLogin ?? null,
+        requestedReviewers: row.entry?.requestedReviewers ?? [],
+      };
+    }
+    if (row.entry && row.entry.prNumber > 0) {
+      return {
+        number: row.entry.prNumber,
+        url: row.entry.prUrl,
+        state: "open",
+        isDraft: false,
+        baseRef: "main",
+        authorLogin: row.entry.authorLogin ?? null,
+        requestedReviewers: row.entry.requestedReviewers ?? [],
+      };
+    }
+    return null;
+  }
+
+  private learnFrom(row: ChangeRow, body: Record<string, unknown>, askedReviewers?: readonly string[]): void {
+    const rawPr = body.pr as (PrInfo & { headRef?: unknown }) | undefined;
+    const validBodyPr = rawPr && typeof rawPr.number === "number" && typeof rawPr.state === "string" && rawPr.isDraft === false ? rawPr : null;
+    const basePr = validBodyPr ?? (askedReviewers && askedReviewers.length > 0 ? this.fallbackPrOf(row) : null);
+    if (!basePr || basePr.number <= 0) return;
+    const requestedReviewers = this.mergeReviewers(basePr.requestedReviewers, askedReviewers);
+    const pr: PrInfo = {
+      ...basePr,
+      state: basePr.state === "draft" ? "open" : basePr.state,
+      isDraft: false,
+      ...(requestedReviewers ? { requestedReviewers } : {}),
+    };
+    const headRef = rawPr && typeof rawPr.headRef === "string" ? rawPr.headRef : null;
+    const files = this.filesOf(row);
+    const targets = files.length > 0 ? files : [row];
+    for (const file of targets) {
+      this.model.learn(file.change.path, { reviewBranch: headRef ?? file.review?.reviewBranch ?? row.review?.reviewBranch ?? null, pr });
+    }
     if (row.group) this.model.change({ kind: "draft", paths: [], groupIds: [row.group.id], isDraft: false });
+    else this.model.change({ kind: "draft", paths: [row.doc.path], groupIds: [], isDraft: false, prNumbers: [pr.number] });
   }
 
   async addReviewer(asked: readonly ChangeRow[]): Promise<void> {
@@ -986,6 +1041,7 @@ export class ChangesFlows {
       for (const row of rows) {
         const result = await this.deps.review.requestReview(row.doc, [login]);
         if (!result.ok) return this.alert({ title: ASK_REVIEW_FAILED, description: failure(result, COULDNT_FINISH) });
+        this.learnFrom(row, result.body, [login]);
       }
       const said = REVIEW_REQUESTED_HERE(login);
       this.deps.dialogs.toast(said.title, said.description);
@@ -1007,7 +1063,13 @@ export class ChangesFlows {
 
   private learnDraft(unit: ChangeRow): void {
     if (unit.group) this.model.change({ kind: "draft", paths: [], groupIds: [unit.group.id], isDraft: true });
-    for (const file of this.filesOf(unit)) {
+    else {
+      const prNumber = unit.review?.pr?.number ?? unit.entry?.prNumber;
+      this.model.change({ kind: "draft", paths: [unit.doc.path], groupIds: [], isDraft: true, ...(prNumber && prNumber > 0 ? { prNumbers: [prNumber] } : {}) });
+    }
+    const files = this.filesOf(unit);
+    const targets = files.length > 0 ? files : [unit];
+    for (const file of targets) {
       const pr = file.review?.pr;
       if (pr) this.model.learn(file.change.path, { reviewBranch: file.review?.reviewBranch ?? null, pr: { ...pr, isDraft: true, state: "draft" } });
     }
@@ -1270,6 +1332,10 @@ export class ChangesFlows {
     return this.catchUps.catchUpWithMain(row);
   }
 
+  mergeWouldConflict(row: ChangeRow, preview: Extract<CatchUpPreview, { kind: "behind" }>): Promise<boolean | null> {
+    return this.catchUps.mergeWouldConflict(row, preview);
+  }
+
   conflictPlaces(row: ChangeRow, preview: Extract<CatchUpPreview, { kind: "behind" }>): Promise<number | null> {
     return this.catchUps.conflictPlaces(row, preview);
   }
@@ -1447,7 +1513,7 @@ export class ChangesFlows {
       this.deps.onSavedHeld?.(path);
       const name = uniqueNoteName(path);
       this.deps.dialogs.toast(wasDraft ? closedHeldDraftReviewWords(name) : closedReviewWords(name));
-      await this.model.refresh();
+      await this.model.refresh({ fresh: true });
     }
     return closedOk;
   }
@@ -1470,7 +1536,7 @@ export class ChangesFlows {
       }
       return true;
     }, { words: "Saving…", paths: [path] });
-    if (started) await this.model.refresh();
+    if (started) await this.model.refresh({ fresh: true });
     return started;
   }
 
@@ -1556,7 +1622,7 @@ export class ChangesFlows {
           }
           this.activeSaveHeld = null;
         }, saveHeldDoing(initialPaths));
-        if (anySaved) await this.model.refresh();
+        if (anySaved) await this.model.refresh({ fresh: true });
         for (const done of pendingResolves) done();
       }
     } finally {

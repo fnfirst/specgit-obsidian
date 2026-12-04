@@ -12,7 +12,7 @@ import { type PanelHandle, setUpPanel } from "../panel/setup";
 import type { CopyInProgressState } from "../pick/flow";
 import { showChanges } from "../review/modals";
 import type { PollSignals } from "../shared/review-flow";
-import type { StatusBoard } from "../status";
+import type { NotePhase, StatusBoard } from "../status";
 import { addNoteCommands } from "./commands";
 import type { Connections } from "./connections";
 import { NoteFlows } from "./flow";
@@ -27,6 +27,7 @@ export interface ConnectDeps {
   signedIn: () => boolean;
   signIn: () => Promise<void>;
   mapped: () => boolean;
+  joinsByItself?: (path: string, phase: NotePhase) => boolean;
   chooseRepository: () => void;
   onboard: () => void;
   continueUpload: () => void;
@@ -90,6 +91,7 @@ export function setUpConnect(plugin: Plugin, deps: ConnectDeps): PanelHandle {
     ...(deps.signals ? { signals: deps.signals } : {}),
     ...(deps.unkeptSessionEnded ? { unkeptSessionEnded: deps.unkeptSessionEnded } : {}),
     ...(deps.copyingIn ? { copyingIn: deps.copyingIn } : {}),
+    ...(deps.joinsByItself ? { joinsByItself: deps.joinsByItself } : {}),
     ...(deps.isRemoteDeleted ? { isRemoteDeleted: deps.isRemoteDeleted } : {}),
   };
   let panelModel: PanelModel | null = null;

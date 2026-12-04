@@ -5,6 +5,8 @@ export const BACKGROUND_RELEASE_MS = 25_000;
 
 export const PRESSURE_ROOM_THRESHOLD = 8;
 
+export const LIVE_NOTE_LIMIT = 10;
+
 export function isDomVisible(dom: HTMLElement): boolean {
   if (!dom.isConnected) return false;
   let current: HTMLElement | null = dom;
@@ -55,6 +57,7 @@ export interface ParkableEditor {
   readonly hiddenSince: number;
   isEditorVisible(): boolean;
   parkForBackground(): void;
+  parkForCap(): void;
 }
 
 export function evictHiddenEditors(
@@ -62,6 +65,7 @@ export function evictHiddenEditors(
   excludePath: string,
   activeCount: () => number,
   target: number = PRESSURE_ROOM_THRESHOLD,
+  forCap = false,
 ): number {
   const byPath = new Map<string, ParkableEditor[]>();
   for (const editor of editors) {
@@ -80,10 +84,15 @@ export function evictHiddenEditors(
   let evicted = 0;
   for (const { group } of candidates) {
     if (activeCount() < target) break;
-    for (const editor of group) editor.parkForBackground();
+    for (const editor of group) (forCap ? editor.parkForCap() : editor.parkForBackground());
     evicted++;
   }
   return evicted;
+}
+
+export function evictForNewRoom(editors: readonly ParkableEditor[], excludePath: string, activeCount: () => number): number {
+  const atLimit = activeCount() >= LIVE_NOTE_LIMIT;
+  return evictHiddenEditors(editors, excludePath, activeCount, atLimit ? LIVE_NOTE_LIMIT : PRESSURE_ROOM_THRESHOLD, atLimit);
 }
 
 interface Rooms {

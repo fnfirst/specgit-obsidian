@@ -1,6 +1,7 @@
 import type { Lane, CheckKind, StatusChipKey, StatusDoc, StatusFold, StatusGroup, StatusItem, StatusPanelModel, StatusPerson, StatusPinned } from "./types";
 
 export const DRAW_LIMIT = 20;
+export const SHOW_MORE_STEP = 50;
 export const ASK_ABOVE = 5;
 
 export const LANES: readonly Exclude<Lane, "none">[] = ["approve", "publish", "drafts", "others"];
@@ -198,7 +199,9 @@ export interface Selection {
 }
 
 export function selectionOf(checkables: ReadonlyMap<string, Checkable>, checkedIds: ReadonlySet<string>): Selection {
-  const checked = [...checkables.values()].filter((one) => checkedIds.has(one.id));
+  const raw = [...checkables.values()].filter((one) => checkedIds.has(one.id));
+  const primary = raw[0]?.kind ?? null;
+  const checked = primary === null ? [] : raw.filter((one) => one.kind === primary);
   const discardable = checked.filter((one) => one.kind !== "approve" && one.hasChanges);
   return {
     checked,

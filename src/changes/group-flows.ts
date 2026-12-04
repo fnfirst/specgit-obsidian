@@ -23,16 +23,33 @@ import {
   groupPlan,
   type BurstFile,
   type GroupLeftOut,
+  type GroupOverview,
   type GroupPlan,
+  type InFlightChange,
   newGroupName,
   NOTHING_TO_GROUP,
   nothingToGroupWords,
+  releasedChange,
   sameAsGitHubWords,
   type UngroupAnswer,
+  ungroupChange,
   unitKey,
   ungroupTitle,
   ungroupUnsentConfirm,
 } from "../shared/review-flow";
+
+type ReleasedFile = Extract<InFlightChange, { kind: "released" }>["files"][number];
+
+const isReleasedFile = (one: unknown): one is ReleasedFile =>
+  typeof one === "object" &&
+  one !== null &&
+  "path" in one && typeof one.path === "string" &&
+  "branch" in one && typeof one.branch === "string" &&
+  "prNumber" in one && typeof one.prNumber === "number" &&
+  "prUrl" in one && typeof one.prUrl === "string" &&
+  "isDraft" in one && typeof one.isDraft === "boolean";
+
+const releasedFilesOf = (raw: unknown): ReleasedFile[] => (Array.isArray(raw) ? raw.filter(isReleasedFile) : []);
 
 const fileNameOf = (path: string): string => path.split("/").pop() ?? path;
 
@@ -128,6 +145,24 @@ export class GroupFlows {
     return this.usualGroup(asked);
   }
 
+  private groupPrUrl(repo: string, body: Record<string, unknown> | null, prNumber: number): string {
+    return body && typeof body.prUrl === "string" && body.prUrl !== "" ? body.prUrl : `https://github.com/${repo}/pull/${prNumber}`;
+  }
+
+  private emitGrouped(repo: string, id: string, name: string, prNumber: number, prUrl: string, paths: readonly string[]): void {
+    if (paths.length === 0 || prNumber <= 0) return;
+    this.host.model.change({
+      kind: "grouped",
+      id,
+      name,
+      prNumber,
+      prUrl: prUrl || this.groupPrUrl(repo, null, prNumber),
+      paths,
+      viewer: this.host.deps.viewerLogin() || null,
+      at: new Date().toISOString(),
+    });
+  }
+
   private async usualGroup(asked: readonly ChangeRow[]): Promise<GroupChange> {
     const read = await this.host.model.read(asked);
     if (await this.unchecked(read)) return { ok: false };
@@ -138,11 +173,18 @@ export class GroupFlows {
     if (files === null) return { ok: false };
     const repo = files[0]!.doc.repo;
     const paths = files.map((row) => row.doc.path);
-    const made = await this.host.deps.review.group(repo, "create", { paths, name: newGroupName(this.host.model.state().units) });
+    const name = newGroupName(this.host.model.state().units);
+    const made = await this.host.deps.review.group(repo, "create", { paths, name });
     if (made.ok) {
+      const id = typeof made.body.id === "string" ? made.body.id : undefined;
+      const prNumber = typeof made.body.prNumber === "number" ? made.body.prNumber : undefined;
+      if (id && prNumber !== undefined) {
+        const left = new Set((Array.isArray(made.body.left) ? (made.body.left as GroupLeftOut[]) : []).map((one) => one.path));
+        this.emitGrouped(repo, id, name, prNumber, this.groupPrUrl(repo, made.body, prNumber), paths.filter((path) => !left.has(path)));
+      }
       const words = this.leftOutWords(read, same, made.body);
       if (words) this.host.deps.dialogs.toast("Some files weren't grouped", words);
-      return { ok: true, id: typeof made.body.id === "string" ? made.body.id : undefined };
+      return { ok: true, id };
     }
     const landed = await this.host.backs.group(made, repo, paths);
     if (landed !== null) return { ok: true, id: landed };
@@ -150,6 +192,7 @@ export class GroupFlows {
   }
 
   private readonly uploads = new Map<string, string>();
+  private readonly stopGen = new Map<string, number>();
 
   private async burstGroup(files: readonly ChangeRow[], usual: readonly ChangeRow[] = [], attachments: "ask" | "none" = "ask"): Promise<GroupChange> {
     const { send: planned, left } = planBurst(files);
@@ -225,7 +268,8 @@ export class GroupFlows {
       if (lacking.length > 0) wanted.set(path, lacking);
     }
     const parts = planBurstParts(burst, wanted);
-    const done = await sendBurst(upload, parts, uploadId, pause);
+    const lastAnswer: { body: Record<string, unknown> | null } = { body: null };
+    const done = await sendBurst(upload, parts, uploadId, pause, { onAnswer: (body) => void (lastAnswer.body = body) });
     if (!done.ok) return this.limitedRefusal(done.result);
     this.uploads.delete(key);
     const leftOnServer = new Set(done.left.map((one) => one.path));
@@ -235,6 +279,17 @@ export class GroupFlows {
       return said ? [{ pick, text: texts[i] ?? null, comparedWith: said.sha }] : [];
     });
     for (const { pick, text, comparedWith } of level) if (text !== null && comparedWith !== undefined && comparedWith === pick.row.change.repoSha && isTextOfBytes(text, pick.row.change.sha)) this.host.model.learnSame(pick.row.change.path, pick.row.change.sha, comparedWith, "server");
+    const burstPr = lastAnswer.body && typeof lastAnswer.body.prNumber === "number" ? lastAnswer.body.prNumber : undefined;
+    if (done.id && burstPr !== undefined) {
+      this.emitGrouped(
+        repo,
+        done.id,
+        name,
+        burstPr,
+        this.groupPrUrl(repo, lastAnswer.body, burstPr),
+        burst.map((file) => file.path).filter((path) => !leftOnServer.has(path)),
+      );
+    }
     const groupedCount = Math.max(0, burst.length - done.left.length);
     const leftOut = [sameAsGitHubWords(level.map(({ pick }) => fileNameOf(pick.row.change.path))), leftOutWords([...left, ...done.left.filter((one) => one.why !== "same")])].filter((words) => words !== null).join(" ");
     if (leftOut) this.host.deps.dialogs.toast(`Grouped ${groupedCount} ${groupedCount === 1 ? "file" : "files"}`, leftOut);
@@ -246,10 +301,10 @@ export class GroupFlows {
   }
 
   async addToGroup(group: ChangeRow, asked: readonly ChangeRow[]): Promise<GroupChange> {
-    return this.host.busy(async () => this.addRows(group.doc.repo, group.group!.id, group.unit.name, asked), { words: GROUP_BUSY_WORDS.add, paths: asked.map((row) => row.change.path) });
+    return this.host.busy(async () => this.addRows(group.doc.repo, group.group!.id, group.unit.name, asked, false, group.group!.overview), { words: GROUP_BUSY_WORDS.add, paths: asked.map((row) => row.change.path) });
   }
 
-  private async addRows(repo: string, id: string, name: string, asked: readonly ChangeRow[], quiet = false): Promise<GroupChange> {
+  private async addRows(repo: string, id: string, name: string, asked: readonly ChangeRow[], quiet = false, fallbackOverview?: GroupOverview): Promise<GroupChange> {
     const read = await this.host.model.read(asked);
     if (await this.unchecked(read)) return { ok: false };
     const same = await this.sendAll(read, name);
@@ -261,6 +316,19 @@ export class GroupFlows {
     const paths = files.map((row) => row.doc.path);
     const added = await this.host.deps.review.group(repo, "add", { id, paths });
     if (added.ok) {
+      const overview = this.host.model.group(id)?.group?.overview ?? fallbackOverview;
+      const prNumber = overview?.prNumber ?? (typeof added.body.prNumber === "number" ? added.body.prNumber : undefined);
+      if (prNumber !== undefined) {
+        const left = new Set((Array.isArray(added.body.left) ? (added.body.left as GroupLeftOut[]) : []).map((one) => one.path));
+        this.emitGrouped(
+          repo,
+          id,
+          overview?.name ?? name,
+          prNumber,
+          overview?.prUrl || this.groupPrUrl(repo, added.body, prNumber),
+          paths.filter((path) => !left.has(path)),
+        );
+      }
       const words = this.leftOutWords(read, same, added.body);
       if (words) this.host.deps.dialogs.toast("Some files weren't grouped", words);
       return { ok: true };
@@ -287,6 +355,17 @@ export class GroupFlows {
         this.host.model.selectMany([path], false);
       } else {
         this.host.model.leftGroup([path], wasChecked);
+      }
+      const id = group.group!.id;
+      const viewer = this.host.deps.viewerLogin() || null;
+      const at = new Date().toISOString();
+      const restored = releasedFilesOf(out.body.files);
+      const ended = out.body.ended === true;
+      if (ended || restored.length > 0) {
+        this.host.model.change(releasedChange(id, ended, restored, viewer, at));
+      } else {
+        this.host.model.change(releasedChange(id, false, [{ path: doc.path, branch: "", prNumber: 0, prUrl: "", isDraft: true }], viewer, at));
+        this.host.model.change({ kind: "gone", prNumbers: [], paths: [doc.path], groupIds: [], branches: [""] });
       }
       return { ok: true };
     }, { words: GROUP_BUSY_WORDS.remove, paths: [path] });
@@ -317,11 +396,22 @@ export class GroupFlows {
     }
     const wasChecked = this.host.model.isSelected(unitKey(group.unit));
     return this.host.busy(async () => {
+      const stopBefore = this.stopGen.get(id) ?? 0;
       const ended = await this.host.deps.review.group(repo, "ungroup", { id, ...(preview !== null && preview.unsent > 0 ? { unsent } : {}) });
       if (!ended.ok) return this.groupFailed(ended.message, ended.code, ended.body);
+      const body = ended.body as UngroupAnswer;
       this.host.model.leftGroup(files.map((file) => file.path), wasChecked);
-      this.forgetReviewsOfUnsent(files, ended.body);
-      return { ok: true, ungrouped: ended.body };
+      const stoppedDuring = (this.stopGen.get(id) ?? 0) !== stopBefore;
+      const { ending: bodyEnding, ...bodyWithoutEnding } = body;
+      const endedFlag = body.ended === undefined && !bodyEnding ? { ended: true } : {};
+      const released = ungroupChange(
+        { ...(stoppedDuring ? bodyWithoutEnding : body), id, ...endedFlag },
+        this.host.deps.viewerLogin() || null,
+        new Date().toISOString(),
+      );
+      if (released) this.host.model.change(released);
+      this.forgetReviewsOfUnsent(files, body);
+      return { ok: true, ungrouped: body };
     }, { words: GROUP_BUSY_WORDS.ungroup, paths: files.map((file) => file.path) });
   }
 
@@ -335,15 +425,22 @@ export class GroupFlows {
   }
 
   async stopEnding(group: ChangeRow): Promise<GroupChange> {
-    const stopped = await this.host.deps.review.group(group.doc.repo, "stop", { id: group.group!.id });
-    void this.host.model.refresh();
+    const id = group.group!.id;
+    const stopped = await this.host.deps.review.group(group.doc.repo, "stop", { id });
+    if (stopped.ok) {
+      this.stopGen.set(id, (this.stopGen.get(id) ?? 0) + 1);
+      this.host.model.change({ kind: "endingStopped", id });
+    }
+    void this.host.model.refresh({ fresh: true });
     return stopped.ok ? { ok: true } : this.groupFailed(stopped.message, stopped.code, stopped.body);
   }
 
   async renameGroup(group: ChangeRow, name: string): Promise<GroupChange> {
     return this.host.busy(async () => {
       const renamed = await this.host.deps.review.group(group.doc.repo, "rename", { id: group.group!.id, name });
-      return renamed.ok ? { ok: true } : this.groupFailed(renamed.message, renamed.code, renamed.body);
+      if (!renamed.ok) return this.groupFailed(renamed.message, renamed.code, renamed.body);
+      this.host.model.change({ kind: "renamed", id: group.group!.id, name });
+      return { ok: true };
     }, { words: GROUP_BUSY_WORDS.rename, paths: [] });
   }
 

@@ -1,6 +1,6 @@
 import { STATUS_SUBMIT_STEP, statusOpenComments } from "../review-flow";
 import { CloseIcon } from "./icons";
-import { buttonsOff, Face, runningLabel, type Ctx } from "./shared";
+import { buttonsOff, DoBtn, doingFor, DoingPill, Face, type Ctx } from "./shared";
 import type { StatusReviewer } from "./types";
 
 export function SubmitStep({
@@ -21,6 +21,7 @@ export function SubmitStep({
   onSubmit: () => void;
 }) {
   const warning = statusOpenComments(openComments, documents, ctx.noun);
+  const addingReviewer = doingFor(ctx, "reviewers");
   return (
     <div className="sp-footer sp-step" data-testid="sp-footer">
       <div className="sp-step-title">{STATUS_SUBMIT_STEP.title(documents, ctx.noun)}</div>
@@ -36,17 +37,21 @@ export function SubmitStep({
             </button>
           </span>
         ))}
-        <button type="button" className="sp-chip sp-chip-add" disabled={buttonsOff(ctx)} onClick={() => ctx.act({ type: "add-reviewer", ids })}>
-          {STATUS_SUBMIT_STEP.add}
-        </button>
+        {addingReviewer ? (
+          <DoingPill words={addingReviewer} />
+        ) : (
+          <button type="button" className="sp-chip sp-chip-add" disabled={buttonsOff(ctx)} onClick={() => ctx.act({ type: "add-reviewer", ids })}>
+            {STATUS_SUBMIT_STEP.add}
+          </button>
+        )}
       </div>
       <div className="sp-footer-buttons">
         <button type="button" className="sp-btn" onClick={onBack}>
           {STATUS_SUBMIT_STEP.back}
         </button>
-        <button type="button" className="sp-btn sp-primary" disabled={buttonsOff(ctx)} onClick={onSubmit}>
-          {runningLabel(ctx, "submit", STATUS_SUBMIT_STEP.submit)}
-        </button>
+        <DoBtn className="sp-btn sp-primary" doing={doingFor(ctx, "step")} disabled={buttonsOff(ctx)} onPress={onSubmit}>
+          {STATUS_SUBMIT_STEP.submit}
+        </DoBtn>
       </div>
     </div>
   );

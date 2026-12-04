@@ -16,7 +16,7 @@ export const RECORD_WRITES = 4;
 
 export const burstWrites = (parts: number): number => 1 + parts + RECORD_WRITES * (parts + 1) + 1;
 
-export const isBurstUnavailable = (answer: { status: number; code: string | null }): boolean => answer.code === "unavailable" || answer.code === "timeout" || (answer.status >= 502 && answer.status <= 504);
+export const isBurstUnavailable = (answer: { status: number; code: string | null }): boolean => answer.code === "unavailable" || answer.code === "timeout" || (answer.status >= 500 && answer.status !== 501);
 
 export interface BurstFile {
   path: string;

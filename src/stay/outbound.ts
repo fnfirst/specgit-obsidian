@@ -40,6 +40,8 @@ export const isBlockedNew = (change: Pick<LocalChange, "kind" | "path" | "from">
 export interface OutboundInput {
   atStart: boolean;
   editsAtStart?: boolean;
+  launchCount?: number;
+  launchHeld?: ReadonlySet<ChangeRow>;
   rows: readonly ChangeRow[];
   looked?: LookedDrafts;
   login?: string;
@@ -112,6 +114,11 @@ export function planOutbound(input: OutboundInput): OutboundPlan {
   const atStart = byList([...atStartCreated.map((row) => ({ row, edit: false })), ...heldAtStart.map((row) => ({ row, edit: true }))]).map(({ row, edit }) => flagged(row, edit, true));
   const pending = byList([...pendingCreated.map((row) => ({ row, edit: false })), ...ready.map((row) => ({ row, edit: true }))]);
   const soonest = wait;
+  if (input.launchCount !== undefined && !input.atStart && !editsAtStart) {
+    const launchRows = byList([...createdAll.map((row) => ({ row, edit: false })), ...wanted.map((row) => ({ row, edit: true })), ...input.rows.filter((row) => input.launchHeld?.has(row) === true).map((row) => ({ row, edit: true }))]);
+    const total = launchRows.length + input.launchCount;
+    if (total > BURST_FILES) return { send: [], hold: [...atStart, ...launchRows.map(({ row, edit }) => flagged(row, edit))], burst: total, wait: soonest };
+  }
   if (pending.length > BURST_FILES) return { send: [], hold: [...atStart, ...pending.map(({ row, edit }) => flagged(row, edit))], burst: pending.length, wait: soonest };
   const hold: OutboundPlan["hold"] = [];
   const send: ChangeRow[] = [];

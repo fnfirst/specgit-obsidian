@@ -2,6 +2,7 @@ import { Board } from "./board";
 import type { Here } from "./presence";
 import { PLUGIN_OUTDATED_BANNER } from "./room/outdated";
 import { STATUS_PILL_WORDS } from "./shared/review-flow";
+import { NEW_NOTE_JOIN_WINDOW_MS } from "./editor/note-words";
 
 export type NotePhase = "local" | "joining" | "live" | "offline" | "blocked" | "locked";
 
@@ -14,7 +15,7 @@ export interface NoteStatus {
   alsoIn?: string;
   paused?: boolean;
   choosing?: boolean;
-  why?: "read-only" | "revoked" | "unreachable" | "deleted" | "full" | "timeout" | "behind";
+  why?: "read-only" | "revoked" | "github-reconnect" | "unreachable" | "deleted" | "full" | "timeout" | "behind";
   retryAt?: number;
   bridgeRetryAt?: number;
 }
@@ -51,7 +52,8 @@ export function joinFailedWords(problem: string): string {
   return /try again/i.test(reason) ? `Couldn't connect this note live: ${reason}.` : `Couldn't connect this note live: ${reason}. Try again in a moment.`;
 }
 
-export function statusText(status: NoteStatus | undefined): string {
+export function statusText(status: NoteStatus | undefined, joinsByItself = false): string {
+  if (joinsByItself && phaseOf(status) === "local" && status?.paused !== true) return "Connecting…";
   if (!status) return "";
   const word = wordFor(status);
   return word === "Live" && status.readOnly ? "Live, read-only" : word;
@@ -78,6 +80,8 @@ export function statusTip(status: { phase: NotePhase; online?: boolean; readOnly
   }
 }
 
+export const isRetiredOnGitHub = (onGitHub: "deleted" | "moved" | undefined): boolean => onGitHub === "moved" || onGitHub === "deleted";
+
 export class StatusBoard extends Board<NoteStatus> {
   private readonly told = new Set<string>();
 
@@ -91,5 +95,34 @@ export class StatusBoard extends Board<NoteStatus> {
 
   phaseOf(path: string): NotePhase {
     return phaseOf(this.get(path));
+  }
+
+  private readonly joiningSince = new Map<string, number>();
+  private readonly gaveUp = new Set<string>();
+  stayOn: () => boolean = () => true;
+
+  renamed(from: string, to: string): void {
+    const since = this.joiningSince.get(from);
+    if (since !== undefined) (this.joiningSince.delete(from), this.joiningSince.set(to, since));
+    if (this.gaveUp.delete(from)) this.gaveUp.add(to);
+    this.set(to, this.get(to) ?? null);
+  }
+
+  forget(path: string): void {
+    this.joiningSince.delete(path);
+    this.gaveUp.delete(path);
+  }
+
+  joinsByItself(path: string, input: { fresh: boolean; phase: NotePhase; now: number }): boolean {
+    const stay = this.stayOn();
+    if (this.get(path)?.paused === true) return (this.forget(path), false);
+    if (input.phase === "joining" && stay) return false;
+    if (input.phase !== "local" || !stay) return (this.forget(path), false);
+    if (this.gaveUp.has(path)) return false;
+    if (input.fresh && !this.joiningSince.has(path)) this.joiningSince.set(path, input.now);
+    const since = this.joiningSince.get(path);
+    if (since === undefined) return false;
+    if (input.now - since >= NEW_NOTE_JOIN_WINDOW_MS) return (this.joiningSince.delete(path), this.gaveUp.add(path), false);
+    return true;
   }
 }

@@ -10,7 +10,7 @@ import { type Here, type Identity, otherPeople, othersIn, ownPlacesIn, publishId
 import { obsidianAlsoIn, personClientId } from "../shared/review-flow";
 import { BRIDGE_FIELD, MARKDOWN_ROOT, sessionSeedClaim, TREE_ROOT } from "../protocol";
 import type { RoomSteps } from "../token-source";
-import { type BridgeHint, BridgeRequests } from "./bridge-requests";
+import { type BridgeHint, BridgeRequests, isTerminalBridgeError } from "./bridge-requests";
 import { isBridgeBehind, isFresh, refusedBy, showsBridge, watchFreshness } from "./freshness";
 import { outdatedRooms, PLUGIN_OUTDATED_BANNER } from "./outdated";
 import { OwnChanges } from "./own-changes";
@@ -23,6 +23,8 @@ export const RETRY_WAITS_MS: readonly number[] = [5_000, 10_000, 20_000, 30_000]
 export const RECHECK_WAITS_MS: readonly number[] = [2_000, 5_000, 15_000, 30_000, 60_000];
 
 export const RECHECK_BEFORE_TRIES = 35;
+
+export const RECHECK_FAILED_TRIES = 10;
 
 const askAgain = (steps: RoomSteps | null | undefined): boolean => steps?.failed === true || (steps?.said?.before.length ?? 0) > 0;
 
@@ -92,12 +94,36 @@ export class Room {
           if (this.destroyed) throw error;
           if (error instanceof AuthError && error.code === "room_ended") {
             this.ended = true;
+            this.stopRechecking();
+            this.bridgeRequests.stop();
             this.refresh();
           } else if (error instanceof AuthError && error.code === "document_deleted") {
             this.failedWith = "document_deleted";
+            this.stopRechecking();
+            this.bridgeRequests.stop();
+            this.refresh();
+          } else if (error instanceof AuthError && error.code === "signed_out") {
+            this.failedWith = "signed_out";
+            this.stopRechecking();
+            this.bridgeRequests.stop();
+            this.refresh();
+          } else if (error instanceof AuthError && error.code === "github_reconnect_needed") {
+            this.failure = error.message;
+            this.failedWith = "github_reconnect_needed";
+            this.ready = false;
+            this.present = false;
+            this.stopRechecking();
+            this.stopWaitingForBridge();
+            this.stopWaitingOffline();
+            this.dropTransport();
+            this.retryLater(retryAfterFromError(error));
             this.refresh();
           } else if (error instanceof AuthError && error.code === "plugin_outdated") {
             this.failOutdated(error.message);
+          } else if (isTerminalBridgeError(error)) {
+            this.stopRechecking();
+            this.bridgeRequests.stop();
+            this.refresh();
           }
           throw error;
         },
@@ -214,6 +240,7 @@ export class Room {
     this.stopWaitingForBridge();
     this.stopWaitingOffline();
     this.failure = null;
+    this.failedWith = null;
     this.ready = false;
     this.present = false;
     this.offlineExpired = false;
@@ -223,7 +250,18 @@ export class Room {
   }
 
   nudgeBridge(force = false): void {
-    if (this.destroyed || (this.state !== "joining" && !this.bridgeBehind) || this.stopped !== null || this.startOver || this.readOnly) return;
+    if (
+      this.destroyed ||
+      (this.state !== "joining" && !this.bridgeBehind) ||
+      this.stopped !== null ||
+      this.startOver ||
+      this.readOnly ||
+      this.failedWith === "signed_out" ||
+      this.failedWith === "github_reconnect_needed" ||
+      this.failedWith === "plugin_outdated"
+    ) {
+      return;
+    }
     this.bridgeRequests.askNow(force);
   }
 
@@ -248,7 +286,7 @@ export class Room {
   destroy(): void {
     this.destroyed = true;
     outdatedRooms.clear(this.ref, this);
-    if (this.recheckTimer !== null) window.clearTimeout(this.recheckTimer);
+    this.stopRechecking();
     this.stopWaitingToRetry();
     this.listeners.clear();
     this.stopWatchingFreshness();
@@ -292,7 +330,7 @@ export class Room {
       }
       this.failure = error instanceof Error ? error.message : "Couldn't reach specgit.";
       this.failedWith = error instanceof AuthError ? error.code : null;
-      if (this.failedWith !== "signed_out" && this.failedWith !== "document_deleted") {
+      if (this.failedWith !== "signed_out" && this.failedWith !== "document_deleted" && !isTerminalBridgeError(error)) {
         this.retryLater(retryAfterFromError(error));
       }
     }
@@ -306,10 +344,7 @@ export class Room {
     this.stopWaitingToRetry();
     this.stopWaitingForBridge();
     this.stopWaitingOffline();
-    if (this.recheckTimer !== null) {
-      window.clearTimeout(this.recheckTimer);
-      this.recheckTimer = null;
-    }
+    this.stopRechecking();
     this.bridgeRequests.stop();
     this.dropTransport();
     outdatedRooms.mark(this.ref, this, PLUGIN_OUTDATED_BANNER);
@@ -317,6 +352,7 @@ export class Room {
   }
 
   private retryLater(retryAfterMs?: number): void {
+    this.stopWaitingToRetry();
     const base = RETRY_WAITS_MS[Math.min(this.failedTries, RETRY_WAITS_MS.length - 1)] ?? 0;
     const wait = retryAfterMs === undefined ? base : Math.max(base, retryAfterMs);
     this.failedTries += 1;
@@ -333,10 +369,16 @@ export class Room {
     this.retryAtMs = null;
   }
 
+  private stopRechecking(): void {
+    if (this.recheckTimer !== null) window.clearTimeout(this.recheckTimer);
+    this.recheckTimer = null;
+  }
+
   private recheck(tries = 0): void {
     if (tries === 0 && !askAgain(this.transport?.steps)) return;
+    if (this.destroyed || this.stopped !== null || this.startOver || this.failedWith === "signed_out" || this.failedWith === "github_reconnect_needed" || this.failedWith === "plugin_outdated") return;
     const again = (retryAfterMs?: number): void => {
-      if (this.destroyed) return;
+      if (this.destroyed || this.stopped !== null || this.startOver || this.failedWith === "signed_out" || this.failedWith === "github_reconnect_needed" || this.failedWith === "plugin_outdated") return;
       const base = RECHECK_WAITS_MS[Math.min(tries, RECHECK_WAITS_MS.length - 1)] ?? 0;
       const wait = retryAfterMs === undefined ? base : Math.max(base, retryAfterMs);
       this.recheckTimer = window.setTimeout(() => {
@@ -347,12 +389,26 @@ export class Room {
     this.ask().then(
       (answer) => {
         const steps = stepsIn(answer);
-        if (steps?.failed) again();
-        else if (askAgain(steps) && tries + 1 < RECHECK_BEFORE_TRIES) again();
+        if (steps?.failed) {
+          if (tries + 1 < RECHECK_FAILED_TRIES) again();
+        } else if (askAgain(steps) && tries + 1 < RECHECK_BEFORE_TRIES) {
+          again();
+        }
       },
       (error) => {
-        if (this.failedWith === "plugin_outdated" || this.failedWith === "document_deleted") return;
-        again(retryAfterFromError(error));
+        if (
+          this.destroyed ||
+          this.stopped !== null ||
+          this.startOver ||
+          this.failedWith === "plugin_outdated" ||
+          this.failedWith === "document_deleted" ||
+          this.failedWith === "signed_out" ||
+          this.failedWith === "github_reconnect_needed" ||
+          isTerminalBridgeError(error)
+        ) {
+          return;
+        }
+        if (tries + 1 < RECHECK_FAILED_TRIES) again(retryAfterFromError(error));
       },
     );
   }
@@ -407,8 +463,9 @@ export class Room {
       if (!fresh) this.capGapSeen = true;
       else if (this.capGapSeen && synced) this.capEvicted = false;
     }
-    const clearHint = (synced && fresh) || this.stopped !== null || this.startOver || this.readOnly;
-    this.bridgeRequests.missing(synced && !fresh && this.stopped === null && !this.startOver && !this.readOnly, clearHint);
+    const halted = this.stopped !== null || this.startOver || this.readOnly || this.failedWith === "signed_out" || this.failedWith === "github_reconnect_needed" || this.failedWith === "plugin_outdated";
+    const clearHint = (synced && fresh) || halted;
+    this.bridgeRequests.missing(synced && !fresh && !halted, clearHint);
     if (!this.ready && synced && fresh) {
       this.ready = true;
       this.present = true;

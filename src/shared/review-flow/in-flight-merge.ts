@@ -73,7 +73,7 @@ export function mergeHoldingInFlight(
       }
       if (e.isReviewBranch && !isGroupBranch(e.branch)) {
         const info = nextReviewLatestByBranch.get(e.branch);
-        if (info && (info.latestAt > e.lastCommitAt || info.renamedFroms.has(path))) return false;
+        if (info && (info.latestAt >= e.lastCommitAt || info.renamedFroms.has(path))) return false;
       }
       return true;
     });

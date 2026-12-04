@@ -43,6 +43,7 @@ export type StatusFlows = Pick<
   closeHeldDraft?: (path: string) => Promise<boolean>;
   startNewDraftAfterClose?: (path: string) => Promise<boolean>;
   saveHeldNow?: (path: string) => Promise<boolean>;
+  mergeWouldConflict?: (row: ChangeRow, preview: Extract<CatchUpPreview, { kind: "behind" }>) => Promise<boolean | null>;
 };
 
 export interface StatusPorts {

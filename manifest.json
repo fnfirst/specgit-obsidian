@@ -1,9 +1,9 @@
 {
   "id": "specgit",
   "name": "specgit",
-  "version": "0.3.33",
+  "version": "0.3.34",
   "minAppVersion": "1.11.5",
-  "description": "Edit notes live, auto-sync your vault, comment inline, and review or publish to GitHub without thinking about Git. Use specgit on desktop or phone, solo or with a team.",
+  "description": "Real-time multiplayer collaboration and GitHub sync for notes, Canvas boards, and Bases. Co-edit live with cursors, comment inline, auto-sync your vault, and review or publish changes to GitHub without learning Git.",
   "author": "FnFirst",
   "authorUrl": "https://specgit.com",
   "isDesktopOnly": false

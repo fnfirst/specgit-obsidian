@@ -12,6 +12,7 @@ import { EMPTY_BLOB, READS_PER_PASS } from "./inbound";
 import { changeKey } from "./outbound";
 import { BLANK_CANVAS_SHAS } from "./outbound-pass";
 import { rewriteCanvasFileRefsOnRename } from "./canvas-rename";
+import { type NewFilePermit, RenameVerdicts, type Verdict } from "./rename-verdicts";
 import { sameIgnoringTrailingNewlines, trailingNewlineMatch } from "./text-match";
 import { DRAFT_SAID } from "./words";
 
@@ -218,6 +219,7 @@ export interface RenameHost {
   clearPausedRename?(from: string): void;
   pausedRenameTarget?(from: string): string | undefined;
   setPendingRenameTargets?(targets: ReadonlyMap<string, { from: string; paused: boolean }>): void;
+  setVerdictMoves?(moves: ReadonlyArray<{ from: string | null; to: string }>): void;
   offerPausedRenameConflict?(from: string, to: string, draft: Draft): void;
   clearPausedRenameConflict?(from: string): void;
   forgetEnded(path: string): void;
@@ -231,10 +233,34 @@ export class DraftRenames {
   private readonly knownRenames = new Map<string, RenamedTarget>();
   private readonly noRenames = new Map<string, { state: string; targets: Set<string>; at: number }>();
 
+  private readonly rules: RenameVerdicts;
+
   constructor(
     private readonly ctx: DraftContext,
     private readonly host: RenameHost,
-  ) {}
+  ) {
+    const { ports, state } = ctx;
+    this.rules = new RenameVerdicts({
+      now: () => ports.now(),
+      lookAgain: () => ports.lookAgain(),
+      inGroup: (path) => ports.inGroup(path),
+      hasDocument: (path) => ports.documentFor(path) !== null,
+      vaultHas: (path) => ports.vault.exists(path),
+      keptBoth: (from, to) => Object.keys(state.data.renameTold ?? {}).some((key) => key.startsWith(`${from}|${to}|`)),
+    });
+  }
+
+  verdicts(looked: Looked): ReadonlyMap<string, Verdict> {
+    return this.rules.verdicts(looked);
+  }
+
+  permitNew(looked: Looked, to: string, draft: Draft, expires = true): NewFilePermit | null {
+    return this.rules.permitNew(looked, to, draft, expires);
+  }
+
+  permitUnrelated(path: string): NewFilePermit | null {
+    return this.rules.permitUnrelated(path);
+  }
 
   dropSettled(looked: Looked, byPath: ReadonlyMap<string, Draft>): void {
     const now = this.ctx.ports.now();
@@ -270,7 +296,9 @@ export class DraftRenames {
     const old = await this.ctx.ports.draftFile(fromDoc, branch);
     if (!this.ctx.current()) return "present";
     if (old.kind === "absent") return "absent";
-    return old.kind === "file" ? "present" : "wait";
+    if (old.kind === "file") return "present";
+    this.host.wait(from);
+    return "wait";
   }
 
   private cachedRename(
@@ -437,13 +465,19 @@ export class DraftRenames {
     }
   }
 
-  tellSiblingRename(looked: Looked, to: string, draft: Draft): void {
+  async tellSiblingRename(looked: Looked, to: string, draft: Draft): Promise<void> {
     const { ports, state } = this.ctx;
     if (draft.inGroup === true) return;
+    const byPath = looked.drafts?.byPath ?? new Map<string, Draft>();
     for (const [from, entry] of looked.files) {
       if (from === to || entry.sha === draft.blob || !matchesDraftIdentity(entry, draft) || ports.inGroup(from) || ports.documentFor(from) === null) continue;
       const token = looked.repo.get(from) ?? state.data.seen?.[from] ?? draft.branch;
-      if (state.noteRenameTold(from, to, token, ports.now())) ports.notify(DRAFT_SAID.renameKept(noteName(from), noteName(to), true));
+      let { clean } = isCleanRenameSource(looked, byPath, from, to, entry, draft);
+      if (!clean && draft.blob !== null && draft.blob !== EMPTY_BLOB && !hasConcurrentDraft(looked, byPath, from, draft)) {
+        const localText = await ports.vault.read(from);
+        clean = localText !== null && trailingNewlineMatch(localText, draft.blob) !== null;
+      }
+      if (state.noteRenameTold(from, to, token, ports.now())) ports.notify(DRAFT_SAID.renameKept(noteName(from), noteName(to), !clean));
       return;
     }
   }
@@ -559,17 +593,10 @@ export class DraftRenames {
         out.changed += await this.repairPair(looked, byPath, byBytes, to, draft, out.paths);
         continue;
       }
-      if (looked.repo.has(to) || (deletedPaths?.has(to) ?? false) || ports.inGroup(to)) continue;
-      const hold = (specificFrom?: string): void => {
+      if (looked.repo.has(to) || (deletedPaths?.has(to) ?? false) || ports.wasDeletedLocally?.(to) === true || ports.inGroup(to)) continue;
+      const hold = (): void => {
         const since = this.since.get(to);
         if (since !== undefined && ports.now() - since > RENAME_HOLD_MS) return;
-        if (specificFrom !== undefined) {
-          if (!this.mayBeRename(looked, byPath, to, draft) || !this.holding(to)) return;
-          out.paths.add(to);
-          pendingTargets.set(to, { from: specificFrom, paused: false });
-          if (!byPath.has(specificFrom)) out.heldFrom.add(specificFrom);
-          return;
-        }
         if (!follows(draft, ports.login(), undefined, ports.policy())) return;
         let hasCandidate = false;
         let held = false;
@@ -701,7 +728,11 @@ export class DraftRenames {
       const probed = await this.probeAbsent(from, fromDoc, draft.branch);
       if (!this.ctx.current()) break;
       if (probed !== "absent") {
-        if (probed === "wait") hold(from);
+        if (probed === "wait") {
+          pendingTargets.set(to, { from, paused: false });
+          out.paths.add(to);
+          if (!byPath.has(from)) out.heldFrom.add(from);
+        }
         continue;
       }
       if (ports.disconnected(fromDoc)) {
@@ -818,6 +849,17 @@ export class DraftRenames {
     return out;
   }
 
+  publishMoving(looked: Looked): void {
+    const byPath = looked.drafts?.byPath;
+    const moving: Array<{ from: string | null; to: string }> = [];
+    for (const [to, verdict] of this.rules.verdicts(looked)) {
+      if (this.ctx.ports.vault.exists(to)) continue;
+      if (verdict.kind === "move") moving.push({ from: verdict.from, to });
+      else if (verdict.kind === "wait") moving.push({ from: byPath?.get(to)?.renamedFrom ?? null, to });
+    }
+    this.host.setVerdictMoves?.(moving);
+  }
+
   mayBeRename(looked: Looked, byPath: ReadonlyMap<string, Draft>, to: string, draft: Draft): boolean {
     const { ports } = this.ctx;
     if (!follows(draft, ports.login(), undefined, ports.policy())) return false;
@@ -888,7 +930,13 @@ export class DraftRenames {
       if (!fromDoc || !follows(draft, ports.login(), undefined, ports.policy()) || !clean) continue;
       const probed = await this.probeAbsent(from, fromDoc, draft.branch);
       if (!this.ctx.current()) return 0;
-      if (probed !== "absent" || (await this.host.leftAlone(looked, from, { allowLive: true })) !== null) continue;
+      if (probed !== "absent") continue;
+      const left = await this.host.leftAlone(looked, from, { allowLive: true });
+      if (!this.ctx.current()) return 0;
+      if (left !== null) {
+        if (left === "unsaved") this.host.deferUnsaved(from);
+        continue;
+      }
       activity.ownWrite(from);
       if (!(await ports.vault.trash(from, entry.sha))) {
         activity.notWritten(from);

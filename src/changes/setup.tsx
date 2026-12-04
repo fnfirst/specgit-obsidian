@@ -18,8 +18,10 @@ import { type DocumentRef, fileFor, LISTED_FILE, type MappingSettings, normalize
 import { pageSignals } from "../comments/setup";
 import { showNoticeWithAction } from "../notices";
 import type { PanelTabs } from "../panel/panel";
+import { PANEL_TYPE } from "../panel/view";
 import { nativeHost } from "../status/host";
 import { SinceView, StatusController } from "../status/controller";
+import { SitePreviewStore } from "../status/site-preview";
 import type { GithubStatusReader } from "../status/github-status";
 import { StatusPanelTab } from "../status/status-panel-tab";
 import type { BroughtDraft } from "./bring-in";
@@ -84,11 +86,12 @@ export interface ChangesSetup {
   signals?: PollSignals;
   stayOn?: () => boolean;
   isPaused?: (path: string) => boolean;
+  joinsByItself?: (path: string, input: { fresh: boolean; phase: NotePhase; now: number }) => boolean;
   stopped?: (path: string) => void;
   deleted?: (path: string, at: number) => void;
   deletedAt?: (path: string) => number | null;
   restored?: (path: string) => void;
-  conflictResolved?: (path: string) => void;
+  conflictResolved?: (path: string, head?: string) => void;
   touchNote?: (path: string) => void;
   bringFor?: (path: string, text: string) => Promise<void>;
   attachmentProblems?: (path: string, problems: ReadonlyArray<{ name: string; why: string }>) => void;
@@ -98,6 +101,9 @@ export interface ChangesSetup {
   wasEverInVault?: (path: string) => boolean;
   isRetiredRenameSource?: (path: string) => boolean;
   isPendingInboundRenameTarget?: (path: string) => boolean;
+  isPendingInboundMove?: (path: string) => boolean;
+  isInboundMovePair?: (from: string, to: string) => boolean;
+  pendingMoveSignature?: () => string;
   isRemoteDeleted?: (path: string) => boolean;
   onSavedHeld?: (path: string) => void;
   join?: (path: string) => void;
@@ -109,6 +115,7 @@ export interface ChangesSetup {
   ownLinks?: OwnLinks;
   githubStatus?: GithubStatusReader;
   isOwnWrite?: (path: string) => boolean;
+  onAuth?: (listener: (event: { kind: string; over?: boolean }) => void) => () => void;
 }
 
 export const LOOK_DEBOUNCE_MS = 1_500;
@@ -155,9 +162,11 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
   const repo = (): string => deps.settings().repo;
   const folder = (): string => normalizeFolder(deps.settings().folder);
   const mapped = (path: string): DocumentRef | null => fileFor(deps.settings(), path);
-  const review = new ReviewApi(deps.api, deps.binary);
+  const localState = { load: (name: string) => app.loadLocalStorage(name) as unknown, save: (name: string, value: unknown) => app.saveLocalStorage(name, value) };
+  const review = new ReviewApi(deps.api, deps.binary, localState);
   const sentText = new Map<string, SentRecord>();
   const dirtyPaths = new Set<string>();
+  const forgottenOnSwitch = new Set<string>();
   const heldCommits = new Set<string>();
   const placeKey = (): string => `${repo()}\n${folder()}`;
   let lookedAt = placeKey();
@@ -168,15 +177,16 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
       const left = current;
       left?.cache.flush();
       sentText.clear();
+      if (left) for (const path of dirtyPaths) forgottenOnSwitch.add(path);
       dirtyPaths.clear();
       heldCommits.clear();
-      const cache = new FileCache(key, { load: (name) => app.loadLocalStorage(name) as unknown, save: (name, value) => app.saveLocalStorage(name, value) });
+      const cache = new FileCache(key, localState);
       if (left) {
         const leftRepo = left.key.split("\n")[0] ?? "";
         cache.inherit(left.cache.foreignFiles(), (path) => left.cache.foreignOrigin(path) ?? "");
         cache.inherit(left.cache.matchedFiles(), () => leftRepo);
       }
-      current = { key, cache, mirror: new MirrorClient(deps.api, repo(), folder(), { load: (name) => app.loadLocalStorage(name) as unknown, save: (name, value) => app.saveLocalStorage(name, value) }), attachments: new AttachmentMemory(key, { load: (name) => app.loadLocalStorage(name) as unknown, save: (name, value) => app.saveLocalStorage(name, value) }) };
+      current = { key, cache, mirror: new MirrorClient(deps.api, repo(), folder(), localState, undefined, localState), attachments: new AttachmentMemory(key, localState) };
     }
     return current;
   };
@@ -244,7 +254,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     },
     place: () => placeKey(),
     review,
-    groups: () => review.groups(repo()),
+    groups: (options) => review.groups(repo(), options),
     presence: () => review.presence(repo()),
     vaultPath: (path) => placed().mirror.vaultPath(path),
     documentFor: mapped,
@@ -452,6 +462,23 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
   };
 
   const host = nativeHost(app);
+  const sitePreview = new SitePreviewStore({
+    ask: (named, prs, page) => review.previews(named, prs, page),
+    repo,
+    active: activePath,
+    page: repoPathOf,
+    review: (path) => (model.row(path) ?? model.unchangedRow(path))?.review?.pr ?? null,
+    published: (path) => model.state().published.some((one) => one.change.path === path),
+    visible: () => {
+      if (appHidden()) return false;
+      const leaves: unknown = app.workspace.getLeavesOfType?.(PANEL_TYPE);
+      if (!Array.isArray(leaves)) return true;
+      return leaves.some((leaf: { view?: { containerEl?: { isShown?: () => boolean } } }) => leaf.view?.containerEl?.isShown?.() ?? true);
+    },
+  });
+  plugin.register(() => sitePreview.dispose());
+  plugin.registerEvent(app.workspace.on("layout-change", () => sitePreview.wake()));
+  plugin.registerEvent(app.workspace.on("active-leaf-change", () => sitePreview.wake()));
   const status = new StatusController({
     model,
     flows,
@@ -479,12 +506,16 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
           deps.bases.read(path).status !== "none",
     ...(deps.isRetiredRenameSource ? { isRetiredRenameSource: deps.isRetiredRenameSource } : {}),
     ...(deps.isPendingInboundRenameTarget ? { isPendingInboundRenameTarget: deps.isPendingInboundRenameTarget } : {}),
+    ...(deps.isPendingInboundMove ? { isPendingInboundMove: deps.isPendingInboundMove } : {}),
+    ...(deps.isInboundMovePair ? { isInboundMovePair: deps.isInboundMovePair } : {}),
+    ...(deps.pendingMoveSignature ? { pendingMoveSignature: deps.pendingMoveSignature } : {}),
     ...(deps.isRemoteDeleted ? { isRemoteDeleted: deps.isRemoteDeleted } : {}),
     isLocallyDirty: (path) => dirtyPaths.has(path),
     settleText,
     isLive: (path) => deps.isLive(path),
     ...(deps.stayOn ? { stayOn: deps.stayOn } : {}),
     ...(deps.isPaused ? { isPaused: deps.isPaused } : {}),
+    ...(deps.joinsByItself ? { joinsByItself: deps.joinsByItself } : {}),
     openComments: (path) => deps.openComments?.(path) ?? 0,
     ...(deps.offered ? { offered: deps.offered } : {}),
     ...(deps.addOffered ? { addOffered: deps.addOffered } : {}),
@@ -495,8 +526,10 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     since,
     plansUrl: () => `${deps.server().replace(/\/+$/, "")}${GROUP_PRO_ONLY.upgradePath}`,
     ...(deps.githubStatus ? { githubStatus: deps.githubStatus } : {}),
+    sitePreview,
   });
   plugin.register(() => status.dispose());
+  plugin.register(status.subscribe(() => sitePreview.sync()));
 
   let timer: number | undefined;
   let timerDueAt = Number.POSITIVE_INFINITY;
@@ -611,6 +644,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     app.workspace.on("editor-change", (editor, info) => {
       const path = (info as { file?: { path?: string } | null } | null)?.file?.path ?? activePath();
       if (!path || !LISTED_FILE.test(path) || mapped(path) === null || isFreshUntitled(plugin, path)) return;
+      forgottenOnSwitch.delete(path);
       const vaultFile = model.vault()?.files.get(path);
       if (!vaultFile?.repoSha) return;
       const text = typeof editor?.getValue === "function" ? editor.getValue() : null;
@@ -663,8 +697,8 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
   const unquiet = (): void => watcher.unquiet();
   plugin.register(
     model.onLooked((looked) => {
+      let changed = false;
       if (dirtyPaths.size > 0) {
-        let changed = false;
         for (const path of [...dirtyPaths]) {
           if (model.row(path) || !looked?.files.has(path)) {
             dirtyPaths.delete(path);
@@ -684,8 +718,36 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
             changed = true;
           }
         }
-        if (changed) status.noteLocalEdit();
       }
+      if (looked !== null) {
+        for (const path of [...forgottenOnSwitch]) {
+          const vf = looked.files.get(path);
+          const repoSha = looked.repo.get(path);
+          const live = liveText(path);
+          if (model.row(path) || !vf || !repoSha || live === null || matchesCleanFile(live, repoSha, vf.sha)) {
+            forgottenOnSwitch.delete(path);
+          }
+        }
+        const openEditors = new Map<string, string>();
+        app.workspace.iterateAllLeaves((leaf) => {
+          const view = leaf.view as { file?: { path?: string } | null; editor?: { getValue?: () => string } } | null;
+          const path = view?.file?.path;
+          if (!path || openEditors.has(path) || typeof view?.editor?.getValue !== "function") return;
+          openEditors.set(path, view.editor.getValue());
+        });
+        for (const [path, live] of openEditors) {
+          if (!/\.md$/i.test(path) || mapped(path) === null || isFreshUntitled(plugin, path)) continue;
+          if (model.row(path) || dirtyPaths.has(path) || forgottenOnSwitch.has(path)) continue;
+          const vf = looked.files.get(path);
+          const repoSha = looked.repo.get(path);
+          if (!vf || !repoSha) continue;
+          if (!matchesCleanFile(live, repoSha, vf.sha)) {
+            dirtyPaths.add(path);
+            changed = true;
+          }
+        }
+      }
+      if (changed) status.noteLocalEdit();
       watcher.looked(watchSignature(looked));
     }),
   );
@@ -697,6 +759,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     const now = Date.now();
     if (now - lastResumedAt < RESUME_FLOOR_MS) return;
     lastResumedAt = now;
+    sitePreview.wake();
     void model.refreshPresence();
     const currentState = model.state();
     if (currentState.phase !== "rate-limited" || (currentState.rateLimitedUntil ?? 0) <= now) status.reviewsChanged();
@@ -726,6 +789,13 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     lookSoon("poll");
   });
   plugin.register(reaction.start());
+  if (deps.onAuth) {
+    plugin.register(
+      deps.onAuth((event) => {
+        if (event.kind === "signed_out" || (event.kind === "signed_in" && event.over)) review.invalidateDetails();
+      }),
+    );
+  }
   app.workspace.onLayoutReady(() => {
     unquiet();
     void model.refresh();
@@ -778,6 +848,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     sentBase,
     attachments: () => placed().attachments,
     settingsChanged: () => {
+      review.invalidateDetails();
       void model.refreshPresence(true);
       if (placeKey() === lookedAt) {
         model.redraw();
@@ -798,6 +869,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
       },
       catchUp: (first = false) => {
         reaction.catchUp(first);
+        if (first) return;
         void model.refreshPresence(true);
         status.reviewsChanged();
       },
@@ -809,7 +881,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     badges: () => ({ comments: { open: 0 } }),
     rateLimit: () => {
       const state = model.state();
-      return state.phase === "rate-limited" ? { retryAfterMs: state.retryAfterMs ?? null, until: state.rateLimitedUntil ?? null } : null;
+      return state.phase === "rate-limited" ? { retryAfterMs: state.retryAfterMs ?? null, until: state.rateLimitedUntil ?? null, tryAgain: () => void model.refresh({ fresh: true }) } : null;
     },
   };
 }

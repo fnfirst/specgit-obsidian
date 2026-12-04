@@ -1,4 +1,8 @@
+import { changedInBothWords } from "../stay/words";
+
 export const JOIN_PATIENCE_MS = 8_000;
+
+export const NEW_NOTE_JOIN_WINDOW_MS = 45_000;
 
 export const LOCAL_FALLBACK_MS = 75_000;
 
@@ -21,7 +25,7 @@ export const SAID = {
   mainMoved: "The published version has changed since you started. Open the Status tab to catch up.",
   joining: "Connecting to specgit. Wait a moment before typing.",
   followerReplaced: "Another pane had different text while connecting, so it now matches the live note.",
-  changedInBoth: (name: string): string => `${name} changed in both your vault and GitHub. Choose what to keep.`,
+  changedInBoth: changedInBothWords,
   updatedOnGithub: (name: string): string => `${name} was updated on GitHub.`,
   capEvicted: (name: string): string => `${name} paused live sync because 10 live notes are already open.`,
 };

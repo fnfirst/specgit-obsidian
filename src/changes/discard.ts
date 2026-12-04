@@ -9,6 +9,7 @@ import type { Dialogs, FlowDeps } from "./flow-deps";
 import type { ChangeRow, ChangesModel, Doing as BusyDoing } from "./model";
 import { isRoomed } from "./roomed";
 import { isAnotherAuthor } from "./review-owner";
+import type { ReviewKey } from "./review-key";
 import type { SentMemory } from "./sent-memory";
 
 export interface DiscardHost {
@@ -47,8 +48,31 @@ export function discardFiles(asked: readonly ChangeRow[]): ChangeRow[] {
 
 const reviewed = (row: ChangeRow): boolean => row.entry !== null || row.review?.reviewBranch != null;
 const withName = (plan: Plan): string => noteName(plan.row.change.path);
+const CLOSE_RETRY_WAITS_MS: readonly number[] = [5_000, 15_000, 60_000, 120_000, 300_000];
+const BUSY_DEFER_MS = 2_000;
+
+const defaultSchedule = (fn: () => void, ms: number): (() => void) => {
+  const id = window.setTimeout(fn, ms);
+  return () => window.clearTimeout(id);
+};
+
+const isTransientCloseFailure = (result: Extract<StepResult, { ok: false }>): boolean =>
+  result.code !== "review_changed" && (result.status === 0 || result.status === 429 || result.status >= 500);
+
+interface CloseRetryTask {
+  row: ChangeRow;
+  own: number;
+  kind: Doing["kind"];
+  expectedSha: string | null;
+  place: string;
+  attempt: number;
+  retryAfterMs?: number | undefined;
+}
 
 export class Discard {
+  private readonly closeRetries = new Map<string, { cancel: () => void; token: number }>();
+  private retryToken = 0;
+
   constructor(private readonly host: DiscardHost) {}
 
   async run(asked: readonly ChangeRow[]): Promise<void> {
@@ -168,13 +192,77 @@ export class Discard {
     const result = this.result(plans.flatMap((plan) => (plan.kind === "skip" ? [{ name: withName(plan), why: plan.why }] : [])));
     for (const plan of plans) {
       if (plan.kind === "skip") continue;
-      const why = this.host.model.placeNow() !== place ? "place" : await this.one(plan, result);
+      const why = this.host.model.placeNow() !== place ? "place" : await this.one(plan, result, place);
       if (why !== null) result.skipped.push(typeof why === "string" ? { name: withName(plan), why } : { name: withName(plan), ...why });
     }
     return result;
   }
 
   private prefetched = new Map<string, { text: string; sha: string }>();
+
+  private cancelCloseRetry(path: string): void {
+    const existing = this.closeRetries.get(path);
+    if (!existing) return;
+    existing.cancel();
+    this.closeRetries.delete(path);
+  }
+
+  private scheduleCloseRetry(task: CloseRetryTask): void {
+    const path = task.row.change.path;
+    this.cancelCloseRetry(path);
+    const baseWait = CLOSE_RETRY_WAITS_MS[Math.min(task.attempt, CLOSE_RETRY_WAITS_MS.length - 1)]!;
+    const retryAfter = typeof task.retryAfterMs === "number" && Number.isFinite(task.retryAfterMs) && task.retryAfterMs > 0 ? task.retryAfterMs : 0;
+    const delayMs = Math.max(baseWait, retryAfter);
+    const token = ++this.retryToken;
+    const schedule = this.host.deps.scheduleTimer ?? defaultSchedule;
+    const cancel = schedule(() => {
+      void this.runCloseRetry(task, token);
+    }, delayMs);
+    this.closeRetries.set(path, { cancel, token });
+  }
+
+  private async runCloseRetry(task: CloseRetryTask, token: number): Promise<void> {
+    const path = task.row.change.path;
+    if (this.closeRetries.get(path)?.token !== token) return;
+    this.closeRetries.delete(path);
+    const { deps, model } = this.host;
+    if (model.placeNow() !== task.place || model.state().phase === "signed-out") return;
+    if (model.state().busy) {
+      this.scheduleCloseRetry({ ...task, retryAfterMs: BUSY_DEFER_MS });
+      return;
+    }
+    try {
+      if (task.kind === "restore") {
+        const current = await deps.readText(path);
+        if (current === null || (task.expectedSha !== null && gitBlobShaOfText(current) !== task.expectedSha)) return;
+      } else if (task.kind === "trash" || task.kind === "rename") {
+        if (deps.vault.exists(path)) return;
+      }
+      if (model.placeNow() !== task.place) return;
+      const { failed } = await this.host.closeReviews([task.row], undefined, task.own);
+      if (!failed || failed.result.status === 404) {
+        if (failed?.result.status === 404) {
+          model.learn(path, { reviewBranch: null, pr: null });
+          model.clearInFlightPath(path, task.row.review?.reviewBranch ?? null, task.own);
+          model.change({ kind: "gone", prNumbers: [task.own], paths: [task.row.doc.path], groupIds: [] });
+        }
+        if (task.kind === "trash" || task.kind === "rename") {
+          model.settledDelete(path);
+          model.clearLocallyDeleted(path);
+        }
+        this.forget(path);
+        void model.refresh({ fresh: true });
+        return;
+      }
+      if (isTransientCloseFailure(failed.result) && task.attempt + 1 < CLOSE_RETRY_WAITS_MS.length) {
+        this.scheduleCloseRetry({ ...task, attempt: task.attempt + 1, retryAfterMs: failed.result.retryAfterMs });
+      }
+    } catch {
+      if (task.attempt + 1 < CLOSE_RETRY_WAITS_MS.length) {
+        this.scheduleCloseRetry({ ...task, attempt: task.attempt + 1, retryAfterMs: undefined });
+      }
+    }
+  }
 
   private async mainText(doc: DocumentRef): Promise<{ text: string; sha: string } | SkipReason> {
     const given = this.prefetched.get(doc.path);
@@ -185,10 +273,11 @@ export class Discard {
     return { text: main.text, sha: main.sha };
   }
 
-  private async one(plan: Doing, result: DiscardResult): Promise<SkipReason | StillOpen | null> {
+  private async one(plan: Doing, result: DiscardResult, place: string): Promise<SkipReason | StillOpen | null> {
     const { deps } = this.host;
     const { row, original } = plan;
     const { change } = row;
+    this.cancelCloseRetry(change.path);
     let github: { text: string; sha: string } | null = null;
     if (plan.kind !== "trash") {
       const main = await this.mainText(original);
@@ -219,7 +308,7 @@ export class Discard {
         const live = deps.phaseOf(change.path) === "live";
         const { failed } = await this.host.closeReviews([row], undefined, null);
         if (failed) return "notReset";
-        const refused = await this.write(plan, github, result);
+        const refused = (await this.write(plan, github, result, false)).skip;
         if ((refused === "changed" || refused === "held") && plan.kind === "restore" && live) {
           result.restored++;
           return "keptTyping";
@@ -227,15 +316,54 @@ export class Discard {
         return refused;
       }
     }
-    const done = await this.write(plan, github, result);
-    if (done !== null) return done;
-    if (own !== null) {
-      const { failed } = await this.host.closeReviews([row], undefined, own > 0 ? own : undefined);
-      const changed = !failed ? false : failed.result.code === "review_changed";
-      if (failed) return { why: isLostAnswerResult(failed.result) ? "reviewUnsure" : changed ? "reviewChanged" : "review", pr: own, elsewhere: plan.kind === "trash" || plan.kind === "rename", grouped: this.host.model.groupOf(change.path) !== undefined };
-      result.reviewsClosed++;
+    const preCache = own !== null ? this.host.model.cacheEntry(change.path) : null;
+    const preDraft = own !== null ? this.host.model.draftFor(change.path) : null;
+    const closingDiscard = own !== null && (plan.kind === "trash" || plan.kind === "rename");
+    if (closingDiscard) this.host.model.noteDiscarding(change.path, true);
+    try {
+      const done = await this.write(plan, github, result, own !== null);
+      if (done.skip !== null) return done.skip;
+      if (own !== null) {
+        const { failed } = await this.host.closeReviews([row], undefined, own > 0 ? own : undefined);
+        if (!failed) {
+          if (plan.kind === "trash" || plan.kind === "rename") this.host.model.settledDelete(change.path);
+          this.forget(change.path);
+          result.reviewsClosed++;
+          return null;
+        }
+        const grouped = this.host.model.groupOf(change.path) !== undefined;
+        const changed = failed.result.code === "review_changed";
+        if (plan.kind === "restore") {
+          const diskSha = done.diskSha ?? github!.sha;
+          const draftSha = preDraft?.blob ?? preCache?.sent ?? gitBlobShaOfText(toLf(plan.mine));
+          const sentTo = (preCache?.sentTo ?? (own > 0 ? (grouped ? `group:${own}` : `pr:${own}`) : null)) as ReviewKey | null;
+          this.host.model.learnSent(change.path, draftSha, sentTo, { agreed: diskSha });
+          this.host.deps.restored?.(change.path);
+        } else if (plan.kind === "trash" || plan.kind === "rename") {
+          this.host.model.noteOfflineOrStayOffDelete(change.path);
+        }
+        if (!grouped && own > 0 && isTransientCloseFailure(failed.result)) {
+          this.scheduleCloseRetry({
+            row,
+            own,
+            kind: plan.kind,
+            expectedSha: plan.kind === "restore" ? (done.diskSha ?? github!.sha) : null,
+            place,
+            attempt: 0,
+            retryAfterMs: failed.result.retryAfterMs,
+          });
+        }
+        return {
+          why: isLostAnswerResult(failed.result) ? "reviewUnsure" : changed ? "reviewChanged" : "review",
+          pr: own,
+          elsewhere: plan.kind === "trash" || plan.kind === "rename",
+          grouped,
+        };
+      }
+      return null;
+    } finally {
+      if (closingDiscard) this.host.model.noteDiscarding(change.path, false);
     }
-    return null;
   }
 
   private async checkOwn(row: ChangeRow): Promise<{ pr: number | null } | SkipReason> {
@@ -271,67 +399,73 @@ export class Discard {
     return teammateReview(entries, login, groups, read.saves) ? "theirs" : "unsure";
   }
 
-  private async write(plan: Doing, github: { text: string; sha: string } | null, result: DiscardResult): Promise<SkipReason | null> {
+  private async write(plan: Doing, github: { text: string; sha: string } | null, result: DiscardResult, keepUntilClosed = false): Promise<{ skip: SkipReason | null; diskSha?: string }> {
     const { deps } = this.host;
     const { change } = plan.row;
     switch (plan.kind) {
       case "restore": {
-        const why = await this.rewrite(change.path, plan.mine, github!.text);
-        if (why !== null) return why;
+        const rewritten = await this.rewrite(change.path, plan.mine, github!.text);
+        if (rewritten.skip !== null) return { skip: rewritten.skip };
         result.restored++;
-        this.settled(change.path, plan.original, github!);
-        return null;
+        this.settled(change.path, plan.original, github!, keepUntilClosed);
+        return { skip: null, diskSha: rewritten.diskSha };
       }
       case "trash": {
         const trash = (): Promise<boolean> => deps.vault.trash(change.path, gitBlobShaOfText(plan.mine));
         const ok = this.host.suppressLocalDelete
           ? await this.host.suppressLocalDelete(change.path, trash, (done) => done)
           : await trash();
-        if (!ok) return (await deps.readText(change.path)) === plan.mine ? "held" : "changed";
-        this.host.model.settledDelete(change.path);
+        if (!ok) return { skip: (await deps.readText(change.path)) === plan.mine ? "held" : "changed" };
         result.trashed++;
-        this.forget(change.path);
-        return null;
+        if (!keepUntilClosed) {
+          this.host.model.settledDelete(change.path);
+          this.forget(change.path);
+        }
+        return { skip: null };
       }
       case "recreate": {
         const made = await deps.vault.create(change.path, github!.text);
-        if (made !== "created") return made === "exists" ? "exists" : "failed";
+        if (made !== "created") return { skip: made === "exists" ? "exists" : "failed" };
         result.broughtBack++;
-        this.settled(change.path, plan.original, github!);
-        return null;
+        this.settled(change.path, plan.original, github!, keepUntilClosed);
+        return { skip: null };
       }
       case "rename": {
         const back = change.from!;
         const moved = await deps.vault.rename(change.path, back);
-        if (moved !== "renamed") return moved === "exists" ? "exists" : moved === "gone" ? "gone" : "failed";
-        this.host.model.settledDelete(change.path);
-        this.forget(change.path);
-        const why = await this.rewrite(back, plan.mine, github!.text);
-        if (why !== null) return why;
+        if (moved !== "renamed") return { skip: moved === "exists" ? "exists" : moved === "gone" ? "gone" : "failed" };
+        if (!keepUntilClosed) {
+          this.host.model.settledDelete(change.path);
+          this.forget(change.path);
+        }
+        const rewritten = await this.rewrite(back, plan.mine, github!.text);
+        if (rewritten.skip !== null) return { skip: rewritten.skip };
         result.restored++;
-        this.settled(back, plan.original, github!);
-        return null;
+        this.settled(back, plan.original, github!, false);
+        return { skip: null };
       }
     }
   }
 
-  private async rewrite(path: string, mine: string, text: string): Promise<SkipReason | null> {
+  private async rewrite(path: string, mine: string, text: string): Promise<{ skip: SkipReason | null; diskSha: string }> {
     let differs = false;
     let already = false;
+    let diskSha = gitBlobShaOfText(text);
     const wrote = await this.host.deps.vault.process(path, (current) => {
       already = toLf(current) === toLf(text);
       differs = stripBom(toLf(current)) !== stripBom(toLf(mine));
+      if (already) diskSha = gitBlobShaOfText(current);
       return already || differs ? null : text;
     });
-    if (wrote === "gone") return "gone";
-    if (wrote === "written" || already) return null;
-    return differs ? "changed" : "held";
+    if (wrote === "gone") return { skip: "gone", diskSha };
+    if (wrote === "written" || already) return { skip: null, diskSha };
+    return { skip: differs ? "changed" : "held", diskSha };
   }
 
-  private settled(path: string, doc: DocumentRef, github: { text: string; sha: string }): void {
+  private settled(path: string, doc: DocumentRef, github: { text: string; sha: string }, keepUntilClosed = false): void {
     this.host.model.rebased(path, github.sha);
     this.host.deps.keepBase(path, doc, github.text);
-    this.forget(path);
+    if (!keepUntilClosed) this.forget(path);
   }
 
   private forget(path: string): void {

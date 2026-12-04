@@ -25,7 +25,7 @@ export interface Carried {
 }
 
 export type Sent =
-  | { ok: true; expectMain: string | null; inVault?: false; unchanged?: true; attachments?: string }
+  | { ok: true; expectMain: string | null; inVault?: false; unchanged?: true; attachments?: string; commit?: string }
   | { ok: false; message: string; moved?: true; carried?: Carried; decide?: true; limited?: true; retryAfterMs?: number; unsure?: true; unreadable?: true; deleted?: number }
   | { ok: false; held: true };
 

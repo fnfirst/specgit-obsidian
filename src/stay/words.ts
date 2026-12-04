@@ -23,8 +23,9 @@ export const CHOICE_WORDS = {
   show: "Show it",
 } as const;
 
+export const changedInBothWords = (name: string): string => `${name} changed in both your vault and GitHub. Choose what to keep.`;
+
 export const DRAFT_SAID = {
-  conflict: (name: string): string => `${name} was changed here and on GitHub, in the same place. Nothing was overwritten.`,
   notApplied: (name: string): string => `${name} changed while you were choosing, so nothing was overwritten. Try again.`,
   discarded: (name: string): string => `The unpublished changes to ${name} were dropped, so it shows the published version again.`,
   offer: (by: string, name: string): string => `${by} has unpublished changes to ${name}.`,

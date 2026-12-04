@@ -9,7 +9,7 @@ import { type DocumentRef, noteName } from "../mapping";
 import { within } from "../patience";
 import { lineageOf } from "../room/lineage";
 import type { Room } from "../room/room";
-import type { NoteStatus } from "../status";
+import { joinFailedWords, type NoteStatus } from "../status";
 import { addedAttachmentLinks, fromRoom, type LocalLinkSink } from "./binding";
 import type { Outcome } from "./join";
 import type { NoteNotices } from "./note-notices";
@@ -206,6 +206,7 @@ export interface BackgroundParkHost {
   hasVisibleSibling(): boolean;
   onReconnect(): void;
   onPark(ref: DocumentRef): void;
+  onCapPark(ref: DocumentRef, wasLive: boolean): void;
 }
 
 export class BackgroundParkController {
@@ -252,12 +253,21 @@ export class BackgroundParkController {
   }
 
   park(): void {
+    this.release(null);
+  }
+
+  parkForCap(wasLive: boolean): void {
+    this.release(wasLive);
+  }
+
+  private release(forCap: boolean | null): void {
     this.clear();
     const ref = this.host.ref();
     if (this.host.destroyed() || !ref || !this.host.hasActiveRoom() || this.isVisible()) return;
     if (this.host.hasVisibleSibling()) return;
     this.parked = true;
-    this.host.onPark(ref);
+    if (forCap === null) this.host.onPark(ref);
+    else this.host.onCapPark(ref, forCap);
   }
 }
 
@@ -416,6 +426,33 @@ export function storedEditorBase(services: EditorServices, path: string): string
   return stored.status === "found" ? toLf(stored.base.text) : null;
 }
 
+export function detachLiveUi(
+  path: string,
+  carets: { destroy(): void } | null,
+  phaseFocus: PhaseFocusController,
+  services: EditorServices,
+  otherReading: (() => void) | null,
+  review: { withdraw(): void },
+): null {
+  review.withdraw();
+  phaseFocus.clearFocus();
+  carets?.destroy();
+  if (otherReading) otherReading();
+  else services.reading?.publish(path, null);
+  return null;
+}
+
+export function notifyGiveUp(
+  services: Pick<EditorServices, "signedIn" | "notify">,
+  room: Room | null,
+  path: string,
+): void {
+  if (services.signedIn?.() === false || room?.failureCode === "signed_out") return;
+  const problem = room?.problem;
+  if (problem) services.notify(joinFailedWords(problem), path);
+  else if (room?.state === "ready" && room.bridgeReason !== "full") services.notify(SAID.stillPaused, path);
+}
+
 export function buildNoteStatus(input: {
   phase: Exclude<Phase, "off">;
   room: Room | null;
@@ -426,14 +463,16 @@ export function buildNoteStatus(input: {
   behind: boolean;
   suppressBehind?: boolean;
   patienceTimedOut: boolean;
+  capParked?: boolean;
   stayOn: boolean;
 }): NoteStatus {
-  const { phase, room, paused, choosing, choosingBehind, documentDeleted, behind, suppressBehind, patienceTimedOut, stayOn } = input;
+  const { phase, room, paused, choosing, choosingBehind, documentDeleted, behind, suppressBehind, patienceTimedOut, capParked, stayOn } = input;
   const why = (): NonNullable<NoteStatus["why"]> => {
     if (behind || room?.bridgeBehind) return "behind";
     if (room?.readOnly) return "read-only";
     if (room?.failureCode === "signed_out") return "revoked";
-    if (room?.bridgeReason === "full") return "full";
+    if (room?.failureCode === "github_reconnect_needed") return "github-reconnect";
+    if (capParked === true || room?.bridgeReason === "full") return "full";
     if (patienceTimedOut && room?.state !== "failed" && room?.problem === null && stayOn) return "timeout";
     return "unreachable";
   };

@@ -1,10 +1,12 @@
 import { GROUP_BRANCH_PREFIX, isGroupBranch, type GroupOverview } from "./groups";
-import { openedBy, type InFlightBranch, type InFlightMap, type InFlightResponse } from "./in-flight";
+import { isViewersBranch, openedBy, type InFlightBranch, type InFlightMap, type InFlightResponse } from "./in-flight";
+import { sameLogin } from "./people";
+import { branchNamespace, isSaveBranchFor, SHARED_NAMESPACE, userNamespace, type SavesTo } from "./review-branch-names";
 
 export const CHANGE_GRACE_MS = 45_000;
 
 export type InFlightChange =
-  | { kind: "grouped"; id: string; name: string; prNumber: number; prUrl: string; paths: readonly string[]; viewer: string | null; at: string }
+  | { kind: "grouped"; id: string; name: string; prNumber: number; prUrl: string; paths: readonly string[]; viewer: string | null; at: string; branches?: readonly string[] }
   | {
       kind: "released";
       id: string;
@@ -15,8 +17,9 @@ export type InFlightChange =
       at: string;
     }
   | { kind: "renamed"; id: string; name: string }
-  | { kind: "draft"; paths: readonly string[]; groupIds: readonly string[]; isDraft: boolean }
-  | { kind: "gone"; prNumbers: readonly number[]; paths: readonly string[]; groupIds?: readonly string[] };
+  | { kind: "endingStopped"; id: string }
+  | { kind: "draft"; paths: readonly string[]; groupIds: readonly string[]; isDraft: boolean; prNumbers?: readonly number[]; viewer?: string | null; branches?: readonly string[] }
+  | { kind: "gone"; prNumbers: readonly number[]; paths: readonly string[]; groupIds?: readonly string[]; viewer?: string | null; branches?: readonly string[] };
 
 export const releasedChange = (id: string, ended: boolean, files: Extract<InFlightChange, { kind: "released" }>["files"], viewer: string | null, at: string, ending?: { remaining: number; total: number }): InFlightChange => ({ kind: "released", id, ended, files, viewer, at, ...(ending ? { ending } : {}) });
 
@@ -25,6 +28,78 @@ const branchOf = (id: string): string => `${GROUP_BRANCH_PREFIX}${id}`;
 const groupInPaths = (response: InFlightResponse, branch: string): boolean => Object.values(response.paths).some((entries) => entries.some((entry) => entry.branch === branch));
 
 const isReview = (entry: InFlightBranch): boolean => entry.isReviewBranch;
+
+function entryMatchesViewer(entry: InFlightBranch, viewer: string, saves?: SavesTo): boolean {
+  if (isViewersBranch(entry, viewer)) return true;
+  const owner = openedBy(entry);
+  if (owner !== null) return false;
+  const ns = branchNamespace(entry.branch);
+  if (ns !== null && ns !== SHARED_NAMESPACE) return ns === userNamespace(viewer);
+  if (entry.authorLogin != null && entry.authorLogin !== "") return sameLogin(entry.authorLogin, viewer);
+  return isSaveBranchFor(entry.branch, viewer, saves);
+}
+
+function matchesDraftEntry(
+  entry: InFlightBranch,
+  change: Pick<Extract<InFlightChange, { kind: "draft" }>, "prNumbers" | "branches" | "viewer">,
+  saves?: SavesTo,
+): boolean {
+  const hasBranches = change.branches !== undefined && change.branches.length > 0;
+  const hasNumbers = change.prNumbers !== undefined && change.prNumbers.length > 0;
+  if (hasBranches) {
+    if (!change.branches!.includes(entry.branch)) return false;
+    return !hasNumbers || entry.prNumber === undefined || change.prNumbers!.includes(entry.prNumber);
+  }
+  if (hasNumbers) {
+    if (entry.prNumber !== undefined) return change.prNumbers!.includes(entry.prNumber);
+    return change.viewer ? entryMatchesViewer(entry, change.viewer, saves) : false;
+  }
+  if (change.viewer) return entryMatchesViewer(entry, change.viewer, saves);
+  return true;
+}
+
+function matchesGoneScope(
+  entry: InFlightBranch,
+  change: Pick<Extract<InFlightChange, { kind: "gone" }>, "branches" | "viewer">,
+  saves?: SavesTo,
+): boolean {
+  if (change.branches && change.branches.length > 0) return change.branches.includes(entry.branch);
+  if (change.viewer) return entryMatchesViewer(entry, change.viewer, saves);
+  return true;
+}
+
+function matchesGoneGroup(branch: string, prNumber: number | undefined, numbers: ReadonlySet<number>, groupBranches: ReadonlySet<string>): boolean {
+  if (prNumber !== undefined && prNumber > 0 && numbers.has(prNumber)) return true;
+  return groupBranches.has(branch) && (numbers.size === 0 || prNumber === undefined || prNumber <= 0);
+}
+
+function matchesGoneEntry(
+  entry: InFlightBranch,
+  path: string,
+  numbers: ReadonlySet<number>,
+  files: ReadonlySet<string>,
+  groupBranches: ReadonlySet<string>,
+  change: Extract<InFlightChange, { kind: "gone" }>,
+  saves?: SavesTo,
+): boolean {
+  if (!isReview(entry)) return false;
+  if (isGroupBranch(entry.branch)) return matchesGoneGroup(entry.branch, entry.prNumber, numbers, groupBranches);
+  if (entry.prNumber !== undefined && entry.prNumber > 0) {
+    if (numbers.has(entry.prNumber)) return true;
+    return numbers.size === 0 && files.has(path) && matchesGoneScope(entry, change, saves);
+  }
+  return files.has(path) && matchesGoneScope(entry, change, saves);
+}
+
+function scopesOverlap(
+  a: { prNumbers?: readonly number[]; branches?: readonly string[]; viewer?: string | null },
+  b: { prNumbers?: readonly number[]; branches?: readonly string[]; viewer?: string | null },
+): boolean {
+  if (a.branches?.length && b.branches?.length && !a.branches.some((branch) => b.branches!.includes(branch))) return false;
+  if (a.prNumbers?.length && b.prNumbers?.length && !a.prNumbers.some((n) => b.prNumbers!.includes(n))) return false;
+  if (a.viewer && b.viewer && !sameLogin(a.viewer, b.viewer)) return false;
+  return true;
+}
 
 function withPaths(response: InFlightResponse, paths: InFlightMap, groups: Record<string, GroupOverview> | undefined): InFlightResponse {
   return { ...response, paths, ...(groups ? { groups } : {}) };
@@ -57,10 +132,20 @@ export function applyChange(response: InFlightResponse, change: InFlightChange):
       const members = [...new Set([...(existing?.paths ?? []), ...change.paths])];
       const overview: GroupOverview = { isDraft: true, mergeableState: null, hold: null, holdPaths: [], ...existing, id: change.id, name: change.name, prNumber: change.prNumber, prUrl: change.prUrl, paths: members };
       groups[branch] = overview;
+      const explicitBranches = change.branches && change.branches.length > 0 ? new Set(change.branches) : null;
       const paths: InFlightMap = { ...response.paths };
       for (const path of change.paths) {
         const prior = paths[path] ?? [];
-        const old = prior.find(isReview);
+        const nonGroupReviews = prior.filter((one) => isReview(one) && !isGroupBranch(one.branch));
+        const replacing = (one: InFlightBranch): boolean => {
+          if (!isReview(one)) return false;
+          if (one.branch === branch || isGroupBranch(one.branch)) return true;
+          if (explicitBranches) return explicitBranches.has(one.branch);
+          if (!change.viewer) return true;
+          if (entryMatchesViewer(one, change.viewer, response.saves)) return true;
+          return response.saves !== "own" && nonGroupReviews.length === 1 && branchNamespace(one.branch) === SHARED_NAMESPACE;
+        };
+        const old = prior.find((one) => one.branch === branch) ?? prior.find(replacing);
         const owner = ownerOf(old, change.viewer, branch);
         const entry: InFlightBranch = {
           branch,
@@ -79,7 +164,7 @@ export function applyChange(response: InFlightResponse, change: InFlightChange):
           prUrl: change.prUrl,
           prIsDraft: overview.isDraft,
         };
-        paths[path] = [entry, ...prior.filter((one) => !isReview(one))];
+        paths[path] = [entry, ...prior.filter((one) => !replacing(one))];
       }
       return withPaths(response, paths, groups);
     }
@@ -135,11 +220,26 @@ export function applyChange(response: InFlightResponse, change: InFlightChange):
       groups[branchOf(change.id)] = { ...overview, name: change.name };
       return { ...response, groups };
     }
+    case "endingStopped": {
+      const branch = branchOf(change.id);
+      const overview = groups?.[branch];
+      if (!groups || !overview || overview.ending === undefined) return response;
+      const { ending: _ending, ...rest } = overview;
+      groups[branch] = rest;
+      return { ...response, groups };
+    }
     case "draft": {
       const branches = new Set(change.groupIds.map(branchOf));
       const files = new Set(change.paths);
       const paths: InFlightMap = Object.fromEntries(
-        Object.entries(response.paths).map(([path, entries]) => [path, entries.map((entry) => (isReview(entry) && (branches.has(entry.branch) || (files.has(path) && !isGroupBranch(entry.branch))) ? { ...entry, prIsDraft: change.isDraft } : entry))] as const),
+        Object.entries(response.paths).map(([path, entries]) => [
+          path,
+          entries.map((entry) =>
+            isReview(entry) && (branches.has(entry.branch) || (files.has(path) && !isGroupBranch(entry.branch) && matchesDraftEntry(entry, change, response.saves)))
+              ? { ...entry, prIsDraft: change.isDraft }
+              : entry,
+          ),
+        ] as const),
       );
       if (groups) for (const branch of branches) if (groups[branch]) groups[branch] = { ...groups[branch], isDraft: change.isDraft };
       return withPaths(response, paths, groups);
@@ -147,8 +247,17 @@ export function applyChange(response: InFlightResponse, change: InFlightChange):
     case "gone": {
       const numbers = new Set(change.prNumbers);
       const files = new Set(change.paths);
-      if (groups) for (const [branch, overview] of Object.entries(groups)) if (numbers.has(overview.prNumber)) delete groups[branch];
-      return withPaths(response, withoutEntries(response.paths, (entry, path) => isReview(entry) && (entry.prNumber ? numbers.has(entry.prNumber) : files.has(path) && !isGroupBranch(entry.branch))), groups);
+      const groupBranches = new Set((change.groupIds ?? []).map(branchOf));
+      if (groups) {
+        for (const [branch, overview] of Object.entries(groups)) {
+          if (matchesGoneGroup(branch, overview.prNumber, numbers, groupBranches)) delete groups[branch];
+        }
+      }
+      return withPaths(
+        response,
+        withoutEntries(response.paths, (entry, path) => matchesGoneEntry(entry, path, numbers, files, groupBranches, change, response.saves)),
+        groups,
+      );
     }
     default: {
       const _exhaustive: never = change;
@@ -175,19 +284,36 @@ export function agrees(response: InFlightResponse, change: InFlightChange): bool
       const overview = response.groups?.[branch];
       return overview === undefined ? !groupInPaths(response, branch) : overview.name === change.name;
     }
+    case "endingStopped": {
+      const overview = response.groups?.[branchOf(change.id)];
+      return overview === undefined || overview.ending === undefined;
+    }
     case "draft": {
+      if (change.paths.length > 0 && !files) return false;
       const groupsDone = change.groupIds.every((id) => {
         const overview = response.groups?.[branchOf(id)];
-        return overview === undefined || overview.isDraft === change.isDraft;
+        return overview !== undefined && overview.isDraft === change.isDraft;
       });
-      const filesDone = change.paths.every((path) => (response.paths[path] ?? []).filter((entry) => isReview(entry) && !isGroupBranch(entry.branch)).every((entry) => entry.prIsDraft === change.isDraft));
+      const filesDone = change.paths.every((path) => {
+        const matching = (response.paths[path] ?? []).filter(
+          (entry) => isReview(entry) && !isGroupBranch(entry.branch) && matchesDraftEntry(entry, change, response.saves),
+        );
+        return matching.length > 0 && matching.every((entry) => entry.prIsDraft === change.isDraft);
+      });
       return groupsDone && filesDone;
     }
     case "gone": {
+      if (!files) {
+        if (change.paths.length > 0) return false;
+        if (change.prNumbers.length > 0 && (!change.groupIds || change.groupIds.length === 0)) return false;
+      }
       const numbers = new Set(change.prNumbers);
-      const stands = Object.values(response.groups ?? {}).some((overview) => numbers.has(overview.prNumber));
+      const groupBranches = new Set((change.groupIds ?? []).map(branchOf));
+      const stands = Object.entries(response.groups ?? {}).some(([branch, overview]) => matchesGoneGroup(branch, overview.prNumber, numbers, groupBranches));
       const filePaths = new Set(change.paths);
-      const listed = Object.entries(response.paths).some(([path, entries]) => entries.some((entry) => isReview(entry) && (entry.prNumber ? numbers.has(entry.prNumber) : filePaths.has(path) && !isGroupBranch(entry.branch))));
+      const listed = Object.entries(response.paths).some(([path, entries]) =>
+        entries.some((entry) => matchesGoneEntry(entry, path, numbers, filePaths, groupBranches, change, response.saves)),
+      );
       return !stands && !listed;
     }
     default: {
@@ -206,7 +332,8 @@ export function applyPending(response: InFlightResponse, pending: readonly Pendi
   return pending.reduce((shown, { change }) => applyChange(shown, change), response);
 }
 
-const goneMatches = (file: { path: string; prNumber: number }, numbers: ReadonlySet<number>, paths: ReadonlySet<string>): boolean => (file.prNumber ? numbers.has(file.prNumber) : paths.has(file.path));
+const goneMatches = (file: { path: string; prNumber: number }, numbers: ReadonlySet<number>, paths: ReadonlySet<string>): boolean =>
+  file.prNumber > 0 && numbers.size > 0 ? numbers.has(file.prNumber) : paths.has(file.path);
 
 function undoes(later: InFlightChange, earlier: InFlightChange): "wholly" | "partly" | null {
   if (earlier.kind === "released") {
@@ -216,7 +343,10 @@ function undoes(later: InFlightChange, earlier: InFlightChange): "wholly" | "par
       if (moved > 0) return moved === earlier.files.length ? "wholly" : "partly";
       return earlier.ended && later.id === earlier.id ? (earlier.files.length === 0 ? "wholly" : "partly") : null;
     }
+    if (later.kind === "released" && later.id === earlier.id && later.ended && earlier.files.length === 0) return "wholly";
+    if (later.kind === "endingStopped" && later.id === earlier.id && earlier.ending !== undefined) return earlier.files.length === 0 ? "wholly" : "partly";
     if (later.kind === "gone") {
+      if (earlier.files.length === 0 && later.groupIds?.includes(earlier.id)) return "wholly";
       const numbers = new Set(later.prNumbers);
       const paths = new Set(later.paths);
       const dropped = earlier.files.filter((file) => goneMatches(file, numbers, paths)).length;
@@ -234,26 +364,35 @@ function undoes(later: InFlightChange, earlier: InFlightChange): "wholly" | "par
     if (later.kind === "grouped" && later.id === earlier.id && later.name !== earlier.name) return "wholly";
     return null;
   }
+  if (earlier.kind === "endingStopped") {
+    if (later.kind === "released" && later.id === earlier.id && (later.ended || later.ending !== undefined)) return "wholly";
+    if (later.kind === "gone" && later.groupIds?.includes(earlier.id)) return "wholly";
+    return null;
+  }
   if (earlier.kind === "draft") {
     const named = earlier.paths.length + earlier.groupIds.length;
     if (later.kind === "draft" && later.isDraft !== earlier.isDraft) {
       const paths = new Set(later.paths);
       const groupIds = new Set(later.groupIds);
-      const moved = earlier.paths.filter((path) => paths.has(path)).length + earlier.groupIds.filter((id) => groupIds.has(id)).length;
+      const pathMoved = scopesOverlap(earlier, later) ? earlier.paths.filter((path) => paths.has(path)).length : 0;
+      const moved = pathMoved + earlier.groupIds.filter((id) => groupIds.has(id)).length;
       return moved === 0 ? null : moved === named ? "wholly" : "partly";
     }
     if (later.kind === "released" && later.ended) {
       const moved = earlier.groupIds.filter((id) => id === later.id).length;
       return moved === 0 ? null : moved === named ? "wholly" : "partly";
     }
-    if (later.kind === "gone" && later.groupIds?.length) {
-      const ids = new Set(later.groupIds);
-      const moved = earlier.groupIds.filter((id) => ids.has(id)).length;
+    if (later.kind === "gone") {
+      const ids = new Set(later.groupIds ?? []);
+      const gonePaths = new Set(later.paths);
+      const allPrsGone = earlier.prNumbers !== undefined && earlier.prNumbers.length > 0 && earlier.prNumbers.every((n) => later.prNumbers.includes(n));
+      const pathMoved = allPrsGone ? earlier.paths.length : scopesOverlap(earlier, later) ? earlier.paths.filter((path) => gonePaths.has(path)).length : 0;
+      const moved = earlier.groupIds.filter((id) => ids.has(id)).length + pathMoved;
       return moved === 0 ? null : moved === named ? "wholly" : "partly";
     }
     if (later.kind === "grouped") {
       const put = new Set(later.paths);
-      const moved = earlier.paths.filter((path) => put.has(path)).length;
+      const moved = scopesOverlap(earlier, later) ? earlier.paths.filter((path) => put.has(path)).length : 0;
       return moved === 0 ? null : moved === named ? "wholly" : "partly";
     }
     return null;
@@ -267,7 +406,9 @@ function undoes(later: InFlightChange, earlier: InFlightChange): "wholly" | "par
   }
   if (later.kind === "renamed") return later.id === earlier.id && later.name !== earlier.name ? "partly" : null;
   if (later.kind === "draft") return later.groupIds.includes(earlier.id) ? "partly" : null;
-  if (later.kind === "gone") return later.prNumbers.includes(earlier.prNumber) ? "wholly" : null;
+  if (later.kind === "gone") {
+    return later.prNumbers.includes(earlier.prNumber) || (later.prNumbers.length === 0 && Boolean(later.groupIds?.includes(earlier.id))) ? "wholly" : null;
+  }
   if (later.kind !== "released" || later.id !== earlier.id) return null;
   if (later.ended) return "wholly";
   const left = new Set(later.files.map((file) => file.path));
@@ -319,32 +460,52 @@ function draftOutcome(
   endedGroupIds: ReadonlySet<string>,
 ): { settled: boolean; groupIds: readonly string[]; paths: readonly string[] } {
   const undoneGroups = new Set<string>(endedGroupIds);
-  const groupedPaths = new Set<string>();
+  const droppedPaths = new Set<string>();
   const undonePaths = new Set<string>();
   for (const later of laterSettled) {
     if (later.kind === "draft" && later.isDraft !== change.isDraft) {
       for (const id of later.groupIds) undoneGroups.add(id);
-      for (const path of later.paths) undonePaths.add(path);
+      if (scopesOverlap(change, later)) for (const path of later.paths) undonePaths.add(path);
     } else if (later.kind === "grouped") {
-      for (const path of later.paths) {
-        groupedPaths.add(path);
-        undonePaths.add(path);
+      if (scopesOverlap(change, later)) {
+        for (const path of later.paths) {
+          droppedPaths.add(path);
+          undonePaths.add(path);
+        }
+      }
+    } else if (later.kind === "gone") {
+      const allPrsGone = change.prNumbers !== undefined && change.prNumbers.length > 0 && change.prNumbers.every((n) => later.prNumbers.includes(n));
+      if (allPrsGone) {
+        for (const path of change.paths) {
+          droppedPaths.add(path);
+          undonePaths.add(path);
+        }
+      } else if (scopesOverlap(change, later)) {
+        for (const path of later.paths) {
+          droppedPaths.add(path);
+          undonePaths.add(path);
+        }
       }
     }
   }
+  const filesKnown = response.pathsKnown !== false;
   const groupsDone = change.groupIds.every((id) => {
     if (undoneGroups.has(id)) return true;
     const overview = response.groups?.[branchOf(id)];
-    return overview === undefined || overview.isDraft === change.isDraft;
+    return overview !== undefined && overview.isDraft === change.isDraft;
   });
   const filesDone = change.paths.every((path) => {
     if (undonePaths.has(path)) return true;
-    return (response.paths[path] ?? []).filter((entry) => isReview(entry) && !isGroupBranch(entry.branch)).every((entry) => entry.prIsDraft === change.isDraft);
+    if (!filesKnown) return false;
+    const matching = (response.paths[path] ?? []).filter(
+      (entry) => isReview(entry) && !isGroupBranch(entry.branch) && matchesDraftEntry(entry, change, response.saves),
+    );
+    return matching.length > 0 && matching.every((entry) => entry.prIsDraft === change.isDraft);
   });
   return {
     settled: groupsDone && filesDone,
     groupIds: change.groupIds.filter((id) => !endedGroupIds.has(id)),
-    paths: change.paths.filter((path) => !groupedPaths.has(path)),
+    paths: change.paths.filter((path) => !droppedPaths.has(path)),
   };
 }
 
@@ -359,17 +520,25 @@ function releasedSettled(response: InFlightResponse, change: Extract<InFlightCha
   const goneNumbers = new Set<number>();
   const gonePaths = new Set<string>();
   let groupedSame = false;
+  let endedLater = false;
+  let endingStoppedLater = false;
   for (const later of laterSettled) {
     if (later.kind === "grouped") {
       if (later.id === change.id) groupedSame = true;
       const target = later.id === change.id ? regroupedHere : regroupedElsewhere;
       for (const path of later.paths) target.add(path);
+    } else if (later.kind === "released") {
+      if (later.id === change.id && later.ended) endedLater = true;
+    } else if (later.kind === "endingStopped") {
+      if (later.id === change.id) endingStoppedLater = true;
     } else if (later.kind === "gone") {
       for (const n of later.prNumbers) goneNumbers.add(n);
       for (const path of later.paths) gonePaths.add(path);
+      if (later.groupIds?.includes(change.id) || (overview !== undefined && overview.prNumber > 0 && later.prNumbers.includes(overview.prNumber))) endedLater = true;
     }
   }
-  if (change.ended && overview !== undefined && !groupedSame) return false;
+  if (change.ended && overview !== undefined && !groupedSame && !endedLater) return false;
+  if (!change.ended && change.ending !== undefined && overview !== undefined && overview.ending === undefined && !groupedSame && !endedLater && !endingStoppedLater) return false;
   return change.files.every((file) => {
     if (regroupedHere.has(file.path)) return true;
     const left = !members.has(file.path) && (!files || !hasEntry(file.path, (entry) => entry.branch === branch));
@@ -439,7 +608,11 @@ export function draftFlagsPending(shown: InFlightResponse, pending: readonly Pen
       }
     }
     for (const path of change.paths) {
-      for (const entry of shown.paths[path] ?? []) if (isReview(entry) && !isGroupBranch(entry.branch) && entry.prNumber && entry.prNumber > 0) moved.set(entry.prNumber, change.isDraft);
+      for (const entry of shown.paths[path] ?? []) {
+        if (isReview(entry) && !isGroupBranch(entry.branch) && matchesDraftEntry(entry, change, shown.saves) && entry.prNumber && entry.prNumber > 0) {
+          moved.set(entry.prNumber, change.isDraft);
+        }
+      }
     }
   }
   return moved;

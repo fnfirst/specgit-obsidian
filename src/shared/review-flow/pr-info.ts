@@ -28,6 +28,7 @@ export interface PrInfo {
   baseRef?: string;
   mergeable?: boolean | null;
   mergeableState?: PrMergeableState | null;
+  headSha?: string;
   reviewPolicy?: PrReviewPolicy | null;
   authorLogin?: string | null;
   autoMergeEnabled?: boolean;

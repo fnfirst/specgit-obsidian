@@ -1,3 +1,4 @@
+import type { NewFilePermit } from "./rename-verdicts";
 import type { BranchFile, MainFile } from "../auth/git-copy";
 import { gitBlobShaOfText } from "../changes/blob-sha";
 import { agreedOf, type CacheEntry } from "../changes/cache";
@@ -68,6 +69,7 @@ export async function resolveReopenedDeletedDraft(input: {
   notices?: StayNoticeDedupe;
   signal: AbortSignal;
   isCurrent: () => boolean;
+  permit: () => NewFilePermit | null;
   onRestored: (path: string, sha: string, text: string, agreedSha: string | undefined) => Promise<void>;
 }): Promise<void> {
   const { path, doc, draft, ports, state, activity, holds, notices } = input;
@@ -92,7 +94,9 @@ export async function resolveReopenedDeletedDraft(input: {
     return;
   }
   activity.ownWrite(path);
-  const made = await ports.vault.create(path, chosen);
+  const permit = input.permit();
+  if (permit === null) return;
+  const made = await ports.vault.create(path, chosen, permit);
   if (made !== "created") {
     activity.notWritten(path);
     ports.notify(DRAFT_SAID.notApplied(noteName(path)));
@@ -184,6 +188,7 @@ export function notifyChoiceWithDedupe(input: {
   run: () => void;
   notice: string;
   plain?: string;
+  quiet?: boolean;
 }): void {
   const { ports, notices, path, kind, words, label, run, notice } = input;
   const plain = input.plain ?? notice;
@@ -196,6 +201,7 @@ export function notifyChoiceWithDedupe(input: {
     return;
   }
   ports.choice?.(path, { words, label, run });
+  if (input.quiet === true) return;
   show(notice, { label: CHOICE_WORDS.show, run: () => ports.openStatus?.() });
 }
 
@@ -322,7 +328,8 @@ export async function runDraftCreate(input: {
   state: StayState;
   caseIndex: CasePathIndex;
   awaiting: Map<string, { sent: string; to: string | null; agreed?: string }>;
-  created: () => void;
+  permit: NewFilePermit;
+  created: () => void | Promise<void>;
   readDraft: (path: string, doc: DocumentRef, draft: Draft) => Promise<Extract<BranchFile, { kind: "file" }> | null>;
   holdCaseCollision: (path: string, key: string) => void;
   wait: (path: string) => void;
@@ -334,7 +341,7 @@ export async function runDraftCreate(input: {
   if (there === null) return false;
   const made = await activity.during(
     [path],
-    () => ports.vault.create(path, there.text),
+    () => ports.vault.create(path, there.text, input.permit),
     (outcome) => (outcome === "created" ? { [path]: gitBlobShaOfText(there.text) } : null),
   );
   if (made !== "created") {
@@ -350,7 +357,7 @@ export async function runDraftCreate(input: {
   state.data.committed.push(changeKey({ kind: "new", path }));
   input.awaiting.set(path, { sent: there.sha, to: draftKey(draft), agreed: gitBlobShaOfText(there.text) });
   input.settled(path);
-  input.created();
+  await input.created();
   await input.attachments(path, doc, draft, true, there.text);
   return true;
 }

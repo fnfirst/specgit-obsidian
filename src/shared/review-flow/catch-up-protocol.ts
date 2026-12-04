@@ -19,6 +19,7 @@ export type CatchUpPreview =
   | { kind: "up_to_date" }
   | {
       kind: "behind";
+      reviewTip?: string;
       base: string;
       mainBlob: string;
       changes: MainChanges;

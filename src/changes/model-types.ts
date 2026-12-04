@@ -92,8 +92,9 @@ export interface ChangesDeps {
       repo: string,
       numbers: readonly number[],
     ) => Promise<Map<number, PrInfo> | null | "failed" | { limited: true; retryAfterMs?: number } | { unavailable: true; retryAfterMs?: number; fastFail?: boolean }>;
+    invalidateDetails?: (repo?: string, numbers?: readonly number[]) => void;
   };
-  groups?(): Promise<GroupsRead>;
+  groups?(options?: { fresh?: boolean }): Promise<GroupsRead>;
   presence?(): Promise<PresenceRead>;
   vaultPath?(path: string): string;
   documentFor(path: string): DocumentRef | null;
@@ -107,6 +108,7 @@ export interface ChangesDeps {
   activePath?(): string | null;
   place?(): string;
   now?(): number;
+  random?(): number;
   sameAsRepo?: (path: string, doc: DocumentRef, sha: string, repoSha: string, mayRead: boolean) => Promise<Sameness>;
   prefetchBlobs?: (reads: ReadonlyArray<{ doc: DocumentRef; sha: string }>) => Promise<void>;
   refreshIgnore?: () => Promise<void>;

@@ -279,7 +279,7 @@ export function preserveCompactCanvasFormat(baseText: string, currentText: strin
 }
 
 export async function rewriteCanvasFileRefsOnRename(
-  vault: GuardedVault,
+  vault: Omit<GuardedVault, "create">,
   activity: Activity,
   state: StayState,
   now: number,

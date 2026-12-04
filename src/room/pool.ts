@@ -9,6 +9,7 @@ export const LINGER_MS = 15_000;
 export const RETRY_AFTER_MS = 5_000;
 
 const RETIRED_TTL_MS = 15 * 60_000;
+const KEPT_ENDED_MS = 60_000;
 const MAX_RETIRED = 500;
 
 interface Entry {
@@ -21,6 +22,7 @@ interface Entry {
 
 type PoolTokens = Pick<TokenSource, "askForBridge"> & {
   retire?(doc: DocumentRef): void;
+  unretire?(doc: DocumentRef): void;
 };
 
 export class RoomPool {
@@ -28,6 +30,7 @@ export class RoomPool {
   private readonly entries = new Map<string, Entry>();
   private readonly retired = new Set<Entry>();
   private readonly retiredPaths = new Map<string, number>();
+  private readonly keptPaths = new Map<string, number>();
 
   constructor(
     private readonly open: OpenTransport,
@@ -44,6 +47,10 @@ export class RoomPool {
 
   static dropFor(ref: DocumentRef): void {
     for (const pool of RoomPool.activePools) pool.drop(ref);
+  }
+
+  static keepFor(ref: DocumentRef): void {
+    for (const pool of RoomPool.activePools) pool.keep(ref);
   }
 
   static hasRoomFor(ref: DocumentRef): boolean {
@@ -103,6 +110,13 @@ export class RoomPool {
       return false;
     }
     return true;
+  }
+
+  keep(ref: DocumentRef): void {
+    const key = keyOf(ref);
+    this.retiredPaths.delete(key);
+    this.keptPaths.set(key, this.now());
+    this.tokens.unretire?.(ref);
   }
 
   drop(ref: DocumentRef): void {
@@ -238,7 +252,7 @@ export class RoomPool {
   private watch(key: string, entry: Entry): void {
     const room = entry.room;
     const stop = room.subscribe(() => {
-      if (!room.startOver) return;
+      if (!room.startOver && !(room.failureCode === "room_ended" && this.keptPaths.has(key))) return;
       stop();
       void Promise.resolve().then(() => this.replace(key, entry, room));
     });
@@ -247,6 +261,12 @@ export class RoomPool {
   private replace(key: string, entry: Entry, old: Room): void {
     if (entry.room !== old || this.entries.get(key) !== entry) return;
     this.closed(old.ref);
+    const keptAt = this.keptPaths.get(key);
+    this.keptPaths.delete(key);
+    if (keptAt !== undefined && this.now() - keptAt <= KEPT_ENDED_MS && (old.startOver || old.failureCode === "room_ended")) {
+      this.rememberRetired(key);
+      this.tokens.retire?.(old.ref);
+    }
     if (entry.holders === 0) {
       if (entry.closing !== null) window.clearTimeout(entry.closing);
       this.entries.delete(key);

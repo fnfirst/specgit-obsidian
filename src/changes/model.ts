@@ -1,3 +1,4 @@
+import { POSSIBLE_MOVE_MS, PossibleMoves } from "./possible-moves";
 import { ALL_SELECTED, applyPending, AskAgain, CHANGE_GRACE_MS, type ChangeSetEntry, type GroupOverview, type InFlightChange, type InFlightResponse, isGroupBranch, isSelected, mergeHoldingInFlight, type PendingChange, type PublishQuota, sameLogin, stillPending, expectArrival, forgetJoined, freshSelectionMemory, keepSelection, reviewSections, reviewStage, selectableUnits, selectAllKeys, selectionUnits, settleArrivals, type SavesTo, type SelectionMemory, withSelection, selectKeys, selectOnlyKey, type StatusGroup, statusUnits, unitKey } from "../shared/review-flow";
 import { isHiddenPath, LISTED_FILE } from "../mapping";
 import type { GroupsRead, PresenceRead, ReviewStatus } from "../review/review-api";
@@ -45,6 +46,11 @@ const MIN_RATE_LIMIT_MS = 5_000;
 const MAX_RATE_LIMIT_MS = 60 * 60_000;
 const DEFAULT_RATE_LIMIT_MS: readonly number[] = [60_000, 120_000, 240_000, 480_000, 900_000];
 const RETRY_MS = 10_000;
+
+export interface Landing {
+  head: string;
+  mainBlob?: string;
+}
 
 interface Watched {
   path: string;
@@ -148,6 +154,8 @@ export class ChangesModel {
   private readonly awareness = new Awareness(() => this.now());
   private presenceRetry: number | null = null;
   private presenceFailures = 0;
+  private presenceGen = 0;
+  private lastViewer: string | null = null;
   private theirs: ReadonlyMap<string, TheirReview> | undefined;
   private notHere: CopyInFile[] = [];
   private notHereSkipped: string[] = [];
@@ -185,16 +193,18 @@ export class ChangesModel {
   private groupsLimitedUntil = 0;
   private detailsLimitedUntil = 0;
   private refreshing: Promise<void> | null = null;
-  private again: { scheduled: boolean } | null = null;
+  private again: { scheduled: boolean; fresh: boolean } | null = null;
   private readonly lookListeners = new Set<(looked: Looked | null) => void>();
   private readonly draftListeners = new Set<(prNumber: number, isDraft: boolean, requestedReviewers?: readonly string[]) => void>();
   private looked: { rows: ChangeRow[]; groups: ChangeRow[]; maps: Lookups } | null = null;
   private states: VaultStates | null = null;
   private repoFiles: ReadonlyMap<string, string> | null = null;
+  private readonly possibleMoves = new PossibleMoves();
   private rawFlight: ReturnType<typeof flightOf> = null;
   private cachedVisibleFlight: { raw: ReturnType<typeof flightOf>; stamp: string; value: ReturnType<typeof flightOf> } | null = null;
   private readonly lateRetiredCloses = new Map<string, DoomedDraftRef>();
   private readonly savingDraftPaths = new Set<string>();
+  private readonly discardingPaths = new Set<string>();
   private readonly liveSeenPaths = new Set<string>();
   private presentFiles = new Set<string>();
   private stayOnCheck: (() => boolean) | null = null;
@@ -206,6 +216,7 @@ export class ChangesModel {
 
   dispose(): void {
     this.disposed = true;
+    this.presenceGen += 1;
     this.watched = null;
     if (this.timer !== null) window.clearTimeout(this.timer);
     this.timer = null;
@@ -252,19 +263,33 @@ export class ChangesModel {
     return () => this.listeners.delete(listener);
   }
 
-  private vaultOverviews(): Record<string, GroupOverview> | undefined {
+  private pendingApplied(flight: Flight | null): InFlightResponse {
+    const answer: InFlightResponse = {
+      base: "",
+      paths: flight?.paths ?? {},
+      ...(flight === null ? { pathsKnown: false as const } : {}),
+      ...(flight?.saves ? { saves: flight.saves } : {}),
+      ...(this.groupsRead.on ? { groups: this.groupsRead.overviews } : {}),
+    };
+    this.pending = stillPending(answer, this.pending, this.now());
+    return applyPending(answer, this.pending);
+  }
+
+  private toVaultOverviews(shown: Record<string, GroupOverview> | undefined): Record<string, GroupOverview> | undefined {
     if (!this.groupsRead.on) return undefined;
     const vault = (path: string): string => this.deps.vaultPath?.(path) ?? path;
-    const answer: InFlightResponse = { base: "", paths: {}, pathsKnown: false, groups: this.groupsRead.overviews };
-    this.pending = stillPending(answer, this.pending, this.now());
-    const shown = applyPending(answer, this.pending).groups ?? {};
     return Object.fromEntries(
-      Object.entries(shown).map(([branch, one]) => {
+      Object.entries(shown ?? {}).map(([branch, one]) => {
         const paths = one.paths.map(vault);
         const missing = paths.filter((path) => !this.vaultHas(path));
         return [branch, { ...one, paths, holdPaths: one.holdPaths.map(vault), ...(one.conflictPaths ? { conflictPaths: one.conflictPaths.map(vault) } : {}), ...(missing.length > 0 ? { notInVault: missing } : {}) }];
       }),
     );
+  }
+
+  private vaultOverviews(): Record<string, GroupOverview> | undefined {
+    if (!this.groupsRead.on) return undefined;
+    return this.toVaultOverviews(this.pendingApplied(this.visibleFlight()).groups);
   }
 
   private groupRow(group: StatusGroup, byPath: ReadonlyMap<string, ChangeRow>): ChangeRow | null {
@@ -339,9 +364,23 @@ export class ChangesModel {
     if (this.awareness.heard(read)) this.set({});
   }
 
+  private random(): number {
+    return Math.min(Math.max(this.deps.random?.() ?? Math.random(), 0), 1);
+  }
+
+  private jitterRetry(ms: number): number {
+    if (ms <= 0) return ms;
+    return Math.max(1, Math.round(ms * (0.8 + this.random() * 0.4)));
+  }
+
+  private jitterRateLimit(base: number): number {
+    const spread = Math.min(Math.round(base * 0.2), 15_000);
+    return Math.min(MAX_RATE_LIMIT_MS, base + Math.round(this.random() * spread));
+  }
+
   private retryPresence(): void {
     if (this.disposed || this.presenceRetry !== null) return;
-    const wait = Math.min(PRESENCE_RETRY_MS * 2 ** this.presenceFailures, PRESENCE_RETRY_MOST_MS);
+    const wait = this.jitterRetry(Math.min(PRESENCE_RETRY_MS * 2 ** this.presenceFailures, PRESENCE_RETRY_MOST_MS));
     this.presenceFailures += 1;
     this.presenceRetry = window.setTimeout(() => {
       this.presenceRetry = null;
@@ -350,10 +389,14 @@ export class ChangesModel {
   }
 
   private enterRateLimit(retryAfterMs?: number | null, patch: Partial<ChangesState> = {}, bucket?: "groups" | "details"): number {
-    const fallback = DEFAULT_RATE_LIMIT_MS[Math.min(this.rateLimitedLooks, DEFAULT_RATE_LIMIT_MS.length - 1)] ?? 60_000;
-    const wait = retryAfterMs != null ? Math.min(Math.max(retryAfterMs, MIN_RATE_LIMIT_MS), MAX_RATE_LIMIT_MS) : fallback;
     const now = this.now();
-    const until = now + wait;
+    const activeUntil =
+      bucket === "groups" ? this.groupsLimitedUntil : bucket === "details" ? this.detailsLimitedUntil : 0;
+    const alreadyLimited = activeUntil > now;
+    const fallback = DEFAULT_RATE_LIMIT_MS[Math.min(this.rateLimitedLooks, DEFAULT_RATE_LIMIT_MS.length - 1)] ?? 60_000;
+    const base = retryAfterMs != null ? Math.min(Math.max(retryAfterMs, MIN_RATE_LIMIT_MS), MAX_RATE_LIMIT_MS) : fallback;
+    const wait = alreadyLimited ? Math.max(activeUntil - now, retryAfterMs ?? 0) : this.jitterRateLimit(base);
+    const until = alreadyLimited ? Math.max(activeUntil, now + wait) : now + wait;
     if (bucket === "groups") this.groupsLimitedUntil = Math.max(this.groupsLimitedUntil, until);
     else if (bucket === "details") this.detailsLimitedUntil = Math.max(this.detailsLimitedUntil, until);
     const effectiveUntil = Math.max(
@@ -361,19 +404,42 @@ export class ChangesModel {
       bucket === "groups" ? this.groupsLimitedUntil : bucket === "details" ? this.detailsLimitedUntil : 0,
     );
     const effectiveWait = Math.max(wait, effectiveUntil - now);
-    this.rateLimitedLooks += 1;
+    if (!alreadyLimited) this.rateLimitedLooks += 1;
     this.cancelLookTimer();
     this.lookLater(effectiveWait);
     this.set({ ...patch, phase: "rate-limited", retryAfterMs: effectiveWait, rateLimitedUntil: effectiveUntil });
     return effectiveWait;
   }
 
-  private async readGroups(): Promise<GroupsRead> {
+  private kickPresence(place: string): void {
+    const ask = this.askPresence();
+    if (!ask) return;
+    const gen = this.presenceGen;
+    void this.awareness
+      .read(ask)
+      .then((presence) => {
+        if (this.disposed || this.presenceGen !== gen || !this.deps.signedIn() || (this.deps.place?.() ?? "") !== place) return;
+        const changed = this.awareness.heard(presence);
+        if (presence.kind === "unknown") {
+          this.retryPresence();
+          return;
+        }
+        this.presenceFailures = 0;
+        if (this.presenceRetry !== null) {
+          window.clearTimeout(this.presenceRetry);
+          this.presenceRetry = null;
+        }
+        if (changed && this.awareness.hasFiles()) this.set({});
+      })
+      .catch(() => undefined);
+  }
+
+  private async readGroups(fresh = false): Promise<GroupsRead> {
     if (!this.deps.groups) return { kind: "off" };
     const remaining = this.groupsLimitedUntil - this.now();
     if (remaining > 0) return { kind: "rate_limited", retryAfterMs: remaining };
     this.groupsLimitedUntil = 0;
-    return this.deps.groups();
+    return this.deps.groups(fresh ? { fresh: true } : undefined);
   }
 
   private readFlight(groups: GroupsRead): Flight | null {
@@ -418,9 +484,9 @@ export class ChangesModel {
     if (this.disposed || !this.deps.signedIn() || this.awareness.asleep()) return;
     if (this.current.phase === "rate-limited" && this.now() < (this.current.rateLimitedUntil ?? 0)) return;
     const place = this.deps.place?.() ?? "";
-    const [groups, presence] = await Promise.all([this.readGroups(), this.awareness.read(this.askPresence())]);
+    this.kickPresence(place);
+    const groups = await this.readGroups();
     if (this.disposed || (this.deps.place?.() ?? "") !== place) return;
-    this.awareness.heard(presence);
     if (groups.kind === "rate_limited") {
       this.enterRateLimit(groups.retryAfterMs, {}, "groups");
       return;
@@ -443,10 +509,21 @@ export class ChangesModel {
     if (next !== null) this.set({ choices: next });
   }
 
+  onResolved(listener: (path: string, landing: Landing) => void): () => void {
+    this.resolvedListeners.add(listener);
+    return () => this.resolvedListeners.delete(listener);
+  }
+
+  resolved(path: string, landing?: { head?: string; mainBlob?: string }): void {
+    if (landing?.head) this.resolvedListeners.forEach((listener) => listener(path, { head: landing.head!, ...(landing.mainBlob === undefined ? {} : { mainBlob: landing.mainBlob }) }));
+    this.offerChoice(path, null);
+  }
+
   holdDeletes(offer: HeldDeletes | null): void {
     this.set({ heldDeletes: offer });
   }
 
+  private readonly resolvedListeners = new Set<(path: string, landing: Landing) => void>();
   private readonly told = new Map<string, Map<string, readonly string[]>>();
 
   attachmentTold(path: string, words: readonly string[], source: "send" | "bring" = "send"): void {
@@ -511,16 +588,50 @@ export class ChangesModel {
     if (next) this.set({ rows: this.current.rows.map((one) => (one.change.path === path ? next : one)) });
   }
 
+  private trimOverlappingDraft(one: PendingChange, next: Extract<InFlightChange, { kind: "draft" }>): PendingChange | null {
+    if (one.change.kind !== "draft") return one;
+    const earlier = one.change;
+    const dropGroups = new Set(next.groupIds);
+    const scopesOverlap =
+      (!earlier.branches?.length || !next.branches?.length || earlier.branches.some((branch) => next.branches!.includes(branch))) &&
+      (!earlier.prNumbers?.length || !next.prNumbers?.length || earlier.prNumbers.some((n) => next.prNumbers!.includes(n))) &&
+      (!earlier.viewer || !next.viewer || sameLogin(earlier.viewer, next.viewer));
+    const dropPaths = scopesOverlap ? new Set(next.paths) : new Set<string>();
+    const groupIds = earlier.groupIds.filter((id) => !dropGroups.has(id));
+    const paths = earlier.paths.filter((path) => !dropPaths.has(path));
+    if (groupIds.length === 0 && paths.length === 0) return null;
+    if (groupIds.length === earlier.groupIds.length && paths.length === earlier.paths.length) return one;
+    const nextPrNumbers =
+      earlier.prNumbers && next.prNumbers?.length
+        ? earlier.prNumbers.filter((n) => !next.prNumbers!.includes(n))
+        : earlier.prNumbers;
+    return {
+      ...one,
+      change: {
+        ...earlier,
+        groupIds,
+        paths,
+        ...(nextPrNumbers && nextPrNumbers.length > 0 ? { prNumbers: nextPrNumbers } : {}),
+      },
+    };
+  }
+
   change(change: InFlightChange): void {
-    const replaced = (one: PendingChange): boolean => change.kind === "draft" && one.change.kind === "draft" && one.change.groupIds.some((id) => change.groupIds.includes(id));
-    this.pending = [...this.pending.filter((one) => !replaced(one)), { change, madeAt: this.now() }];
+    const kept =
+      change.kind === "draft"
+        ? this.pending.flatMap((one) => {
+            const trimmed = this.trimOverlappingDraft(one, change);
+            return trimmed ? [trimmed] : [];
+          })
+        : this.pending;
+    this.pending = [...kept, { change, madeAt: this.now() }];
     if (change.kind === "draft") {
       for (const id of change.groupIds) {
         const prNumber = this.group(id)?.group?.overview.prNumber ?? Object.values(this.groupsRead.overviews).find((one) => one.id === id)?.prNumber;
         if (prNumber && prNumber > 0) this.emitDraftMoved(prNumber, change.isDraft);
       }
       for (const path of change.paths) {
-        const prNumber = this.row(path)?.entry?.prNumber;
+        const prNumber = (this.row(this.vaultPathFor(path)) ?? this.row(path))?.entry?.prNumber;
         if (prNumber && prNumber > 0) this.emitDraftMoved(prNumber, change.isDraft);
       }
     }
@@ -616,30 +727,31 @@ export class ChangesModel {
   }
 
   expireReviews(only?: { branches: ReadonlySet<string>; prs: ReadonlySet<number> }): void {
+    this.deps.review.invalidateDetails?.();
     for (const known of this.statuses.values()) {
       if (only === undefined || (known.review?.reviewBranch != null && only.branches.has(known.review.reviewBranch)) || (known.review?.pr != null && only.prs.has(known.review.pr.number))) known.at = 0;
     }
   }
 
-  refresh(): Promise<void> {
-    return this.lookAgain(false);
+  refresh(options?: { fresh?: boolean }): Promise<void> {
+    return this.lookAgain(false, options?.fresh === true);
   }
 
-  private lookAgain(scheduled: boolean): Promise<void> {
+  private lookAgain(scheduled: boolean, fresh = false): Promise<void> {
     if (this.refreshing) {
-      this.again = { scheduled: scheduled && (this.again?.scheduled ?? true) };
+      this.again = { scheduled: scheduled && (this.again?.scheduled ?? true), fresh: fresh || (this.again?.fresh ?? false) };
       return this.refreshing;
     }
-    this.refreshing = this.look(scheduled).finally(() => {
+    this.refreshing = this.look(scheduled, fresh).finally(() => {
       this.refreshing = null;
       const next = this.again;
       this.again = null;
-      if (next) void this.lookAgain(next.scheduled);
+      if (next) void this.lookAgain(next.scheduled, next.fresh);
     });
     return this.refreshing;
   }
 
-  private async look(scheduled: boolean): Promise<void> {
+  private async look(scheduled: boolean, fresh = false): Promise<void> {
     const place = this.deps.place?.() ?? "";
     if (this.disposed) return;
     if (!scheduled) {
@@ -654,6 +766,7 @@ export class ChangesModel {
       this.cachedVisibleFlight = null;
       this.liveSeenPaths.clear();
       this.presentFiles.clear();
+      this.discardingPaths.clear();
       this.flight = null;
       this.rawFlight = null;
       this.draftsChecked = false;
@@ -670,6 +783,11 @@ export class ChangesModel {
       this.repoFiles = null;
       this.theirs = undefined;
       this.awareness.reset();
+      this.presenceGen += 1;
+      if (this.presenceRetry !== null) {
+        window.clearTimeout(this.presenceRetry);
+        this.presenceRetry = null;
+      }
       this.watched = null;
       this.commit = null;
       this.otherFiles = [];
@@ -681,6 +799,14 @@ export class ChangesModel {
     }
     this.place = place;
     if (!this.deps.signedIn()) {
+      this.presenceGen += 1;
+      this.awareness.reset();
+      if (this.presenceRetry !== null) {
+        window.clearTimeout(this.presenceRetry);
+        this.presenceRetry = null;
+      }
+      this.deps.review.invalidateDetails?.();
+      this.lastViewer = null;
       this.draftsChecked = false;
       this.rateLimitedLooks = 0;
       this.groupsLimitedUntil = 0;
@@ -689,8 +815,11 @@ export class ChangesModel {
       this.states = null;
       this.repoFiles = null;
       this.cachedVisibleFlight = null;
-      return this.set({ phase: "signed-out", rows: [], retryAfterMs: null, rateLimitedUntil: null });
+      return this.set({ phase: "signed-out", rows: [], aware: null, retryAfterMs: null, rateLimitedUntil: null });
     }
+    const viewer = this.deps.viewerLogin?.() ?? "";
+    if (this.lastViewer !== null && this.lastViewer !== viewer) this.deps.review.invalidateDetails?.();
+    this.lastViewer = viewer;
     if (scheduled && this.current.phase === "rate-limited") {
       const until = this.current.rateLimitedUntil ?? 0;
       if (this.now() < until) {
@@ -701,16 +830,14 @@ export class ChangesModel {
     const everyFile = this.deps.listFiles();
     const listed = everyFile.filter((file) => this.deps.documentFor(file.path) !== null);
     if (this.current.phase !== "ready" && this.current.phase !== "offline" && this.current.phase !== "rate-limited") this.set({ phase: "loading" });
-    const [scanned, repo, groups, presence] = await Promise.all([
+    this.kickPresence(place);
+    const [scanned, repo, groups] = await Promise.all([
       this.deps.cache.scan(listed, (path) => this.deps.readBytes(path)),
-      this.deps.mirror.read(),
-      this.readGroups(),
-      this.awareness.read(this.askPresence()),
+      this.deps.mirror.read(fresh ? { fresh: true } : undefined),
+      this.readGroups(fresh),
       this.deps.refreshIgnore?.(),
     ]);
     if (this.movedFrom(place)) return;
-    this.awareness.heard(presence);
-    if (presence.kind === "unknown" && this.deps.presence) this.retryPresence();
     this.awareness.scanned(scanned.files);
     if (groups.kind !== "unknown" && groups.kind !== "rate_limited") {
       this.denied = groups.canPush === false;
@@ -751,7 +878,7 @@ export class ChangesModel {
       if (this.current.phase === "rate-limited" || this.current.retryAfterMs !== null || this.current.rateLimitedUntil !== null) {
         this.set({ phase: this.states !== null ? "ready" : "loading", retryAfterMs: null, rateLimitedUntil: null });
       }
-      this.lookLater(3_000);
+      this.lookLater(this.jitterRetry(3_000));
       return;
     }
     if (repo.kind !== "files") {
@@ -761,7 +888,7 @@ export class ChangesModel {
       this.lookListeners.forEach((listener) => listener(null));
       const retry = RETRY_AFTER_FAILED_MS[Math.min(this.failedLooks, RETRY_AFTER_FAILED_MS.length - 1)] ?? 0;
       this.failedLooks += 1;
-      this.lookLater(retry);
+      this.lookLater(this.jitterRetry(retry));
       return this.set({ phase: "offline", retryAfterMs: null, rateLimitedUntil: null });
     }
     this.failedLooks = 0;
@@ -788,6 +915,7 @@ export class ChangesModel {
     }
     const cache = this.deps.cache;
     this.presentFiles = new Set(scanned.files.keys());
+    if (this.possibleMoves.update(this.repoFiles, repoFiles, scanned.files, this.now())) this.lookLater(POSSIBLE_MOVE_MS);
     for (const path of scanned.files.keys()) {
       const scanDoc = this.deps.documentFor(path);
       if (this.deps.isLive?.(path) === true || (scanDoc !== null && RoomPool.hasRoomFor(scanDoc))) {
@@ -973,7 +1101,7 @@ export class ChangesModel {
     }
     if (this.movedFrom(place)) return;
     const plannedChanges = blankUntitled.size > 0 ? localChanges(states).filter((change) => !blankUntitled.has(change.path)) : localChanges(states);
-    const { rows, limited } = await this.rowsFor(plannedChanges);
+    const { rows, limited } = await this.rowsFor(plannedChanges, fresh);
     if (this.movedFrom(place)) return;
     let overlapChanged = false;
     for (const [path, prev] of overlapBefore) {
@@ -1119,6 +1247,14 @@ export class ChangesModel {
 
   isOwnWrite(path: string): boolean {
     return this.deps.cache.isCopied(path) || this.deps.isOwnWrite?.(path) === true;
+  }
+
+  possibleMoveSignature(): string {
+    return this.possibleMoves.signature(this.now());
+  }
+
+  isPossibleMove(path: string): boolean {
+    return this.possibleMoves.has(path, this.now());
   }
 
   hasRepoFile(path: string): boolean {
@@ -1401,6 +1537,14 @@ export class ChangesModel {
     return this.savingDraftPaths.has(path);
   }
 
+  noteDiscarding(path: string, discarding: boolean): void {
+    const changed = discarding ? !this.discardingPaths.has(path) : this.discardingPaths.has(path);
+    if (!changed) return;
+    if (discarding) this.discardingPaths.add(path);
+    else this.discardingPaths.delete(path);
+    this.set({});
+  }
+
   cacheEntry(path: string): CacheEntry | null {
     return this.deps.cache.get(path) ?? null;
   }
@@ -1419,26 +1563,52 @@ export class ChangesModel {
     return this.deps.cache.snapshots.get(path);
   }
 
+  private ownReviewOf(path: string, kind: "draft" | "submitted"): { prNumber: number | null } | null {
+    const doc = this.deps.documentFor(path);
+    const viewer = this.deps.viewerLogin?.() ?? "";
+    const entries = doc ? (this.rawFlight ?? this.flight)?.paths[doc.path] : undefined;
+    const knownPr = this.statuses.get(path)?.review?.pr ?? null;
+    if (kind === "draft") {
+      const sole = entries?.find((one) => one.isReviewBranch && isSoleViewerDraftEntry(one, viewer));
+      if (sole === undefined && knownPr === null) return null;
+      return { prNumber: sole?.prNumber ?? (knownPr !== null && knownPr.number > 0 ? knownPr.number : null) };
+    }
+    const submitted = entries?.find(
+      (one) => one.isReviewBranch && one.changedStatus !== "removed" && one.prIsDraft === false && !isGroupBranch(one.branch) && !isAnotherAuthor(one.prAuthorLogin ?? one.authorLogin ?? null, viewer),
+    );
+    const known =
+      knownPr !== null && knownPr.state === "open" && !knownPr.isDraft && !knownPr.group && !isAnotherAuthor(knownPr.authorLogin ?? null, viewer) ? knownPr : null;
+    if (submitted === undefined && known === null) return null;
+    const prNumber = submitted?.prNumber ?? known?.number ?? null;
+    return { prNumber: prNumber !== null && prNumber > 0 ? prNumber : null };
+  }
+
   noteOfflineOrStayOffDelete(path: string): void {
     this.presentFiles.delete(path);
     this.liveSeenPaths.delete(path);
     if (this.hasRepoFile(path)) return;
     const cached = this.deps.cache.get(path);
     const sentPr = cached?.sentTo?.startsWith("pr:") ? Number(cached.sentTo.slice(3)) : NaN;
-    const knownPr = this.statuses.get(path)?.review?.pr?.number ?? null;
-    const doc = this.deps.documentFor(path);
-    const rawEntries = doc ? (this.rawFlight ?? this.flight)?.paths[doc.path] : undefined;
-    const viewer = this.deps.viewerLogin?.() ?? "";
-    const soleFlight = rawEntries?.find((one) => one.isReviewBranch && isSoleViewerDraftEntry(one, viewer));
-    const prNumber = (Number.isInteger(sentPr) && sentPr > 0 ? sentPr : null) ?? soleFlight?.prNumber ?? (knownPr !== null && knownPr > 0 ? knownPr : null);
-    if (prNumber !== null || cached?.sent !== undefined || soleFlight !== undefined || knownPr !== null) {
+    const own = this.ownReviewOf(path, "draft");
+    const prNumber = (Number.isInteger(sentPr) && sentPr > 0 ? sentPr : null) ?? own?.prNumber ?? null;
+    if (prNumber !== null || cached?.sent !== undefined || own !== null) {
       this.deps.cache.noteLocallyDeleted(path, prNumber);
     }
   }
 
+  private noteSubmittedReviewDeleted(path: string): void {
+    const own = this.ownReviewOf(path, "submitted");
+    if (own === null) return;
+    this.deps.cache.noteLocallyDeleted(path, own.prNumber);
+    this.cachedVisibleFlight = null;
+    this.set({});
+  }
+
   noteLiveLocalDelete(path: string, armed: boolean): { queued: boolean; doomed: DoomedDraftRef | null } {
     this.presentFiles.delete(path);
-    if (this.hasRepoFile(path) || this.isNonSupersedableSource(path) || this.deps.cache.isSupersededDraftSource(path)) {
+    if (this.hasRepoFile(path)) return { queued: false, doomed: null };
+    if (this.isNonSupersedableSource(path) || this.deps.cache.isSupersededDraftSource(path)) {
+      this.noteSubmittedReviewDeleted(path);
       return { queued: false, doomed: null };
     }
     const cached = this.deps.cache.get(path);
@@ -1539,6 +1709,7 @@ export class ChangesModel {
   }
 
   liveDeleteState(path: string): "armed" | "closing" | null {
+    if (this.discardingPaths.has(path)) return "closing";
     if (this.hasRepoFile(path) || (this.stayOnCheck !== null && !this.stayOnCheck())) return null;
     return this.deps.cache.liveDeleteState(path);
   }
@@ -1710,7 +1881,7 @@ export class ChangesModel {
   private movedFrom(place: string): boolean {
     if (this.disposed) return true;
     if ((this.deps.place?.() ?? "") === place) return false;
-    this.again = { scheduled: false };
+    this.again = { scheduled: false, fresh: false };
     return true;
   }
 
@@ -1750,7 +1921,7 @@ export class ChangesModel {
     return incoming.number === current.number && (incoming.isDraft || incoming.state === "draft");
   }
 
-  private async ask(changes: readonly LocalChange[], mode: "look" | "step" = "look"): Promise<{ failedReads: Set<string>; limited: { retryAfterMs?: number } | null }> {
+  private async ask(changes: readonly LocalChange[], mode: "look" | "step" = "look", fresh = false): Promise<{ failedReads: Set<string>; limited: { retryAfterMs?: number } | null }> {
     const failedReads = new Set<string>();
     let limited: { retryAfterMs?: number } | null = null;
     const place = this.deps.place?.() ?? "";
@@ -1765,17 +1936,70 @@ export class ChangesModel {
           return [{ change, known, light, repo: doc.repo }];
         })
       : [];
+    const runStatus = async (list: readonly LocalChange[]): Promise<void> => {
+      if (list.length === 0) return;
+      let next = 0;
+      let halted = false;
+      const worker = async (): Promise<void> => {
+        for (let at = next++; at < list.length; at = next++) {
+          const change = list[at]!;
+          const doc = this.deps.documentFor(change.path);
+          if (!doc) continue;
+          if (halted) {
+            failedReads.add(change.path);
+            continue;
+          }
+          const rawReview = await this.deps.review.status(doc);
+          if ((this.deps.place?.() ?? "") !== place || this.disposed) return;
+          if (rawReview === null) {
+            failedReads.add(change.path);
+            if (mode === "step") halted = true;
+            continue;
+          }
+          const review = this.sanitizeStatusForDoomedDraft(change.path, rawReview);
+          if (this.isStaleDraftDowngrade(change.path, review.pr)) {
+            const current = this.statuses.get(change.path);
+            if (current) {
+              this.statuses.set(change.path, {
+                ...current,
+                key: this.keyOf(change),
+                review: current.review ? { ...current.review, ...(review.saver ? { saver: review.saver } : {}) } : current.review,
+              });
+            }
+            continue;
+          }
+          const prevKnownPr = this.statuses.get(change.path)?.review?.pr;
+          const keepDirty =
+            prevKnownPr?.mergeableState === "dirty" &&
+            review.pr != null &&
+            review.pr.number === prevKnownPr.number &&
+            (review.pr.mergeableState === undefined || review.pr.mergeableState === "unknown");
+          const finalReview = keepDirty && review.pr ? { ...review, pr: { ...review.pr, mergeableState: "dirty" as const } } : review;
+          const draftSig = this.draftSigOf(change.path, finalReview.reviewBranch);
+          this.statuses.set(change.path, { key: this.keyOf(change), at: this.now(), review: finalReview, mainSha: change.repoSha ?? "", ...(draftSig === undefined ? {} : { draftSig }) });
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(ASK_AT_ONCE, list.length) }, worker));
+    };
     const given = new Set<string>();
     const remaining = this.detailsLimitedUntil - this.now();
+    const numberedPaths = new Set(numbered.map((one) => one.change.path));
+    const preStatus = remaining <= 0 && numbered.length > 0 ? changes.filter((change) => !numberedPaths.has(change.path)) : [];
+    const preStatusPaths = new Set(preStatus.map((change) => change.path));
+    const preStatusTask = runStatus(preStatus);
     if (remaining > 0 && numbered.length > 0) {
       limited = { retryAfterMs: remaining };
       if (mode === "look") for (const { change } of numbered) given.add(change.path);
     } else if (numbered.length > 0) {
       this.detailsLimitedUntil = 0;
+      if (fresh) this.deps.review.invalidateDetails?.(numbered[0]!.repo);
       for (const at of [...numbered.keys()].filter((i) => i % DETAILS_PER_REQUEST === 0)) {
         const run = numbered.slice(at, at + DETAILS_PER_REQUEST);
         const details = await this.deps.review.details!(run[0]!.repo, run.map((one) => one.light.number));
-        if ((this.deps.place?.() ?? "") !== place || this.disposed) return { failedReads, limited };
+        if ((this.deps.place?.() ?? "") !== place || this.disposed) {
+          await preStatusTask;
+          return { failedReads, limited };
+        }
         if (details === null) break;
         if (!(details instanceof Map)) {
           if (typeof details === "object" && "limited" in details && details.limited) {
@@ -1802,50 +2026,10 @@ export class ChangesModel {
         }
       }
     }
+    await preStatusTask;
+    if ((this.deps.place?.() ?? "") !== place || this.disposed) return { failedReads, limited };
     if (limited !== null && mode === "look") return { failedReads, limited };
-    changes = changes.filter((change) => !given.has(change.path));
-    let next = 0;
-    let halted = false;
-    const worker = async (): Promise<void> => {
-      for (let at = next++; at < changes.length; at = next++) {
-        const change = changes[at]!;
-        const doc = this.deps.documentFor(change.path);
-        if (!doc) continue;
-        if (halted) {
-          failedReads.add(change.path);
-          continue;
-        }
-        const rawReview = await this.deps.review.status(doc);
-        if ((this.deps.place?.() ?? "") !== place || this.disposed) return;
-        if (rawReview === null) {
-          failedReads.add(change.path);
-          if (mode === "step") halted = true;
-          continue;
-        }
-        const review = this.sanitizeStatusForDoomedDraft(change.path, rawReview);
-        if (this.isStaleDraftDowngrade(change.path, review.pr)) {
-          const current = this.statuses.get(change.path);
-          if (current) {
-            this.statuses.set(change.path, {
-              ...current,
-              key: this.keyOf(change),
-              review: current.review ? { ...current.review, ...(review.saver ? { saver: review.saver } : {}) } : current.review,
-            });
-          }
-          continue;
-        }
-        const prevKnownPr = this.statuses.get(change.path)?.review?.pr;
-        const keepDirty =
-          prevKnownPr?.mergeableState === "dirty" &&
-          review.pr != null &&
-          review.pr.number === prevKnownPr.number &&
-          (review.pr.mergeableState === undefined || review.pr.mergeableState === "unknown");
-        const finalReview = keepDirty && review.pr ? { ...review, pr: { ...review.pr, mergeableState: "dirty" as const } } : review;
-        const draftSig = this.draftSigOf(change.path, finalReview.reviewBranch);
-        this.statuses.set(change.path, { key: this.keyOf(change), at: this.now(), review: finalReview, mainSha: change.repoSha ?? "", ...(draftSig === undefined ? {} : { draftSig }) });
-      }
-    };
-    await Promise.all(Array.from({ length: Math.min(ASK_AT_ONCE, changes.length) }, worker));
+    await runStatus(changes.filter((change) => !given.has(change.path) && !preStatusPaths.has(change.path)));
     return { failedReads, limited };
   }
 
@@ -1913,6 +2097,7 @@ export class ChangesModel {
     for (let at = 0; at < numbered.length; at += DETAILS_PER_REQUEST) {
       const run = numbered.slice(at, at + DETAILS_PER_REQUEST);
       const numbers = [...new Set(run.map((one) => one.target.pr.number))];
+      this.deps.review.invalidateDetails?.(run[0]!.repo, numbers);
       const details = await this.deps.review.details(run[0]!.repo, numbers);
       if ((this.deps.place?.() ?? "") !== place || this.disposed) return null;
       if (details === null) {
@@ -2076,7 +2261,7 @@ export class ChangesModel {
     return { detailed, verify };
   }
 
-  private async rowsFor(changes: LocalChange[]): Promise<{ rows: ChangeRow[]; limited: { retryAfterMs?: number } | null }> {
+  private async rowsFor(changes: LocalChange[], fresh = false): Promise<{ rows: ChangeRow[]; limited: { retryAfterMs?: number } | null }> {
     const listed = new Set(changes.map((change) => change.path));
     for (const path of [...this.statuses.keys()]) if (!listed.has(path)) this.statuses.delete(path);
     for (const path of [...this.learnedAt.keys()]) if (!this.statuses.has(path)) this.learnedAt.delete(path);
@@ -2091,7 +2276,7 @@ export class ChangesModel {
     }
     const wanted = [...applied.detailed].sort((a, b) => Number(b.path === active) - Number(a.path === active));
     if (limited === null) {
-      const asked = await this.ask(wanted.slice(0, LOOK_BUDGET), "look");
+      const asked = await this.ask(wanted.slice(0, LOOK_BUDGET), "look", fresh);
       limited = asked.limited;
     }
     if ((this.deps.place?.() ?? "") !== place) {
@@ -2104,7 +2289,7 @@ export class ChangesModel {
     else if (this.flight) {
       const wait = this.asking.after({ stale: this.flight.stale && !((this.flight.unscanned ?? 0) > 0), ...(this.flight.unscanned === undefined ? {} : { unscanned: this.flight.unscanned }) }, this.holding);
       if (wait !== null) this.lookLater(wait);
-    } else if (!this.draftsChecked || changes.some((change) => !this.statuses.has(change.path))) this.lookLater(RETRY_MS);
+    } else if (!this.draftsChecked || changes.some((change) => !this.statuses.has(change.path))) this.lookLater(this.jitterRetry(RETRY_MS));
     return { rows, limited: null };
   }
 
@@ -2404,11 +2589,12 @@ export class ChangesModel {
   flightAnswer(): InFlightResponse | null {
     const flight = this.visibleFlight();
     if (!flight) return null;
+    const shown = this.pendingApplied(flight);
     const paths: Record<string, InFlightResponse["paths"][string]> = {};
-    for (const path in flight.paths) {
+    for (const path in shown.paths) {
       const here = this.vaultPathFor(path);
-      if (this.deps.documentFor(here) !== null && !isHiddenPath(here)) paths[here] = flight.paths[path]!;
+      if (this.deps.documentFor(here) !== null && !isHiddenPath(here)) paths[here] = shown.paths[path]!;
     }
-    return { base: "", paths, groups: this.vaultOverviews() ?? {}, ...(flight.stale ? { stale: true } : {}), ...((flight.unscanned ?? 0) > 0 ? { unscanned: flight.unscanned } : {}) };
+    return { base: "", paths, groups: this.toVaultOverviews(shown.groups) ?? {}, ...(flight.stale ? { stale: true } : {}), ...((flight.unscanned ?? 0) > 0 ? { unscanned: flight.unscanned } : {}) };
   }
 }

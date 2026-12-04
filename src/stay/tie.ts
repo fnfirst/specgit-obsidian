@@ -16,10 +16,10 @@ export function tiedTo(ports: StayPorts, identity: string, now: () => string, do
         (result) => (result === "written" && text !== null ? { [path]: gitBlobShaOfText(text) } : null),
       );
     },
-    create: (path, text) =>
+    create: (path, text, permit) =>
       own(
         [path],
-        async () => (live() ? ports.vault.create(path, text) : "failed"),
+        async () => (live() && permit.path === path ? ports.vault.create(path, text, permit) : "failed"),
         (result) => (result === "created" ? { [path]: gitBlobShaOfText(text) } : null),
       ),
     rename: (from, to) => {

@@ -1,12 +1,16 @@
-import type { BurstFile, CatchUpPreview, GroupAction, GroupOverview, InFlightMap, PrInfo, PublishQuota, SaverReason, SaverStatus, SavesTo } from "../shared/review-flow";
+import type { BurstFile, CatchUpPreview, GroupAction, GroupOverview, InFlightMap, PrInfo, PublishQuota, SaverReason, SaverStatus, SavesTo, SitePreview } from "../shared/review-flow";
 import { factsFromDetail, type ReviewFacts } from "../shared/status-panel";
 import { type ApiAnswer, docParams, splitRepo, type SpecgitApi } from "../api";
 import type { SpecgitBinaryFetch } from "../auth/binary-fetch";
 import { GIT_PROVIDER, NOTE_BRANCH } from "../auth/config";
 import { NETWORK_MESSAGE } from "../auth/errors";
-import { GITHUB_UNAVAILABLE_CODE, TRY_AGAIN } from "../shared/review-flow";
+import { GITHUB_UNAVAILABLE_CODE, sitePreviewUrl, TRY_AGAIN } from "../shared/review-flow";
 import { DOCUMENT_DELETED_CODE } from "../deleted-words";
+import type { LocalState } from "../disk/bases";
+import { hashText } from "../hash";
 import type { DocumentRef } from "../mapping";
+
+export const DETAILS_SHARE_TTL_MS = 2_000;
 
 export type StepResult<Body = Record<string, unknown>> =
   | { ok: true; body: Body }
@@ -125,15 +129,96 @@ export interface Reviewer {
   avatarUrl: string | null;
 }
 
+const isPathsMap = (value: unknown): boolean =>
+  value === undefined || (typeof value === "object" && value !== null && !Array.isArray(value) && Object.values(value).every(Array.isArray));
+
+function isPersistedGroupsEntry(value: unknown): value is { etag: string; snapshot: GroupsSnapshot } {
+  if (typeof value !== "object" || value === null) return false;
+  const record = value as { etag?: unknown; snapshot?: unknown };
+  if (typeof record.etag !== "string" || record.etag === "" || typeof record.snapshot !== "object" || record.snapshot === null) return false;
+  const snap = record.snapshot as Partial<GroupsSnapshot>;
+  if (snap.stale === true || (typeof snap.unscanned === "number" && snap.unscanned > 0)) return false;
+  if (snap.kind === "off") return isPathsMap(snap.paths);
+  if (snap.kind !== "groups") return false;
+  if (typeof snap.base !== "string" || typeof snap.locked !== "boolean") return false;
+  if (typeof snap.overviews !== "object" || snap.overviews === null || Array.isArray(snap.overviews)) return false;
+  if (!Object.values(snap.overviews).every(isOverview)) return false;
+  return isPathsMap(snap.paths);
+}
+
 export class ReviewApi {
   readonly canUploadBinary: boolean;
   private readonly groupsCache = new Map<string, { etag: string; snapshot: GroupsSnapshot }>();
+  private readonly detailsInFlight = new Map<string, Map<number, Promise<DetailsResult>>>();
+  private readonly detailsCache = new Map<string, Map<number, { detail: PrDetail; at: number }>>();
+  private readonly detailsGen = new Map<string, number>();
 
   constructor(
     private readonly api: SpecgitApi,
     private readonly binary?: Pick<SpecgitBinaryFetch, "uploadAttachment">,
+    private readonly storage?: LocalState,
+    private readonly now: () => number = Date.now,
   ) {
     this.canUploadBinary = binary !== undefined;
+  }
+
+  private groupsStorageKey(cacheKey: string): string {
+    return `specgit-in-flight-cache-${hashText(cacheKey)}`;
+  }
+
+  private loadGroupsCache(cacheKey: string): { etag: string; snapshot: GroupsSnapshot } | undefined {
+    const inMem = this.groupsCache.get(cacheKey);
+    if (inMem) return inMem;
+    if (!this.storage) return undefined;
+    try {
+      const stored = this.storage.load(this.groupsStorageKey(cacheKey));
+      if (!isPersistedGroupsEntry(stored)) return undefined;
+      this.groupsCache.set(cacheKey, stored);
+      return stored;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private saveGroupsCache(cacheKey: string, entry: { etag: string; snapshot: GroupsSnapshot } | null): void {
+    if (!this.storage) return;
+    try {
+      const persist = entry && entry.snapshot.stale !== true && (entry.snapshot.unscanned ?? 0) === 0 ? entry : null;
+      this.storage.save(this.groupsStorageKey(cacheKey), persist);
+    } catch {
+      void 0;
+    }
+  }
+
+  invalidateDetails(repo?: string, numbers?: readonly number[]): void {
+    if (repo === undefined) {
+      for (const key of new Set([...this.detailsCache.keys(), ...this.detailsInFlight.keys(), ...this.detailsGen.keys()])) {
+        this.detailsGen.set(key, (this.detailsGen.get(key) ?? 0) + 1);
+      }
+      this.detailsCache.clear();
+      this.detailsInFlight.clear();
+      return;
+    }
+    const named = splitRepo(repo);
+    if (!named) return;
+    const repoKey = `${named.owner}/${named.repo}`;
+    this.detailsGen.set(repoKey, (this.detailsGen.get(repoKey) ?? 0) + 1);
+    if (numbers === undefined) {
+      this.detailsCache.delete(repoKey);
+      this.detailsInFlight.delete(repoKey);
+      return;
+    }
+    const cached = this.detailsCache.get(repoKey);
+    const active = this.detailsInFlight.get(repoKey);
+    for (const n of numbers) {
+      cached?.delete(n);
+      active?.delete(n);
+    }
+  }
+
+  private mutate(repo: string, run: () => Promise<StepResult>): Promise<StepResult> {
+    this.invalidateDetails(repo);
+    return run().finally(() => this.invalidateDetails(repo));
   }
 
   private send(path: string, doc: DocumentRef, extra: Record<string, unknown> = {}, fallback = TRY_AGAIN): Promise<StepResult> {
@@ -141,11 +226,9 @@ export class ReviewApi {
     return this.sendRaw(path, params && { ...params, ...extra }, fallback);
   }
 
-  async details(repo: string, numbers: readonly number[]): Promise<DetailsResult> {
-    const named = splitRepo(repo);
-    if (!named || numbers.length === 0) return new Map();
+  private async fetchDetails(owner: string, repo: string, numbers: readonly number[]): Promise<DetailsResult> {
     try {
-      const answer = await this.api.call("POST", "/api/docs/pr/details", { body: { provider: GIT_PROVIDER, owner: named.owner, repo: named.repo, numbers } });
+      const answer = await this.api.call("POST", "/api/docs/pr/details", { body: { provider: GIT_PROVIDER, owner, repo, numbers } });
       if (answer.status === 404 || answer.status === 405 || answer.status === 501) return null;
       if (answer.status === 429 || answer.code === "rate_limited") return { limited: true, ...(answer.retryAfterMs === undefined ? {} : { retryAfterMs: answer.retryAfterMs }) };
       if (answer.status === 503 || answer.code === GITHUB_UNAVAILABLE_CODE || answer.fastFail) {
@@ -161,6 +244,95 @@ export class ReviewApi {
     } catch {
       return "failed";
     }
+  }
+
+  async details(repo: string, numbers: readonly number[]): Promise<DetailsResult> {
+    const named = splitRepo(repo);
+    if (!named || numbers.length === 0) return new Map();
+    const repoKey = `${named.owner}/${named.repo}`;
+    const unique: number[] = [];
+    const seen = new Set<number>();
+    for (const n of numbers) {
+      if (!seen.has(n)) {
+        seen.add(n);
+        unique.push(n);
+      }
+    }
+    const now = this.now();
+    const cached = new Map<number, PrDetail>();
+    const reused = new Set<Promise<DetailsResult>>();
+    const needed: number[] = [];
+    const repoCache = this.detailsCache.get(repoKey);
+    const repoInFlight = this.detailsInFlight.get(repoKey);
+    for (const n of unique) {
+      const hit = repoCache?.get(n);
+      if (hit && now - hit.at < DETAILS_SHARE_TTL_MS) {
+        cached.set(n, hit.detail);
+        continue;
+      }
+      const flight = repoInFlight?.get(n);
+      if (flight) {
+        reused.add(flight);
+        continue;
+      }
+      needed.push(n);
+    }
+    let ownPromise: Promise<DetailsResult> | null = null;
+    if (needed.length > 0) {
+      const gen = this.detailsGen.get(repoKey) ?? 0;
+      const run = this.fetchDetails(named.owner, named.repo, needed).then((result) => {
+        if (result instanceof Map && (this.detailsGen.get(repoKey) ?? 0) === gen) {
+          let cache = this.detailsCache.get(repoKey);
+          if (!cache) {
+            cache = new Map();
+            this.detailsCache.set(repoKey, cache);
+          }
+          const at = this.now();
+          for (const [num, detail] of result) {
+            if (detail.mergeable !== null && detail.mergeableState != null && detail.mergeableState !== "unknown") {
+              cache.set(num, { detail, at });
+            }
+          }
+        }
+        return result;
+      });
+      ownPromise = run.finally(() => {
+        const active = this.detailsInFlight.get(repoKey);
+        if (!active) return;
+        for (const n of needed) if (active.get(n) === ownPromise) active.delete(n);
+        if (active.size === 0) this.detailsInFlight.delete(repoKey);
+      });
+      let active = this.detailsInFlight.get(repoKey);
+      if (!active) {
+        active = new Map();
+        this.detailsInFlight.set(repoKey, active);
+      }
+      for (const n of needed) active.set(n, ownPromise);
+    }
+    const promises = [...reused, ...(ownPromise ? [ownPromise] : [])];
+    if (promises.length === 0) return cached;
+    const settled = await Promise.all(promises);
+    const merged = new Map<number, PrDetail>(cached);
+    for (const one of settled) {
+      if (one instanceof Map) {
+        for (const n of unique) {
+          const found = one.get(n);
+          if (found) merged.set(n, found);
+        }
+        continue;
+      }
+      if (one !== null && typeof one === "object" && "limited" in one) return one;
+    }
+    for (const one of settled) {
+      if (!(one instanceof Map) && one !== null && typeof one === "object" && "unavailable" in one) return one;
+    }
+    for (const one of settled) {
+      if (one === null) return null;
+    }
+    for (const one of settled) {
+      if (one === "failed") return "failed";
+    }
+    return merged;
   }
 
   async status(doc: DocumentRef, signal?: AbortSignal): Promise<ReviewStatus | null> {
@@ -186,22 +358,27 @@ export class ReviewApi {
     }
   }
 
-  async groups(repo: string): Promise<GroupsRead> {
+  async groups(repo: string, options: { fresh?: boolean } = {}): Promise<GroupsRead> {
     const named = splitRepo(repo);
     if (!named) return { kind: "unknown" };
     const branch = NOTE_BRANCH;
     const cacheKey = `${named.owner}/${named.repo}\0${branch}`;
-    const cached = this.groupsCache.get(cacheKey);
+    const fresh = options.fresh === true;
+    const cached = fresh ? undefined : this.loadGroupsCache(cacheKey);
     try {
       const answer = await this.api.call("GET", `/api/repos/${GIT_PROVIDER}/${named.owner}/${named.repo}/in-flight`, {
-        query: { branch },
+        query: { branch, ...(fresh ? { fresh: "1" } : {}) },
         ...(cached ? { etag: cached.etag } : {}),
       });
       if (answer.status === 429 || answer.code === "rate_limited") {
         return { kind: "rate_limited", ...(answer.retryAfterMs === undefined ? {} : { retryAfterMs: answer.retryAfterMs }) };
       }
       if ((answer.notModified === true || answer.status === 304) && cached) {
-        if (answer.etag && answer.etag !== cached.etag) this.groupsCache.set(cacheKey, { etag: answer.etag, snapshot: cached.snapshot });
+        if (answer.etag && answer.etag !== cached.etag) {
+          const updated = { etag: answer.etag, snapshot: cached.snapshot };
+          this.groupsCache.set(cacheKey, updated);
+          this.saveGroupsCache(cacheKey, updated);
+        }
         return cached.snapshot;
       }
       if (answer.status !== 200 || !answer.body) return { kind: "unknown" };
@@ -216,7 +393,7 @@ export class ReviewApi {
         ...(quota && (quota.limit === null || typeof quota.limit === "number") && typeof quota.used === "number" ? { publishQuota: { limit: quota.limit, used: quota.used } } : {}),
       };
       const age = answer.body.ageMs;
-      const asOf = typeof age === "number" && Number.isFinite(age) && age >= 0 ? { asOf: Date.now() - age } : {};
+      const asOf = typeof age === "number" && Number.isFinite(age) && age >= 0 ? { asOf: this.now() - age } : {};
       const unscanned = typeof answer.body.unscanned === "number" && Number.isFinite(answer.body.unscanned) && answer.body.unscanned > 0 ? answer.body.unscanned : 0;
       const stale = answer.body.stale === true || unscanned > 0;
       const rest = { ...paths, ...saves, ...known, ...asOf, ...(stale ? { stale: true as const } : {}), ...(unscanned > 0 ? { unscanned } : {}) };
@@ -229,18 +406,47 @@ export class ReviewApi {
         snapshot = { kind: "groups", overviews, base: typeof answer.body.base === "string" ? answer.body.base : NOTE_BRANCH, locked: answer.body.groupsLocked === true, ...rest };
       }
       if (answer.etag) {
+        const entry = { etag: answer.etag, snapshot };
         this.groupsCache.delete(cacheKey);
-        this.groupsCache.set(cacheKey, { etag: answer.etag, snapshot });
+        this.groupsCache.set(cacheKey, entry);
+        this.saveGroupsCache(cacheKey, entry);
         if (this.groupsCache.size > 32) {
           const oldest = this.groupsCache.keys().next().value;
           if (oldest !== undefined) this.groupsCache.delete(oldest);
         }
       } else {
         this.groupsCache.delete(cacheKey);
+        this.saveGroupsCache(cacheKey, null);
       }
       return snapshot;
     } catch {
       return { kind: "unknown" };
+    }
+  }
+
+  async previews(repo: string, prs: readonly { number: number; merged: boolean }[], page: string | null = null): Promise<{ previews: Map<number, SitePreview>; siteMode: boolean } | null> {
+    const named = splitRepo(repo);
+    if (!named || prs.length === 0) return null;
+    const merged = prs.filter((one) => one.merged).map((one) => one.number);
+    try {
+      const answer = await this.api.call("GET", `/api/repos/${GIT_PROVIDER}/${named.owner}/${named.repo}/previews`, {
+        query: { prs: prs.map((one) => one.number).join(","), ...(merged.length > 0 ? { merged: merged.join(",") } : {}), ...(page ? { path: page } : {}) },
+      });
+      const found = answer.status === 200 ? answer.body?.previews : undefined;
+      if (typeof found !== "object" || found === null || Array.isArray(found)) return null;
+      const out = new Map<number, SitePreview>();
+      for (const [key, one] of Object.entries(found as Record<string, unknown>)) {
+        const number = Number(key);
+        const entry = one as { phase?: unknown; state?: unknown; url?: unknown } | null;
+        if (!Number.isInteger(number) || typeof entry !== "object" || entry === null) continue;
+        if (entry.phase !== "preview" && entry.phase !== "live") continue;
+        if (entry.state !== "building" && entry.state !== "ready" && entry.state !== "failed") continue;
+        if (entry.url !== null && typeof entry.url !== "string") continue;
+        out.set(number, { phase: entry.phase, state: entry.state, url: sitePreviewUrl(entry.url) });
+      }
+      return { previews: out, siteMode: answer.body?.siteMode !== false };
+    } catch {
+      return null;
     }
   }
 
@@ -267,48 +473,49 @@ export class ReviewApi {
 
   group(repo: string, action: GroupAction, body: { id?: string; paths?: readonly string[]; name?: string; resolve?: "mine" | "theirs"; discard?: boolean; unsent?: readonly { path: string; sha: string }[]; dryRun?: boolean; upload?: { uploadId: string; last: boolean; files: readonly BurstFile[]; attachments?: readonly { filePath: string; sha: string; size: number; base64?: string }[] } }): Promise<StepResult> {
     const named = splitRepo(repo);
-    return this.sendRaw("/api/docs/group", named && { provider: GIT_PROVIDER, ...named, branch: NOTE_BRANCH, action, ...body });
+    const run = () => this.sendRaw("/api/docs/group", named && { provider: GIT_PROVIDER, ...named, branch: NOTE_BRANCH, action, ...body });
+    return body.dryRun ? run() : this.mutate(repo, run);
   }
 
   save(doc: DocumentRef, source: string, expectMain?: string | null, options: {  attachments?: readonly { filePath: string; sha: string; size: number; base64?: string; expectSha?: string | null }[];  attachmentsKeepGoing?: true; toExistingReview?: boolean;  afresh?: boolean; expectBranch?: string;  hasReview?: boolean;  createOver?: number } = {}): Promise<StepResult> {
-    return this.send("/api/docs/save", doc, { source, ...claim(expectMain), ...(options.toExistingReview ? { toExistingReview: true } : {}), ...(options.afresh ? { afresh: true } : {}), ...(options.expectBranch === undefined ? {} : { expectBranch: options.expectBranch }), ...(options.attachments && options.attachments.length > 0 ? { attachments: options.attachments } : {}), ...(options.attachmentsKeepGoing ? { attachmentsKeepGoing: true } : {}), ...(options.createOver === undefined ? {} : { createOver: options.createOver }) });
+    return this.mutate(doc.repo, () => this.send("/api/docs/save", doc, { source, ...claim(expectMain), ...(options.toExistingReview ? { toExistingReview: true } : {}), ...(options.afresh ? { afresh: true } : {}), ...(options.expectBranch === undefined ? {} : { expectBranch: options.expectBranch }), ...(options.attachments && options.attachments.length > 0 ? { attachments: options.attachments } : {}), ...(options.attachmentsKeepGoing ? { attachmentsKeepGoing: true } : {}), ...(options.createOver === undefined ? {} : { createOver: options.createOver }) }));
   }
 
   share(doc: DocumentRef): Promise<StepResult> {
-    return this.send("/api/docs/share", doc);
+    return this.mutate(doc.repo, () => this.send("/api/docs/share", doc));
   }
 
   requestReview(doc: DocumentRef, reviewers: readonly string[]): Promise<StepResult> {
-    return this.send("/api/docs/request-review", doc, { reviewers });
+    return this.mutate(doc.repo, () => this.send("/api/docs/request-review", doc, { reviewers }));
   }
 
   unsubmit(doc: DocumentRef): Promise<StepResult> {
-    return this.send("/api/docs/unsubmit", doc);
+    return this.mutate(doc.repo, () => this.send("/api/docs/unsubmit", doc));
   }
 
   publish(doc: DocumentRef, whenApproved = false, expectMain?: string | null): Promise<StepResult> {
-    return this.send("/api/docs/publish", doc, { strategy: "squash", whenApproved, ...claim(expectMain) });
+    return this.mutate(doc.repo, () => this.send("/api/docs/publish", doc, { strategy: "squash", whenApproved, ...claim(expectMain) }));
   }
 
   review(doc: DocumentRef, verdict: "approve" | "request_changes", note?: string): Promise<StepResult> {
-    return this.send("/api/docs/review", doc, { verdict, ...(note === undefined ? {} : { note }) }, GITHUB_DID_NOT_ACCEPT_REVIEW);
+    return this.mutate(doc.repo, () => this.send("/api/docs/review", doc, { verdict, ...(note === undefined ? {} : { note }) }, GITHUB_DID_NOT_ACCEPT_REVIEW));
   }
 
   abandon(doc: DocumentRef, step?: string, expectPr?: number, options: { onlyIfLastCommitMine?: boolean } = {}): Promise<StepResult> {
-    return this.send("/api/docs/abandon", doc, { ...(step === undefined ? {} : { step }), ...(expectPr === undefined ? {} : { expectPr }), ...(options.onlyIfLastCommitMine ? { onlyIfLastCommitMine: true } : {}) });
+    return this.mutate(doc.repo, () => this.send("/api/docs/abandon", doc, { ...(step === undefined ? {} : { step }), ...(expectPr === undefined ? {} : { expectPr }), ...(options.onlyIfLastCommitMine ? { onlyIfLastCommitMine: true } : {}) }));
   }
 
   rename(doc: DocumentRef, to: string, expectMain?: string | null): Promise<StepResult> {
-    return this.send("/api/docs/rename", doc, { newPath: to, ...claim(expectMain) });
+    return this.mutate(doc.repo, () => this.send("/api/docs/rename", doc, { newPath: to, ...claim(expectMain) }));
   }
 
   remove(doc: DocumentRef, expectMain?: string | null): Promise<StepResult> {
-    return this.send("/api/docs/delete", doc, claim(expectMain));
+    return this.mutate(doc.repo, () => this.send("/api/docs/delete", doc, claim(expectMain)));
   }
 
   moves(repo: string, set: { moves: readonly { path: string; newPath: string; expectMain: string | null }[]; deletes: readonly { path: string; expectMain: string | null }[] }): Promise<StepResult> {
     const named = splitRepo(repo);
-    return this.sendRaw("/api/docs/moves", named && { provider: GIT_PROVIDER, ...named, branch: NOTE_BRANCH, ...set });
+    return this.mutate(repo, () => this.sendRaw("/api/docs/moves", named && { provider: GIT_PROVIDER, ...named, branch: NOTE_BRANCH, ...set }));
   }
 
   movesKnown(repo: string, set: { moves: readonly { path: string; newPath: string; expectMain: string | null }[] }): Promise<StepResult> {
@@ -357,7 +564,7 @@ export class ReviewApi {
   }
 
   catchUp(doc: DocumentRef, expectMain: string | null, branch?: string): Promise<StepResult> {
-    return this.send("/api/docs/catch-up", doc, { expectMain, ...(branch === undefined ? {} : { branch }) });
+    return this.mutate(doc.repo, () => this.send("/api/docs/catch-up", doc, { expectMain, ...(branch === undefined ? {} : { branch }) }));
   }
 
   mergePreview(doc: DocumentRef, ours: string, theirs: string, holds?: string, signal?: AbortSignal): Promise<StepResult> {
@@ -367,7 +574,7 @@ export class ReviewApi {
 
   resolveMerge(doc: DocumentRef, input: { ours: string; theirs: string; oursTipSha: string; theirsTipSha: string; resolvedSource: string }): Promise<StepResult> {
     const params = docParams(doc);
-    return this.sendRaw("/api/docs/resolve-merge", params && { provider: params.provider, owner: params.owner, repo: params.repo, path: params.path, ...input, commitMode: "merge" });
+    return this.mutate(doc.repo, () => this.sendRaw("/api/docs/resolve-merge", params && { provider: params.provider, owner: params.owner, repo: params.repo, path: params.path, ...input, commitMode: "merge" }));
   }
 
   private async sendRaw(path: string, body: Record<string, unknown> | null, fallback = TRY_AGAIN, signal?: AbortSignal): Promise<StepResult> {

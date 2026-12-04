@@ -163,15 +163,18 @@ export const excludeRenameLooked = (looked: Looked, skip: Iterable<string>, extr
   const extraSet = extraSkip ? (extraSkip instanceof Set ? extraSkip : new Set(extraSkip)) : null;
   if (skipSet.size === 0 && (!extraSet || extraSet.size === 0)) return looked;
   const removed = new Set<string>();
-  for (const draft of looked.drafts?.byPath.values() ?? []) {
+  const movedBlobs = new Set<string>();
+  for (const [path, draft] of looked.drafts?.byPath ?? []) {
     if (draft.removes) for (const from of draft.removes.keys()) removed.add(from);
     if (draft.renamedFrom) removed.add(draft.renamedFrom);
+    if (draft.blob !== null && !looked.files.has(path)) movedBlobs.add(draft.blob);
   }
   return {
     ...looked,
     files: new Map(
       [...looked.files].filter(([path, entry]) => {
         if (removed.has(path)) return true;
+        if (entry.sent !== undefined && movedBlobs.has(entry.sent)) return true;
         if (extraSet?.has(path)) return false;
         if (!skipSet.has(path)) return true;
         return entry.sent !== undefined && (entry.sha === entry.sent || agreedOf(entry) === entry.sha);
@@ -878,12 +881,14 @@ export const sendPlannedOutbound = async (env: SendPlannedEnv): Promise<{ sent: 
     } else {
       const tried = (env.tries.get(key) ?? 0) + 1;
       env.tries.set(key, tried);
-      env.retryAt.set(key, ports.now() + retryWaitFor(RETRY_WAITS_MS, tried));
       if (tried >= env.maxTries) {
+        env.retryAt.delete(key);
         if (edit) {
           if (holds.holdEdit(looked, row.change.path, "tries")) ports.lookAgain();
         } else holds.holdNew(looked, key, row.change.path, "tries");
         gaveUp++;
+      } else {
+        env.retryAt.set(key, ports.now() + retryWaitFor(RETRY_WAITS_MS, tried));
       }
     }
     state.save();
