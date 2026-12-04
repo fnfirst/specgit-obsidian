@@ -103,7 +103,10 @@ export class StatusBoard extends Board<NoteStatus> {
 
   renamed(from: string, to: string): void {
     const since = this.joiningSince.get(from);
-    if (since !== undefined) (this.joiningSince.delete(from), this.joiningSince.set(to, since));
+    if (since !== undefined) {
+      this.joiningSince.delete(from);
+      this.joiningSince.set(to, since);
+    }
     if (this.gaveUp.delete(from)) this.gaveUp.add(to);
     this.set(to, this.get(to) ?? null);
   }

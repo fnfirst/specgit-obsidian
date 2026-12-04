@@ -88,8 +88,8 @@ export async function sendThroughBranch(
         if (plan.how === "from-fork" && from.level !== "level") mine = await from.level(text);
         if (mine === "unreadable") return { ok: false, unreadable: true, message: UNREADABLE(name) };
         if (mine === "deleted") return { ok: false, message: DELETED_ON_GITHUB(name) };
-        const found = plan.how === "merge" ? plan.base : await forkBase(deps, row, from.branch);
-        const given = typeof found === "string" ? found : found.kind === "unknown" && other !== "github" ? ({ kind: "absent" } as const) : found;
+        const found: MergeBase = plan.how === "merge" ? { kind: "known", text: plan.base } : await forkBase(deps, row, from.branch);
+        const given: MergeBase = found.kind === "unknown" && other !== "github" ? { kind: "absent" } : found;
         const merged = mine === null ? null : await mergedWith(deps, row, mine.text, there.text, given, other);
         if (mine === null || merged === null) return { ok: false, held: true };
         body = merged;

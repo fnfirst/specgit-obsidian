@@ -8,7 +8,7 @@ import { BRANCH_MOVED_AGAIN, failure, MOVED_ATTEMPTS, type Sent, transientFailur
 import { behindOf, levelWith, sendThroughBranch } from "./branch-send";
 import type { FlowDeps } from "./flow-deps";
 import type { ChangeRow } from "./model";
-import { mergedWith } from "./note-merge";
+import { type MergeBase, mergedWith } from "./note-merge";
 import { inRepoEndings } from "./repo-endings";
 import type { ReadBacks } from "./read-back";
 import type { SentMemory } from "./sent-memory";
@@ -93,8 +93,10 @@ export class MemberSync {
     const mine = await deps.readText(row.change.path);
     if (mine === null) return;
     if (toLf(mine) === toLf(there.text)) return void (await memory.remember(row.change.path, there.text, undefined, mine));
-    const sent = await memory.sentBase(row, there, branch ?? undefined);
-    const merged = await mergedWith(deps, row, mine, there.text, sent ?? deps.baseText(row.change.path));
+    const sent = await memory.lastSent(row, there, branch ?? undefined);
+    const recorded = deps.baseText(row.change.path);
+    const given: MergeBase = typeof sent === "object" ? { kind: "known", text: sent.text } : recorded !== null ? { kind: "known", text: recorded } : sent === "never" ? { kind: "absent" } : { kind: "unknown" };
+    const merged = await mergedWith(deps, row, mine, there.text, given);
     if (merged === null) return;
     await memory.writeAndRemember(row.change.path, mine, merged, there.text);
   }

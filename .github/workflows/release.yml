@@ -46,6 +46,37 @@ jobs:
           npm run lint
           npm run build
 
+      - name: Check CSS for Obsidian directory scanner compatibility
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const checks = [
+              [":has()", /:has\(/],
+              ["clip-path", /(?<![-\w])clip-path\s*:/i],
+              ["text-decoration subproperty", /(?<![-\w])text-decoration-(?:color|thickness|style|line|skip-ink)\s*:/i],
+              ["multi-token text-decoration", /(?<![-\w])text-decoration\s*:[^;]*(?:\b\d+(?:\.\d+)?(?:px|em|rem|%)|solid|double|dotted|dashed|wavy)\b/i],
+              ["multicolumn property", /(?<![-\w])(?:column-gap|column-count|column-width|column-rule|columns)\s*:/i],
+            ];
+            const walk = (dir) => fs.existsSync(dir) ? fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+              const next = path.join(dir, e.name);
+              return e.isDirectory() ? walk(next) : e.name.endsWith(".css") ? [next] : [];
+            }) : [];
+            const files = ["styles.css", ...walk("src")];
+            const hits = [];
+            for (const file of files) {
+              const masked = fs.readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, " "));
+              masked.split("\n").forEach((line, i) => {
+                for (const [label, re] of checks) if (re.test(line)) hits.push(`${file}:${i + 1} ${label}`);
+              });
+            }
+            if (hits.length > 0) {
+              console.error("Disallowed CSS for Obsidian directory scanner:\n" + hits.join("\n"));
+              process.exit(1);
+            }
+            console.log(`CSS scanner check passed (${files.length} files).`);
+          '
+
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:

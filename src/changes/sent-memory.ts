@@ -168,11 +168,6 @@ export class SentMemory {
     this.host.model.learnSentMany((await blobShasOf(sent)).map(([path, sha]) => [path, sha, review(path), agreements.get(path)] as const));
   }
 
-  async sentBase(row: ChangeRow, there: { text: string; sha: string }, branch?: string): Promise<string | undefined> {
-    const last = await this.lastSent(row, there, branch);
-    return typeof last === "string" ? undefined : last.text;
-  }
-
   async lastSent(row: ChangeRow, there: { text: string; sha: string }, branch?: string): Promise<{ text: string } | "never" | "unreadable"> {
     const path = row.change.path;
     const raw = this.sentText.get(path);

@@ -218,7 +218,7 @@ export function DoBtn({ doing, onPress, className, disabled, children, ...rest }
   const ref = useRef<HTMLButtonElement | null>(null);
   const on = doing !== undefined;
   useLayoutEffect(() => {
-    if (!on && ref.current) ref.current.style.minWidth = "";
+    if (!on && ref.current) ref.current.style.removeProperty("min-width");
   }, [on]);
   return (
     <button

@@ -393,7 +393,7 @@ export class ChangesFlows {
     const merging = moved && !throughDraft;
     let mine = text;
     if (main.kind === "file" && merging) {
-      const made = prior ? (prior.main === main.text ? prior.body : await mergedWith(deps, row, prior.body, main.text, prior.main)) : await mergedWith(deps, row, text, main.text);
+      const made = prior ? (prior.main === main.text ? prior.body : await mergedWith(deps, row, prior.body, main.text, { kind: "known", text: prior.main })) : await mergedWith(deps, row, text, main.text);
       if (made === null) return { ok: false, held: true };
       mine = made;
     }
