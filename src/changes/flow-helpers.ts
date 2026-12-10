@@ -1,6 +1,6 @@
 import { noteName } from "../mapping";
 import { isLostAnswerResult, type StepResult } from "../review/review-api";
-import { ACCESS_LOST_CODE, ACCESS_LOST_WORDS, isBurstUnavailable } from "../shared/review-flow";
+import { ACCESS_LOST_CODE, ACCESS_LOST_WORDS, isBurstUnavailable, type PlanLimitDetail } from "../shared/review-flow";
 import type { ChangeRow } from "./model";
 import { gitBlobSha } from "./blob-sha";
 
@@ -26,7 +26,7 @@ export interface Carried {
 
 export type Sent =
   | { ok: true; expectMain: string | null; inVault?: false; unchanged?: true; attachments?: string; commit?: string }
-  | { ok: false; message: string; moved?: true; carried?: Carried; decide?: true; limited?: true; retryAfterMs?: number; unsure?: true; unreadable?: true; deleted?: number }
+  | { ok: false; message: string; moved?: true; carried?: Carried; decide?: true; limited?: true; retryAfterMs?: number; unsure?: true; unreadable?: true; deleted?: number; planLimit?: PlanLimitDetail }
   | { ok: false; held: true };
 
 export const MOVED_ATTEMPTS = 3;

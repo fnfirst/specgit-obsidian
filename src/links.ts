@@ -146,3 +146,22 @@ export function publishCopyUrl(server: string | undefined, ownerLogin?: string):
 export function plansPageUrl(server: string | undefined): string {
   return `${resolveServerBase(server)}/pricing`;
 }
+
+const BILLING_HASHES = new Set(["", "#seats", "#free-repo"]);
+
+export function safeRelativeBillingPath(raw: string | undefined): string | null {
+  if (typeof raw !== "string" || hasControlChars(raw)) return null;
+  const trimmed = raw.trim();
+  if (trimmed === "" || trimmed.includes("\\") || !/^\/settings\/billing(?:$|\?|#)/.test(trimmed)) return null;
+  try {
+    const baseUrl = new URL(DEFAULT_SERVER);
+    const parsed = new URL(trimmed, baseUrl);
+    if (parsed.origin !== baseUrl.origin || parsed.pathname !== "/settings/billing") return null;
+    if (!BILLING_HASHES.has(parsed.hash)) return null;
+    const account = parsed.searchParams.get("account")?.trim();
+    const query = account && !hasControlChars(account) ? `?account=${encodeURIComponent(account)}` : "";
+    return `/settings/billing${query}${parsed.hash}`;
+  } catch {
+    return null;
+  }
+}

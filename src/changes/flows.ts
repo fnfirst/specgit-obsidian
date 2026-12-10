@@ -21,6 +21,9 @@ import {
   openCommentsWarning,
   setOpenCommentsWarning,
   MOVED_BACK,
+  parsePlanLimitUpgrade,
+  type PlanLimitDetail,
+  planLimitModalCopy,
   publishConfirm,
   type PublishLimitDetail,
   publishLimitFromQuota,
@@ -168,6 +171,7 @@ export class ChangesFlows {
       alert: (options, handle) => this.alert(options, handle),
       refusal: (result, doc, fallback) => this.refusal(result, doc, fallback),
       publishLimit: (detail, handle) => this.showPublishLimit(detail, {}, 1, handle),
+      planLimit: (detail, handle) => this.showPlanLimit(detail, handle),
       quotaChanged: () => void this.model.refresh({ fresh: true }),
     });
     this.discarding = new Discard({
@@ -708,6 +712,8 @@ export class ChangesFlows {
     if (isDenied(saved)) return { ok: false, message: this.refusal(saved, doc, COULDNT_FINISH), decide: true };
     const behind = behindOf(saved, COULDNT_FINISH);
     if (behind) return behind;
+    const planLimit = parsePlanLimitUpgrade(saved.body);
+    if (planLimit) return { ok: false, message: failure(saved, COULDNT_FINISH), decide: true, planLimit };
     if (saved.code !== MAIN_MOVED) return { ok: false, message: failure(saved, COULDNT_FINISH) };
     return { ok: false, message: failure(saved, COULDNT_FINISH), moved: true, ...(merged && main.kind === "file" ? { carried: { text, body, main: main.text, ...(there ? { branch: there.text } : {}) } } : {}) };
   }
@@ -818,6 +824,8 @@ export class ChangesFlows {
     const transient = transientFailure(renamed, COULDNT_FINISH);
     if (transient !== null) return transient;
     if (isDenied(renamed)) return { ok: false, message: this.refusal(renamed, doc, COULDNT_FINISH), decide: true };
+    const planLimit = parsePlanLimitUpgrade(renamed.body);
+    if (planLimit) return { ok: false, message: failure(renamed, COULDNT_FINISH), decide: true, planLimit };
     return renamed.code === MAIN_MOVED ? { ok: false, message: failure(renamed, COULDNT_FINISH), moved: true } : { ok: false, message: failure(renamed, COULDNT_FINISH) };
   }
 
@@ -1022,6 +1030,10 @@ export class ChangesFlows {
           break;
         }
         if (!sent.ok) {
+          if (sent.planLimit) {
+            await this.showPlanLimit(sent.planLimit);
+            return false;
+          }
           problems.push(`${unitLabel(row.unit, () => noteName(row.change.path))}: ${sent.message}`);
           continue;
         }
@@ -1272,6 +1284,32 @@ export class ChangesFlows {
     await this.alert({ title: copy.title, description: copy.lead }, null);
   }
 
+  private async showPlanLimit(detail: PlanLimitDetail, handle?: OperationHandle): Promise<void> {
+    if (handle) {
+      this.busyHandles.delete(handle);
+      handle.finish();
+    }
+    void this.model.refresh({ fresh: true });
+    if (this.deps.dialogs.planLimit) {
+      const modalHandle = this.model.operations.registerExternal({
+        kind: "custom",
+        scope: "repo",
+        entities: [],
+        source: "user",
+        phase: "confirming",
+        modal: true,
+      });
+      try {
+        await this.deps.dialogs.planLimit({ detail });
+      } finally {
+        modalHandle.finish();
+      }
+      return;
+    }
+    const copy = planLimitModalCopy(detail);
+    await this.alert({ title: copy.title, description: copy.lead }, null);
+  }
+
   async publish(asked: readonly ChangeRow[], options: { document?: boolean; asked?: true; knownPerFile?: true; countedRenames?: true } = {}): Promise<boolean> {
     const { rows: ready, held, expectOf } = await this.busy(() => this.readToPublish(asked), { words: CHECKING_WORDS, paths: asked.map((row) => row.change.path) });
     let rows = ready;
@@ -1330,8 +1368,10 @@ export class ChangesFlows {
     const withBoard = hasBoard && hasNote;
     const allNames = rows.map((row) => unitLabel(row.unit, () => noteName(row.change.path)));
     const totalCount = rows.reduce((n, row) => n + documentsIn(row.unit), 0);
+    const targetRepos = new Set((others.length > 0 ? others : rows).map((row) => row.doc.repo).filter(Boolean));
+    const repoLabel = targetRepos.size === 1 ? [...targetRepos][0] : undefined;
     const single = publishConfirm("note");
-    const singleQuota = publishQuotaSentence(1, this.model.publishQuota());
+    const singleQuota = publishQuotaSentence(1, this.model.publishQuota(), undefined, repoLabel);
     const words = group
       ? { ...groupPublishWords(group), confirm: "Publish" }
       : options.document
@@ -1344,6 +1384,8 @@ export class ChangesFlows {
             0,
             others.length,
             toDelete.length,
+            "note",
+            repoLabel,
           );
     if (
       others.length > 0 &&
@@ -1394,6 +1436,8 @@ export class ChangesFlows {
       const linksKept: string[] = [];
       const publishedInPass = new Set<string>();
       let publishLimit: PublishLimitDetail | null = null;
+      let planLimit: PlanLimitDetail | null = null;
+      const limitHit = (): boolean => publishLimit !== null || planLimit !== null;
       let doneUnits = 0;
       const donePaths = new Set<string>();
       const doneGroupIds = new Set<string>();
@@ -1418,7 +1462,7 @@ export class ChangesFlows {
       try {
         let unsettled = false;
         const runOne = async (row: ChangeRow): Promise<void> => {
-          if (publishLimit) return;
+          if (limitHit()) return;
           const went = await this.publishing.forSet(row, publishedInPass);
           if (went === "held") {
             unsettled = true;
@@ -1429,7 +1473,8 @@ export class ChangesFlows {
             return;
           }
           if ("kind" in went) {
-            publishLimit = went.detail;
+            if (went.kind === "publish-limit") publishLimit = went.detail;
+            else planLimit = went.detail;
             return;
           }
           outcomes.push(went);
@@ -1444,11 +1489,11 @@ export class ChangesFlows {
         };
         for (const row of pureNonBoards) {
           await runOne(row);
-          if (publishLimit) break;
+          if (limitHit()) break;
         }
-        let through = !publishLimit && !unsettled && !outcomes.some((one) => one.status !== "done");
+        let through = !limitHit() && !unsettled && !outcomes.some((one) => one.status !== "done");
         let deletesBatched = false;
-        if (!publishLimit && (moves.length > 0 || (boards.length === 0 && toDelete.length >= 2 && through))) {
+        if (!limitHit() && (moves.length > 0 || (boards.length === 0 && toDelete.length >= 2 && through))) {
           const batchDeletes = boards.length === 0 && through ? toDelete : [];
           deletesBatched = batchDeletes.length > 0;
           const sent = await this.moving.publish(moves, batchDeletes, expectOf);
@@ -1462,6 +1507,9 @@ export class ChangesFlows {
           if (sent.publishLimit) {
             publishLimit = sent.publishLimit;
             deletesBatched = false;
+          } else if (sent.planLimit) {
+            planLimit = sent.planLimit;
+            deletesBatched = false;
           } else if (sent.perFile) {
             deletesBatched = false;
             const choice = countedRenames ? "separate" : await this.askSeparate(this.freshOf(moves), sent.learned, false, "publish", handle);
@@ -1470,28 +1518,33 @@ export class ChangesFlows {
             else {
               for (const row of moves) {
                 await runOne(row);
-                if (publishLimit) break;
+                if (limitHit()) break;
               }
             }
-            through = !publishLimit && !unsettled && !outcomes.some((one) => one.status !== "done");
+            through = !limitHit() && !unsettled && !outcomes.some((one) => one.status !== "done");
           }
         }
-        if (!publishLimit) {
+        if (!limitHit()) {
           for (const row of boards) {
             await runOne(row);
-            if (publishLimit) break;
+            if (limitHit()) break;
           }
         }
-        through = !publishLimit && !unsettled && !outcomes.some((one) => one.status !== "done");
-        if (!publishLimit && !deletesBatched && boards.length > 0 && toDelete.length >= 2 && through) {
+        through = !limitHit() && !unsettled && !outcomes.some((one) => one.status !== "done");
+        if (!limitHit() && !deletesBatched && boards.length > 0 && toDelete.length >= 2 && through) {
           const sent = await this.moving.publish([], toDelete, expectOf);
           outcomes.push(...sent.outcomes);
           done.push(...sent.done);
           deleteToasts.push(...sent.deleteToasts);
           linksKept.push(...sent.linksKept);
-          deletesBatched = !sent.perFile;
+          if (sent.planLimit) {
+            planLimit = sent.planLimit;
+            deletesBatched = false;
+          } else {
+            deletesBatched = !sent.perFile;
+          }
         }
-        if (!publishLimit) {
+        if (!limitHit()) {
           for (const row of toDelete) {
             if (deletesBatched) continue;
             if (!through) {
@@ -1514,7 +1567,7 @@ export class ChangesFlows {
       } finally {
         if (done.length) this.model.remember(done);
       }
-      if (publishLimit) {
+      if (publishLimit || planLimit) {
         for (const deleted of deleteToasts) this.deps.dialogs.toast(deleted.title, deleted.description);
         if (linksKept.length > 0) {
           const kept = linksKeptWords(linksKept.map((path) => noteName(path)));
@@ -1525,7 +1578,11 @@ export class ChangesFlows {
           const groups = published.filter((one) => rows.find((row) => row.change.path === one.path)?.group).length;
           this.deps.dialogs.toast(PUBLISHED_HERE.title, `${outcomesDescription(groups, published.length - groups)}.`);
         }
-        await this.showPublishLimit(publishLimit, { paths: donePaths, groupIds: doneGroupIds, count: doneUnits }, others.length + moves.length, handle);
+        if (publishLimit) {
+          await this.showPublishLimit(publishLimit, { paths: donePaths, groupIds: doneGroupIds, count: doneUnits }, others.length + moves.length, handle);
+        } else if (planLimit) {
+          await this.showPlanLimit(planLimit, handle);
+        }
         return done.length > 0;
       }
       const complete = !outcomes.some((one) => one.status !== "done");

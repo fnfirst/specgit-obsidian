@@ -1,12 +1,12 @@
 import { type App, Setting, setIcon } from "obsidian";
 import { h, render } from "preact";
 import { buttonRow, SpecgitModal } from "../brand/modal";
-import { openExternalUrl, plansPageUrl, publishCopyUrl, publishUpgradeUrl, safeExternalUrl } from "../links";
+import { openExternalUrl, plansPageUrl, publishCopyUrl, publishUpgradeUrl, safeExternalUrl, safeRelativeBillingPath, serverBaseFromUrl } from "../links";
 import { Face } from "../people/face";
 import type { Reviewer } from "../review/review-api";
 import { showNotice, showNoticeWithAction } from "../notices";
 import { noticeText } from "../review/words";
-import { publishLimitModalCopy, type PublishLimitDetail, STATUS_RESOLVE } from "../shared/review-flow";
+import { planLimitModalCopy, publishLimitModalCopy, type PlanLimitDetail, type PublishLimitDetail, STATUS_RESOLVE } from "../shared/review-flow";
 import { PANEL_ARRIVE_MS } from "../shared/status-panel";
 import type { ConfirmQuestion } from "../shared/status-panel";
 import { type DialogWords, dialogText, type Dialogs } from "./flow-deps";
@@ -241,6 +241,168 @@ class PublishLimitModal extends SpecgitModal {
   }
 }
 
+class PlanLimitModal extends SpecgitModal {
+  private copyTimer: number | null = null;
+  private closed = false;
+
+  constructor(
+    app: App,
+    private readonly options: { detail: PlanLimitDetail },
+    private readonly server: string | undefined,
+    private readonly onUpgradeOpened: (() => void) | undefined,
+    private readonly done: () => void,
+  ) {
+    super(app);
+    this.setTitle(planLimitModalCopy(this.options.detail).title);
+    this.modalEl.setAttribute("role", "dialog");
+    this.modalEl.setAttribute("data-testid", "plan-limit-dialog");
+  }
+
+  private resolveUrl(rawPath: string, fallbackPath: string): string {
+    const base = serverBaseFromUrl(this.server);
+    const safeFallback = safeRelativeBillingPath(fallbackPath);
+    const fallbackUrl = safeFallback ? `${base}${safeFallback}` : `${base}${fallbackPath}`;
+    const safeBilling = safeRelativeBillingPath(rawPath);
+    if (safeBilling) return `${base}${safeBilling}`;
+    const trimmed = rawPath.trim();
+    if (trimmed === "/pricing") return plansPageUrl(this.server);
+    if (/^\/subscribe(?:$|\?)/.test(trimmed) && !trimmed.includes("\\")) {
+      try {
+        const baseUrl = new URL(base);
+        const parsed = new URL(trimmed, baseUrl);
+        if (parsed.origin === baseUrl.origin && parsed.pathname === "/subscribe") {
+          return `${base}/subscribe${parsed.search}`;
+        }
+      } catch {
+        return fallbackUrl;
+      }
+    }
+    return fallbackUrl;
+  }
+
+  override onOpen(): void {
+    ignoreEarlyBackdropPresses(this.containerEl);
+    const { detail } = this.options;
+    const copy = planLimitModalCopy(detail);
+    const encodedOwner = detail.ownerLogin?.trim() ? encodeURIComponent(detail.ownerLogin.trim()) : null;
+    const fallbackPrimary =
+      detail.reason === "seat_limit"
+        ? encodedOwner
+          ? `/settings/billing?account=${encodedOwner}#seats`
+          : "/settings/billing#seats"
+        : copy.actionKind === "copy"
+          ? encodedOwner
+            ? `/subscribe?tier=pro&account=${encodedOwner}`
+            : "/subscribe?tier=pro"
+          : encodedOwner
+            ? `/settings/billing?account=${encodedOwner}#free-repo`
+            : "/settings/billing#free-repo";
+    const primaryUrl = this.resolveUrl(copy.primaryPath, fallbackPrimary);
+
+    this.contentEl.createEl("p", { text: copy.lead, cls: "specgit-dialog-text" });
+
+    if (copy.secondaryLabel && copy.secondaryPath) {
+      const secondaryFallback =
+        copy.secondaryPath === "/pricing"
+          ? "/pricing"
+          : encodedOwner
+            ? `/subscribe?tier=pro&account=${encodedOwner}`
+            : "/subscribe?tier=pro";
+      const secondaryUrl = this.resolveUrl(copy.secondaryPath, secondaryFallback);
+      const safeSecondaryHref = safeExternalUrl(secondaryUrl, this.server);
+      if (safeSecondaryHref !== null) {
+        const link = this.contentEl.createEl("a", {
+          text: copy.secondaryLabel,
+          cls: "specgit-dialog-link",
+          attr: { href: safeSecondaryHref, rel: "noopener noreferrer" },
+        });
+        link.addEventListener("click", (event) => {
+          if (typeof event.preventDefault === "function") event.preventDefault();
+          openExternalUrl(safeSecondaryHref, this.server);
+        });
+      }
+    }
+
+    const fallbackHost = copy.actionKind === "copy" ? this.contentEl.createDiv({ cls: "specgit-dialog-copy-fallback" }) : null;
+
+    const row = buttonRow(this.contentEl);
+    row.addButton((button) => {
+      button.setButtonText(copy.dismissLabel).onClick(() => this.close());
+      button.buttonEl.addClass("mod-cancel");
+    });
+
+    if (copy.actionKind === "copy") {
+      let fallbackError: HTMLElement | null = null;
+      let fallbackInput: HTMLInputElement | null = null;
+      const showCopyFallback = (): void => {
+        const host = fallbackHost ?? this.contentEl;
+        if (!fallbackError) {
+          fallbackError = host.createEl("p", {
+            text: copy.copyFailedLabel,
+            cls: "specgit-dialog-error",
+            attr: { role: "status" },
+          });
+        }
+        if (!fallbackInput) {
+          fallbackInput = host.createEl("input", {
+            cls: "specgit-dialog-copy-input",
+            attr: { type: "text", readonly: "", value: primaryUrl, "aria-label": copy.copyFailedLabel },
+          });
+        }
+        fallbackInput.readOnly = true;
+        fallbackInput.value = primaryUrl;
+        fallbackInput.focus();
+        if (typeof fallbackInput.setSelectionRange === "function") {
+          fallbackInput.setSelectionRange(0, primaryUrl.length, "backward");
+        } else if (typeof fallbackInput.select === "function") {
+          fallbackInput.select();
+        }
+        if ("scrollLeft" in fallbackInput) fallbackInput.scrollLeft = 0;
+      };
+      row.addButton((button) => {
+        button.setButtonText(copy.primaryLabel).setCta().onClick(() => {
+          void (async () => {
+            try {
+              if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+                throw new Error("clipboard_unavailable");
+              }
+              await navigator.clipboard.writeText(primaryUrl);
+              if (this.closed) return;
+              button.setButtonText(copy.copiedLabel);
+              if (this.copyTimer !== null) window.clearTimeout(this.copyTimer);
+              this.copyTimer = window.setTimeout(() => {
+                this.copyTimer = null;
+                if (!this.closed) button.setButtonText(copy.primaryLabel);
+              }, COPY_RESET_MS);
+            } catch {
+              if (this.closed) return;
+              showCopyFallback();
+            }
+          })();
+        });
+      });
+      return;
+    }
+
+    row.addButton((button) => {
+      button.setButtonText(copy.primaryLabel).setCta().onClick(() => {
+        if (openExternalUrl(primaryUrl, this.server)) this.onUpgradeOpened?.();
+        this.close();
+      });
+    });
+  }
+
+  override onClose(): void {
+    this.closed = true;
+    if (this.copyTimer !== null) {
+      window.clearTimeout(this.copyTimer);
+      this.copyTimer = null;
+    }
+    this.contentEl.empty();
+    this.done();
+  }
+}
+
 class NoteModal extends SpecgitModal {
   private note: string | null = null;
 
@@ -400,6 +562,7 @@ export function obsidianDialogs(
         new AskModal(app, { ...options, server: currentServer(), confirmLabel: "OK", alertOnly: true, reportThis: () => reportThis(options.title, dialogText(options) || undefined) }, () => resolve()).open();
       }),
     publishLimit: (options) => new Promise((resolve) => new PublishLimitModal(app, options, currentServer(), onUpgradeOpened, resolve).open()),
+    planLimit: (options) => new Promise((resolve) => new PlanLimitModal(app, options, currentServer(), onUpgradeOpened, resolve).open()),
     toast: (title, description) => showNotice(noticeText(title, description)),
     toastWithAction: (title, description, label, run) => void showNoticeWithAction(noticeText(title, description), label, run, true),
     askNote: (options) => new Promise((resolve) => new NoteModal(app, options, resolve).open()),

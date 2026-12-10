@@ -1,6 +1,6 @@
 {
   "name": "specgit-obsidian",
-  "version": "0.3.36",
+  "version": "0.3.37",
   "private": true,
   "description": "Real-time multiplayer collaboration and GitHub sync for notes, Canvas boards, and Bases. Co-edit live with cursors, comment inline, auto-sync your vault, and review or publish changes to GitHub without learning Git.",
   "license": "MIT",

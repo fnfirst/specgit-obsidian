@@ -9,9 +9,12 @@ import {
   COULD_NOT_PUBLISH,
   decideBlocked,
   type ItemOutcome,
+  parsePlanLimitUpgrade,
   parsePublishLimitUpgrade,
+  planLimitModalCopy,
   type OperationHandle,
   PUBLISH_FAILED,
+  type PlanLimitDetail,
   type PrInfo,
   type PublishLimitDetail,
   publishLimitModalCopy,
@@ -33,13 +36,15 @@ type Went =
   | { kind: "done"; body: Record<string, unknown> }
   | { kind: "stopped" }
   | { kind: "failed"; message: string }
+  | { kind: "plan-limit"; detail: PlanLimitDetail }
   | { kind: "refused"; result: Refused };
 
 type SetPublishResult =
   | ItemOutcome
   | "held"
   | "unchanged"
-  | { kind: "publish-limit"; detail: PublishLimitDetail };
+  | { kind: "publish-limit"; detail: PublishLimitDetail }
+  | { kind: "plan-limit"; detail: PlanLimitDetail };
 
 export interface PublishHost {
   readonly deps: FlowDeps;
@@ -47,6 +52,7 @@ export interface PublishHost {
   alert(options: Parameters<Dialogs["alert"]>[0], handle?: OperationHandle | null): Promise<void>;
   refusal(result: Refused, doc: ChangeRow["doc"], fallback: string): string;
   publishLimit?(detail: PublishLimitDetail, handle?: OperationHandle): Promise<void>;
+  planLimit?(detail: PlanLimitDetail, handle?: OperationHandle): Promise<void>;
   quotaChanged?(): void;
 }
 
@@ -67,7 +73,7 @@ export class PublishFlows {
     for (let attempt = 1; attempt <= MOVED_ATTEMPTS; attempt++) {
       const sent = await this.host.sendUnit(row);
       if ("held" in sent) return { kind: "held" };
-      if (!sent.ok) return { kind: "failed", message: sent.message };
+      if (!sent.ok) return sent.planLimit ? { kind: "plan-limit", detail: sent.planLimit } : { kind: "failed", message: sent.message };
       if (sent.unchanged && !row.group) return { kind: "unchanged" };
       if (sent.attachments) return { kind: "failed", message: `${sent.attachments} ${inSet ? "This note was not published." : "Nothing was published."}` };
       if (!row.entry || row.entry.isDraft) {
@@ -98,6 +104,9 @@ export class PublishFlows {
         return "unchanged";
       case "done":
         return this.published(went.body);
+      case "plan-limit":
+        await this.showPlanLimit(went.detail);
+        return false;
       case "failed":
         await this.host.alert({ title: PUBLISH_FAILED, description: went.message });
         return false;
@@ -115,9 +124,13 @@ export class PublishFlows {
         return went.kind;
       case "done":
         return { path, status: "done" };
+      case "plan-limit":
+        return { kind: "plan-limit", detail: went.detail };
       case "refused": {
         const upgrade = parsePublishLimitUpgrade(went.result.body, 1);
         if (upgrade) return { kind: "publish-limit", detail: upgrade };
+        const planLimit = parsePlanLimitUpgrade(went.result.body);
+        if (planLimit) return { kind: "plan-limit", detail: planLimit };
         const body = (went.result.body ?? {}) as BlockedPublish & { blocked?: boolean };
         const reason = body.reason ?? this.host.refusal(went.result, row.doc, GITHUB_DID_NOT_ACCEPT);
         return { path, status: body.blocked ? "waiting" : "failed", reason };
@@ -127,15 +140,29 @@ export class PublishFlows {
     }
   }
 
-  private async notifyPublishLimit(result: Refused, needed = 1, handle?: OperationHandle): Promise<boolean> {
-    const upgrade = parsePublishLimitUpgrade(result.body, needed);
-    if (!upgrade) return false;
-    if (this.host.publishLimit) {
-      await this.host.publishLimit(upgrade, handle);
+  private async showPlanLimit(detail: PlanLimitDetail, handle?: OperationHandle): Promise<void> {
+    if (this.host.planLimit) {
+      await this.host.planLimit(detail, handle);
     } else {
-      const copy = publishLimitModalCopy(upgrade, { noun: "note" });
+      const copy = planLimitModalCopy(detail);
       await this.host.alert({ title: copy.title, description: copy.lead }, handle);
     }
+  }
+
+  private async notifyPublishLimit(result: Refused, needed = 1, handle?: OperationHandle): Promise<boolean> {
+    const upgrade = parsePublishLimitUpgrade(result.body, needed);
+    if (upgrade) {
+      if (this.host.publishLimit) {
+        await this.host.publishLimit(upgrade, handle);
+      } else {
+        const copy = publishLimitModalCopy(upgrade, { noun: "note" });
+        await this.host.alert({ title: copy.title, description: copy.lead }, handle);
+      }
+      return true;
+    }
+    const planLimit = parsePlanLimitUpgrade(result.body);
+    if (!planLimit) return false;
+    await this.showPlanLimit(planLimit, handle);
     return true;
   }
 

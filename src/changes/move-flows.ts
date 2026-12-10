@@ -1,6 +1,6 @@
 import { noteName } from "../mapping";
 import type { StepResult } from "../review/review-api";
-import { COULD_NOT_PUBLISH, deletedWords, type ItemOutcome, parsePublishLimitUpgrade, type PublishLimitDetail } from "../shared/review-flow";
+import { COULD_NOT_PUBLISH, deletedWords, type ItemOutcome, parsePlanLimitUpgrade, parsePublishLimitUpgrade, type PlanLimitDetail, type PublishLimitDetail } from "../shared/review-flow";
 import type { FlowDeps } from "./flow-deps";
 import { failure } from "./flow-helpers";
 import type { ChangeRow } from "./model";
@@ -33,6 +33,7 @@ export interface MovesDone {
   perFile: boolean;
   learned: boolean;
   publishLimit?: PublishLimitDetail;
+  planLimit?: PlanLimitDetail;
 }
 
 export const linksKeptWords = (names: readonly string[]): { title: string; description: string } => ({
@@ -67,7 +68,7 @@ export class MoveFlows {
     for (const repo of repos) {
       const ofRepo = (row: ChangeRow): boolean => row.doc.repo === repo;
       await this.publishRepo(repo, renames.filter(ofRepo), deletes.filter(ofRepo), expectOf, done);
-      if (done.publishLimit) break;
+      if (done.publishLimit || done.planLimit) break;
     }
     return done;
   }
@@ -84,6 +85,11 @@ export class MoveFlows {
       const upgrade = parsePublishLimitUpgrade(result.body, Math.max(1, renames.length));
       if (upgrade) {
         into.publishLimit = upgrade;
+        return;
+      }
+      const planLimit = parsePlanLimitUpgrade(result.body);
+      if (planLimit) {
+        into.planLimit = planLimit;
         return;
       }
     }

@@ -223,9 +223,20 @@ export function publishResetLabel(resetAt?: number, now: number = Date.now()): s
   return "Resets Monday";
 }
 
-export function publishQuotaSentence(count: number, quota?: PublishQuota | null, now?: number): string {
+export function publishQuotaSentence(count: number, quota?: PublishQuota | null, now?: number, repoLabel?: string): string {
   if (!quota || quota.limit === null || !Number.isFinite(quota.limit)) return "";
   const unit = quota.period === "month" ? "this month" : "this week";
+  if (quota.canManageBilling === false) {
+    const remaining = Math.max(0, quota.limit - quota.used);
+    if (remaining <= 0 || count > remaining) return "";
+    const left = Math.max(0, remaining - count);
+    if (left > 0) return "";
+    const target = repoLabel?.trim() ? repoLabel.trim() : "this repo";
+    const reset = quota.resetAt !== undefined ? ` (resets ${formatPublishResetCountdown(quota.resetAt, now)})` : "";
+    return count === 1
+      ? `This uses the last free publish left for ${target} ${unit}${reset}.`
+      : `This uses the last ${count} free publishes left for ${target} ${unit}${reset}.`;
+  }
   const left = Math.max(0, quota.limit - quota.used - count);
   if (left === 0 && quota.resetAt !== undefined) {
     return `This uses ${count} of your ${quota.limit} publishes ${unit} (0 left, resets ${formatPublishResetCountdown(quota.resetAt, now)}).`;
@@ -249,11 +260,11 @@ export const deletedPublishSentence = (deleted: number, count: number, noun: Nou
           ? `This removes 1 ${noun} from the official version.`
           : `This removes ${deleted} ${noun}s from the official version.`;
 
-export function setPublishConfirm(names: readonly string[], count: number, withBoard = false, quota?: PublishQuota | null, unsent = 0, publishes = count, deleted = 0, noun: Noun = "note"): { title: string; description: string; confirm: string } {
+export function setPublishConfirm(names: readonly string[], count: number, withBoard = false, quota?: PublishQuota | null, unsent = 0, publishes = count, deleted = 0, noun: Noun = "note", repoLabel?: string): { title: string; description: string; confirm: string } {
   const board = count > 1 && withBoard ? "Notes publish first and the board last, so its cards never point at unpublished notes." : "";
   return {
     title: count === 1 ? "Publish 1 file?" : `Publish ${count} files together?`,
-    description: [`${names.join(", ")}.`, deletedPublishSentence(deleted, count, noun), board, unsentSentence(unsent, count), publishQuotaSentence(publishes, quota)].filter(Boolean).join(" "),
+    description: [`${names.join(", ")}.`, deletedPublishSentence(deleted, count, noun), board, unsentSentence(unsent, count), publishQuotaSentence(publishes, quota, undefined, repoLabel)].filter(Boolean).join(" "),
     confirm: "Publish",
   };
 }
