@@ -1,9 +1,9 @@
 {
   "id": "specgit",
   "name": "specgit",
-  "version": "0.3.37",
+  "version": "0.3.38",
   "minAppVersion": "1.11.5",
-  "description": "Real-time multiplayer collaboration and GitHub sync for notes, Canvas boards, and Bases. Co-edit live with cursors, comment inline, auto-sync your vault, and review or publish changes to GitHub without learning Git.",
+  "description": "Real-time multiplayer collaboration and GitHub sync for notes, Canvas boards, and Bases. Co-edit live with cursors, comment inline, auto-sync your vault, resolve conflicts visually, and review or publish changes to GitHub.",
   "author": "FnFirst",
   "authorUrl": "https://specgit.com",
   "isDesktopOnly": false

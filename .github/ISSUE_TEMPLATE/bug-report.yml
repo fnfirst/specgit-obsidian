@@ -26,6 +26,6 @@ body:
     id: versions
     attributes:
       label: Environment
-      description: Plugin version, Obsidian version, and OS/device (for example, 0.3.5, Obsidian 1.15.0, macOS or iOS).
+      description: Plugin version, Obsidian version, and OS/device (for example, 0.3.38, Obsidian 1.15.0, macOS or iOS).
     validations:
       required: true

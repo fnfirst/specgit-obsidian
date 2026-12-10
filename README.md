@@ -1,8 +1,8 @@
 # specgit for Obsidian
 
-**Real-time multiplayer collaboration and GitHub sync for Obsidian notes, Canvas boards, and Bases. Co-edit live with cursors, comment inline, auto-sync your vault, and review or publish changes to GitHub without learning Git.**
+**Real-time multiplayer collaboration and GitHub sync for Obsidian notes, Canvas boards, and Bases. Co-edit live with cursors, comment inline, auto-sync your vault, resolve conflicts visually, and review or publish changes to GitHub.**
 
-GitHub is a dependable home for an Obsidian vault: every edit has an author and a history, and engineers already work there. Keeping a vault in step across devices or using it for Obsidian team collaboration is where things break down. Concurrent edits collide, feedback gets scattered across tools, and publishing asks everyone to learn Git.
+GitHub is a dependable home for an Obsidian vault: every edit has an author and a history, and engineers already work there. Keeping a vault in step across devices or collaborating as a team is where manual Git workflows break down. Concurrent edits collide in raw Markdown diffs, feedback scatters across tools, and shipping a change means managing branches, commits, and merge conflicts by hand.
 
 [specgit.com](https://specgit.com) already gives individuals and teams a visual editor for Obsidian vaults in the browser, keeping your Markdown, Canvas boards, and Bases files intact. This plugin brings live multiplayer editing and GitHub vault sync inside Obsidian on desktop and phone, connecting everyday actions (saving, commenting, and publishing) directly to how GitHub works (commits, pull request review threads, and merges). Teammates can join you from their own Obsidian app, from a browser on specgit.com, or through a connected agent, while your GitHub repository stays the source of truth.
 
@@ -30,7 +30,9 @@ Select any passage and choose **Comment with specgit** to open a review thread t
 
 The **Status** tab tracks every draft, changed note, Canvas board, and Bases file in your linked folder, along with reviews waiting on you. Each row shows its state (**Draft**, **In review**, **Ready to publish**, and more). Select one or several files to **Submit for review**, assign reviewers, **Approve** or **Ask for changes** inside Obsidian, and **Publish** once approved.
 
-On Pro and Pro Plus plans, **Group together** combines multiple related files into one review (a single pull request in GitHub) so they are reviewed and published as a set. Publishing always takes your explicit click.
+When your repository powers a website (Vercel, Netlify, or GitHub Pages), the open note's Status card shows **Open preview** and **View on site** links whenever your host reports a deployment or preview status, so you can check rendered pages straight from Obsidian ([specgit.com/edit-your-site](https://specgit.com/edit-your-site)).
+
+On Free accounts, repository owners see their remaining weekly publishes and Monday 00:00 UTC reset countdown in the Status panel. Collaborators publish under the repository owner's plan without needing their own subscription, with a confirmation prompt before using a shared repository's last remaining Free publish. On Pro and Pro Plus plans, **Group together** combines multiple related files into one review (a single pull request in GitHub) so they are reviewed and published as a set. Publishing always takes your explicit click.
 
 Canvas live editing, Writing mode, Riff, and Ask Agent live on [specgit.com](https://specgit.com), one click away via **Open in specgit**.
 
@@ -39,15 +41,22 @@ Canvas live editing, Writing mode, Riff, and Ask Agent live on [specgit.com](htt
 **Stay connected** is off by default. Turn it on at the top of the panel to keep your linked folder in step without opening each note:
 
 - Notes open live, and edits save to a draft a few seconds after you stop typing.
-- Published changes and edits from your other devices flow into your vault automatically.
+- Published changes and edits from teammates or your other devices wake Stay connected within about 2 seconds, so vault updates land quickly without manual pulls.
 - You choose in settings whether teammates' unpublished drafts apply automatically or ask first.
-- Overlapping edits always wait for your choice, and Stay connected never publishes or deletes files on GitHub on its own.
+- Overlapping edits always wait for your choice on visual conflict cards, and Stay connected never publishes or deletes files on GitHub on its own.
+
+### Work alongside connected agents (MCP)
+
+You and your teammates can also join your live Obsidian note room from Claude, ChatGPT, Cursor, Gemini, or Grok using the specgit MCP server at `https://specgit.com/api/agent` (setup instructions at [specgit.com/developers](https://specgit.com/developers)).
+
+- **Free:** connected agents can read notes and participate in inline review comments.
+- **Pro and Pro Plus:** agents can co-edit live beside your Obsidian cursor and open an embedded live editor right inside Claude, ChatGPT, and Cursor.
 
 ### Put a local vault on GitHub, free
 
 If your vault isn't on GitHub yet, choose **Put this vault on GitHub** from the panel, the repository picker, or the command palette. specgit creates a private GitHub repository (or public, if you switch it) and uploads your vault.
 
-- **Free and unmetered:** creating and uploading the repository doesn't count against your plan limits. After setup, your plan applies as usual (on Free, it becomes your one repository).
+- **Free and unmetered:** creating and uploading the repository doesn't count against your plan limits. After setup, your plan applies as usual (on Free, it becomes your active repository if you don't have one yet, and you can switch active repositories in Billing once every 30 days, with your first switch immediate).
 - **Uploaded:** notes, Canvas boards, Bases files, attachments (up to 100 MB each), Obsidian settings, themes, CSS snippets, and a `.gitignore` file.
 - **Kept local:** community plugins and their settings (so passwords and API keys never leave your device), window layouts, Obsidian's trash, and files over 100 MB (listed before upload starts).
 - **Scoped permissions:** GitHub asks once to let specgit create repositories on your account. specgit cannot change repository settings, delete a repository, or transfer one.
@@ -81,11 +90,11 @@ The panel uses Obsidian's native colors and typography across light mode, dark m
 
 | Plan | Price | Includes |
 | --- | --- | --- |
-| **Free** | $0 | Unlimited collaborators, 1 repository, 5 publishes a week, Canvas boards, Bases files, the free MIT Obsidian plugin, and MCP access to read documents and comment |
-| **Pro** | $8/seat/month ($6.40/seat/month billed yearly) | Unlimited repositories, unlimited publishes, **Group together** |
-| **Pro Plus** | $16/seat/month ($12.80/seat/month billed yearly) | Everything in Pro, plus $10/month of agent usage per seat on specgit.com |
+| **Free** | $0 | Unlimited collaborators, unlimited edits and Obsidian sync in 1 active repository (switchable once every 30 days, first switch immediate), 5 shared publishes a week (resets Monday 00:00 UTC), 1 Ask Agent Review and 1 Triage run/month, Canvas boards, Bases files, the free MIT Obsidian plugin, and MCP access to read and comment |
+| **Pro** | $8/seat/month ($6.40/seat/month billed annually) | Unlimited repositories and publishes across your account, **Group together**, full MCP edit access (Claude, ChatGPT, and Cursor can edit and open the embedded live editor), and pay-as-you-go Ask Agent co-editing with a one-time $10 first-month credit plus 3 Review and 3 Triage runs/month |
+| **Pro Plus** | $16/seat/month ($12.80/seat/month billed annually) | Everything in Pro, assigned to named GitHub users with reserved editor slots, plus $10/month of included Ask Agent usage per seat and 10% off on-demand rates |
 
-Only editors use paid seats; viewing and commenting are free. Full details are at [specgit.com/pricing](https://specgit.com/pricing).
+Viewing and commenting are always free; only editors and publishers use paid seats (personal Pro counts the account owner as seat #1). On Stripe plans, **Auto-increase seats** is off by default (opt in with an optional max seat cap), and on monthly plans optional **Auto-prune unused seats** (off by default, with a minimum seat floor) is available when **Auto-increase seats** is enabled. Annual plans save 20% and commit seats for the full year (increase-only mid-year, prorated immediately). Full details are at [specgit.com/pricing](https://specgit.com/pricing).
 
 ## Privacy and disclosures
 

@@ -383,7 +383,7 @@ export function planLimitModalCopy(detail: PlanLimitDetail): PlanLimitModalCopy 
   return {
     collaborator: false,
     title: "Free plan includes 1 active repository",
-    lead: "Switch your active Free repository in Billing (once per month) or upgrade to Pro for unlimited repositories.",
+    lead: "Switch your active Free repository in Billing (once every 30 days) or upgrade to Pro for unlimited repositories.",
     actionKind: "link",
     primaryLabel: "Switch Free repository",
     primaryPath: detail.billingPath ?? freeRepoBillingPath,
