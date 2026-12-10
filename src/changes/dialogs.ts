@@ -1,17 +1,33 @@
 import { type App, Setting, setIcon } from "obsidian";
 import { h, render } from "preact";
 import { buttonRow, SpecgitModal } from "../brand/modal";
-import { safeExternalUrl } from "../links";
+import { openExternalUrl, plansPageUrl, publishCopyUrl, publishUpgradeUrl, safeExternalUrl } from "../links";
 import { Face } from "../people/face";
 import type { Reviewer } from "../review/review-api";
 import { showNotice, showNoticeWithAction } from "../notices";
 import { noticeText } from "../review/words";
-import { STATUS_RESOLVE } from "../shared/review-flow";
+import { publishLimitModalCopy, type PublishLimitDetail, STATUS_RESOLVE } from "../shared/review-flow";
+import { PANEL_ARRIVE_MS } from "../shared/status-panel";
 import type { ConfirmQuestion } from "../shared/status-panel";
 import { type DialogWords, dialogText, type Dialogs } from "./flow-deps";
 
 const LOGIN = /^[A-Za-z0-9-]{1,39}$/;
 const NOT_A_LOGIN = "That doesn't look like a GitHub username.";
+const PUBLISH_LIMIT_TICK_MS = 60_000;
+const COPY_RESET_MS = 2_000;
+const PRO_BULLET_ICONS = ["infinity", "layers", "users"] as const;
+
+function ignoreEarlyBackdropPresses(containerEl: HTMLElement): void {
+  const openedAt = Date.now();
+  const early = (event: Event): void => {
+    const { target } = event;
+    const onBackdrop = target === containerEl || (target instanceof HTMLElement && target.classList.contains("modal-bg"));
+    if (!onBackdrop || Date.now() - openedAt >= PANEL_ARRIVE_MS) return;
+    event.stopImmediatePropagation();
+    event.preventDefault();
+  };
+  for (const type of ["pointerdown", "mousedown", "mouseup", "click"]) containerEl.addEventListener(type, early, true);
+}
 
 type Answer = "confirm" | "cancel" | "closed";
 
@@ -30,6 +46,7 @@ class AskModal extends SpecgitModal {
 
   override onOpen(): void {
     const { options } = this;
+    ignoreEarlyBackdropPresses(this.containerEl);
     if (options.description) this.contentEl.createEl("p", { text: options.description, cls: "specgit-dialog-text" });
     if (options.points?.length) {
       const list = this.contentEl.createEl("ul", { cls: "specgit-dialog-points" });
@@ -75,6 +92,152 @@ class AskModal extends SpecgitModal {
   override onClose(): void {
     this.contentEl.empty();
     this.done(this.answered ?? "closed");
+  }
+}
+
+class PublishLimitModal extends SpecgitModal {
+  private tickTimer: number | null = null;
+  private copyTimer: number | null = null;
+  private closed = false;
+
+  constructor(
+    app: App,
+    private readonly options: { detail: PublishLimitDetail; waitingReviews?: number },
+    private readonly server: string | undefined,
+    private readonly onUpgradeOpened: (() => void) | undefined,
+    private readonly done: () => void,
+  ) {
+    super(app);
+    this.setTitle(this.copyNow().title);
+    this.modalEl.setAttribute("role", "dialog");
+    this.modalEl.setAttribute("data-testid", "publish-limit-dialog");
+  }
+
+  private copyNow() {
+    return publishLimitModalCopy(this.options.detail, {
+      noun: "note",
+      waitingReviews: this.options.waitingReviews,
+      now: Date.now(),
+    });
+  }
+
+  override onOpen(): void {
+    ignoreEarlyBackdropPresses(this.containerEl);
+    const copy = this.copyNow();
+    const lead = this.contentEl.createEl("p", { text: copy.lead, cls: "specgit-dialog-text" });
+    this.tickTimer = window.setInterval(() => {
+      if (!this.closed) lead.setText(this.copyNow().lead);
+    }, PUBLISH_LIMIT_TICK_MS);
+
+    if (!copy.collaborator && copy.bullets.length > 0) {
+      const list = this.contentEl.createEl("ul", { cls: "specgit-dialog-points" });
+      copy.bullets.forEach((text, index) => {
+        const line = list.createEl("li");
+        setIcon(line.createSpan({ cls: "specgit-dialog-point-icon" }), PRO_BULLET_ICONS[index] ?? "infinity");
+        line.createSpan({ text });
+      });
+    }
+    if (!copy.collaborator && copy.partialNote) {
+      this.contentEl.createEl("p", { text: copy.partialNote, cls: "specgit-dialog-note" });
+    }
+
+    const plansUrl = plansPageUrl(this.server);
+    const safePlansHref = safeExternalUrl(plansUrl, this.server);
+    if (safePlansHref !== null) {
+      const link = this.contentEl.createEl("a", {
+        text: copy.secondaryLabel,
+        cls: "specgit-dialog-link",
+        attr: { href: safePlansHref, rel: "noopener noreferrer" },
+      });
+      link.addEventListener("click", (event) => {
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        openExternalUrl(safePlansHref, this.server);
+      });
+    }
+
+    const fallbackHost = copy.collaborator ? this.contentEl.createDiv({ cls: "specgit-dialog-copy-fallback" }) : null;
+
+    const row = buttonRow(this.contentEl);
+    row.addButton((button) => {
+      button.setButtonText(copy.dismissLabel).onClick(() => this.close());
+      button.buttonEl.addClass("mod-cancel");
+    });
+
+    if (copy.collaborator) {
+      const copyUrl = publishCopyUrl(this.server, this.options.detail.ownerLogin);
+      let fallbackError: HTMLElement | null = null;
+      let fallbackInput: HTMLInputElement | null = null;
+      const showCopyFallback = (): void => {
+        const host = fallbackHost ?? this.contentEl;
+        if (!fallbackError) {
+          fallbackError = host.createEl("p", {
+            text: copy.copyFailedLabel,
+            cls: "specgit-dialog-error",
+            attr: { role: "status" },
+          });
+        }
+        if (!fallbackInput) {
+          fallbackInput = host.createEl("input", {
+            cls: "specgit-dialog-copy-input",
+            attr: { type: "text", readonly: "", value: copyUrl, "aria-label": copy.copyFailedLabel },
+          });
+        }
+        fallbackInput.readOnly = true;
+        fallbackInput.value = copyUrl;
+        fallbackInput.focus();
+        if (typeof fallbackInput.setSelectionRange === "function") {
+          fallbackInput.setSelectionRange(0, copyUrl.length, "backward");
+        } else if (typeof fallbackInput.select === "function") {
+          fallbackInput.select();
+        }
+        if ("scrollLeft" in fallbackInput) fallbackInput.scrollLeft = 0;
+      };
+      row.addButton((button) => {
+        button.setButtonText(copy.primaryLabel).setCta().onClick(() => {
+          void (async () => {
+            try {
+              if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+                throw new Error("clipboard_unavailable");
+              }
+              await navigator.clipboard.writeText(copyUrl);
+              if (this.closed) return;
+              button.setButtonText(copy.copiedLabel);
+              if (this.copyTimer !== null) window.clearTimeout(this.copyTimer);
+              this.copyTimer = window.setTimeout(() => {
+                this.copyTimer = null;
+                if (!this.closed) button.setButtonText(copy.primaryLabel);
+              }, COPY_RESET_MS);
+            } catch {
+              if (this.closed) return;
+              showCopyFallback();
+            }
+          })();
+        });
+      });
+      return;
+    }
+
+    const upgradeUrl = publishUpgradeUrl(this.server, this.options.detail.ownerLogin, this.options.detail.upgradePath);
+    row.addButton((button) => {
+      button.setButtonText(copy.primaryLabel).setCta().onClick(() => {
+        if (openExternalUrl(upgradeUrl, this.server)) this.onUpgradeOpened?.();
+        this.close();
+      });
+    });
+  }
+
+  override onClose(): void {
+    this.closed = true;
+    if (this.tickTimer !== null) {
+      window.clearInterval(this.tickTimer);
+      this.tickTimer = null;
+    }
+    if (this.copyTimer !== null) {
+      window.clearTimeout(this.copyTimer);
+      this.copyTimer = null;
+    }
+    this.contentEl.empty();
+    this.done();
   }
 }
 
@@ -222,7 +385,12 @@ class ReviewerModal extends SpecgitModal {
   }
 }
 
-export function obsidianDialogs(app: App, reportThis: (title: string, description?: string) => void, server?: () => string): Dialogs {
+export function obsidianDialogs(
+  app: App,
+  reportThis: (title: string, description?: string) => void,
+  server?: () => string,
+  onUpgradeOpened?: () => void,
+): Dialogs {
   const currentServer = (): string | undefined => server?.();
   return {
     confirm: (options) => new Promise((resolve) => new AskModal(app, { ...options, server: currentServer() }, (answer) => resolve(answer === "confirm")).open()),
@@ -231,6 +399,7 @@ export function obsidianDialogs(app: App, reportThis: (title: string, descriptio
       new Promise((resolve) => {
         new AskModal(app, { ...options, server: currentServer(), confirmLabel: "OK", alertOnly: true, reportThis: () => reportThis(options.title, dialogText(options) || undefined) }, () => resolve()).open();
       }),
+    publishLimit: (options) => new Promise((resolve) => new PublishLimitModal(app, options, currentServer(), onUpgradeOpened, resolve).open()),
     toast: (title, description) => showNotice(noticeText(title, description)),
     toastWithAction: (title, description, label, run) => void showNoticeWithAction(noticeText(title, description), label, run, true),
     askNote: (options) => new Promise((resolve) => new NoteModal(app, options, resolve).open()),

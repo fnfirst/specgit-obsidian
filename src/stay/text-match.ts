@@ -11,13 +11,17 @@ export function sameIgnoringTrailingNewlines(a: string, b: string): boolean {
   return left === trimTrailingNewlines(b);
 }
 
-export function trailingNewlineMatch(text: string, targetSha: string): string | null {
-  if (targetSha === "") return null;
-  if (gitBlobShaOfText(text) === targetSha) return text;
+export function trailingNewlineVariants(text: string): Map<string, string> {
+  const map = new Map<string, string>();
+  const add = (candidate: string): void => {
+    const sha = gitBlobShaOfText(candidate);
+    if (!map.has(sha)) map.set(sha, candidate);
+  };
+  add(text);
   const lf = toLf(text);
   const noBom = stripBom(lf);
   const trimmed = noBom.replace(/\n+$/, "");
-  if (trimmed.trim() === "") return null;
+  if (trimmed.trim() === "") return map;
   const bom = hasBom(text);
   const candidates = new Set<string>([
     lf,
@@ -38,10 +42,14 @@ export function trailingNewlineMatch(text: string, targetSha: string): string | 
     candidates.add(`\uFEFF${crlf}`);
     candidates.add(`\uFEFF${crlf}\r\n`);
   }
-  for (const candidate of candidates) {
-    if (gitBlobShaOfText(candidate) === targetSha) return candidate;
-  }
-  return null;
+  for (const candidate of candidates) add(candidate);
+  return map;
+}
+
+export function trailingNewlineMatch(text: string, targetSha: string): string | null {
+  if (targetSha === "") return null;
+  if (gitBlobShaOfText(text) === targetSha) return text;
+  return trailingNewlineVariants(text).get(targetSha) ?? null;
 }
 
 export interface PairedMove {
@@ -82,10 +90,11 @@ export async function pairTrailingNewlineMoves(input: {
     if (!entry) continue;
     const localText = await input.readVault(from);
     if (localText === null || !input.isCurrent()) continue;
+    const variants = trailingNewlineVariants(localText);
     const hits: Array<{ path: string; sha: string; text: string }> = [];
     for (const [path, otherSha] of unmatchedAdded) {
       if (taken.has(path)) continue;
-      const variant = trailingNewlineMatch(localText, otherSha);
+      const variant = otherSha === "" ? null : (variants.get(otherSha) ?? null);
       if (variant !== null) {
         hits.push({ path, sha: otherSha, text: variant });
         continue;

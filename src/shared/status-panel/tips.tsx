@@ -16,7 +16,7 @@ export interface TipContent {
   name: string;
   line: string;
   reason?: string;
-  link?: { label: string; href: string };
+  link?: { label: string; href: string; sameTab?: boolean; onClick?: () => void };
 }
 
 interface OpenTip {
@@ -334,13 +334,15 @@ export function TipCard({
         <a
           className="sp-tip-link"
           href={linkHref}
-          target="_blank"
-          rel="noopener noreferrer"
+          {...(tip.content.link.sameTab && linkHref.startsWith("/") && !onOpenUrl ? {} : { target: "_blank", rel: "noopener noreferrer" })}
           onClick={
-            onOpenUrl
+            onOpenUrl || tip.content.link.onClick
               ? (event) => {
-                  event.preventDefault();
-                  onOpenUrl(linkHref);
+                  tip.content.link?.onClick?.();
+                  if (onOpenUrl) {
+                    event.preventDefault();
+                    onOpenUrl(linkHref);
+                  }
                 }
               : undefined
           }

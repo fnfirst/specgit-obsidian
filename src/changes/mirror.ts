@@ -1,3 +1,4 @@
+import { ACCESS_LOST_CODE } from "../shared/review-flow";
 import type { LocalState } from "../disk/bases";
 import { hashText } from "../hash";
 import { splitRepo, type SpecgitApi } from "../api";
@@ -72,6 +73,7 @@ export type MirrorState =
     }
   | { kind: "building" }
   | { kind: "not_installed" }
+  | { kind: "access_lost" }
   | { kind: "rate_limited"; retryAfterMs: number | null }
   | { kind: "unknown"; status: number | null };
 
@@ -198,6 +200,7 @@ export class MirrorClient {
     }
     if (answer.status === 202) return { kind: "building" };
     if (answer.code === "app_not_installed") return { kind: "not_installed" };
+    if (answer.code === ACCESS_LOST_CODE) return { kind: "access_lost" };
     if (answer.status === 429 || answer.code === "rate_limited") {
       const retryAfterMs = retryAfterOf(answer);
       const pauseMs = retryAfterMs ?? Math.min(DEFAULT_MIRROR_PAUSE_MS * 2 ** Math.min(this.pausedCount, 4), MAX_MIRROR_RETRY_AFTER_MS);

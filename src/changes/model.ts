@@ -1,5 +1,5 @@
 import { POSSIBLE_MOVE_MS, PossibleMoves } from "./possible-moves";
-import { ALL_SELECTED, applyPending, AskAgain, CHANGE_GRACE_MS, type ChangeSetEntry, type GroupOverview, type InFlightChange, type InFlightResponse, isGroupBranch, isSelected, mergeHoldingInFlight, type PendingChange, type PublishQuota, sameLogin, stillPending, expectArrival, forgetJoined, freshSelectionMemory, keepSelection, reviewSections, reviewStage, selectableUnits, selectAllKeys, selectionUnits, settleArrivals, type SavesTo, type SelectionMemory, withSelection, selectKeys, selectOnlyKey, type StatusGroup, statusUnits, unitKey } from "../shared/review-flow";
+import { ALL_SELECTED, applyPending, AskAgain, CHANGE_GRACE_MS, type ChangeSetEntry, type GroupOverview, type InFlightChange, type InFlightResponse, isGroupBranch, isSelected, mergeHoldingInFlight, type OperationHandle, OperationLedger, type OperationKind, type PendingChange, type PublishQuota, sameLogin, stillPending, expectArrival, forgetJoined, freshSelectionMemory, keepSelection, reviewSections, reviewStage, selectableUnits, selectAllKeys, selectionUnits, settleArrivals, type SavesTo, type SelectionMemory, withSelection, selectKeys, selectOnlyKey, type StatusGroup, statusUnits, unitKey } from "../shared/review-flow";
 import { isHiddenPath, LISTED_FILE } from "../mapping";
 import type { GroupsRead, PresenceRead, ReviewStatus } from "../review/review-api";
 import { Awareness, awareLayout, type AwareLine, type HeldDeletes, type NoteChoice, withChoice } from "./awareness";
@@ -8,7 +8,9 @@ import { matchesClosedDraftGuard, type DoomedDraftInfo, type DoomedDraftRef } fr
 
 export type { AwareLine, NoteChoice };
 export type { ChangeRow, ChangesDeps, ChangesPhase, ChangesSectionId, ChangesState, Doing, GroupInfo, Looked } from "./model-types";
-import type { ChangeRow, ChangesDeps, ChangesState, Looked } from "./model-types";
+import type { ChangeRow, ChangesDeps, ChangesState, Doing, Looked } from "./model-types";
+import type { StatusRunning } from "../shared/status-panel";
+import { specFromDoing } from "../status/op-wiring";
 
 import { type BatchReview, draftOf, removalsByBranch, reviewFromInFlight, teammateReviews } from "./batch-reviews";
 import { draftKey, draftWriter, type Draft } from "../stay/draft-state";
@@ -138,6 +140,7 @@ export class ChangesModel {
     published: [],
     busy: false,
     doing: null,
+    operations: [],
     missing: 0,
     hidden: 0,
     leftOut: NOTHING_LEFT_OUT,
@@ -169,8 +172,9 @@ export class ChangesModel {
   private readonly statuses = new Map<string, StatusRecord>();
   private pending: PendingChange[] = [];
   private denied = false;
+  private lost = false;
   catchUpOff(repo: string, hasReview: boolean): string | null {
-    return writesOffWords(this.offline(), this.denied && hasReview, repo);
+    return writesOffWords(this.offline(), this.denied && hasReview, repo, this.accessLost());
   }
 
   private quota: PublishQuota | null = null;
@@ -211,11 +215,17 @@ export class ChangesModel {
   private onLocalCreateListener: ((path: string, fromRename?: boolean) => boolean | void) | null = null;
   private onLocalRenameListener: ((oldPath: string, newPath: string) => void) | null = null;
   private isRestoringUndoCheck: ((path: string) => boolean) | null = null;
+  readonly operations = new OperationLedger();
+  private legacyBusyHandle: OperationHandle | null = null;
+  private readonly stopOps: () => void;
 
-  constructor(private readonly deps: ChangesDeps) {}
+  constructor(private readonly deps: ChangesDeps) {
+    this.stopOps = this.operations.subscribe(() => this.syncOperations());
+  }
 
   dispose(): void {
     this.disposed = true;
+    this.stopOps();
     this.presenceGen += 1;
     this.watched = null;
     if (this.timer !== null) window.clearTimeout(this.timer);
@@ -551,15 +561,54 @@ export class ChangesModel {
 
   private readonly learned = new Set<string>();
 
-  setBusy(busy: false): void;
-  setBusy(busy: true, doing: NonNullable<ChangesState["doing"]>): void;
-  setBusy(busy: boolean, doing: ChangesState["doing"] = null): void {
-    if (!busy) {
+  private runningKindOf(kind: OperationKind): StatusRunning | undefined {
+    switch (kind) {
+      case "submit":
+      case "approve":
+      case "publish":
+      case "propose":
+        return kind;
+      case "save":
+        return "save-held";
+      default:
+        return undefined;
+    }
+  }
+
+  private syncOperations(): void {
+    if (this.disposed) return;
+    const ops = this.operations.snapshot();
+    const busy = ops.some((op) => op.scope !== "action" && op.phase !== "confirming");
+    const activeDoing = ops.find((op) => op.phase !== "confirming" && op.label !== undefined);
+    const kind = activeDoing ? this.runningKindOf(activeDoing.kind) : undefined;
+    const doing: Doing | null = activeDoing
+      ? {
+          words: activeDoing.label!,
+          paths: activeDoing.entities.filter((entity) => !entity.startsWith("g:")),
+          ...(kind !== undefined ? { kind } : {}),
+        }
+      : null;
+    const ended = this.current.busy && !busy;
+    if (ended) {
       for (const [path, known] of this.statuses) if (!this.learned.has(path)) known.at = 0;
       this.learned.clear();
     }
-    this.set({ busy, doing: busy ? doing : null });
-    if (!busy && this.watched && !this.watched.read) void this.readWatched(true);
+    this.set({ operations: ops, busy, doing });
+    if (ended && this.watched && !this.watched.read) void this.readWatched(true);
+  }
+
+  setBusy(busy: false): void;
+  setBusy(busy: true, doing: NonNullable<ChangesState["doing"]>): void;
+  setBusy(busy: boolean, doing: ChangesState["doing"] = null): void {
+    if (busy && doing) {
+      const prev = this.legacyBusyHandle;
+      this.legacyBusyHandle = this.operations.registerExternal(specFromDoing(doing));
+      prev?.finish();
+      return;
+    }
+    const prev = this.legacyBusyHandle;
+    this.legacyBusyHandle = null;
+    prev?.finish();
   }
 
   learn(path: string, review: ReviewStatus): void {
@@ -772,6 +821,7 @@ export class ChangesModel {
       this.draftsChecked = false;
       this.levelAt = null;
       this.denied = false;
+      this.lost = false;
       this.quota = null;
       this.pending = [];
       this.memory = freshSelectionMemory();
@@ -795,7 +845,7 @@ export class ChangesModel {
       this.rateLimitedLooks = 0;
       this.groupsLimitedUntil = 0;
       this.detailsLimitedUntil = 0;
-      this.set({ rows: [], published: [], selection: ALL_SELECTED, phase: "loading", missing: 0, hidden: 0, leftOut: NOTHING_LEFT_OUT, line: null, aware: null, changedHere: [], progressRows: new Map(), choices: new Map(), heldDeletes: null, retryAfterMs: null, rateLimitedUntil: null });
+      this.set({ rows: [], published: [], selection: ALL_SELECTED, phase: "loading", missing: 0, hidden: 0, leftOut: NOTHING_LEFT_OUT, line: null, aware: null, changedHere: [], progressRows: new Map(), choices: new Map(), heldDeletes: null, retryAfterMs: null, rateLimitedUntil: null, operations: this.operations.snapshot() });
     }
     this.place = place;
     if (!this.deps.signedIn()) {
@@ -832,12 +882,13 @@ export class ChangesModel {
     if (this.current.phase !== "ready" && this.current.phase !== "offline" && this.current.phase !== "rate-limited") this.set({ phase: "loading" });
     this.kickPresence(place);
     const [scanned, repo, groups] = await Promise.all([
-      this.deps.cache.scan(listed, (path) => this.deps.readBytes(path)),
+      this.deps.cache.scan(listed, (path) => this.deps.readBytes(path), undefined, this.deps.sliceClock),
       this.deps.mirror.read(fresh ? { fresh: true } : undefined),
       this.readGroups(fresh),
       this.deps.refreshIgnore?.(),
     ]);
     if (this.movedFrom(place)) return;
+    this.lost = repo.kind === "access_lost";
     this.awareness.scanned(scanned.files);
     if (groups.kind !== "unknown" && groups.kind !== "rate_limited") {
       this.denied = groups.canPush === false;
@@ -2439,8 +2490,12 @@ export class ChangesModel {
     return this.current.phase === "offline";
   }
 
+  accessLost(): boolean {
+    return this.lost && this.current.phase === "offline";
+  }
+
   writesOff(repo: string): string | null {
-    return writesOffWords(this.offline(), this.denied, repo);
+    return writesOffWords(this.offline(), this.denied, repo, this.accessLost());
   }
 
   publishQuota(): PublishQuota | null {

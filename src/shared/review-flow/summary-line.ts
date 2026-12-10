@@ -15,6 +15,7 @@ function waitingPhrase(label: string): string {
   if (label === "Waiting on checks") return "Checks running";
   if (label === "Changes requested") return "Asked for changes";
   if (label === "Blocked on GitHub") return "Blocked on GitHub";
+  if (label === "A check failed") return "A check failed";
   return "Waiting";
 }
 

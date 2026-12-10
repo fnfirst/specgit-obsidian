@@ -1,6 +1,12 @@
 export type PrReviewDecision = "approved" | "changes_requested" | "review_required";
 
+export interface PrChecks {
+  failed: string[];
+  running: boolean;
+}
+
 export interface PrReviewPolicy {
+  checks?: PrChecks;
   reviewDecision: PrReviewDecision | null;
   approvals: number;
   requiredApprovals: number | null;

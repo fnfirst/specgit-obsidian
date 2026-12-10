@@ -1,16 +1,17 @@
 import { toLf } from "../disk/line-endings";
 import type { Room } from "../room/room";
 import type { Outcome, Snapshot } from "./join";
-import type { EditorServices, Settle } from "./services";
+import { type EditorServices, REVIEW_BLOCKED, type Settle } from "./services";
 
 export interface ReviewHost {
   name(): string;
+  path?(): string;
   room(): Room | null;
   text(): string;
   meet(text: string, room: Room): Outcome;
 }
 
-export type Verdict = { applied: string } | "closed" | "withdrawn";
+export type Verdict = { applied: string } | "closed" | "withdrawn" | "blocked";
 
 const NOT_READY = "specgit is catching this note up. Try again in a moment.";
 
@@ -37,13 +38,14 @@ export class Review {
       const text = await this.services.review({
         kind: "text",
         name: this.host.name(),
+        ...(this.host.path ? { path: this.host.path() } : {}),
         ...(outcome.other ? { other: outcome.other } : {}),
         regions: outcome.regions,
         fromBase: outcome.fromBase,
         settle: () => this.settle(),
         signal: asked.signal,
       });
-      return asked.signal.aborted ? "withdrawn" : text === null ? "closed" : { applied: text };
+      return asked.signal.aborted ? "withdrawn" : text === REVIEW_BLOCKED ? "blocked" : text === null ? "closed" : { applied: text };
     } finally {
       if (this.asked === asked) this.asked = null;
     }

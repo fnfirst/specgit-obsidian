@@ -5,12 +5,12 @@ import { unchangedHere } from "../changes/unchanged-here";
 import { hasBom, stripBom, toLf, withBomAndEol } from "../disk/line-endings";
 import { type DocumentRef, noteName, pathKind } from "../mapping";
 import type { Activity } from "./activity";
-import { BLANK_CANVAS_MAX_BYTES, BLANK_CANVAS_SHAS, isBlankLocalNew, isBlankLocalUntitled, isBlankUntitledCanvasText, isFreshLocalUntitled, UNTITLED_CANVAS, UNTITLED_NOTE } from "./draft-batch";
+import { allowsOutbound, BLANK_CANVAS_MAX_BYTES, BLANK_CANVAS_SHAS, isBlankLocalNew, isBlankLocalUntitled, isBlankUntitledCanvasText, isFreshLocalUntitled, UNTITLED_CANVAS, UNTITLED_NOTE } from "./draft-batch";
 import { type Case, draftCase, draftKey, type Draft, type Ended, type FileFacts, follows, isClean, type LeftAlone, type StayDrafts } from "./draft-state";
 import type { End } from "./ends";
 import { type GitObservation, sameGitMark } from "./git-watch";
 import type { StayHolds } from "./holds";
-import { NOTE_PHASE_POLICY, TEXTS_PER_PASS as MAIN_TEXTS_PER_PASS } from "./inbound";
+import { TEXTS_PER_PASS as MAIN_TEXTS_PER_PASS } from "./inbound";
 import type { Pace, WriteBudget } from "./limits";
 import { type BlockedNew, changeKey, hasOwnOrAgreedDraft, hasOwnOrAgreedRow, isEdit, type OutboundInput } from "./outbound";
 import { groupBurstFiles, prepareCanvasBeforeCommit } from "./outbound-helpers";
@@ -484,14 +484,14 @@ export const syncKeptPaths = (looked: Looked, data: Pick<StayData, "kept" | "see
 
 export const keepMissingBases = async (
   looked: Looked,
-  ports: Pick<StayPorts, "baseText" | "phaseOf" | "blobTexts" | "gitFile" | "recordBase">,
+  ports: Pick<StayPorts, "baseText" | "phaseOf" | "statusOf" | "blobTexts" | "gitFile" | "recordBase">,
   basesTried: Set<string>,
   isCurrent: () => boolean,
 ): Promise<void> => {
   const wanted: Array<{ change: Looked["rows"][number]["change"]; doc: DocumentRef }> = [];
   for (const { change, doc } of looked.rows) {
     if (change.kind !== "edited" || change.base === null || change.repoSha !== change.base) continue;
-    if (ports.baseText(change.path, change.base) !== null || !NOTE_PHASE_POLICY[ports.phaseOf(change.path)].allowsStayOutbound || basesTried.has(`${change.path}|${change.base}`)) continue;
+    if (ports.baseText(change.path, change.base) !== null || !allowsOutbound(ports, change.path) || basesTried.has(`${change.path}|${change.base}`)) continue;
     basesTried.add(`${change.path}|${change.base}`);
     wanted.push({ change, doc });
   }
@@ -544,6 +544,47 @@ export const matchesDraftBlobOnDisk = async (
   return false;
 };
 
+export type DraftMergeBase =
+  | { kind: "base"; text: string }
+  | { kind: "level"; entryBase: string; main: string; forkBase: string }
+  | { kind: "transient" }
+  | { kind: "unavailable" };
+
+export const resolveDraftMergeBase = async (
+  ports: Pick<StayPorts, "localSentBase" | "baseText" | "blobText" | "draftBase">,
+  path: string,
+  doc: DocumentRef,
+  entry: Pick<CacheEntry, "sent" | "base"> | undefined,
+  draft: Pick<Draft, "branch" | "prNumber" | "inGroup">,
+  onCountRead?: () => void,
+  allowLevel = false,
+): Promise<DraftMergeBase> => {
+  if (ports.localSentBase) {
+    const local = await ports.localSentBase(path, doc, draft);
+    if (local !== null) return { kind: "base", text: local };
+  }
+  if (entry?.sent !== undefined) {
+    const cached = ports.baseText(path, entry.sent);
+    if (cached !== null) return { kind: "base", text: cached };
+    onCountRead?.();
+    const text = await ports.blobText(doc, entry.sent);
+    return text !== null ? { kind: "base", text } : { kind: "transient" };
+  }
+  if (!entry || entry.base === null || !ports.draftBase) return { kind: "unavailable" };
+  onCountRead?.();
+  const fork = await ports.draftBase(doc, draft.branch);
+  if (fork === null) return { kind: "transient" };
+  const matchesBase = gitBlobShaOfText(fork.base) === entry.base;
+  const matchesMain = fork.main !== "" && gitBlobShaOfText(fork.main) === entry.base;
+  if (matchesBase || matchesMain) return { kind: "base", text: fork.base };
+  if (!allowLevel || fork.main === "") return { kind: "unavailable" };
+  const cachedBase = ports.baseText(path, entry.base);
+  if (cachedBase !== null) return { kind: "level", entryBase: cachedBase, main: fork.main, forkBase: fork.base };
+  onCountRead?.();
+  const blobBase = await ports.blobText(doc, entry.base);
+  return blobBase !== null ? { kind: "level", entryBase: blobBase, main: fork.main, forkBase: fork.base } : { kind: "transient" };
+};
+
 export const readDraftMergeBase = async (
   ports: Pick<StayPorts, "localSentBase" | "baseText" | "blobText" | "draftBase">,
   path: string,
@@ -552,23 +593,8 @@ export const readDraftMergeBase = async (
   draft: Pick<Draft, "branch" | "prNumber" | "inGroup">,
   onCountRead?: () => void,
 ): Promise<string | null> => {
-  if (ports.localSentBase) {
-    const local = await ports.localSentBase(path, doc, draft);
-    if (local !== null) return local;
-  }
-  if (entry?.sent !== undefined) {
-    const cached = ports.baseText(path, entry.sent);
-    if (cached !== null) return cached;
-    onCountRead?.();
-    return ports.blobText(doc, entry.sent);
-  }
-  if (!entry || entry.base === null || !ports.draftBase) return null;
-  onCountRead?.();
-  const fork = await ports.draftBase(doc, draft.branch);
-  if (fork === null) return null;
-  const matchesBase = gitBlobShaOfText(fork.base) === entry.base;
-  const matchesMain = fork.main !== "" && gitBlobShaOfText(fork.main) === entry.base;
-  return matchesBase || matchesMain ? fork.base : null;
+  const resolved = await resolveDraftMergeBase(ports, path, doc, entry, draft, onCountRead);
+  return resolved.kind === "base" ? resolved.text : null;
 };
 
 export interface EditRulesEnv {
@@ -848,6 +874,7 @@ export const sendPlannedOutbound = async (env: SendPlannedEnv): Promise<{ sent: 
       env.tries.delete(key);
       env.laterTries.delete(key);
       if (env.conflicts.delete(row.change.path)) env.clearDraftConflict(row.change.path);
+      delete data.endedOwn?.[row.change.path];
       if (inVault === false) env.deferOutboundUnsaved(row.change.path);
       if (inVault !== false || !edit) {
         if (edit) pace.saved(row.change.path);

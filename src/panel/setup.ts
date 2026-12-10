@@ -27,23 +27,21 @@ function guardTabSubscribe(plugin: Plugin, tabs: PanelTabs): PanelTabs {
 }
 
 function createPanelUpdater(plugin: Plugin, run: () => void): { immediate: () => void; deferred: () => void } {
-  let raf: number | null = null;
+  let queued = false;
   let timer: number | null = null;
   let alive = true;
   const clearAll = (): void => {
-    if (raf !== null) {
-      window.cancelAnimationFrame(raf);
-      raf = null;
-    }
+    queued = false;
     if (timer !== null) {
       window.clearTimeout(timer);
       timer = null;
     }
   };
   const flush = (): void => {
-    raf = null;
+    if (!alive || !queued) return;
+    queued = false;
     timer = null;
-    if (alive) run();
+    run();
   };
   const immediate = (): void => {
     if (!alive) return;
@@ -51,11 +49,12 @@ function createPanelUpdater(plugin: Plugin, run: () => void): { immediate: () =>
       window.clearTimeout(timer);
       timer = null;
     }
-    if (raf !== null) return;
-    raf = window.requestAnimationFrame(flush);
+    if (queued) return;
+    queued = true;
+    queueMicrotask(flush);
   };
   const deferred = (): void => {
-    if (!alive || raf !== null) return;
+    if (!alive || queued) return;
     const wait = untitledCreateRemainingMs(plugin);
     if (wait === 0) {
       immediate();
@@ -64,7 +63,7 @@ function createPanelUpdater(plugin: Plugin, run: () => void): { immediate: () =>
     if (timer !== null) return;
     const fire = (): void => {
       timer = null;
-      if (!alive || raf !== null) return;
+      if (!alive || queued) return;
       const left = untitledCreateRemainingMs(plugin);
       if (left > 0) {
         timer = window.setTimeout(fire, left);
@@ -115,7 +114,12 @@ export function setUpPanel(plugin: Plugin, deps: PanelDeps, actions: PanelAction
   plugin.addRibbonIcon(MARK_ICON, OPEN_PANEL, () => void show());
   plugin.addCommand({ id: "show-panel", name: OPEN_PANEL, icon: MARK_ICON, callback: () => void show() });
 
-  const updater = createPanelUpdater(plugin, () => model.update());
+  const readActive = (): string | null => (typeof deps.activeNote === "function" ? deps.activeNote() : null);
+  let lastActive: string | null = readActive();
+  const updater = createPanelUpdater(plugin, () => {
+    lastActive = readActive();
+    model.update();
+  });
   const scheduleAskPeople = deferDuringUntitled(plugin, () => model.askPeople());
 
   plugin.registerEvent(workspace.on("active-leaf-change", updater.immediate));
@@ -132,7 +136,7 @@ export function setUpPanel(plugin: Plugin, deps: PanelDeps, actions: PanelAction
       }),
     );
   }
-  plugin.register(deps.status.subscribe(updater.deferred));
+  plugin.register(deps.status.subscribe(() => (readActive() !== lastActive ? updater.immediate() : updater.deferred())));
   plugin.register(deps.cameIn.subscribe(updater.deferred));
   plugin.register(onLocalNewUpdate(plugin, scheduleAskPeople));
   return { model, reveal };

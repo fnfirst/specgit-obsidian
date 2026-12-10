@@ -115,6 +115,16 @@ export function gitBlobShaOfText(text: string): string {
   return new StreamingSha1().update(head).update(body).digestHex();
 }
 
+export async function gitBlobShaOfTextAsync(text: string): Promise<string> {
+  const encoder = new TextEncoder();
+  const body = encoder.encode(text);
+  const head = encoder.encode(`blob ${body.length}\0`);
+  const whole = new Uint8Array(head.length + body.length);
+  whole.set(head);
+  whole.set(body, head.length);
+  return (await sha1())(whole);
+}
+
 export const isTextOfBytes = (text: string, sha: string): boolean => gitBlobShaOfText(text) === sha || gitBlobShaOfText(`\uFEFF${text}`) === sha;
 
 export async function gitBlobSha(bytes: ArrayBuffer | Uint8Array): Promise<string> {

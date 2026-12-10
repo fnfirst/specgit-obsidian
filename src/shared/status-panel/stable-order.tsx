@@ -11,7 +11,15 @@ export function knownIdsOf(entries: readonly { item: StatusItem }[]): ReadonlySe
   return known;
 }
 
-export function stabilizeEntries<T extends { item: { id: string } }>(entries: readonly T[], order: readonly string[] | null, known: ReadonlySet<string> | null = null): readonly T[] {
+type Listed = { id: string; kind?: string; members?: readonly { id: string }[] };
+
+function isKnown(item: Listed, known: ReadonlySet<string> | null): boolean {
+  if (!known) return false;
+  if (known.has(item.id)) return true;
+  return item.kind === "group" && !!item.members && item.members.length > 0 && item.members.every((member) => known.has(member.id));
+}
+
+export function stabilizeEntries<T extends { item: Listed }>(entries: readonly T[], order: readonly string[] | null, known: ReadonlySet<string> | null = null): readonly T[] {
   if (!order || order.length === 0) return entries;
   const byId = new Map(entries.map((entry) => [entry.item.id, entry] as const));
   const out: T[] = [];
@@ -21,14 +29,14 @@ export function stabilizeEntries<T extends { item: { id: string } }>(entries: re
     out.push(entry);
     byId.delete(id);
   }
-  if (known && known.size > 0) for (const entry of entries) if (byId.has(entry.item.id) && known.has(entry.item.id)) out.push(entry);
+  if (known && known.size > 0) for (const entry of entries) if (byId.has(entry.item.id) && isKnown(entry.item, known)) out.push(entry);
   return out;
 }
 
-export function newSinceLock<T extends { item: { id: string } }>(entries: readonly T[], order: readonly string[] | null, known: ReadonlySet<string> | null = null): number {
+export function newSinceLock<T extends { item: Listed }>(entries: readonly T[], order: readonly string[] | null, known: ReadonlySet<string> | null = null): number {
   if (!order || order.length === 0) return 0;
   const locked = new Set(order);
-  return entries.reduce((count, entry) => count + (locked.has(entry.item.id) || known?.has(entry.item.id) ? 0 : 1), 0);
+  return entries.reduce((count, entry) => count + (locked.has(entry.item.id) || isKnown(entry.item, known) ? 0 : 1), 0);
 }
 
 export function useStableListOrder(scopeKey: string, root?: { current: HTMLElement | null }) {

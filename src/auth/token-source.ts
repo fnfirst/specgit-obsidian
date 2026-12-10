@@ -1,5 +1,6 @@
 import { isFastFailResponse, retryAfterFromResponse } from "../api/retry-after";
 import { safeRealtimeUrl } from "../links";
+import { positiveSeconds } from "../room/bridge-requests";
 import type { DocumentRef } from "../mapping";
 import type { AskedStep, RoomSteps, RoomToken, TokenSource } from "../token-source";
 import { type Bearer, withBearer } from "./bearer";
@@ -65,18 +66,19 @@ interface Answer {
 
 export type BridgeReason = "full";
 
-export type RoomTokenAnswer = RoomToken & { bridgeWaitSeconds?: number; bridgeReason?: BridgeReason };
+export type RoomTokenAnswer = RoomToken & { bridgeWaitSeconds?: number; bridgeReason?: BridgeReason; bridgeStartingSeconds?: number };
 
-export type BridgeAskAnswer = { steps?: RoomSteps; bridgeWaitSeconds?: number; bridgeReason?: BridgeReason };
+export type BridgeAskAnswer = { steps?: RoomSteps; bridgeWaitSeconds?: number; bridgeReason?: BridgeReason; bridgeStartingSeconds?: number };
 
-function bridgeHintFrom(body: Record<string, unknown> | null): { waitSeconds?: number; reason?: BridgeReason } {
+function bridgeHintFrom(body: Record<string, unknown> | null): { waitSeconds?: number; reason?: BridgeReason; startingSeconds?: number } {
   if (!body) return {};
-  const bridge = typeof body.bridge === "object" && body.bridge !== null ? (body.bridge as { waitSeconds?: unknown; reason?: unknown }) : null;
+  const bridge = typeof body.bridge === "object" && body.bridge !== null ? (body.bridge as { waitSeconds?: unknown; reason?: unknown; startingSeconds?: unknown }) : null;
   const rawWait = bridge?.waitSeconds ?? body.bridgeWaitSeconds;
   const waitSeconds = typeof rawWait === "number" && Number.isFinite(rawWait) && rawWait > 0 ? rawWait : undefined;
   const rawReason = bridge?.reason ?? body.bridgeReason;
   const reason = rawReason === "full" ? ("full" as const) : undefined;
-  return { ...(waitSeconds === undefined ? {} : { waitSeconds }), ...(reason === undefined ? {} : { reason }) };
+  const startingSeconds = positiveSeconds(bridge?.startingSeconds);
+  return { ...(waitSeconds === undefined ? {} : { waitSeconds }), ...(reason === undefined ? {} : { reason }), ...(startingSeconds === undefined ? {} : { startingSeconds }) };
 }
 
 export class SpecgitTokenSource implements TokenSource {
@@ -157,6 +159,7 @@ export class SpecgitTokenSource implements TokenSource {
       ...(asked.length === 0 ? {} : { steps: { asked, said: stepsOf(answer.body?.steps), ...(failed ? { failed: true as const } : {}) } }),
       ...(wait > 0 ? { bridgeWaitSeconds: wait } : {}),
       ...(hint.reason ? { bridgeReason: hint.reason } : {}),
+      ...(hint.startingSeconds === undefined ? {} : { bridgeStartingSeconds: hint.startingSeconds }),
     };
   }
 
@@ -230,6 +233,7 @@ export class SpecgitTokenSource implements TokenSource {
       ...(asked.length === 0 ? {} : { steps: { asked, said: stepsOf(steps), ...(failed ? { failed: true as const } : {}) } }),
       ...(hint.waitSeconds === undefined ? {} : { bridgeWaitSeconds: hint.waitSeconds }),
       ...(hint.reason === undefined ? {} : { bridgeReason: hint.reason }),
+      ...(hint.startingSeconds === undefined ? {} : { bridgeStartingSeconds: hint.startingSeconds }),
     };
   }
 

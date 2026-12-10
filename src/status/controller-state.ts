@@ -262,13 +262,15 @@ export class SinceView {
     this.pending = path;
   }
 
-  opened(close: () => void): void {
+  opened(close: () => void): () => void {
     this.open = { path: this.pending ?? "", close };
     this.pending = null;
     this.listeners.forEach((listener) => listener());
+    return close;
   }
 
-  closed(): void {
+  closed(token?: () => void): void {
+    if (token !== undefined && this.open?.close !== token) return;
     this.open = null;
     this.listeners.forEach((listener) => listener());
   }

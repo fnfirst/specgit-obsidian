@@ -11,6 +11,7 @@ import { isRoomed } from "./roomed";
 import { isAnotherAuthor } from "./review-owner";
 import type { ReviewKey } from "./review-key";
 import type { SentMemory } from "./sent-memory";
+import { withModalConfirm } from "../status/op-wiring";
 
 export interface DiscardHost {
   readonly deps: FlowDeps;
@@ -77,8 +78,9 @@ export class Discard {
 
   async run(asked: readonly ChangeRow[]): Promise<void> {
     const { deps, model } = this.host;
-    if (model.state().busy) return;
     const files = discardFiles(asked);
+    const paths = files.map((file) => file.change.path);
+    if (model.operations.conflicts({ kind: "discard", scope: paths.length > 0 ? "note" : "repo", entities: paths }) !== null) return;
     if (files.length === 0) {
       const said = nothingToDiscard(model.state().phase);
       return deps.dialogs.toast(said.title, said.description);
@@ -90,14 +92,21 @@ export class Discard {
     const world: DiscardWorld = { deletesForGood: deps.deletesForGood() };
     if (todo.length === 0) return this.say(this.result(left), world);
     const place = model.placeNow();
-    const ok = await deps.dialogs.confirm({
-      title: discardTitle(todo.length, noteName(todo[0]!.row.change.path)),
-      ...discardAsk(this.count(todo), world, left),
-      confirmLabel: DISCARD.confirm,
-      destructive: true,
-    });
+    const todoPaths = todo.map((plan) => plan.row.change.path);
+    const ok = await withModalConfirm(
+      model.operations,
+      { kind: "discard", scope: "note", entities: todoPaths },
+      () =>
+        deps.dialogs.confirm({
+          title: discardTitle(todo.length, noteName(todo[0]!.row.change.path)),
+          ...discardAsk(this.count(todo), world, left),
+          confirmLabel: DISCARD.confirm,
+          destructive: true,
+        }),
+      false,
+    );
     if (!ok) return;
-    const result = await this.host.busy(() => this.carryOut(plans, place), { words: DISCARD.busy, paths: todo.map((plan) => plan.row.change.path) });
+    const result = await this.host.busy(() => this.carryOut(plans, place), { words: DISCARD.busy, paths: todoPaths });
     await this.say(result, world);
   }
 
@@ -227,7 +236,7 @@ export class Discard {
     this.closeRetries.delete(path);
     const { deps, model } = this.host;
     if (model.placeNow() !== task.place || model.state().phase === "signed-out") return;
-    if (model.state().busy) {
+    if (model.operations.conflicts({ kind: "stop-review", scope: "note", entities: [path] }) !== null) {
       this.scheduleCloseRetry({ ...task, retryAfterMs: BUSY_DEFER_MS });
       return;
     }

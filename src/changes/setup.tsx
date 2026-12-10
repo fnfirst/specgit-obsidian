@@ -24,17 +24,20 @@ import { SinceView, StatusController } from "../status/controller";
 import { SitePreviewStore } from "../status/site-preview";
 import type { GithubStatusReader } from "../status/github-status";
 import { StatusPanelTab } from "../status/status-panel-tab";
+import { staySwitchBlocked } from "../status/op-wiring";
 import type { BroughtDraft } from "./bring-in";
 import { chooseWhatToKeep, showChanges } from "../review/modals";
 import { ReviewApi } from "../review/review-api";
 import type { BranchFile, MainFile } from "../auth/git-copy";
 import { gitBlobShaOfText } from "./blob-sha";
+import { DirtyCheck } from "./clean-check";
 import { FileCache } from "./cache";
 import type { CopyInFile } from "./copy-in";
 import { writeIfHolds } from "./guarded-write";
 import { openNote } from "./open-note";
 import { keepGitBase } from "./main-base";
 import { DISCARD } from "./discard-words";
+import { DISCARD_CLAIM } from "./claims";
 import { lookBeforeDiscard } from "./look-first";
 import { fileAttachmentLinks } from "./attachment-links";
 import type { AttachmentQuery, Dialogs } from "./flow-deps";
@@ -51,7 +54,7 @@ import { MirrorClient } from "./mirror";
 import type { OwnLinks } from "./own-links";
 import { ReviewEvents } from "./review-events";
 import type { ReviewKey } from "./review-key";
-import { BLOB_CACHE_MAX, BlobCache, layoutShas, sameAsRepo } from "./same-text";
+import { BLOB_CACHE_MAX, BlobCache, cleanFileTexts, sameAsRepo } from "./same-text";
 import { sentBaseFor, type SentRecord } from "./sent-memory";
 import { CHECK_EVERY_MS, restingSignals, Watch, watchSignature } from "./watch";
 import { ChangesModel } from "./model";
@@ -106,10 +109,10 @@ export interface ChangesSetup {
   pendingMoveSignature?: () => string;
   isRemoteDeleted?: (path: string) => boolean;
   onSavedHeld?: (path: string) => void;
-  join?: (path: string) => void;
+  join?: (path: string) => void | Promise<unknown>;
   addToMyNote?: (path: string) => void;
   offered?: () => readonly string[];
-  addOffered?: () => void;
+  addOffered?: () => void | Promise<unknown>;
   bringInNewer?: () => Promise<unknown>;
   bringInDraft?: (path: string) => Promise<BroughtDraft>;
   ownLinks?: OwnLinks;
@@ -123,19 +126,13 @@ export const MAX_LOOK_WAIT_MS = 3_500;
 export const OWN_WRITE_LOOK_MS = 4_000;
 const UNTITLED_LOOK_PAD_MS = 50;
 export const RESUME_FLOOR_MS = 30_000;
-
-const BOM = "\uFEFF";
+const UPGRADE_REFRESH_WINDOW_MS = 15 * 60_000;
+const UPGRADE_REFRESH_COOLDOWN_MS = 3_000;
 
 function matchesCleanFile(text: string, repoSha: string, diskSha: string | null): boolean {
   const same = (sha: string): boolean => sha === repoSha || (diskSha !== null && sha === diskSha);
-  if (same(gitBlobShaOfText(text))) return true;
-  const lf = stripBom(toLf(text));
-  for (const bom of ["", BOM]) {
-    if (same(gitBlobShaOfText(bom + lf))) return true;
-    if (same(gitBlobShaOfText(bom + lf.replace(/\n/g, "\r\n")))) return true;
-  }
-  const shas = layoutShas(text);
-  return shas.has(repoSha) || (diskSha !== null && shas.has(diskSha));
+  for (const candidate of cleanFileTexts(text)) if (same(gitBlobShaOfText(candidate))) return true;
+  return false;
 }
 
 const base64Of = (buffer: ArrayBuffer): string => {
@@ -157,7 +154,7 @@ function ignoreAdapterOf(vault: { adapter?: unknown }): IgnoreAdapter | null {
   };
 }
 
-export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { model: ChangesModel; flows: ChangesFlows; review: ReviewApi; panelOffer: { drawn: () => boolean; subscribe: (listener: () => void) => () => void }; settingsChanged: () => void; attachments: () => AttachmentMemory; liveFiles: LiveFiles; sentBase: (path: string, doc: DocumentRef, since?: number, signal?: AbortSignal) => Promise<string | null> | null; live: { heard: (event: LiveEvent) => void; catchUp: (first?: boolean) => void } } {
+export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { model: ChangesModel; flows: ChangesFlows; review: ReviewApi; panelOffer: { drawn: () => boolean; subscribe: (listener: () => void) => () => void }; settingsChanged: () => void; attachments: () => AttachmentMemory; liveFiles: LiveFiles; sentBase: (path: string, doc: DocumentRef, since?: number, signal?: AbortSignal) => Promise<string | null> | null; noteUpgradeOpened: () => void; live: { heard: (event: LiveEvent) => void; catchUp: (first?: boolean) => void } } {
   const { app } = plugin;
   const repo = (): string => deps.settings().repo;
   const folder = (): string => normalizeFolder(deps.settings().folder);
@@ -430,8 +427,10 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     openComments: (path) => deps.openComments?.(path) ?? 0,
     showChanges: (shown, context) => {
       const yours = context.kind === "yours";
-      const modal = showChanges(app, shown, context, yours ? () => since.closed() : undefined);
-      if (yours) since.opened(() => modal.close());
+      if (yours) since.close();
+      let token: (() => void) | undefined;
+      const modal = showChanges(app, shown, context, yours ? () => since.closed(token) : undefined);
+      if (yours) token = since.opened(() => modal.close());
     },
     notifyDeleteWithUndo: (message, actionLabel, run) => showNoticeWithAction(message, actionLabel, run),
     liveText,
@@ -479,6 +478,30 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
   plugin.register(() => sitePreview.dispose());
   plugin.registerEvent(app.workspace.on("layout-change", () => sitePreview.wake()));
   plugin.registerEvent(app.workspace.on("active-leaf-change", () => sitePreview.wake()));
+  let upgradeOpenedAt: number | null = null;
+  let lastUpgradeRefreshAt = Number.NEGATIVE_INFINITY;
+  const noteUpgradeOpened = (): void => {
+    upgradeOpenedAt = Date.now();
+  };
+  const onReturnFromUpgrade = (): "refreshed" | "cooldown" | "idle" => {
+    if (upgradeOpenedAt === null) return "idle";
+    const now = Date.now();
+    if (now - upgradeOpenedAt > UPGRADE_REFRESH_WINDOW_MS || model.publishQuota()?.limit === null) {
+      upgradeOpenedAt = null;
+      return "idle";
+    }
+    if (now - lastUpgradeRefreshAt < UPGRADE_REFRESH_COOLDOWN_MS) return "cooldown";
+    lastUpgradeRefreshAt = now;
+    clearLookTimer();
+    firstUserEventAt = null;
+    void model.refresh({ fresh: true });
+    return "refreshed";
+  };
+  plugin.register(
+    model.subscribe(() => {
+      if (upgradeOpenedAt !== null && model.publishQuota()?.limit === null) upgradeOpenedAt = null;
+    }),
+  );
   const status = new StatusController({
     model,
     flows,
@@ -525,6 +548,8 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     touch: Platform.isMobile,
     since,
     plansUrl: () => `${deps.server().replace(/\/+$/, "")}${GROUP_PRO_ONLY.upgradePath}`,
+    serverUrl: deps.server,
+    onUpgradeOpened: noteUpgradeOpened,
     ...(deps.githubStatus ? { githubStatus: deps.githubStatus } : {}),
     sitePreview,
   });
@@ -640,6 +665,22 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
   });
   plugin.registerEvent(app.vault.on("modify", (file) => (/\.md$/i.test(file.path) ? liveFiles.changed(file.path) : undefined)));
   plugin.register(() => liveFiles.dispose());
+  const settleDirty = (path: string, dirty: boolean): void => {
+    if (dirty === dirtyPaths.has(path)) return;
+    if (dirty) dirtyPaths.add(path);
+    else dirtyPaths.delete(path);
+    status.noteLocalEdit();
+  };
+  const dirtyCheck = new DirtyCheck({
+    read: liveText,
+    known: (path) => {
+      const vaultFile = model.vault()?.files.get(path);
+      return vaultFile?.repoSha ? { repoSha: vaultFile.repoSha, diskSha: vaultFile.sha } : null;
+    },
+    edited: (path) => settleDirty(path, true),
+    settled: (path, clean) => settleDirty(path, !clean),
+  });
+  plugin.register(() => dirtyCheck.dispose());
   plugin.registerEvent(
     app.workspace.on("editor-change", (editor, info) => {
       const path = (info as { file?: { path?: string } | null } | null)?.file?.path ?? activePath();
@@ -647,14 +688,11 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
       forgottenOnSwitch.delete(path);
       const vaultFile = model.vault()?.files.get(path);
       if (!vaultFile?.repoSha) return;
+      const size = (editor as { cm?: { state?: { doc?: { length?: number } } } } | null)?.cm?.state?.doc?.length;
+      if (dirtyCheck.changed(path, size ?? editor?.getValue?.().length ?? 0)) return;
       const text = typeof editor?.getValue === "function" ? editor.getValue() : null;
       if (text === null) return;
-      const dirty = !matchesCleanFile(text, vaultFile.repoSha, vaultFile.sha);
-      const had = dirtyPaths.has(path);
-      if (dirty === had) return;
-      if (dirty) dirtyPaths.add(path);
-      else dirtyPaths.delete(path);
-      status.noteLocalEdit();
+      settleDirty(path, !matchesCleanFile(text, vaultFile.repoSha, vaultFile.sha));
     }),
   );
   const renames = new Set<number>();
@@ -755,7 +793,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
   const resumed = (): void => {
     if (appHidden()) return;
     unquiet();
-    lookSoon("user");
+    if (onReturnFromUpgrade() === "idle") lookSoon("user");
     const now = Date.now();
     if (now - lastResumedAt < RESUME_FLOOR_MS) return;
     lastResumedAt = now;
@@ -800,15 +838,12 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     unquiet();
     void model.refresh();
   });
-  const discardAll = async (): Promise<void> => {
-    await lookBeforeDiscard(model, settleText, DISCARD.busy);
-    await flows.discard(model.state().rows);
-  };
+  const discardAll = (): Promise<void> => flows.discardAll(() => lookBeforeDiscard(model, settleText, DISCARD.busy));
   plugin.addCommand({
     id: "discard-all",
     name: DISCARD.command,
     checkCallback: (checking) => {
-      if (model.state().busy) return false;
+      if (model.state().busy || flows.claimed(DISCARD_CLAIM)) return false;
       if (!checking) void discardAll();
       return true;
     },
@@ -846,6 +881,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     panelOffer: { drawn: status.offerDrawn, subscribe: status.onOfferDrawn },
     liveFiles,
     sentBase,
+    noteUpgradeOpened,
     attachments: () => placed().attachments,
     settingsChanged: () => {
       review.invalidateDetails();
@@ -879,9 +915,10 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
         ? {}
         : { status: <StatusPanelTab controller={status} view={view ?? null} actions={actions} /> },
     badges: () => ({ comments: { open: 0 } }),
+    stayBlocked: () => staySwitchBlocked(model.state().operations),
     rateLimit: () => {
       const state = model.state();
-      return state.phase === "rate-limited" ? { retryAfterMs: state.retryAfterMs ?? null, until: state.rateLimitedUntil ?? null, tryAgain: () => void model.refresh({ fresh: true }) } : null;
+      return state.phase === "rate-limited" ? { retryAfterMs: state.retryAfterMs ?? null, until: state.rateLimitedUntil ?? null, tryAgain: () => model.refresh({ fresh: true }) } : null;
     },
   };
 }

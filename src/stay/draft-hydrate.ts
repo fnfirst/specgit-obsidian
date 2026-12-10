@@ -6,7 +6,7 @@ import type { Looked } from "../changes/model";
 import { unchangedHere } from "../changes/unchanged-here";
 import { Budget } from "../disk/diff";
 import { stripBom, toLf, withBomAndEol } from "../disk/line-endings";
-import { buildReviewRequest, mergeFile } from "../disk/structured-merge";
+import { buildReviewRequest, type FileMerge, mergeFile } from "../disk/structured-merge";
 import type { CasePathIndex, DocumentRef } from "../mapping";
 import { noteName } from "../mapping";
 import type { Activity } from "./activity";
@@ -19,7 +19,7 @@ import type { StayHolds } from "./holds";
 import { NOTE_PHASE_POLICY } from "./inbound";
 import type { StayNoticeDedupe } from "./notice-dedupe";
 import { changeKey } from "./outbound";
-import { isFreshLocalUntitled } from "./outbound-pass";
+import { type DraftMergeBase, isFreshLocalUntitled, RETRY_WAITS_MS, stepBackoff } from "./outbound-pass";
 import type { StayState } from "./state";
 import type { StayPorts } from "./types";
 import { CHOICE_WORDS, DRAFT_SAID } from "./words";
@@ -185,7 +185,7 @@ export function notifyChoiceWithDedupe(input: {
   kind: string;
   words: string;
   label: string;
-  run: () => void;
+  run: () => void | Promise<unknown>;
   notice: string;
   plain?: string;
   quiet?: boolean;
@@ -197,7 +197,7 @@ export function notifyChoiceWithDedupe(input: {
     else ports.notify(msg, action, { lasting: true });
   };
   if (!ports.aware()) {
-    show(plain, { label, run });
+    show(plain, { label, run: () => void run() });
     return;
   }
   ports.choice?.(path, { words, label, run });
@@ -227,7 +227,7 @@ export async function runSettleDraftNow(input: {
     const phase = ports.phaseOf(path);
     if (!NOTE_PHASE_POLICY[phase].allowsStayOutbound) {
       const mainMoved = looked.repo.has(path) && looked.files.get(path)?.base !== looked.repo.get(path);
-      if (draft && phase === "live" && mainMoved && !(await ports.vault.hasUnsavedText(path))) ports.settleReview(path);
+      if (draft && phase === "live" && mainMoved && !(await ports.vault.hasUnsavedText(path))) await ports.settleReview(path);
       else ports.notify(CHOOSE_BLOCKED);
       return;
     }
@@ -371,35 +371,69 @@ export async function runDraftMergeOrClassify(input: {
   ports: StayPorts;
   holds: StayHolds;
   cleanMerges: Map<string, string>;
+  baseWaits: Map<string, { strikes: number; until: number }>;
   isCurrent: () => boolean;
   told: (path: string, blob: string | null) => boolean;
   readDraft: (path: string, doc: DocumentRef, draft: Draft) => Promise<Extract<BranchFile, { kind: "file" }> | null>;
-  readBase: (path: string, doc: DocumentRef, entry: Pick<CacheEntry, "sent" | "base"> | undefined, draft: Draft, countRead: boolean) => Promise<string | null>;
+  resolveBase: (path: string, doc: DocumentRef, entry: Pick<CacheEntry, "sent" | "base"> | undefined, draft: Draft, countRead: boolean) => Promise<DraftMergeBase>;
   writeText: (path: string, mine: string, target: string) => Promise<{ ok: true; text: string; changed: boolean } | { ok: false }>;
   agreeDraft: (path: string, entry: Pick<CacheEntry, "sent" | "base"> | undefined, agreement: { sent: string; to: string | null; agreed?: string }) => void;
   tellConflict: (path: string, blob: string | null) => void;
   clearConflict: (path: string) => void;
-  wait: (path: string) => void;
+  wait: (path: string, ms?: number) => void;
   settled: (path: string) => void;
   markProgressed: () => void;
   markRescan: () => void;
   onResolved?: (path: string) => void;
   attachments: (path: string, doc: DocumentRef, draft: Draft) => Promise<void>;
 }): Promise<boolean> {
-  const { path, doc, looked, draft, ports, holds, cleanMerges } = input;
+  const { path, doc, looked, draft, ports, holds, cleanMerges, baseWaits } = input;
   const entry = looked.files.get(path)!;
   if (input.told(path, draft.blob)) return false;
   const there = await input.readDraft(path, doc, draft);
   if (there === null) return false;
   const mine = input.knownMine ?? (await ports.vault.read(path));
   if (!input.isCurrent() || mine === null || gitBlobShaOfText(mine) !== entry.sha) return false;
-  const base = await input.readBase(path, doc, entry, draft, true);
+  const resolved = await input.resolveBase(path, doc, entry, draft, true);
   if (!input.isCurrent()) return false;
-  if (base === null) {
-    input.wait(path);
+  if (resolved.kind === "transient") {
+    if (ports.offline()) {
+      input.wait(path);
+      return false;
+    }
+    const now = ports.now();
+    const until = stepBackoff(baseWaits, path, now, RETRY_WAITS_MS);
+    if (until !== null) {
+      input.wait(path, until - now);
+      return false;
+    }
+    baseWaits.delete(path);
+    cleanMerges.delete(path);
+    input.tellConflict(path, there.sha);
+    input.settled(path);
     return false;
   }
-  const merged = mergeFile(path, stripBom(toLf(base)), stripBom(toLf(mine)), stripBom(toLf(there.text)), new Budget(400));
+  if (resolved.kind === "unavailable") {
+    cleanMerges.delete(path);
+    input.tellConflict(path, there.sha);
+    input.settled(path);
+    return false;
+  }
+  let merged: FileMerge;
+  let levelledMain: string | null = null;
+  if (resolved.kind === "level") {
+    const levelled = mergeFile(path, stripBom(toLf(resolved.entryBase)), stripBom(toLf(mine)), stripBom(toLf(resolved.main)), new Budget(400));
+    if (levelled.kind === "conflict") {
+      cleanMerges.delete(path);
+      input.tellConflict(path, there.sha);
+      input.settled(path);
+      return false;
+    }
+    levelledMain = resolved.main;
+    merged = mergeFile(path, stripBom(toLf(resolved.forkBase)), stripBom(toLf(levelled.text)), stripBom(toLf(there.text)), new Budget(400));
+  } else {
+    merged = mergeFile(path, stripBom(toLf(resolved.text)), stripBom(toLf(mine)), stripBom(toLf(there.text)), new Budget(400));
+  }
   if (merged.kind === "conflict") {
     cleanMerges.delete(path);
     input.tellConflict(path, there.sha);
@@ -418,15 +452,20 @@ export async function runDraftMergeOrClassify(input: {
   }
   const wrote = await input.writeText(path, mine, merged.text);
   if (!wrote.ok) return false;
+  if (levelledMain !== null) {
+    ports.recordBase(path, doc, toLf(levelledMain), levelledMain);
+    ports.rebase(path, gitBlobShaOfText(levelledMain));
+  }
   const nextSha = gitBlobShaOfText(wrote.text);
   const holdsDraft = stripBom(toLf(wrote.text)) === stripBom(toLf(there.text));
+  const clearGithub = holds.editHoldReason(path) === "github";
   input.agreeDraft(path, entry, { sent: there.sha, to: draftKey(draft), ...(holdsDraft ? { agreed: nextSha } : {}) });
-  if (holdsDraft) holds.clearEditHold(path);
+  if (holdsDraft || clearGithub) holds.clearEditHold(path);
   else holds.advanceEditHold(path, entry.sha, nextSha);
   if (!wrote.changed) input.markRescan();
   input.settled(path);
   input.clearConflict(path);
-  if (holdsDraft) input.onResolved?.(path);
+  if (holdsDraft || clearGithub) input.onResolved?.(path);
   await input.attachments(path, doc, draft);
   return wrote.changed;
 }
@@ -475,7 +514,8 @@ export async function runDraftEnd(input: {
       input.waitEnd(path);
       return false;
     }
-    await input.deletes.absentMain(path, doc, entry.sha, looked, kind);
+    await input.deletes.absentMain(path, doc, entry.sha, looked, kind, !discarded);
+    if (input.endedMemo.get(path) === undefined) input.markRescan();
     return false;
   }
   const mine = await ports.vault.read(path);
@@ -486,7 +526,7 @@ export async function runDraftEnd(input: {
   let target = main.text;
   if (kind === "end-own") {
     const sentSha = input.endedMemo.get(path)?.sent ?? entry.sent!;
-    const base = sentSha === main.sha ? main.text : (input.spendRead(), await ports.blobText(doc, sentSha));
+    const base = sentSha === main.sha ? main.text : (ports.baseText(path, sentSha) ?? (input.spendRead(), await ports.blobText(doc, sentSha)));
     const merged = mergeFile(path, base === null ? null : stripBom(toLf(base)), stripBom(toLf(mine)), stripBom(toLf(main.text)), new Budget(400));
     if (merged.kind === "conflict") {
       if (!choose) {
@@ -506,8 +546,16 @@ export async function runDraftEnd(input: {
   ports.agreed(path, null);
   input.clearOwnBlobs?.(path);
   input.endedMemo.delete(path);
+  state.save();
   const alreadyDeleted = input.isLiveDeleted?.(path) === true;
-  if (kind === "end-own" && discarded && !alreadyDeleted) input.holds.holdEnded(path, gitBlobShaOfText(wrote.text));
+  const nextSha = gitBlobShaOfText(wrote.text);
+  if (nextSha === main.sha || stripBom(toLf(wrote.text)) === stripBom(toLf(main.text))) {
+    if (input.holds.isEditHeld(path, entry.sha)) input.holds.clearEditHold(path);
+  } else if (kind === "end-own" && discarded && !alreadyDeleted) {
+    input.holds.holdEnded(path, nextSha);
+  } else if (!choose && wrote.changed && input.holds.isEditHeld(path, entry.sha) && input.holds.editHoldReason(path) !== "github") {
+    input.holds.advanceEditHold(path, entry.sha, nextSha);
+  }
   input.settled(path);
   input.clearConflict(path);
   input.onResolved?.(path);
@@ -685,12 +733,12 @@ export async function checkDraftEnded(input: {
     input.waitEnd(end === "unknown" && input.endsAsked.has(path) ? input.endsRetryAfterMs : undefined);
     return { done: true, changed: false };
   }
-  input.seenDrafts.delete(path);
-  input.heardEndPaths.delete(path);
   if (end === "closed" || end === "closedUnnamed" || ((phase === "live" || entry?.sent === undefined) && (end === "discarded" || end === "none"))) {
     const closedMeta = { ...(seen?.prNumber != null ? { pr: `${seen.group ? "group" : "pr"}:${seen.prNumber}` } : seen?.branch ? { pr: seen.branch } : {}), ...(seen?.blob ? { blob: seen.blob } : {}) };
     return { done: true, changed: await input.keepClosed(looked, path, doc, true, closedMeta) };
   }
+  input.seenDrafts.delete(path);
+  input.heardEndPaths.delete(path);
   const ended: Ended = end === "published" ? "published" : "discarded";
   const answer = draftCase({ ...input.baseInput, ended });
   if (answer.kind === "end-own" && entry?.sent !== undefined) {
@@ -836,7 +884,7 @@ export async function isOpenOnGitHub(input: {
   retryAfterMs: number | undefined;
   path: string;
 }): Promise<boolean> {
-  if (input.ports.keptOpenAfterDelete?.(input.path, input.draft.prNumber) === true) return false;
+  if (input.ports.keptOpenAfterDelete?.(input.path, input.draft.prNumber) === true || input.ports.isDoomedDraft?.(input.path) === true) return false;
   if (!input.ready()) return false;
   input.spendRead();
   const end = await input.ports.reviewEnd(input.doc, input.draft.inGroup === true, input.draft.prNumber);

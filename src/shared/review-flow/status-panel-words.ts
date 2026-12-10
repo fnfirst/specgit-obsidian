@@ -315,6 +315,8 @@ export const STATUS_EMPTY = "Everything is published.";
 export const STATUS_FAILED = "Couldn't load.";
 export const STATUS_RETRY = "Try again";
 export const STATUS_OFFLINE = "Offline. Your changes are kept.";
+export const ACCESS_LOST_WORDS = "You no longer have access to this repository on GitHub. Ask an owner to add you back.";
+export const ACCESS_LOST_CODE = "access_lost";
 export const STATUS_SLOW = "Still waiting for GitHub. It's slower than usual.";
 export const STATUS_RATE_LIMITED = "GitHub asked specgit to slow down. Status will refresh in a moment.";
 export const statusRateLimited = (retryAfterMs?: number | null): string => {

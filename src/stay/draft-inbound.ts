@@ -3,7 +3,7 @@ import { notifyLookedInboundRename } from "../changes/draft-lifecycle";
 import type { Looked } from "../changes/model";
 import { CasePathIndex, type DocumentRef, noteName } from "../mapping";
 import type { Activity } from "./activity";
-import { type Case, draftCase, type Draft, draftKey, type Ended, type FileFacts, follows, type LeftAlone, type StayDrafts } from "./draft-state";
+import { type Case, draftCase, type Draft, draftKey, type Ended, type FileFacts, follows, isClean, type LeftAlone, type StayDrafts } from "./draft-state";
 import type { BranchFile, MainFile } from "../auth/git-copy";
 import { DraftDeletes } from "./draft-deletes";
 import { runConcurrent } from "./draft-batch";
@@ -14,7 +14,7 @@ import type { End } from "./ends";
 import { caseCollisionWords, StayHolds, vaultCaseIndex } from "./holds";
 import { FIRST_WAIT_MS, MAX_WAIT_MS, NOTE_PHASE_POLICY, prefetchBranchDrafts, READS_PER_PASS } from "./inbound";
 import type { StayNoticeDedupe } from "./notice-dedupe";
-import { admitDraftReads, backfillAgreed, collectDraftEnds, computeBusyBeforeDraftRun, endedMemoOf, excludeRenameLooked, fallbackHeardDraft, fileFactsOf, finalizeDraftBusy, isFreshLocalUntitled, isSkippableDraftMerge, matchesDraftBlobOnDisk, prioritizeDraftPaths, readDraftMergeBase, RETRY_WAITS_MS, retryWaitFor, snapshotDraftBusy, stepBackoff, writeDraftText, yieldQuiet } from "./outbound-pass";
+import { admitDraftReads, backfillAgreed, collectDraftEnds, computeBusyBeforeDraftRun, endedMemoOf, excludeRenameLooked, fallbackHeardDraft, fileFactsOf, finalizeDraftBusy, isFreshLocalUntitled, isSkippableDraftMerge, matchesDraftBlobOnDisk, prioritizeDraftPaths, readDraftMergeBase, resolveDraftMergeBase, RETRY_WAITS_MS, retryWaitFor, snapshotDraftBusy, stepBackoff, writeDraftText, yieldQuiet } from "./outbound-pass";
 import type { StayState } from "./state";
 import type { StayPorts } from "./types";
 import { BackoffWaits, WakeClock } from "./wait";
@@ -85,6 +85,7 @@ export class DraftInbound {
   private readonly offers: TeammateOffers;
   private readonly attachmentsFor = new Map<string, { blob: string; replaced: boolean }>();
   private readonly attachmentWaits = new Map<string, { strikes: number; until: number }>();
+  private readonly baseWaits = new Map<string, { strikes: number; until: number }>();
   private readonly endedMemo: ReturnType<typeof endedMemoOf>;
   private readyToSend = new Set<string>();
   pending(path: string): boolean { return this.endedMemo.has(path); }
@@ -210,7 +211,7 @@ export class DraftInbound {
     this.abort.abort();
     this.offers.stop();
     for (const path of [...this.noticed]) this.dropConflict(path);
-    for (const map of [this.toldConflict, this.cleanMerges, this.attachmentsFor, this.attachmentWaits, this.unsaved, this.deferredUnsaved, this.crlfMiss, this.seenDrafts, this.heardEndPaths, this.deletedHere, this.branchRemovedChecked, this.reopenedTold, this.pausedRenameConflicts]) map.clear();
+    for (const map of [this.toldConflict, this.cleanMerges, this.attachmentsFor, this.attachmentWaits, this.baseWaits, this.unsaved, this.deferredUnsaved, this.crlfMiss, this.seenDrafts, this.heardEndPaths, this.deletedHere, this.branchRemovedChecked, this.reopenedTold, this.pausedRenameConflicts]) map.clear();
     this.batchOutage = false;
     this.batchOutageStrikes = 0;
     this.emptyCutStrikes = 0;
@@ -230,7 +231,7 @@ export class DraftInbound {
       kind: "paused-rename-conflict",
       words: DRAFT_SAID.renamedWhileOffline(noteName(to)),
       label: CHOICE_WORDS.choose,
-      run: () => void this.runPausedRenameConflict(from),
+      run: () => this.runPausedRenameConflict(from),
       notice,
     });
   }
@@ -288,7 +289,7 @@ export class DraftInbound {
       kind: "draft-conflict",
       words: CHOICE_WORDS.draft,
       label: DRAFT_SAID.chooseButton,
-      run: () => void this.settleNow(path),
+      run: () => this.settleNow(path),
       notice: changedInBothWords(noteName(path)), quiet,
     });
   }
@@ -299,7 +300,7 @@ export class DraftInbound {
     this.ctx.notices?.hide(path, "draft-conflict");
     if (this.noticed.delete(path)) this.ctx.ports.choice?.(path, null);
   }
-  release(path: string): void { this.waiting.delete(path); this.endWaiting.delete(path); this.clearUnsaved(path); }
+  release(path: string): void { this.waiting.delete(path); this.endWaiting.delete(path); this.baseWaits.delete(path); this.clearUnsaved(path); }
   noteLocalRename(from: string, to: string): void {
     const prevSeen = this.seenDrafts.get(from);
     for (const p of [from, to]) {
@@ -419,7 +420,7 @@ export class DraftInbound {
     const paths = new Set<string>([...drafts.byPath.keys(), ...this.endedMemo.keys(), ...this.seenDrafts.keys(), ...this.heardEndPaths, ...[...looked.files].filter(([, entry]) => entry.sent !== undefined).map(([path]) => path)]);
     const skip = new Set<string>([...renamed.paths, ...renamed.heldFrom, ...this.retiredInboundSources.keys(), ...extraSkip]);
     await this.readEnds(looked, paths, drafts, skip);
-    pruneStaleDraftKeys({ paths, heldFrom: renamed.heldFrom, maps: [this.unlevel, this.crlfMiss, this.cleanMerges, this.attachmentWaits], deferredUnsaved: this.deferredUnsaved, unsaved: this.unsaved, clearUnsaved: (p) => this.clearUnsaved(p) });
+    pruneStaleDraftKeys({ paths, heldFrom: renamed.heldFrom, maps: [this.unlevel, this.crlfMiss, this.cleanMerges, this.attachmentWaits, this.baseWaits], deferredUnsaved: this.deferredUnsaved, unsaved: this.unsaved, clearUnsaved: (p) => this.clearUnsaved(p) });
     let remaining = prioritizeDraftPaths(paths, this.ctx.ports.activePath?.() ?? null, looked.repo);
     const batched = this.ctx.ports.draftTexts !== undefined;
     const drained = new Set<string>();
@@ -577,24 +578,19 @@ export class DraftInbound {
     return true;
   }
 
-  private wait(path: string): void {
-    this.progressed = true;
-    this.waiting.defer(path, undefined, this.wake);
-  }
+  private wait(path: string, ms?: number): void { this.progressed = true; this.waiting.defer(path, undefined, this.wake, ms); }
 
   private waitEnd(path: string, retryAfterMs?: number): void {
     this.progressed = true;
     this.endWaiting.defer(path, undefined, this.wake, retryAfterMs);
   }
 
-  private settled(path: string): void {
-    this.waiting.delete(path);
-    this.endWaiting.delete(path);
-  }
+  private settled(path: string): void { this.waiting.delete(path); this.endWaiting.delete(path); this.baseWaits.delete(path); }
 
   private isHeldMeet(kind: Case["kind"], path: string, entry: Pick<CacheEntry, "sha" | "base"> | undefined): boolean {
-    return kind === "meet" && entry !== undefined && entry.base !== null && this.holds.isEditHeld(path, entry.sha);
+    return kind === "meet" && entry !== undefined && entry.base !== null && this.ctx.ports.draftBase !== undefined && this.holds.isEditHeld(path, entry.sha) && !this.endedMemo.has(path);
   }
+  private needsEndedReconcile(looked: Looked, path: string, facts = this.facts(looked, path)): boolean { return this.endedMemo.has(path) && facts.present && !isClean(facts); }
 
   private agreeDraft(path: string, entry: Pick<CacheEntry, "sent" | "base"> | undefined, agreement: { sent: string; to: string | null; agreed?: string }): void {
     this.progressed = true;
@@ -631,11 +627,11 @@ export class DraftInbound {
       return false;
     }
     const same = looked.files.get(path);
-    if (same !== undefined && draft !== null && this.ctx.state.data.heldWhy?.[path] === "closedElsewhere" && this.holds.isStaleClosedDraft(looked, path, draft)) {
-      return false;
-    }
+    const doomed = ports.isDoomedDraft?.(path) === true;
+    if (same !== undefined && draft !== null && this.ctx.state.data.heldWhy?.[path] === "closedElsewhere" && this.holds.isStaleClosedDraft(looked, path, draft)) return false;
     if (same !== undefined) {
-      if (same.sent === undefined && this.deletedHere.delete(path)) {
+      if (same.sent === undefined && (this.deletedHere.has(path) || doomed)) {
+        if (!doomed) this.deletedHere.delete(path);
         this.forgetSeen(path);
         this.deletes.forget(path);
         this.endedMemo.delete(path);
@@ -644,12 +640,12 @@ export class DraftInbound {
       this.holds.clearReopenedDeleted(path);
       if (this.reopenedTold.delete(path)) ports.choice?.(path, null);
       this.ctx.notices?.hide(path, "reopened-deleted");
-    }
+    } else if (this.deletedHere.has(path) || doomed) this.forgetSeen(path);
     const phase = ports.phaseOf(path);
-    if (draft !== null) {
+    if (draft !== null && !doomed && !(same === undefined && this.deletedHere.has(path))) {
       const prev = this.seenDrafts.get(path);
       this.seenDrafts.set(path, { prNumber: draft.prNumber, branch: draft.branch, group: draft.inGroup === true, blob: draft.blob, wasLive: phase === "live" || prev?.wasLive === true });
-      if (prev === undefined || prev.prNumber !== draft.prNumber || prev.branch !== draft.branch || prev.blob !== draft.blob) this.heardEndPaths.delete(path);
+      if (prev === undefined || prev.prNumber !== draft.prNumber || prev.branch !== draft.branch || prev.blob !== draft.blob) { this.heardEndPaths.delete(path); this.baseWaits.delete(path); }
     }
     if (draft !== null && draft.blob !== null) {
       this.branchRemovedChecked.delete(path);
@@ -705,7 +701,7 @@ export class DraftInbound {
     }
     const memo = this.endedMemo.get(path);
     const repoSha = looked.repo.get(path);
-    if (!draft && memo?.ended === "published" && memo.base !== undefined && same !== undefined && repoSha !== undefined && same.base === repoSha && memo.base !== same.base) {
+    if (memo?.ended === "published" && memo.base !== undefined && same !== undefined && repoSha !== undefined && same.base === repoSha && memo.base !== same.base) {
       this.seenDrafts.delete(path);
       this.heardEndPaths.delete(path);
       this.endedMemo.delete(path);
@@ -718,8 +714,9 @@ export class DraftInbound {
       return false;
     }
     const facts = this.facts(looked, path);
-    const input = { file: memo && facts.sent === undefined ? { ...facts, sent: memo.sent } : facts, draft, login: ports.login(), policy: draft ? this.policyFor(path, draft) : ports.policy(), leftAlone: null, ended: memo?.ended ?? null } as const;
-    const inboundWillHandle = input.file.publishedMoved && this.ctx.state.data.seen?.[path] !== looked.repo.get(path);
+    const activeDraft = this.needsEndedReconcile(looked, path, facts) ? null : draft;
+    const input = { file: memo && facts.sent === undefined && activeDraft === null ? { ...facts, sent: memo.sent } : facts, draft: activeDraft, login: ports.login(), policy: activeDraft ? this.policyFor(path, activeDraft) : ports.policy(), leftAlone: null, ended: memo?.ended ?? null } as const;
+    const inboundWillHandle = draft === null && input.file.publishedMoved && this.ctx.state.data.seen?.[path] !== looked.repo.get(path);
     let answer: Case = draftCase(input);
     if (
       answer.kind === "none" &&
@@ -843,6 +840,7 @@ export class DraftInbound {
     this.clearUnsaved(path);
     if (answer.kind === "offer") {
       if (!facts.present && this.caseIndex.collision(path) !== null) return false;
+      if (memo !== undefined && same !== undefined && repoSha !== undefined && same.base === repoSha && isClean(facts)) this.endedMemo.delete(path);
       this.offers.offer(path, looked.drafts?.byPath.get(path) ?? draft);
       return false;
     }
@@ -889,6 +887,8 @@ export class DraftInbound {
       this.wait(path);
       return false;
     }
+    this.seenDrafts.delete(path);
+    this.heardEndPaths.delete(path);
     this.ctx.ports.agreed(path, null);
     this.ctx.clearOwnBlobs?.(path);
     if (gone === null && this.holds.holdClosedElsewhere(looked, path, closedMeta)) this.closedNow.push({ name: noteName(path), unnamed });
@@ -963,7 +963,7 @@ export class DraftInbound {
   }
 
   private mergeOrClassify(path: string, doc: DocumentRef, looked: Looked, draft: Draft, knownMine?: string): Promise<boolean> {
-    return runDraftMergeOrClassify({ path, doc, looked, draft, ...(knownMine !== undefined ? { knownMine } : {}), ports: this.ctx.ports, holds: this.holds, cleanMerges: this.cleanMerges, isCurrent: () => this.ctx.current(), told: (p, b) => this.told(p, b), readDraft: (p, d, dr) => this.readDraft(p, d, dr), readBase: (p, d, e, dr, c) => this.readBase(p, d, e, dr, c), writeText: (p, m, t) => this.writeText(p, m, t), agreeDraft: (p, e, a) => this.agreeDraft(p, e, a), tellConflict: (p, b) => this.tellConflict(p, b), clearConflict: (p) => this.clearConflict(p), wait: (p) => this.wait(p), settled: (p) => this.settled(p), markProgressed: () => void (this.progressed = true), markRescan: () => void (this.rescan = true), ...(this.ctx.onResolved ? { onResolved: (p: string) => this.ctx.onResolved!(p) } : {}), attachments: (p, d, dr) => this.attachments(p, d, dr) });
+    return runDraftMergeOrClassify({ path, doc, looked, draft, ...(knownMine !== undefined ? { knownMine } : {}), ports: this.ctx.ports, holds: this.holds, cleanMerges: this.cleanMerges, baseWaits: this.baseWaits, isCurrent: () => this.ctx.current(), told: (p, b) => this.told(p, b), readDraft: (p, d, dr) => this.readDraft(p, d, dr), resolveBase: (p, d, e, dr, c) => resolveDraftMergeBase(this.ctx.ports, p, d, e, dr, c ? () => void this.reads++ : undefined, true), writeText: (p, m, t) => this.writeText(p, m, t), agreeDraft: (p, e, a) => this.agreeDraft(p, e, a), tellConflict: (p, b) => this.tellConflict(p, b), clearConflict: (p) => this.clearConflict(p), wait: (p, ms) => this.wait(p, ms), settled: (p) => this.settled(p), markProgressed: () => void (this.progressed = true), markRescan: () => void (this.rescan = true), ...(this.ctx.onResolved ? { onResolved: (p: string) => this.ctx.onResolved!(p) } : {}), attachments: (p, d, dr) => this.attachments(p, d, dr) });
   }
 
   private end(path: string, doc: DocumentRef, looked: Looked, kind: "settle" | "restore" | "end-own", discarded: boolean, choose = false): Promise<boolean> {
@@ -979,7 +979,7 @@ export class DraftInbound {
       this.ctx.ports.lookAgain();
       return Promise.resolve();
     }
-    const draft = looked.drafts?.byPath.get(path);
+    const draft = this.needsEndedReconcile(looked, path) ? undefined : looked.drafts?.byPath.get(path);
     const doc = this.ctx.ports.documentFor(path);
     if (!doc || (!draft && looked.files.get(path)?.sent === undefined && !this.endedMemo.has(path))) {
       this.clearConflict(path);

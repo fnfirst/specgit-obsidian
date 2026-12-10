@@ -5,6 +5,7 @@ const SYNC_MESSAGE = 0;
 const SYNC_STEP_1 = 0;
 const ROOM_LINEAGE = "board:meta";
 const COMMITTED = "specgit:lineage";
+const CARRIED = "specgit:carried";
 const BASE_SHA = "specgit:base";
 
 export function roomBaseSha(doc: Y.Doc): string | null {
@@ -35,8 +36,15 @@ export function lineageOf(doc: Y.Doc, most = 16): number[] {
     .map(([client]) => client);
 }
 
+function carriedBy(doc: Y.Doc): ReadonlySet<number> {
+  const carried = doc.getMap<unknown>(ROOM_LINEAGE).get(CARRIED);
+  return new Set(Array.isArray(carried) ? carried.filter((client): client is number => typeof client === "number") : []);
+}
+
 export function holdsLineage(doc: Y.Doc, lineage: readonly number[]): boolean {
-  return holds(stateOf(doc), lineage);
+  if (holds(stateOf(doc), lineage)) return true;
+  const carried = carriedBy(doc);
+  return lineage.some((client) => carried.has(client));
 }
 
 type SyncRead = { kind: "step1"; vector: Map<number, number> } | { kind: "sync" } | { kind: "other" };

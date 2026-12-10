@@ -23,6 +23,12 @@ export const NOTE_PHASE_POLICY: Readonly<Record<NotePhase, NotePhasePolicy>> = {
   locked: { hasLiveRoom: false, blocksInbound: false, blocksInboundAllowLive: false, allowsStayOutbound: false },
 };
 
+export const allowsOutbound = (ports: { phaseOf(path: string): NotePhase; statusOf?(path: string): { phase: NotePhase; why?: string } | undefined }, path: string): boolean => {
+  const phase = ports.phaseOf(path);
+  if (NOTE_PHASE_POLICY[phase].allowsStayOutbound) return true;
+  return phase === "blocked" && ports.statusOf?.(path)?.why === "too-large";
+};
+
 export const holdsOpenDeletedNote = (ports: { statusOf?(path: string): { phase: NotePhase; why?: string } | undefined }, path: string): boolean => {
   const status = ports.statusOf?.(path);
   return status?.phase === "locked" && status.why === "deleted";

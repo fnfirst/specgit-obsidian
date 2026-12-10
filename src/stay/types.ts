@@ -52,6 +52,7 @@ export interface StayPorts {
   isRemoteDeleted?(path: string): boolean;
   disconnected(doc: DocumentRef): boolean;
   wasDeletedLocally?(path: string): boolean;
+  isDoomedDraft?(path: string): boolean;
   keptOpenAfterDelete?(path: string, prNumber: number | null): boolean;
   deletesForGood?(): boolean;
   yieldChunk?(): Promise<void>;
@@ -90,16 +91,16 @@ export interface StayPorts {
   aware(): boolean;
   notify(message: string, action?: { label: string; run: () => void }, options?: { lasting?: boolean; pinned?: boolean; onDismiss?: () => void; durationMs?: number }): NoticeHandle | void;
   holdsChanged?(): void;
-  choice?(path: string, choice: { words: string; label: string; run: () => void } | null): void;
+  choice?(path: string, choice: { words: string; label: string; run: () => void | Promise<unknown> } | null): void;
   resolved?(path: string, landing: { head: string }): void;
-  heldDeletes?(offer: { count: number; move: () => void } | null): void;
+  heldDeletes?(offer: { count: number; move: () => void | Promise<unknown> } | null): void;
   awareLine?(about: { added: number }): void;
   seeChanges?(shown: Shown[]): void;
   attachmentRow?(path: string, words: string | null): void;
   bringFor?(path: string, text: string): Promise<void>;
   bringAttachments?(doc: DocumentRef, branch: string, notePath: string, text: string, said: (words: string | null) => void, options?: { replace?: boolean }): Promise<void>;
   openStatus?(): void;
-  settleReview(path: string): void;
+  settleReview(path: string): void | Promise<unknown>;
   lookAgain(): void;
   wakePromptly?(delayMs?: number): void;
   personBusy(): boolean;

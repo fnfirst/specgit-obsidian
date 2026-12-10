@@ -338,7 +338,7 @@ export class PhaseFocusController {
     const wasHeldJoining = prevPhase === "joining" && !prevEditable && !mayOnlyRead;
     if (prevPhase !== nextPhase || prevEditable !== nextEditable) {
       const checkHold = !wasHeldJoining && nextPhase === "joining" && !nextEditable && !mayOnlyRead;
-      const checkLive = wasHeldJoining && nextPhase === "live";
+      const checkLive = wasHeldJoining && (nextPhase === "live" || nextPhase === "offline");
       if (checkHold || checkLive) {
         const doc = this.view.dom.ownerDocument;
         const active = doc.activeElement;
@@ -361,7 +361,7 @@ export class PhaseFocusController {
           if (this.view.state.field(phaseField, false) !== state.phase || this.view.state.field(joiningEditableField, false) !== state.editable) {
             this.view.dispatch({ effects: [setJoiningEditable.of(state.editable), setPhase.of(state.phase)] });
           }
-          if (refocus && state.phase === "live" && canRefocusView(this.view)) {
+          if (refocus && (state.phase === "live" || state.phase === "offline") && canRefocusView(this.view)) {
             const currentDoc = this.view.dom.ownerDocument;
             const activeEl = currentDoc.activeElement;
             if (activeEl === null || activeEl === currentDoc.body || this.view.contentDOM.contains(activeEl)) this.view.focus();
@@ -463,10 +463,11 @@ export function buildNoteStatus(input: {
   behind: boolean;
   suppressBehind?: boolean;
   patienceTimedOut: boolean;
+  blockedForSize?: boolean;
   capParked?: boolean;
   stayOn: boolean;
 }): NoteStatus {
-  const { phase, room, paused, choosing, choosingBehind, documentDeleted, behind, suppressBehind, patienceTimedOut, capParked, stayOn } = input;
+  const { phase, room, paused, choosing, choosingBehind, documentDeleted, behind, suppressBehind, patienceTimedOut, blockedForSize, capParked, stayOn } = input;
   const why = (): NonNullable<NoteStatus["why"]> => {
     if (behind || room?.bridgeBehind) return "behind";
     if (room?.readOnly) return "read-only";
@@ -485,7 +486,9 @@ export function buildNoteStatus(input: {
         ? resolvedWhy
         : reportedPhase === "locked" && documentDeleted
           ? ("deleted" as const)
-          : undefined;
+          : reportedPhase === "blocked" && blockedForSize === true
+            ? ("too-large" as const)
+            : undefined;
   return {
     phase: reportedPhase,
     online: room?.online ?? false,
@@ -499,4 +502,11 @@ export function buildNoteStatus(input: {
     ...(reportedPhase === "offline" && room?.retryAt != null ? { retryAt: room.retryAt } : {}),
     ...(reportedPhase === "offline" && room?.bridgeRetryAt != null ? { bridgeRetryAt: room.bridgeRetryAt } : {}),
   };
+}
+
+export function keepConnecting(room: Room | null, now: number, again: (ms: number) => void): boolean {
+  const until = room?.state === "joining" ? room.bridgeStartingUntil : null;
+  if (until === null || until <= now) return false;
+  again(until - now);
+  return true;
 }

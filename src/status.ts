@@ -15,7 +15,7 @@ export interface NoteStatus {
   alsoIn?: string;
   paused?: boolean;
   choosing?: boolean;
-  why?: "read-only" | "revoked" | "github-reconnect" | "unreachable" | "deleted" | "full" | "timeout" | "behind";
+  why?: "read-only" | "revoked" | "github-reconnect" | "unreachable" | "deleted" | "full" | "timeout" | "behind" | "too-large";
   retryAt?: number;
   bridgeRetryAt?: number;
 }

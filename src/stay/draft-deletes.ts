@@ -33,7 +33,7 @@ export class DraftDeletes {
     for (const path of [...this.toTrash.keys()]) if (!looked.files.has(path)) this.toTrash.delete(path);
   }
 
-  async absentMain(path: string, doc: DocumentRef, sha: string, looked: Looked, kind: "settle" | "restore" | "end-own"): Promise<void> {
+  async absentMain(path: string, doc: DocumentRef, sha: string, looked: Looked, kind: "settle" | "restore" | "end-own", published = false): Promise<void> {
     const { ports } = this.ctx;
     const gone = await this.ask(path, doc);
     if (!this.ctx.current()) return;
@@ -44,6 +44,10 @@ export class DraftDeletes {
     if (gone !== null) {
       if (kind !== "end-own") this.toTrash.set(path, { sha, name: fileName(path) });
       else this.keep(looked, path, gone.deletedAt);
+      return;
+    }
+    if (published) {
+      this.host.wait(path);
       return;
     }
     ports.agreed(path, null);

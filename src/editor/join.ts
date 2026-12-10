@@ -34,9 +34,11 @@ function roomMatchesBaseSha(raw: string, lf: string, baseSha: string): boolean {
   return false;
 }
 
-function tooLarge(text: string): boolean {
-  return text.length > MAX_NOTE_BYTES || (text.length * 3 > MAX_NOTE_BYTES && encoder.encode(text).length > MAX_NOTE_BYTES);
+export function tooLargeDoc(doc: { readonly length: number; toString(): string }): boolean {
+  return doc.length > MAX_NOTE_BYTES || (doc.length * 3 > MAX_NOTE_BYTES && encoder.encode(doc.toString()).length > MAX_NOTE_BYTES);
 }
+
+const tooLarge = (text: string): boolean => tooLargeDoc(text);
 
 function roomDroppedBase(base: string, room: string, budget: Budget): boolean {
   const b = withoutFinalBreaks(base);
@@ -84,6 +86,7 @@ export class Join {
   private apart: Apart | null = null;
   private either: { kept: (room: Room) => string | null; theirs: Apart | null } | null = null;
   private git: string | null | undefined = undefined;
+  private gitAbsent = false;
   private gitAbort: AbortController | null = null;
   private sent: string | null | undefined = undefined;
   private sentEpoch = 0;
@@ -131,6 +134,7 @@ export class Join {
 
   private cancelGit(): void {
     this.git = undefined;
+    this.gitAbsent = false;
     this.gitAbort?.abort();
     this.gitAbort = null;
   }
@@ -287,14 +291,14 @@ export class Join {
       roomIsUnwritten(roomText, editor) &&
       effective.base !== null &&
       withoutFinalBreaks(editor) === withoutFinalBreaks(effective.base) &&
-      this.services.isRetiredPublished?.(this.host.path()) === true
+      (this.services.isRetiredPublished?.(this.host.path()) === true || this.services.isKnownPublished?.(this.host.path()) === true)
     ) {
       if (this.git === undefined) {
         const recording = this.services.gitBases.underway(this.host.path());
         void (recording ? this.settle(() => recording) : this.askGit());
         return WAIT;
       }
-      if (this.git === null) return { kind: "retire" };
+      if (this.git === null && this.gitAbsent) return { kind: "retire" };
     }
     const needsRemote = this.checkRemote || room.bridgeBehind || staleRoomAgainstSent || verifySentRemote;
     if (needsRemote) {
@@ -450,8 +454,19 @@ export class Join {
       this.gitAbort?.abort();
       this.gitAbort = abort;
       try {
-        const held = await withDeadline((signal) => this.services.gitCopy(ref, signal), GIT_COPY_PATIENCE_MS, null, abort.signal);
-        if (!abort.signal.aborted && !this.host.destroyed() && this.host.ref() === ref) this.git = held === null ? null : toLf(held);
+        if (this.services.gitFile) {
+          const read = await withDeadline((signal) => this.services.gitFile!(ref, signal), GIT_COPY_PATIENCE_MS, { kind: "unreadable" as const }, abort.signal);
+          if (!abort.signal.aborted && !this.host.destroyed() && this.host.ref() === ref) {
+            this.git = read.kind === "file" ? toLf(read.text) : null;
+            this.gitAbsent = read.kind === "absent";
+          }
+        } else {
+          const held = await withDeadline((signal) => this.services.gitCopy(ref, signal), GIT_COPY_PATIENCE_MS, null, abort.signal);
+          if (!abort.signal.aborted && !this.host.destroyed() && this.host.ref() === ref) {
+            this.git = held === null ? null : toLf(held);
+            this.gitAbsent = held === null;
+          }
+        }
       } finally {
         if (this.gitAbort === abort) this.gitAbort = null;
       }
@@ -485,7 +500,8 @@ export class Join {
       const ref = this.host.ref();
       return ref && base.doc === docKey(ref) ? { base: base.text, startedOver: false, fromGit: true } : NO_BASE;
     }
-    if (base.room !== room.name) return NO_BASE;
-    return { base: base.text, startedOver: !holdsLineage(room.doc, base.lineage), fromGit: false, fromStore: true, at: base.at };
+    const startedOver = !holdsLineage(room.doc, base.lineage);
+    if (base.room !== room.name && (startedOver || base.lineage.length === 0)) return NO_BASE;
+    return { base: base.text, startedOver, fromGit: false, fromStore: true, at: base.at };
   }
 }

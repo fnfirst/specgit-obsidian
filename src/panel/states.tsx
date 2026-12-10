@@ -83,7 +83,7 @@ export function Welcome({
   actions,
   unkeptSessionEnded,
 }: {
-  signIn: () => void;
+  signIn: () => void | Promise<unknown>;
   mapped: boolean;
   onboarding: OnboardState;
   actions: OnboardActions;
@@ -102,7 +102,7 @@ export function Welcome({
       ) : (
         <p class="specgit-welcome-line">{TAGLINE} specgit handles the Git.</p>
       )}
-      <button type="button" class={primaryUnless(mapped ? { kind: "idle" } : onboarding)} onClick={signIn}>
+      <button type="button" class={primaryUnless(mapped ? { kind: "idle" } : onboarding)} onClick={() => void signIn()}>
         Sign in
       </button>
       <p class="specgit-hint">

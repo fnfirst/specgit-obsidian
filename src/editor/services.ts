@@ -1,3 +1,4 @@
+import type { MainFile } from "../auth/git-copy";
 import type { OwnLinks } from "../changes/own-links";
 import type { PeerBoard } from "../cursors/reading";
 import type { Connections } from "../connect/connections";
@@ -24,6 +25,7 @@ export type ReviewPayload =
 
 interface ReviewRequestBase {
   name: string;
+  path?: string;
   other?: ReviewSide;
   signal: AbortSignal;
 }
@@ -47,6 +49,8 @@ export type CanvasReviewRequest = ReviewRequestBase & {
 
 export type ReviewRequest = TextReviewRequest | CanvasReviewRequest;
 
+export const REVIEW_BLOCKED: unique symbol = Symbol("review-blocked");
+
 export interface EditorServices {
   reading?: PeerBoard;
   documentFor(path: string): DocumentRef | null;
@@ -57,7 +61,10 @@ export interface EditorServices {
   notify(message: string, path?: string): void;
   notifyActions?(message: string, actions: ReadonlyArray<{ label: string; run: () => void }>, path?: string, lasting?: boolean): { shown(): boolean; hide(): void } | void;
   closeNote?(path: string): void;
-  review(request: LiveReviewRequest): Promise<string | null>;
+  review(request: LiveReviewRequest): Promise<string | null | typeof REVIEW_BLOCKED>;
+  isModalBusy?(path: string): boolean;
+  isPathSettling?(path: string): boolean;
+  onOperationsChange?(listener: () => void): () => void;
   cameIn(path: string, shown: Shown[] | null, words?: string): ((words: string) => void) | void;
   draftBy?(path: string): Promise<string | null>;
   vault: VaultPort;
@@ -75,6 +82,7 @@ export interface EditorServices {
   hasLocalEdit?(path: string, text: string): boolean;
   sentBase?(path: string, doc: DocumentRef, since?: number, signal?: AbortSignal): Promise<string | null> | null;
   gitCopy(doc: DocumentRef, signal?: AbortSignal): Promise<string | null>;
+  gitFile?(doc: DocumentRef, signal?: AbortSignal): Promise<MainFile>;
   stayOn?(): boolean;
   signedIn?(): boolean;
   isVisible?(path: string): boolean | null;
@@ -90,4 +98,5 @@ export interface EditorServices {
   onDeleted?(path: string, text: string): void;
   isRemoteDeleted?(path: string, text: string): boolean;
   isRetiredPublished?(path: string): boolean;
+  isKnownPublished?(path: string): boolean;
 }

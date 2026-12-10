@@ -25,6 +25,7 @@ import { diskPath } from "./disk/vault";
 import { noteUrl, openExternalUrl } from "./links";
 import { ReadingBars } from "./cursors/reading";
 import { liveEditor } from "./editor/extension";
+import { REVIEW_BLOCKED } from "./editor/services";
 import { RemoteBranchTracker } from "./editor/resume-branch";
 import { isPathVisibleInWorkspace, VisibilityReport } from "./editor/visibility";
 import { docKey, documentFor, type DocumentRef, fileFor, isRepoName, normalizeFolder, placeOf } from "./mapping";
@@ -52,8 +53,9 @@ import { Signal } from "./signal";
 import { isRetiredOnGitHub, type NotePhase, StatusBoard, wordFor } from "./status";
 import { showStatusBar } from "./status-bar";
 import { GithubStatusTracker } from "./status/github-status";
+import { isChooseOrModalBusy, isPathSettling, withNestedModal } from "./status/op-wiring";
 import { customServerQuestion, STAY_PAUSED_NOTICE } from "./stay/words";
-import { type InFlightBranch, sameLogin } from "./shared/review-flow";
+import { type InFlightBranch, type OperationLedger, sameLogin } from "./shared/review-flow";
 
 const DISCONNECTED_KEY = "specgit-disconnected";
 
@@ -204,6 +206,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
     let repoShaOf = (_path: string): string | null => null;
     let isLocalOnlyNew = (_path: string): boolean => false;
     let isRetiredPublished = (_path: string): boolean => false;
+    let isKnownPublished = (_path: string): boolean => false;
     let canTypeWhileJoining = (_path: string): boolean => false;
     let mainMoved = (_path: string): boolean => false;
     let draftBy = (_path: string): Promise<string | null> => Promise.resolve(null);
@@ -213,6 +216,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
     let saveResolvedNote = (_path: string, _doc: DocumentRef, _text: string): Promise<void> => Promise.resolve();
     let hasConflictChoice = (_path: string): boolean => false;
     const conflictChoiceListeners = new Set<() => void>();
+    const operationsListeners = new Set<() => void>();
     const remoteBranch = new RemoteBranchTracker({
       reviewStatus: (doc, signal) => readReviewStatus(doc, signal),
       readBranchFile: (doc, branch, signal) => gitCopy.readBranchFile(doc, branch, signal),
@@ -220,6 +224,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
     let deletedOnMain = (_path: string): boolean => false;
     let checkConnected = (): Promise<void> => Promise.resolve();
     let unsent = (): Promise<number | null> => Promise.resolve(null);
+    let operationsOf = (): OperationLedger | undefined => undefined;
     const reading = new ReadingBars();
     this.registerMarkdownPostProcessor((el, ctx) => reading.process(el, ctx));
     this.register(() => reading.destroy());
@@ -251,7 +256,10 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
         closeNote: (path) => {
           for (const leaf of this.app.workspace.getLeavesOfType("markdown")) if ((leaf.view as { file?: { path?: string } }).file?.path === path) leaf.detach();
         },
-        review: (request) => chooseWhatToKeep(this.app, request),
+        review: (request) => withNestedModal(operationsOf(), { kind: "choose", scope: "note", entities: request.path ? [request.path] : [] }, () => chooseWhatToKeep(this.app, request), REVIEW_BLOCKED),
+        isModalBusy: (path) => isChooseOrModalBusy(operationsOf(), path),
+        isPathSettling: (path) => isPathSettling(operationsOf(), path),
+        onOperationsChange: (listener) => { operationsListeners.add(listener); return () => void operationsListeners.delete(listener); },
         draftBy: (path) => draftBy(path),
         joined: (path) => liveJoined(path),
         roomWrote: (path, text) => this.stay?.roomWrote(path, text),
@@ -260,6 +268,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
         sentBase: (path, doc, since, signal) => sentBase(path, doc, since, signal),
         cameIn: (path, shown, words) => this.tellWhatCameIn(cameIn, path, shown, words),
         gitCopy: (doc, signal) => gitCopy.read(doc, signal),
+        gitFile: (doc, signal) => gitCopy.readFile(doc, undefined, signal),
         stayOn: () => this.config.stayConnected,
         signedIn: isSignedIn,
         isVisible: (path) => isPathVisibleInWorkspace(this.app, path),
@@ -288,6 +297,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
         onDeleted: (path, text) => remoteDeleted.mark(currentPlace(), path, gitBlobShaOfText(stripBom(toLf(text)))),
         isRemoteDeleted: (path, text) => remoteDeleted.has(currentPlace(), path, gitBlobShaOfText(stripBom(toLf(text)))),
         isRetiredPublished: (path) => isRetiredPublished(path),
+        isKnownPublished: (path) => isKnownPublished(path),
         gitBases,
         ownRestarts,
         ownLinks,
@@ -317,7 +327,8 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
       },
     });
     const listing = (repo: string) => listRepository(api, repo, (ms) => new Promise((resume) => window.setTimeout(resume, ms)));
-    const dialogs = obsidianDialogs(this.app, (title, description) => report.openForAlert(title, description), () => this.config.server);
+    let notifyUpgradeOpened: (() => void) | null = null;
+    const dialogs = obsidianDialogs(this.app, (title, description) => report.openForAlert(title, description), () => this.config.server, () => notifyUpgradeOpened?.());
     askCustomServer = (host) => dialogs.confirm({ title: "Sign in", description: customServerQuestion(host), confirmLabel: "Sign in", cancelLabel: "Cancel" });
     const apply = async (mapping: { repo: string; folder: string }, options?: { fromLink?: boolean }): Promise<void> => {
       const before = this.config.repo;
@@ -438,7 +449,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
         this.stay?.clearHoldFor(path);
         this.stay?.refreshBurstNotice(path);
       },
-      join: (path) => void joinNote(path),
+      join: (path) => joinNote(path),
       addToMyNote: (path) => this.stay?.addToMyNote(path),
       offered: () => this.stay?.offered() ?? [],
       addOffered: () => this.stay?.addOffered(),
@@ -451,6 +462,9 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
       ownLinks,
       githubStatus,
     });
+    operationsOf = () => changes.model.operations;
+    this.register(changes.model.operations.subscribe(() => operationsListeners.forEach((listener) => listener())));
+    notifyUpgradeOpened = changes.noteUpgradeOpened;
     readReviewStatus = (doc, signal) => changes.review.status(doc, signal);
     saveResolvedNote = async (path, doc, text) => {
       const expectBranch = remoteBranch.knownSha(doc);
@@ -478,6 +492,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
     this.register(changes.model.subscribe(() => conflictChoiceListeners.forEach((listener) => listener())));
     let lastDrafts: ReadonlyMap<string, Draft> | null = null;
     comments.env.offline = { is: () => changes.model.offline(), subscribe: (listener) => changes.model.subscribe(listener) };
+    comments.env.accessLost = { is: () => changes.model.accessLost(), subscribe: (listener) => changes.model.subscribe(listener) };
     events.onEvent((event) => {
       if (event.kind === "threads") comments.hub.heard(event);
       else if (event.kind !== "main" || event.branch === NOTE_BRANCH) changes.live.heard(event);
@@ -536,6 +551,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
       const onGh = changes.model.row(path)?.change.onGitHub;
       return (onGh === "moved" || onGh === "deleted") && !hasRemoteDraft(path);
     };
+    isKnownPublished = (path) => !hasRemoteDraft(path) && (repoShaOf(path) !== null || changes.model.cacheEntry(path)?.base != null);
     isDeferredLocalNew = (doc) => {
       const key = docKey(doc);
       if (connections.isSeamlessMoved(doc)) {
@@ -696,6 +712,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
         const row = changes.model.row(path) ?? changes.model.unchangedRow(path);
         if (row) void changes.flows.settleFromMain(row);
       },
+      settling: (path) => changes.flows.claimed(path),
     });
     this.register(
       changes.model.subscribe(() => {
@@ -829,9 +846,11 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
       },
       dialogs,
       hasUnsentEdits: (path) => changes.model.hasUnsentChange(path),
+      accessLost: () => changes.model.accessLost(),
       signals,
       unkeptSessionEnded,
       isRemoteDeleted: isRemoteDeletedPath,
+      operations: changes.model.operations,
     });
     this.register(this.settingsSaved.subscribe(() => panel?.model.update()));
     this.register(() => {

@@ -6,7 +6,7 @@ import type { Dialogs } from "../changes/flow-deps";
 import { coalesceDuringUntitled, deferDuringUntitled, isPluginLocalOnlyNew, onLocalNewUpdate, trackFreshLocalNotes, untitledCreateRemainingMs } from "../changes/local-new";
 import { openExternalUrl } from "../links";
 import type { DocumentRef } from "../mapping";
-import { type PollSignals, type ThreadsStoreDeps } from "../shared/review-flow";
+import { ACCESS_LOST_WORDS, type PollSignals, type ThreadsStoreDeps } from "../shared/review-flow";
 import type { StatusBoard } from "../status";
 import { CommentsApi } from "./api";
 import { CommentsHub } from "./hub";
@@ -195,7 +195,13 @@ export function setUpComments(plugin: Plugin, deps: CommentsSetup): CommentsPart
   plugin.register(onLocalNewUpdate(plugin, scheduleWake));
   workspace.onLayoutReady(follow);
 
-  const comment = (editor: Editor, path: string, offered: Span | null = null, lost?: () => void): void => void startCommentOn(hub, marks.editorFor(editor), path, offered, lost);
+  const comment = (editor: Editor, path: string, offered: Span | null = null, lost?: () => void): void => {
+    if (env.accessLost.is()) {
+      void new Notice(ACCESS_LOST_WORDS);
+      return;
+    }
+    void startCommentOn(hub, marks.editorFor(editor), path, offered, lost);
+  };
 
   const commentable = (info: MarkdownView | MarkdownFileInfo | null, editor: Editor): string | null => {
     const path = info?.file?.path;
@@ -237,7 +243,13 @@ export function setUpComments(plugin: Plugin, deps: CommentsSetup): CommentsPart
     toolbar,
     told: (message) => void new Notice(message),
     canComment: (path) => commentableIn(marks.editorOf(path), path, deps),
-    startComment: (path) => startCommentOn(hub, marks.editorOf(path), path),
+    startComment: async (path) => {
+      if (env.accessLost.is()) {
+        void new Notice(ACCESS_LOST_WORDS);
+        return;
+      }
+      await startCommentOn(hub, marks.editorOf(path), path);
+    },
     onSelection: (listener) => {
       selectionListeners.add(listener);
       return () => void selectionListeners.delete(listener);
@@ -248,6 +260,7 @@ export function setUpComments(plugin: Plugin, deps: CommentsSetup): CommentsPart
     },
     openInSpecgit: deps.openInSpecgit,
     offline: { is: () => false, subscribe: () => () => undefined },
+    accessLost: { is: () => false, subscribe: () => () => undefined },
     server: deps.server,
     openUrl: (url) => void openExternalUrl(url, deps.server),
     error,

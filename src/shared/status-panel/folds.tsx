@@ -1,9 +1,12 @@
 import { useState } from "react";
-import { STATUS_FOLD_STEP, STATUS_FOLDS, STATUS_ROW_MENU, statusFoldMenuLabel, statusFoldProgress, statusFoldRow, statusShowMore } from "../review-flow";
+import { STATUS_FOLD_STEP, STATUS_FOLDS, STATUS_ROW_MENU, statusFoldMenuLabel, statusFoldProgress, statusFoldRow, statusShowMore, type OperationKind } from "../review-flow";
+import { controlFor } from "./command-state";
 import { DRAW_LIMIT } from "./logic";
 import { ChevronIcon } from "./icons";
-import { buttonsOff, cx, DoingPill, doingFor, MoreButton, StepPill, stepMenu, type Ctx } from "./shared";
+import { cx, DoingPill, doingFor, MoreButton, StepPill, stepMenu, type Ctx } from "./shared";
 import type { StatusFold } from "./types";
+
+const FOLD_KINDS: Record<StatusFold["id"], OperationKind> = { "not-here": "copy-in", newer: "bring-in-newer", deleted: "move-held-deletes", offered: "add-offered" };
 
 const FOLD_WORDS: Record<StatusFold["id"], { label: string; button: string; why: string }> = { "not-here": STATUS_FOLDS.notHere, newer: STATUS_FOLDS.newer, deleted: STATUS_FOLDS.deleted, offered: STATUS_FOLDS.offered };
 
@@ -17,8 +20,9 @@ export function FoldRow({ fold, ctx }: { fold: StatusFold; ctx: Ctx }) {
   const items = fold.items && fold.items.length > 0 ? fold.items : null;
   const listId = `sp-fold-${fold.id}-items`;
   const stepLabel = fold.id === "offered" ? STATUS_FOLD_STEP.offered(fold.count) : STATUS_FOLD_STEP[fold.id](fold.count, ctx.noun);
-  const doing = doingFor(ctx, foldOpenId(fold.id));
-  const off = buttonsOff(ctx) || !!fold.progress;
+  const foldState = controlFor(ctx.operations, { kind: FOLD_KINDS[fold.id], scope: "repo", entities: [], targets: [foldOpenId(fold.id)], offline: ctx.offline, readOnly: ctx.readOnly });
+  const doing = foldState.label ?? doingFor(ctx, foldOpenId(fold.id));
+  const off = foldState.disabled || !!fold.progress;
   const menuId = `${foldOpenId(fold.id)}:step`;
   const step = {
     menuId,
@@ -27,7 +31,8 @@ export function FoldRow({ fold, ctx }: { fold: StatusFold; ctx: Ctx }) {
       label: stepLabel,
       ...(off ? { disabled: true } : {}),
       run: () => {
-        if (buttonsOff(ctx.now()) || fold.progress) return;
+        const liveNow = ctx.now();
+        if (controlFor(liveNow.operations, { kind: FOLD_KINDS[fold.id], scope: "repo", entities: [], targets: [foldOpenId(fold.id)], offline: liveNow.offline, readOnly: ctx.readOnly }).disabled || fold.progress) return;
         ctx.act({ type: "fold", id: fold.id });
       },
     }),

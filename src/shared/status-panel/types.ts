@@ -1,6 +1,6 @@
-import type { GithubStatusSnapshot, StatusChipKey, StatusGroupMenuItem, StatusListScope, StatusNoun, StatusPillState, StatusRowButton, StatusRowMenuItem, StatusRunning } from "../review-flow";
+import type { ActiveOperation, GithubStatusSnapshot, PublishQuota, StatusChipKey, StatusGroupMenuItem, StatusListScope, StatusNoun, StatusPillState, StatusRowButton, StatusRowMenuItem, StatusRunning } from "../review-flow";
 
-export type { GithubStatusSnapshot, StatusChipKey, StatusGroupMenuItem, StatusListScope, StatusNoun, StatusPillState, StatusRowButton, StatusRowMenuItem, StatusRunning };
+export type { ActiveOperation, GithubStatusSnapshot, PublishQuota, StatusChipKey, StatusGroupMenuItem, StatusListScope, StatusNoun, StatusPillState, StatusRowButton, StatusRowMenuItem, StatusRunning };
 
 export type Lane = "approve" | "publish" | "drafts" | "others" | "none";
 
@@ -198,13 +198,24 @@ export interface PanelStart {
   flash?: readonly string[];
 }
 
+export interface StatusPublishQuota extends PublishQuota {
+  upgradeHref: string;
+  plansHref?: string;
+  copyHref?: string;
+  waitingReviews?: number;
+  onUpgradeClick?: (placement: "publish_quota_meter" | "publish_limit_band", action: "subscribe" | "pricing" | "copy_link") => void;
+  onExhaustedShown?: () => void;
+}
+
 export interface StatusPanelModel {
   loading?: boolean;
   loadFailed?: boolean;
   offline?: boolean;
+  accessLost?: string;
   rateLimited?: string | null;
   busy?: boolean;
   doing?: StatusDoing;
+  operations?: readonly ActiveOperation[];
   failed?: boolean;
   copying?: { done: number; total: number };
   countsIncomplete?: boolean;
@@ -216,6 +227,8 @@ export interface StatusPanelModel {
     link?: { label: string; href: string };
   };
   readOnly?: boolean;
+  chip?: StatusChipKey;
+  hideChips?: boolean;
   scope?: StatusListScope | null;
   pinned?: StatusPinned | null;
   items: readonly StatusItem[];
@@ -224,6 +237,7 @@ export interface StatusPanelModel {
   reviewers?: readonly StatusReviewer[];
   notice?: StatusNotice | null;
   githubStatus?: GithubStatusSnapshot | null;
+  publishQuota?: StatusPublishQuota | null;
   start?: PanelStart;
   onChecked?: (ids: readonly string[]) => void;
   onAction: (action: PanelAction) => ActionAnswer | Promise<ActionAnswer>;

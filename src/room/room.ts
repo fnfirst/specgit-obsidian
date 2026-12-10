@@ -56,6 +56,7 @@ export class Room {
   private absence: number | null = null;
   private offlineTimer: number | null = null;
   private offlineExpired = false;
+  private bridgeWentSilent = false;
   private ended = false;
   private readonly bridgeRequests: BridgeRequests;
   private readonly ask: () => Promise<unknown>;
@@ -160,7 +161,7 @@ export class Room {
   }
 
   get online(): boolean {
-    return this.transport?.online ?? false;
+    return (this.transport?.online ?? false) && !this.bridgeWentSilent;
   }
 
   get readOnly(): boolean {
@@ -218,6 +219,10 @@ export class Room {
 
   get bridgeRetryAt(): number | null {
     return this.bridgeRequests.retryAt;
+  }
+
+  get bridgeStartingUntil(): number | null {
+    return this.bridgeRequests.startingUntil;
   }
 
   get bridgeReason(): BridgeReason | null {
@@ -428,7 +433,8 @@ export class Room {
     this.stopWatchingTransport = null;
   }
 
-  private readonly onAwareness = ({ added, updated, removed }: { added: number[]; updated: number[]; removed: number[] }): void => {
+  private readonly onAwareness = ({ added, updated, removed }: { added: number[]; updated: number[]; removed: number[] }, origin?: unknown): void => {
+    const lostBridgeQuietly = origin === "timeout" && removed.some((client) => this.leaving.has(client));
     for (const client of [...added, ...updated]) {
       const bridge: unknown = this.awareness.getStates().get(client)?.[BRIDGE_FIELD];
       if (typeof bridge === "object" && bridge !== null) this.leaving.set(client, (bridge as { leaving?: unknown }).leaving === true);
@@ -448,6 +454,10 @@ export class Room {
       }
     }
     if (this.ready && showsBridge(this.doc, this.awareness, [...added, ...updated])) this.vouchedText = this.text.toJSON();
+    if (lostBridgeQuietly && this.ready) {
+      this.bridgeWentSilent = true;
+      this.refresh();
+    }
   };
 
   private refresh(): void {
@@ -459,6 +469,7 @@ export class Room {
     this.own.sweep();
     const synced = this.transport?.synced ?? false;
     const fresh = isFresh(this.doc, this.awareness);
+    if (this.bridgeWentSilent && fresh) this.bridgeWentSilent = false;
     if (this.capEvicted) {
       if (!fresh) this.capGapSeen = true;
       else if (this.capGapSeen && synced) this.capEvicted = false;

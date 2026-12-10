@@ -6,16 +6,41 @@ import type { AwareRow } from "./aware";
 export interface BarLine {
   kind: "choice" | "live" | "draft";
   words: string;
-  action: { label: string; run: () => void };
+  action: { label: string; run: () => void; disabled?: boolean };
 }
 
-export function barLines(row: AwareRow | undefined, live: boolean, doing: { join: () => void; add: () => void }, panelShown: boolean, choice?: { words: string; label: string; run: () => void }, panelOffersAdd = false): BarLine[] {
+export function barLines(
+  row: AwareRow | undefined,
+  live: boolean,
+  doing: { join: () => void; add: () => void; joinDisabled?: boolean; joinLabel?: string; addDisabled?: boolean; addLabel?: string },
+  panelShown: boolean,
+  choice?: { words: string; label: string; buttonLabel?: string; run: () => void; disabled?: boolean },
+  panelOffersAdd = false,
+): BarLine[] {
   const lines: BarLine[] = [];
-  if (choice) lines.push({ kind: "choice", words: `${choice.words} ${choice.label}.`, action: { label: choice.label, run: choice.run } });
-  if (row?.who && !live && !panelShown) lines.push({ kind: "live", words: noteBarLive(row.who.names, row.who.many), action: { label: JOIN, run: doing.join } });
+  if (choice) {
+    lines.push({
+      kind: "choice",
+      words: `${choice.words} ${choice.label}.`,
+      action: { label: choice.buttonLabel ?? choice.label, run: choice.run, ...(choice.disabled === true ? { disabled: true } : {}) },
+    });
+  }
+  if (row?.who && !live && !panelShown) {
+    lines.push({
+      kind: "live",
+      words: noteBarLive(row.who.names, row.who.many),
+      action: { label: doing.joinLabel ?? JOIN, run: doing.join, ...(doing.joinDisabled === true ? { disabled: true } : {}) },
+    });
+  }
   const draft = row?.draft;
   const draftWho = !draft || draft.inNote !== false ? "" : !draft.mine ? draft.others : (draft.lastOther ?? "");
-  if (draftWho !== "" && !(panelShown && panelOffersAdd)) lines.push({ kind: "draft", words: noteBarDraft(draftWho, draftWho.includes(" and ") || draftWho.includes(", ")), action: { label: ADD_TO_MY_NOTE, run: doing.add } });
+  if (draftWho !== "" && !(panelShown && panelOffersAdd)) {
+    lines.push({
+      kind: "draft",
+      words: noteBarDraft(draftWho, draftWho.includes(" and ") || draftWho.includes(", ")),
+      action: { label: doing.addLabel ?? ADD_TO_MY_NOTE, run: doing.add, ...(doing.addDisabled === true ? { disabled: true } : {}) },
+    });
+  }
   return lines;
 }
 
@@ -28,9 +53,10 @@ function drawBar(lines: readonly BarLine[]): Panel {
   for (const line of lines) {
     const row = dom.createDiv({ cls: "specgit-note-bar-line", attr: { "data-kind": line.kind } });
     row.createSpan({ cls: "specgit-note-bar-words", text: line.words });
-    row.createEl("button", { text: line.action.label, cls: "specgit-note-bar-action" }, (button) =>
+    row.createEl("button", { text: line.action.label, cls: "specgit-note-bar-action", attr: line.action.disabled === true ? { "aria-disabled": "true" } : {} }, (button) =>
       button.addEventListener("click", (event) => {
         event.preventDefault();
+        if (button.getAttribute("aria-disabled") === "true") return;
         line.action.run();
       }),
     );
@@ -47,7 +73,7 @@ export const noteBar = StateField.define<readonly BarLine[]>({
   provide: (field) => showPanel.from(field, (lines) => (lines.length === 0 ? null : (): Panel => drawBar(lines))),
 });
 
-export const sameLines = (a: readonly BarLine[], b: readonly BarLine[]): boolean => a.length === b.length && a.every((line, at) => line.kind === b[at]!.kind && line.words === b[at]!.words && line.action.label === b[at]!.action.label);
+export const sameLines = (a: readonly BarLine[], b: readonly BarLine[]): boolean => a.length === b.length && a.every((line, at) => line.kind === b[at]!.kind && line.words === b[at]!.words && line.action.label === b[at]!.action.label && line.action.disabled === b[at]!.action.disabled);
 
 export function showBar(view: EditorView, lines: readonly BarLine[]): void {
   void Promise.resolve().then(() => {

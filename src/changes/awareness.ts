@@ -8,12 +8,12 @@ import { agreedOf, type CacheEntry } from "./cache";
 export interface NoteChoice {
   words: string;
   label: string;
-  run: () => void;
+  run: () => void | Promise<unknown>;
 }
 
 export interface HeldDeletes {
   count: number;
-  move: () => void;
+  move: () => void | Promise<unknown>;
 }
 
 export interface AwareLine {

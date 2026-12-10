@@ -31,10 +31,29 @@ export class UncomputedRechecks {
     return Object.values(paths).some((entries) => entries.some((one) => one.prNumber === prNumber && one.prMergeableState === "dirty"));
   }
 
+  needsRecheck(prNumber: number): boolean {
+    if (this.leansOnFlightDirty(prNumber)) return true;
+    const fact = this.host.fact(prNumber);
+    return fact !== undefined && fact.state === "open" && (fact.mergeable === null || fact.mergeableState === "unknown");
+  }
+
+  private cancelOne(prNumber: number): void {
+    const pending = this.timers.get(prNumber);
+    if (pending !== undefined) {
+      this.host.clearTimer(pending);
+      this.timers.delete(prNumber);
+    }
+    this.tries.delete(prNumber);
+  }
+
   watch(numbers: readonly number[]): void {
+    const active = new Set(numbers);
+    for (const number of [...this.timers.keys()]) {
+      if (!active.has(number)) this.cancelOne(number);
+    }
     for (const number of numbers) {
-      if (!this.leansOnFlightDirty(number)) {
-        this.tries.delete(number);
+      if (!this.needsRecheck(number)) {
+        this.cancelOne(number);
         continue;
       }
       if (this.timers.has(number)) continue;

@@ -1,29 +1,6 @@
-import { draftWorkItems, GROUP_BRANCH_PREFIX, GROUP_PRO_ONLY, inFlightEntries, isGroupBranch, isIncompleteInFlight, isSomeoneElses, sameLogin, saverWaitingLine, sitePreviewSite, STATUS_FOLDS, STATUS_GROUP_MEMBER_DELETED, STATUS_HELD_REASONS, type ChangeSetEntry, type GithubStatusSnapshot, type InFlightBranch, type InFlightResponse, type PrInfo, type SaverStatus, type SitePreview } from "../shared/review-flow";
-import {
-  asksYouOf,
-  disambiguateDocTitles,
-  docItemOf,
-  groupItemOf,
-  itemsFromInFlight,
-  reviewerChips,
-  type Acting,
-  type ActionAnswer,
-  type DocExtra,
-  type PanelAction,
-  type PinnedMenuItem,
-  type PluginLiveAction,
-  type ReviewFacts,
-  type StatusDoc,
-  type StatusFold,
-  type StatusGroup,
-  type StatusItem,
-  type StatusNotice,
-  type StatusPanelModel,
-  type StatusPerson,
-  type StatusPinned,
-  type StatusPillState,
-  type StatusReviewer,
-} from "../shared/status-panel";
+import { ACCESS_LOST_WORDS, draftWorkItems, GROUP_BRANCH_PREFIX, GROUP_PRO_ONLY, inFlightEntries, isGroupBranch, isIncompleteInFlight, isSomeoneElses, sameLogin, saverWaitingLine, sitePreviewSite, STATUS_FOLDS, STATUS_GROUP_MEMBER_DELETED, STATUS_HELD_REASONS, type ChangeSetEntry, type GithubStatusSnapshot, type InFlightBranch, type InFlightResponse, type PrInfo, type PublishQuota, type SaverStatus, type SitePreview } from "../shared/review-flow";
+import { asksYouOf, disambiguateDocTitles, docItemOf, groupItemOf, itemsFromInFlight, reviewerChips, type Acting, type ActionAnswer, type DocExtra, type PanelAction, type PinnedMenuItem, type PluginLiveAction, type ReviewFacts, type StatusDoc, type StatusFold, type StatusGroup, type StatusItem, type StatusNotice, type StatusPanelModel, type StatusPerson, type StatusPinned, type StatusPillState, type StatusReviewer } from "../shared/status-panel";
+import { statusPublishQuotaOf } from "./publish-quota";
 import { type ChangeRow, type ChangesState, draftEntry } from "../changes/model";
 import type { CopyProgress } from "../changes/copy-tally";
 import { writersOf } from "../changes/aware";
@@ -89,6 +66,9 @@ export interface PanelInput {
   mtimeOf?: (path: string) => number | undefined;
   linked: string;
   plansUrl: string;
+  serverUrl?: string;
+  publishQuota?: PublishQuota | null;
+  onUpgradeOpened?: () => void;
   active?: { path: string; status: NoteStatus | null; behind: boolean; people?: number | null; saver?: SaverStatus | null; liveCapable?: boolean; outdated?: boolean; dirty?: boolean; leftOutFrom?: string } | null;
   showChanges: boolean;
   checked: readonly string[];
@@ -98,6 +78,7 @@ export interface PanelInput {
   editingGroup: string | null;
   reviewers: readonly StatusReviewer[];
   readOnly: boolean;
+  accessLost?: boolean;
   onAction: (action: PanelAction) => void | Promise<ActionAnswer>;
   onChecked?: (ids: readonly string[]) => void;
   acting?: Acting | null;
@@ -230,6 +211,9 @@ export type ActivePanelInput = Pick<
   | "isPaused"
   | "openComments"
   | "plansUrl"
+  | "serverUrl"
+  | "publishQuota"
+  | "onUpgradeOpened"
   | "active"
   | "showChanges"
   | "checked"
@@ -238,6 +222,7 @@ export type ActivePanelInput = Pick<
   | "sitePreview"
   | "reviewers"
   | "readOnly"
+  | "accessLost"
   | "onAction"
   | "onChecked"
   | "acting"
@@ -781,24 +766,29 @@ export function panelModelFromVault(base: VaultPanelBase, input: ActivePanelInpu
     ownDoc = at !== undefined && at >= 0 ? (items[at] as StatusDoc) : undefined;
   }
 
-  const offline = state.phase === "offline";
+  const accessLost = state.phase === "offline" && input.accessLost === true;
+  const offline = state.phase === "offline" && !accessLost;
   const waitingForDrafts = state.phase === "ready" && input.draftsKnown === false;
   const built = active && !waitingForDrafts ? pinnedOf(input, active, activeHold, ownDoc, base.rowByPath, base.groupByPath, base.groupItemByPath, base.factsOf, units.rows, base.isPublishedChanged) : null;
   const repo = input.repo?.trim() ?? "";
   const pinned = built && active?.leftOutFrom !== undefined ? leftOutPinned(built, active.leftOutFrom, repo) : built;
   const scope = !repo ? undefined : openPath !== null && pathKind(openPath) === "board" ? ({ kind: "board" } as const) : ({ kind: "repo", repo } as const);
   const doing = doingOf(state, input.acting, items, openPath);
+  const publishQuota = statusPublishQuotaOf(input);
   const model: StatusPanelModel = {
     ...(state.phase === "loading" || state.phase === "signed-out" || waitingForDrafts ? { loading: true } : {}),
     ...(offline ? { offline: true } : {}),
-    ...(offline && items.length === 0 && !pinned ? { loadFailed: true } : {}),
+    ...(accessLost ? { accessLost: ACCESS_LOST_WORDS } : {}),
+    ...((offline || accessLost) && items.length === 0 && !pinned ? { loadFailed: true } : {}),
     ...(state.busy ? { busy: true } : {}),
     ...(doing ? { doing } : {}),
+    operations: state.operations,
     ...(input.failed ? { failed: true } : {}),
     ...(input.copyProgress ? { copying: input.copyProgress } : {}),
     ...(base.countsIncomplete ? { countsIncomplete: true } : {}),
     ...(state.groupsLocked ? { grouping: { reason: GROUP_PRO_ONLY.reason, link: { label: GROUP_PRO_ONLY.upgrade, href: input.plansUrl } } } : {}),
     ...(!state.groupsOn && !state.groupsLocked ? { groupsOff: true } : {}),
+    ...(publishQuota ? { publishQuota } : {}),
     ...(input.readOnly ? { readOnly: true } : {}),
     ...(scope ? { scope } : {}),
     ...(pinned ? { pinned } : {}),

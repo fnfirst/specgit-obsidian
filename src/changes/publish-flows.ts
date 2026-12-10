@@ -9,11 +9,16 @@ import {
   COULD_NOT_PUBLISH,
   decideBlocked,
   type ItemOutcome,
+  parsePublishLimitUpgrade,
+  type OperationHandle,
   PUBLISH_FAILED,
   type PrInfo,
+  type PublishLimitDetail,
+  publishLimitModalCopy,
   STILL_CANT_PUBLISH,
   VIEW_ON_GITHUB,
 } from "../shared/review-flow";
+import { withHandleModalConfirm } from "../status/op-wiring";
 import type { Dialogs, FlowDeps } from "./flow-deps";
 import { failure, MOVED_AGAIN, MOVED_ATTEMPTS, type Sent } from "./flow-helpers";
 import type { ChangeRow } from "./model";
@@ -30,11 +35,19 @@ type Went =
   | { kind: "failed"; message: string }
   | { kind: "refused"; result: Refused };
 
+type SetPublishResult =
+  | ItemOutcome
+  | "held"
+  | "unchanged"
+  | { kind: "publish-limit"; detail: PublishLimitDetail };
+
 export interface PublishHost {
   readonly deps: FlowDeps;
   sendUnit(row: ChangeRow): Promise<Sent>;
-  alert(options: Parameters<Dialogs["alert"]>[0]): Promise<void>;
+  alert(options: Parameters<Dialogs["alert"]>[0], handle?: OperationHandle | null): Promise<void>;
   refusal(result: Refused, doc: ChangeRow["doc"], fallback: string): string;
+  publishLimit?(detail: PublishLimitDetail, handle?: OperationHandle): Promise<void>;
+  quotaChanged?(): void;
 }
 
 export class PublishFlows {
@@ -78,8 +91,8 @@ export class PublishFlows {
     return { kind: "failed", message: MOVED_AGAIN(noteName(row.change.path)) };
   }
 
-  async single(row: ChangeRow): Promise<boolean | "unchanged"> {
-    const went = await this.publishFile(row, COULD_NOT_PUBLISH, (result, expectMain) => this.decide(row, result, expectMain));
+  async single(row: ChangeRow, handle?: OperationHandle): Promise<boolean | "unchanged"> {
+    const went = await this.publishFile(row, COULD_NOT_PUBLISH, (result, expectMain) => this.decide(row, result, expectMain, handle));
     switch (went.kind) {
       case "unchanged":
         return "unchanged";
@@ -93,7 +106,7 @@ export class PublishFlows {
     }
   }
 
-  async forSet(row: ChangeRow, publishedInPass?: ReadonlySet<string>): Promise<ItemOutcome | "held" | "unchanged"> {
+  async forSet(row: ChangeRow, publishedInPass?: ReadonlySet<string>): Promise<SetPublishResult> {
     const path = row.change.path;
     const went = await this.publishFile(row, GITHUB_DID_NOT_ACCEPT, undefined, true, publishedInPass);
     switch (went.kind) {
@@ -103,6 +116,8 @@ export class PublishFlows {
       case "done":
         return { path, status: "done" };
       case "refused": {
+        const upgrade = parsePublishLimitUpgrade(went.result.body, 1);
+        if (upgrade) return { kind: "publish-limit", detail: upgrade };
         const body = (went.result.body ?? {}) as BlockedPublish & { blocked?: boolean };
         const reason = body.reason ?? this.host.refusal(went.result, row.doc, GITHUB_DID_NOT_ACCEPT);
         return { path, status: body.blocked ? "waiting" : "failed", reason };
@@ -112,41 +127,83 @@ export class PublishFlows {
     }
   }
 
+  private async notifyPublishLimit(result: Refused, needed = 1, handle?: OperationHandle): Promise<boolean> {
+    const upgrade = parsePublishLimitUpgrade(result.body, needed);
+    if (!upgrade) return false;
+    if (this.host.publishLimit) {
+      await this.host.publishLimit(upgrade, handle);
+    } else {
+      const copy = publishLimitModalCopy(upgrade, { noun: "note" });
+      await this.host.alert({ title: copy.title, description: copy.lead }, handle);
+    }
+    return true;
+  }
+
   private published(body: Record<string, unknown>): true {
     const words = body.alreadyMerged === true ? ALREADY_PUBLISHED : PUBLISHED_HERE;
     this.deps.dialogs.toast(words.title, words.description);
     return true;
   }
 
-  private async decide(row: ChangeRow, result: Refused, expectMain: string | null): Promise<Went | "moved"> {
+  private async decide(row: ChangeRow, result: Refused, expectMain: string | null, handle?: OperationHandle): Promise<Went | "moved"> {
+    if (await this.notifyPublishLimit(result, 1, handle)) return { kind: "stopped" };
     const body = (result.body ?? {}) as BlockedPublish & { blocked?: boolean };
     if (!body.blocked) {
       await this.host.alert({ title: PUBLISH_FAILED, description: this.host.refusal(result, row.doc, COULD_NOT_PUBLISH) });
       return { kind: "stopped" };
     }
     const decision = decideBlocked(body, false);
+    const modalSpec = {
+      kind: "publish" as const,
+      scope: row.group ? ("group" as const) : ("note" as const),
+      entities: row.group ? [`g:${row.group.id}`, ...row.group.files.map((file) => file.path)] : [row.change.path],
+    };
     if (decision.kind === "merge") {
-      if (!(await this.deps.dialogs.confirm({ title: decision.title, description: decision.description, confirmLabel: decision.confirm }))) return { kind: "stopped" };
+      if (
+        !(await withHandleModalConfirm(
+          handle,
+          this.deps.model.operations,
+          modalSpec,
+          () => this.deps.dialogs.confirm({ title: decision.title, description: decision.description, confirmLabel: decision.confirm }),
+          false,
+        ))
+      ) {
+        return { kind: "stopped" };
+      }
       const retry = await this.deps.review.publish(row.doc, false, expectMain);
       if (retry.ok) return { kind: "done", body: retry.body };
       if (retry.code === MAIN_MOVED) return "moved";
+      if (await this.notifyPublishLimit(retry, 1, handle)) return { kind: "stopped" };
       const again = (retry.body ?? {}) as BlockedPublish;
       await this.host.alert({ title: STILL_CANT_PUBLISH, description: again.reason ?? failure(retry, COULD_NOT_PUBLISH), href: again.prUrl ?? null, hrefLabel: VIEW_ON_GITHUB });
       return { kind: "stopped" };
     }
     if (decision.kind === "arm") {
-      const arm = await this.deps.dialogs.confirm({ title: decision.title, description: decision.description, confirmLabel: decision.confirm, cancelLabel: decision.cancel });
-      if (arm) await this.armPublish(row, body.pr ?? null, expectMain);
+      const arm = await withHandleModalConfirm(
+        handle,
+        this.deps.model.operations,
+        modalSpec,
+        () => this.deps.dialogs.confirm({ title: decision.title, description: decision.description, confirmLabel: decision.confirm, cancelLabel: decision.cancel }),
+        false,
+      );
+      if (arm) await this.armPublish(row, body.pr ?? null, expectMain, handle);
       return { kind: "stopped" };
     }
     if (decision.kind === "alert") await this.host.alert({ title: decision.title, description: decision.description ?? undefined, href: decision.href, hrefLabel: decision.hrefLabel });
     return { kind: "stopped" };
   }
 
-  private async armPublish(row: ChangeRow, pr: PrInfo | null, expectMain: string | null): Promise<void> {
+  private async armPublish(row: ChangeRow, pr: PrInfo | null, expectMain: string | null, handle?: OperationHandle): Promise<void> {
     const result = await this.deps.review.publish(row.doc, true, expectMain);
-    if (result.ok && result.body.autoPublish) return this.deps.dialogs.toast(AUTO_PUBLISH_HERE.title, AUTO_PUBLISH_HERE.description);
-    if (result.ok) return this.deps.dialogs.toast(PUBLISHED_HERE.title, PUBLISHED_HERE.description);
+    if (result.ok && result.body.autoPublish) {
+      this.host.quotaChanged?.();
+      return this.deps.dialogs.toast(AUTO_PUBLISH_HERE.title, AUTO_PUBLISH_HERE.description);
+    }
+    if (result.ok) {
+      this.host.quotaChanged?.();
+      return this.deps.dialogs.toast(PUBLISHED_HERE.title, PUBLISHED_HERE.description);
+    }
+    if (await this.notifyPublishLimit(result, 1, handle)) return;
     await this.host.alert({ title: AUTO_PUBLISH_FAILED, description: result.message || AUTO_PUBLISH_DECLINED, href: pr?.url ?? null, hrefLabel: VIEW_ON_GITHUB });
   }
 }

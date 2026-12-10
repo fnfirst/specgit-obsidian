@@ -10,6 +10,7 @@ import { isLostAnswerResult, type StepResult } from "../review/review-api";
 import { isLimited } from "./flow-helpers";
 import type { Sent } from "./flow-helpers";
 import { type ChangeRow, type ChangesModel, type Doing } from "./model";
+import { withModalConfirm } from "../status/op-wiring";
 import type { Dialogs, FlowDeps } from "./flow-deps";
 import type { SyncedAll } from "./member-sync";
 import type { ReadBacks } from "./read-back";
@@ -60,12 +61,14 @@ export interface GroupHost {
   readonly model: ChangesModel;
   readonly backs: ReadBacks;
   readonly meter: { writes: number };
-  busy<T>(work: () => Promise<T>, doing: Doing): Promise<T>;
+  busy<T>(work: () => Promise<T>, doing: Doing, opts?: { groupId?: string }): Promise<T>;
   alert(options: Parameters<Dialogs["alert"]>[0]): Promise<void>;
   syncAll(rows: readonly ChangeRow[], group: string): Promise<Sent | SyncedAll>;
   readonly memory: SentMemory;
   takeBranchText(row: ChangeRow): Promise<void>;
 }
+
+const groupPathsOf = (group: ChangeRow): string[] => [...new Set([...group.group!.files.map((file) => file.path), ...group.group!.overview.paths])];
 
 export const groupableRows = (rows: readonly ChangeRow[]): ChangeRow[] => rows.filter((row) => row.change.kind !== "renamed" && row.change.kind !== "deleted");
 
@@ -301,7 +304,9 @@ export class GroupFlows {
   }
 
   async addToGroup(group: ChangeRow, asked: readonly ChangeRow[]): Promise<GroupChange> {
-    return this.host.busy(async () => this.addRows(group.doc.repo, group.group!.id, group.unit.name, asked, false, group.group!.overview), { words: GROUP_BUSY_WORDS.add, paths: asked.map((row) => row.change.path) });
+    const groupId = `g:${group.group!.id}`;
+    const paths = [...new Set([...groupPathsOf(group), ...asked.map((row) => row.change.path)])];
+    return this.host.busy(async () => this.addRows(group.doc.repo, group.group!.id, group.unit.name, asked, false, group.group!.overview), { words: GROUP_BUSY_WORDS.add, paths }, { groupId });
   }
 
   private async addRows(repo: string, id: string, name: string, asked: readonly ChangeRow[], quiet = false, fallbackOverview?: GroupOverview): Promise<GroupChange> {
@@ -368,7 +373,7 @@ export class GroupFlows {
         this.host.model.change({ kind: "gone", prNumbers: [], paths: [doc.path], groupIds: [], branches: [""] });
       }
       return { ok: true };
-    }, { words: GROUP_BUSY_WORDS.remove, paths: [path] });
+    }, { words: GROUP_BUSY_WORDS.remove, paths: [...new Set([path, ...groupPathsOf(group)])] }, { groupId: `g:${group.group!.id}` });
   }
 
   private async vaultSent(group: ChangeRow): Promise<{ path: string; sha: string }[]> {
@@ -388,11 +393,26 @@ export class GroupFlows {
     const unsent = await this.vaultSent(group);
     const dry = unsent.length > 0 ? await this.host.deps.review.group(repo, "ungroup", { id, unsent, dryRun: true }) : null;
     const preview = dry?.ok && typeof dry.body.unsent === "number" && typeof dry.body.own === "number" ? { unsent: dry.body.unsent, own: dry.body.own } : null;
+    const entities = [`g:${id}`, ...groupPathsOf(group)];
     if (preview !== null && preview.unsent > 0) {
-      if (!(await this.host.deps.dialogs.confirm({ title: ungroupTitle(overview.name), description: ungroupUnsentConfirm(preview), confirmLabel: "Ungroup" }))) return { ok: false };
+      const ok = await withModalConfirm(
+        this.host.model.operations,
+        { kind: "group-ungroup", scope: "group", entities },
+        () => this.host.deps.dialogs.confirm({ title: ungroupTitle(overview.name), description: ungroupUnsentConfirm(preview), confirmLabel: "Ungroup" }),
+        false,
+      );
+      if (!ok) return { ok: false };
     } else {
       const long = endingConfirm(files.length);
-      if (long !== null && !(await this.host.deps.dialogs.confirm({ title: `Take apart ${overview.name}?`, description: long, confirmLabel: "Take apart" }))) return { ok: false };
+      if (long !== null) {
+        const ok = await withModalConfirm(
+          this.host.model.operations,
+          { kind: "group-ungroup", scope: "group", entities },
+          () => this.host.deps.dialogs.confirm({ title: `Take apart ${overview.name}?`, description: long, confirmLabel: "Take apart" }),
+          false,
+        );
+        if (!ok) return { ok: false };
+      }
     }
     const wasChecked = this.host.model.isSelected(unitKey(group.unit));
     return this.host.busy(async () => {
@@ -412,7 +432,7 @@ export class GroupFlows {
       if (released) this.host.model.change(released);
       this.forgetReviewsOfUnsent(files, body);
       return { ok: true, ungrouped: body };
-    }, { words: GROUP_BUSY_WORDS.ungroup, paths: files.map((file) => file.path) });
+    }, { words: GROUP_BUSY_WORDS.ungroup, paths: groupPathsOf(group) }, { groupId: `g:${id}` });
   }
 
   private forgetReviewsOfUnsent(files: readonly { path: string }[], answer: UngroupAnswer): void {
@@ -426,13 +446,20 @@ export class GroupFlows {
 
   async stopEnding(group: ChangeRow): Promise<GroupChange> {
     const id = group.group!.id;
-    const stopped = await this.host.deps.review.group(group.doc.repo, "stop", { id });
-    if (stopped.ok) {
-      this.stopGen.set(id, (this.stopGen.get(id) ?? 0) + 1);
-      this.host.model.change({ kind: "endingStopped", id });
-    }
-    void this.host.model.refresh({ fresh: true });
-    return stopped.ok ? { ok: true } : this.groupFailed(stopped.message, stopped.code, stopped.body);
+    const entities = [`g:${id}`, ...groupPathsOf(group)];
+    const run = await this.host.model.operations.run(
+      { kind: "group-stop", scope: "group", entities, label: GROUP_BUSY_WORDS.stop, source: "user", phase: "executing" },
+      async () => {
+        const stopped = await this.host.deps.review.group(group.doc.repo, "stop", { id });
+        if (stopped.ok) {
+          this.stopGen.set(id, (this.stopGen.get(id) ?? 0) + 1);
+          this.host.model.change({ kind: "endingStopped", id });
+        }
+        void this.host.model.refresh({ fresh: true });
+        return stopped.ok ? { ok: true as const } : this.groupFailed(stopped.message, stopped.code, stopped.body);
+      },
+    );
+    return run.started ? run.value : { ok: false };
   }
 
   async renameGroup(group: ChangeRow, name: string): Promise<GroupChange> {
@@ -441,16 +468,16 @@ export class GroupFlows {
       if (!renamed.ok) return this.groupFailed(renamed.message, renamed.code, renamed.body);
       this.host.model.change({ kind: "renamed", id: group.group!.id, name });
       return { ok: true };
-    }, { words: GROUP_BUSY_WORDS.rename, paths: [] });
+    }, { words: GROUP_BUSY_WORDS.rename, paths: groupPathsOf(group) }, { groupId: `g:${group.group!.id}` });
   }
 
   async resolveGroup(group: ChangeRow, pick: "mine" | "theirs"): Promise<GroupChange> {
-    const { id, overview, members, files } = group.group!;
+    const { id, overview, members } = group.group!;
     return this.host.busy(async () => {
       const settled = await this.host.deps.review.group(group.doc.repo, "resolve", { id, resolve: pick });
       if (!settled.ok) return this.refused(settled);
       if (pick === "theirs") for (const row of members.filter((member) => overview.holdPaths.includes(member.change.path))) await this.host.takeBranchText(row);
       return { ok: true };
-    }, { words: GROUP_BUSY_WORDS.resolve, paths: files.map((file) => file.path) });
+    }, { words: GROUP_BUSY_WORDS.resolve, paths: groupPathsOf(group) }, { groupId: `g:${id}` });
   }
 }

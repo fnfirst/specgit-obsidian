@@ -2,7 +2,8 @@ import { Budget } from "../disk/diff";
 import { hasBom, stripBom, toLf } from "../disk/line-endings";
 import { buildReviewRequest, mergeFile } from "../disk/structured-merge";
 import { noteName } from "../mapping";
-import { CATCH_UP, type CatchUpPreview } from "../shared/review-flow";
+import { CATCH_UP, type CatchUpPreview, type OperationHandle, type OperationSource } from "../shared/review-flow";
+import { withHandleModalConfirm } from "../status/op-wiring";
 import { CATCH_UP_HERE } from "../review/words";
 import type { Dialogs, FlowDeps } from "./flow-deps";
 import { failure, UNREADABLE, type Sent } from "./flow-helpers";
@@ -19,7 +20,7 @@ export interface CatchUpHost {
   readonly deps: FlowDeps;
   readonly model: ChangesModel;
   readonly memory: SentMemory;
-  busy<T>(work: () => Promise<T>, doing: Doing): Promise<T>;
+  busy<T>(work: (handle: OperationHandle) => Promise<T>, doing: Doing, opts?: { source?: OperationSource; handle?: OperationHandle }): Promise<T>;
   alert(options: Parameters<Dialogs["alert"]>[0]): Promise<void>;
   send(row: ChangeRow, options: { toReview?: boolean; afresh?: boolean }): Promise<Sent>;
   syncMember(row: ChangeRow): Promise<Sent | SyncedAll>;
@@ -32,6 +33,8 @@ export interface CatchUpAsked {
   landed?: (took: boolean) => void;
   conflicted?: () => void;
   groupBranch?: string;
+  source?: OperationSource;
+  handle?: OperationHandle;
 }
 
 const UP_TO_DATE_TRIES = 4;
@@ -51,27 +54,48 @@ export class CatchUpFlows {
   }
 
   async settleFromMain(row: ChangeRow, options: CatchUpAsked = {}): Promise<boolean> {
-    if (await this.unsavedText(row.change.path)) {
-      this.deps.dialogs.toast(SAVE_FIRST);
-      return false;
+    const ownedHandle =
+      options.handle === undefined
+        ? this.host.model.operations.tryStart({
+            kind: "catch-up",
+            scope: "note",
+            entities: [row.change.path],
+            label: CATCH_UP_HERE.busy,
+            source: options.source ?? "user",
+            phase: "executing",
+          })
+        : null;
+    if (options.handle === undefined && ownedHandle === null) return false;
+    const handle = options.handle ?? ownedHandle!;
+    const nextOptions: CatchUpAsked = { ...options, handle };
+    try {
+      if (await this.unsavedText(row.change.path)) {
+        this.deps.dialogs.toast(SAVE_FIRST);
+        return false;
+      }
+      const preview = await this.preview(row.doc);
+      if (preview?.kind === "behind") return await this.catchUp(row, preview, nextOptions);
+      return options.groupBranch === undefined
+        ? await this.catchUpWithMain(row, nextOptions)
+        : await this.settleInline(row, options.groupBranch, nextOptions);
+    } finally {
+      ownedHandle?.finish();
     }
-    const preview = await this.preview(row.doc);
-    if (preview?.kind === "behind") return this.catchUp(row, preview, options);
-    return options.groupBranch === undefined ? this.catchUpWithMain(row) : this.settleInline(row, options.groupBranch, options);
   }
 
   async unsavedText(path: string): Promise<boolean> {
     return this.deps.phaseOf(path) === "live" && (await this.deps.vault.hasUnsavedText(path));
   }
 
-  async catchUpWithMain(row: ChangeRow): Promise<boolean> {
+  async catchUpWithMain(row: ChangeRow, options: CatchUpAsked = {}): Promise<boolean> {
     const doing = { words: CATCH_UP_HERE.busy, paths: [row.change.path] };
-    if (row.entry === null) return this.host.busy(() => this.catchUpVault(row), doing);
+    const busyOpts = { ...(options.source ? { source: options.source } : {}), ...(options.handle ? { handle: options.handle } : {}) };
+    if (row.entry === null) return this.host.busy((handle) => this.catchUpVault(row, handle), doing, busyOpts);
     return this.host.busy(async () => {
       const sent = await this.host.send(row, { afresh: true });
       if ("held" in sent) return false;
       if (!sent.ok) {
-        await this.deps.dialogs.alert({ title: CATCH_UP_HERE.failed, description: sent.message });
+        await this.host.alert({ title: CATCH_UP_HERE.failed, description: sent.message });
         return false;
       }
       this.host.model.resolved(row.change.path, { ...(sent.commit === undefined ? {} : { head: sent.commit }), ...(sent.expectMain === null ? {} : { mainBlob: sent.expectMain }) });
@@ -79,17 +103,17 @@ export class CatchUpFlows {
       const said = sent.inVault === false ? CATCH_UP_HERE.doneInReview : CATCH_UP_HERE.done;
       this.deps.dialogs.toast(said.title, said.description);
       return true;
-    }, doing);
+    }, doing, busyOpts);
   }
 
-  private async catchUpVault(row: ChangeRow): Promise<boolean> {
+  private async catchUpVault(row: ChangeRow, handle?: OperationHandle): Promise<boolean> {
     const mine = await this.deps.readText(row.change.path);
     const main = await this.deps.gitFile(row.doc);
     if (mine === null || main.kind !== "file") {
       await this.host.alert({ title: CATCH_UP_HERE.failed, description: main.kind === "absent" ? `${noteName(row.change.path)} is no longer on GitHub, so there is nothing to catch up with.` : UNREADABLE(noteName(row.change.path)) });
       return false;
     }
-    const merged = await mergedWith(this.deps, row, mine, main.text);
+    const merged = await mergedWith(this.deps, row, mine, main.text, undefined, "github", handle);
     if (merged === null) return false;
     if (!(await this.host.memory.writeAndRemember(row.change.path, mine, merged, null, main.sha))) {
       this.deps.dialogs.toast(CATCH_UP_HERE.leftAsWas.title, CATCH_UP_HERE.leftAsWas.description);
@@ -119,8 +143,18 @@ export class CatchUpFlows {
   }
 
   async catchUp(row: ChangeRow, preview: Behind, options: CatchUpAsked = {}): Promise<boolean> {
-    if (preview.submitted && !options.asked && !(await this.deps.dialogs.confirm({ title: CATCH_UP.confirm.title, description: CATCH_UP.confirm.description, confirmLabel: CATCH_UP.confirm.confirmLabel }))) return false;
-    return this.host.busy(async () => {
+    if (preview.submitted && !options.asked) {
+      const confirmed = await withHandleModalConfirm(
+        options.handle,
+        this.host.model.operations,
+        { kind: "catch-up", scope: "note", entities: [row.change.path] },
+        () => this.deps.dialogs.confirm({ title: CATCH_UP.confirm.title, description: CATCH_UP.confirm.description, confirmLabel: CATCH_UP.confirm.confirmLabel }),
+        false,
+      );
+      if (!confirmed) return false;
+    }
+    const busyOpts = { ...(options.source ? { source: options.source } : {}), ...(options.handle ? { handle: options.handle } : {}) };
+    return this.host.busy(async (handle) => {
       const sent = await this.host.send(row, { toReview: true, afresh: true });
       if ("held" in sent) return false;
       if (!sent.ok) {
@@ -128,10 +162,10 @@ export class CatchUpFlows {
         return false;
       }
       const mine = (await this.deps.readText(row.change.path)) ?? "";
-      const merged = preview.merge === "clean" ? await this.commitClean(row, preview, options) : await this.commitChosen(row, preview, mine, options.picked);
+      const merged = preview.merge === "clean" ? await this.commitClean(row, preview, mine, options, handle) : await this.commitChosen(row, preview, mine, options.picked, handle);
       if (merged === null) return false;
       return this.land(row, preview.mainBlob, mine, merged, options);
-    }, { words: CATCH_UP_HERE.busy, paths: [row.change.path] });
+    }, { words: CATCH_UP_HERE.busy, paths: [row.change.path] }, busyOpts);
   }
 
   private async land(row: ChangeRow, mainBlob: string, mine: string, merged: { text: string; summary: string; commit?: string }, options: CatchUpAsked): Promise<boolean> {
@@ -159,7 +193,8 @@ export class CatchUpFlows {
 
   private async settleInline(row: ChangeRow, groupBranch: string, options: CatchUpAsked): Promise<boolean> {
     const doing = { words: CATCH_UP_HERE.busy, paths: [row.change.path] };
-    return this.host.busy(async () => {
+    const busyOpts = { ...(options.source ? { source: options.source } : {}), ...(options.handle ? { handle: options.handle } : {}) };
+    return this.host.busy(async (handle) => {
       const main = await this.deps.gitFile(row.doc);
       if ((await this.deps.readText(row.change.path)) === null || main.kind !== "file") {
         await this.host.alert({ title: CATCH_UP_HERE.failed, description: main.kind === "absent" ? `${noteName(row.change.path)} is no longer on GitHub, so there is nothing to catch up with.` : UNREADABLE(noteName(row.change.path)) });
@@ -190,20 +225,23 @@ export class CatchUpFlows {
         return this.land(row, main.sha, mine, { text: result.source, summary: result.changes?.summary ?? "", ...(commit ? { commit } : {}) }, options);
       }
       if (result.kind === "conflicts" && typeof result.base === "string") {
-        const merged = await this.commitChosen(row, { base: result.base }, mine, options.picked);
+        const merged = await this.commitChosen(row, { base: result.base }, mine, options.picked, handle);
         return merged === null ? false : this.land(row, main.sha, mine, merged, options);
       }
       await this.host.alert({ title: CATCH_UP_HERE.failed, description: CATCH_UP.failedBody });
       return false;
-    }, doing);
+    }, doing, busyOpts);
   }
 
-  private async commitClean(row: ChangeRow, preview: Behind, options: CatchUpAsked): Promise<{ text: string; summary: string; commit?: string } | null> {
+  private async commitClean(row: ChangeRow, preview: Behind, mine: string, options: CatchUpAsked, handle?: OperationHandle): Promise<{ text: string; summary: string; commit?: string } | null> {
     const done = await this.deps.review.catchUp(row.doc, preview.mainBlob);
-    const result = done.ok ? (done.body.result as { kind?: string; source?: string; commitSha?: string; changes?: { summary: string } } | undefined) : undefined;
+    const result = done.ok ? (done.body.result as { kind?: string; base?: string; source?: string; commitSha?: string; changes?: { summary: string } } | undefined) : undefined;
     if (result?.kind === "conflicts") {
-      options.conflicted?.();
-      return null;
+      if (options.conflicted) {
+        options.conflicted();
+        return null;
+      }
+      return this.commitChosen(row, { base: typeof result.base === "string" && result.base !== "" ? result.base : preview.base }, mine, options.picked, handle);
     }
     if (!done.ok || !result || result.kind !== "caught_up" || result.source === undefined) {
       await this.host.alert({ title: result?.kind === "main_moved" ? CATCH_UP.toastMoved.title : CATCH_UP_HERE.failed, description: result?.kind === "main_moved" ? CATCH_UP.toastMoved.description : done.ok ? CATCH_UP.failedBody : failure(done, CATCH_UP.failedBody) });
@@ -213,7 +251,7 @@ export class CatchUpFlows {
     return { text: result.source, summary: result.changes?.summary ?? "", ...(commit ? { commit } : {}) };
   }
 
-  private async commitChosen(row: ChangeRow, preview: Pick<Behind, "base">, mine: string, picked?: () => void): Promise<{ text: string; summary: string; commit?: string } | null> {
+  private async commitChosen(row: ChangeRow, preview: Pick<Behind, "base">, mine: string, picked?: () => void, handle?: OperationHandle): Promise<{ text: string; summary: string; commit?: string } | null> {
     const review = await this.deps.review.status(row.doc);
     const ours = review?.reviewBranch;
     const seen = ours ? await this.deps.review.mergePreview(row.doc, ours, preview.base) : null;
@@ -223,7 +261,13 @@ export class CatchUpFlows {
     }
     const body = seen.body as { baseSource: string; theirsSource: string; oursTipSha: string; theirsTipSha: string };
     const merged = mergeFile(row.change.path, stripBom(toLf(body.baseSource)), stripBom(toLf(mine)), stripBom(toLf(body.theirsSource)), this.deps.budget?.() ?? new Budget(400));
-    const chosen = await this.deps.chooseWhatToKeep(buildReviewRequest(row.change.path, merged.review, { other: "github", signal: new AbortController().signal }));
+    const chosen = await withHandleModalConfirm(
+      handle,
+      this.host.model.operations,
+      { kind: "choose", scope: "note", entities: [row.change.path] },
+      () => this.deps.chooseWhatToKeep(buildReviewRequest(row.change.path, merged.review, { other: "github", signal: new AbortController().signal })),
+      null,
+    );
     if (chosen === null) return null;
     picked?.();
     const styled = inRepoEndings(chosen, body.theirsSource);

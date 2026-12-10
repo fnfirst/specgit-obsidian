@@ -57,6 +57,12 @@
   align-items: center;
   min-height: 44px;
 }
+.sp-coarse .sp-quota-trigger,
+.sp-coarse .sp-quota-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+}
 .sp-coarse .sp-more {
   opacity: 1;
   color: var(--sp-muted);
@@ -273,6 +279,12 @@
     align-items: center;
     min-height: 44px;
   }
+  .sp-root .sp-quota-trigger,
+  .sp-root .sp-quota-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
   .sp-root .sp-more {
     opacity: 1;
     color: var(--sp-muted);
@@ -442,7 +454,7 @@
 .sp-coarse .sp-btn:active:not(:disabled):not([aria-disabled="true"]),
 .sp-coarse .sp-menu-item:active,
 .sp-coarse .sp-chip-btn:active,
-.sp-coarse .sp-chip-add:active:not(:disabled),
+.sp-coarse .sp-chip-add:active:not([aria-disabled="true"]),
 .sp-coarse .sp-pill-step:active,
 .sp-coarse .sp-more:active,
 .sp-coarse .sp-icon-button:active,
@@ -464,7 +476,7 @@
   .sp-root .sp-btn:active:not(:disabled):not([aria-disabled="true"]),
   .sp-root .sp-menu-item:active,
   .sp-root .sp-chip-btn:active,
-  .sp-root .sp-chip-add:active:not(:disabled),
+  .sp-root .sp-chip-add:active:not([aria-disabled="true"]),
   .sp-root .sp-pill-step:active,
   .sp-root .sp-more:active,
   .sp-root .sp-icon-button:active,

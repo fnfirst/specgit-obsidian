@@ -1,7 +1,7 @@
 import { BUSY_WORDS, CATCH_UP, GROUP_BUSY_WORDS, STATUS_CARD, STATUS_DOING, STATUS_RUNNING, type StatusRunning } from "../review-flow";
 import type { PanelAction, StatusDoing, StatusTarget } from "./types";
 
-export const PANEL_SETTLE_MS = 300;
+export const PANEL_ARRIVE_MS = 300;
 
 export const inNote = (target: StatusTarget, base: string): boolean => target === base || target.startsWith(`${base}:`);
 
@@ -63,7 +63,10 @@ function wordsOf(action: PanelAction): ActionWords {
         case "discard":
           return DISCARDING;
         case "catch-up":
+        case "choose":
           return { later: CATCH_UP.busy };
+        case "resolve":
+          return { later: STATUS_DOING.saving };
         case "add-reviewer":
           return { later: BUSY_WORDS["ask-review"] };
         default:
@@ -78,6 +81,7 @@ function wordsOf(action: PanelAction): ActionWords {
         case "stop-review":
           return { later: GROUP_BUSY_WORDS.abandon };
         case "catch-up":
+        case "choose":
           return { later: CATCH_UP.busy };
         case "add-reviewer":
           return { later: BUSY_WORDS["ask-review"] };
@@ -94,6 +98,7 @@ function wordsOf(action: PanelAction): ActionWords {
         case "move-to-trash":
           return DISCARDING;
         case "catch-up":
+        case "choose":
           return { later: CATCH_UP.busy };
         default:
           return {};
@@ -148,6 +153,16 @@ export function notesOf(action: PanelAction): readonly string[] | undefined {
       return undefined;
   }
 }
+
+export const startsStep = (action: PanelAction): boolean =>
+  action.type !== "rename-group" &&
+  (doingOf(action) !== null ||
+    wordsOf(action).later !== undefined ||
+    action.type === "retry" ||
+    (action.type === "show-changes" && action.on) ||
+    (action.type === "pinned" && (action.action === "disconnect" || action.action === "propose" || action.action === "add-reviewer")) ||
+    (action.type === "row" && action.action === "join") ||
+    (action.type === "fold" && (action.id === "deleted" || action.id === "offered")));
 
 export const wordsAfterDialog = (action: PanelAction): string | undefined => wordsOf(action).later;
 

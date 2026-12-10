@@ -21,17 +21,34 @@ function isValidCanvasJson(text: string): boolean {
   }
 }
 
-export function layoutShas(text: string): Set<string> {
+export function* layoutTexts(text: string): Generator<string> {
   const lf = (text.startsWith(BOM) ? text.slice(1) : text).replace(/\r\n/g, "\n");
   const core = lf.replace(/\n+$/, "");
   const tails = core === "" ? [""] : opensUnclosedFence(lf) ? [lf.slice(core.length)] : ["", "\n", "\n\n"];
-  const shas = new Set<string>();
   for (const bom of ["", BOM]) {
     for (const eol of ["lf", "crlf"] as const) {
-      for (const tail of tails) shas.add(gitBlobShaOfText(bom + withEol(core + tail, eol)));
+      for (const tail of tails) yield bom + withEol(core + tail, eol);
     }
   }
+}
+
+export function layoutShas(text: string): Set<string> {
+  const shas = new Set<string>();
+  for (const layout of layoutTexts(text)) shas.add(gitBlobShaOfText(layout));
   return shas;
+}
+
+export function* cleanFileTexts(text: string): Generator<string> {
+  const given: string[] = [];
+  const fresh = (candidate: string): boolean => !given.some((one) => one === candidate) && given.push(candidate) > 0;
+  if (fresh(text)) yield text;
+  const lf = (text.startsWith(BOM) ? text.slice(1) : text).replace(/\r\n?/g, "\n");
+  for (const bom of ["", BOM]) {
+    if (fresh(bom + lf)) yield bom + lf;
+    const crlf = bom + lf.replace(/\n/g, "\r\n");
+    if (fresh(crlf)) yield crlf;
+  }
+  for (const layout of layoutTexts(text)) if (fresh(layout)) yield layout;
 }
 
 const hasFrontMatter = (text: string): boolean => /^---[ \t]*\r?\n/.test(text.replace(/^\uFEFF/, ""));

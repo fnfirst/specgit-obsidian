@@ -1,6 +1,7 @@
 import { STATUS_SUBMIT_STEP, statusOpenComments } from "../review-flow";
+import { controlFor, entityBlocked, expandEntities } from "./command-state";
 import { CloseIcon } from "./icons";
-import { buttonsOff, DoBtn, doingFor, DoingPill, Face, type Ctx } from "./shared";
+import { ActionBtn, DoBtn, doingFor, DoingPill, Face, type Ctx } from "./shared";
 import type { StatusReviewer } from "./types";
 
 export function SubmitStep({
@@ -21,7 +22,12 @@ export function SubmitStep({
   onSubmit: () => void;
 }) {
   const warning = statusOpenComments(openComments, documents, ctx.noun);
-  const addingReviewer = doingFor(ctx, "reviewers");
+  const stepEntities = expandEntities(ids, ctx.groupMembers);
+  const submitState = controlFor(ctx.operations, { kind: "submit", scope: "note", entities: stepEntities, targets: ["step"], offline: ctx.offline, readOnly: ctx.readOnly });
+  const addReviewerState = controlFor(ctx.operations, { kind: "add-reviewer", scope: "note", entities: stepEntities, targets: ["reviewers"], offline: ctx.offline, readOnly: ctx.readOnly });
+  const addingReviewer = addReviewerState.label ?? doingFor(ctx, "reviewers");
+  const stepLocked = submitState.disabled || entityBlocked(ctx.operations, stepEntities, ctx.offline, ctx.readOnly);
+  const backLocked = submitState.busy || addReviewerState.busy || entityBlocked(ctx.operations, stepEntities, false, false);
   return (
     <div className="sp-footer sp-step" data-testid="sp-footer">
       <div className="sp-step-title">{STATUS_SUBMIT_STEP.title(documents, ctx.noun)}</div>
@@ -32,24 +38,24 @@ export function SubmitStep({
           <span key={one.login} className="sp-chip">
             <Face login={one.login} url={one.avatarUrl} />
             <span>{one.login}</span>
-            <button type="button" className="sp-icon-button" aria-label={STATUS_SUBMIT_STEP.remove(one.login)} disabled={buttonsOff(ctx)} onClick={() => ctx.act({ type: "remove-reviewer", login: one.login })}>
+            <ActionBtn className="sp-icon-button" aria-label={STATUS_SUBMIT_STEP.remove(one.login)} off={stepLocked} onPress={() => ctx.act({ type: "remove-reviewer", login: one.login })}>
               <CloseIcon />
-            </button>
+            </ActionBtn>
           </span>
         ))}
         {addingReviewer ? (
           <DoingPill words={addingReviewer} />
         ) : (
-          <button type="button" className="sp-chip sp-chip-add" disabled={buttonsOff(ctx)} onClick={() => ctx.act({ type: "add-reviewer", ids })}>
+          <ActionBtn className="sp-chip sp-chip-add" off={addReviewerState.disabled} onPress={() => ctx.act({ type: "add-reviewer", ids })}>
             {STATUS_SUBMIT_STEP.add}
-          </button>
+          </ActionBtn>
         )}
       </div>
       <div className="sp-footer-buttons">
-        <button type="button" className="sp-btn" onClick={onBack}>
+        <ActionBtn className="sp-btn" off={backLocked} onPress={onBack}>
           {STATUS_SUBMIT_STEP.back}
-        </button>
-        <DoBtn className="sp-btn sp-primary" doing={doingFor(ctx, "step")} disabled={buttonsOff(ctx)} onPress={onSubmit}>
+        </ActionBtn>
+        <DoBtn className="sp-btn sp-primary" doing={submitState.label ?? doingFor(ctx, "step")} disabled={submitState.disabled} onPress={onSubmit}>
           {STATUS_SUBMIT_STEP.submit}
         </DoBtn>
       </div>

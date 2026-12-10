@@ -1,4 +1,5 @@
 import type { Dialogs } from "../changes/flow-deps";
+import { ACCESS_LOST_WORDS } from "../shared/review-flow";
 import { type DocumentRef, isRepoFile, noteName, type Place } from "../mapping";
 import { placeWords } from "../pick/words";
 import { isNotLive, NOT_CONNECTED, type StatusBoard } from "../status";
@@ -20,6 +21,7 @@ export interface FlowDeps {
   applyPendingOfflineRename?: (path: string) => Promise<string | null>;
   choose: Dialogs["choose"];
   hasUnsentEdits(path: string): boolean;
+  accessLost(): boolean;
 }
 
 export const NOT_STARTED_MS = 15_000;
@@ -43,6 +45,7 @@ export class NoteFlows {
   constructor(private readonly deps: FlowDeps) {}
 
   async connect(path: string): Promise<Ended> {
+    if (this.deps.accessLost()) return this.refuse(ACCESS_LOST_WORDS);
     let target = path;
     const initial = this.deps.placeOf(target);
     if (initial.kind !== "note") return this.refuse(placeWords(initial, this.deps.linked()));
@@ -63,6 +66,7 @@ export class NoteFlows {
     if (this.deps.status.phaseOf(target) === "live") return "live";
     await this.deps.ensureOpen(target);
     return new Promise<Ended>((resolve) => {
+      let sawJoining = this.deps.status.phaseOf(target) === "joining";
       const end = (ended: Ended): void => {
         stopStatus();
         stopChoice();
@@ -71,8 +75,10 @@ export class NoteFlows {
       };
       const settle = (): void => {
         const phase = this.deps.status.phaseOf(target);
+        if (phase === "joining") sawJoining = true;
         if (phase === "live") end("live");
         else if (!this.deps.connections.wants(doc)) end("withdrawn");
+        else if (sawJoining && phase === "local") end("withdrawn");
         else if (isNotLive(phase)) end("failed");
       };
       const stopStatus = this.deps.status.subscribe(settle);

@@ -18,6 +18,7 @@ import {
 import type { Dialogs, FlowDeps } from "./flow-deps";
 import { failure } from "./flow-helpers";
 import type { ChangeRow, Doing } from "./model";
+import { withModalConfirm } from "../status/op-wiring";
 
 export interface ApproveHost {
   readonly deps: FlowDeps;
@@ -35,24 +36,37 @@ export class ApproveFlows {
     const rows = await this.host.readUnits(asked);
     if (rows.length === 0) return [];
     const words = this.confirmWords(rows);
-    const ok = await this.host.deps.dialogs.confirm({ title: words.title, description: words.description, confirmLabel: words.confirm });
+    const paths = this.pathsOf(rows);
+    const ok = await withModalConfirm(
+      this.host.deps.model.operations,
+      { kind: "approve", scope: rows.some((row) => row.group !== undefined) ? "group" : "note", entities: this.entitiesOf(rows, paths) },
+      () => this.host.deps.dialogs.confirm({ title: words.title, description: words.description, confirmLabel: words.confirm }),
+      false,
+    );
     if (!ok) return [];
-    return this.host.busy(() => this.each(rows, "approve", undefined, APPROVE_FAILED), { words: BUSY_WORDS.approve, paths: this.pathsOf(rows), kind: "approve" });
+    return this.host.busy(() => this.each(rows, "approve", undefined, APPROVE_FAILED), { words: BUSY_WORDS.approve, paths, kind: "approve" });
   }
 
   async askForChanges(asked: readonly ChangeRow[]): Promise<ItemOutcome[]> {
     const rows = await this.host.readUnits(asked);
     if (rows.length === 0) return [];
-    const note = await this.host.deps.dialogs.askNote({
-      title: ASK_CHANGES_PROMPT.title,
-      description: ASK_CHANGES_PROMPT.description,
-      label: ASK_CHANGES_PROMPT.label,
-      placeholder: ASK_CHANGES_PROMPT.placeholder,
-      confirmLabel: ASK_CHANGES_PROMPT.confirm,
-      required: ASK_CHANGES_PROMPT.required,
-    });
+    const paths = this.pathsOf(rows);
+    const note = await withModalConfirm(
+      this.host.deps.model.operations,
+      { kind: "ask-changes", scope: rows.some((row) => row.group !== undefined) ? "group" : "note", entities: this.entitiesOf(rows, paths) },
+      () =>
+        this.host.deps.dialogs.askNote({
+          title: ASK_CHANGES_PROMPT.title,
+          description: ASK_CHANGES_PROMPT.description,
+          label: ASK_CHANGES_PROMPT.label,
+          placeholder: ASK_CHANGES_PROMPT.placeholder,
+          confirmLabel: ASK_CHANGES_PROMPT.confirm,
+          required: ASK_CHANGES_PROMPT.required,
+        }),
+      null,
+    );
     if (note === null) return [];
-    return this.host.busy(() => this.each(rows, "request_changes", note, ASK_CHANGES_FAILED), { words: BUSY_WORDS["ask-changes"], paths: this.pathsOf(rows) });
+    return this.host.busy(() => this.each(rows, "request_changes", note, ASK_CHANGES_FAILED), { words: BUSY_WORDS["ask-changes"], paths });
   }
 
   private autoMerges(row: ChangeRow): boolean {
@@ -61,6 +75,10 @@ export class ApproveFlows {
 
   private pathsOf(rows: readonly ChangeRow[]): string[] {
     return rows.flatMap((row) => this.host.filesOf(row).map((file) => file.change.path));
+  }
+
+  private entitiesOf(rows: readonly ChangeRow[], paths: readonly string[]): string[] {
+    return [...new Set([...rows.flatMap((row) => (row.group ? [`g:${row.group.id}`] : [])), ...paths])];
   }
 
   private confirmWords(rows: readonly ChangeRow[]): { title: string; description: string; confirm: string } {

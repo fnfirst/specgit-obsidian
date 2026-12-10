@@ -2,6 +2,8 @@ import type { ReviewSide } from "../editor/services";
 import { Budget } from "../disk/diff";
 import { hasBom, stripBom, toLf } from "../disk/line-endings";
 import { buildReviewRequest, mergeFile } from "../disk/structured-merge";
+import type { OperationHandle } from "../shared/review-flow";
+import { withHandleModalConfirm, withNestedModal } from "../status/op-wiring";
 import type { FlowDeps } from "./flow-deps";
 import type { ChangeRow } from "./model";
 
@@ -25,14 +27,18 @@ async function baseText(deps: FlowDeps, row: ChangeRow, given: MergeBase | undef
   return given === undefined && sha === null ? null : undefined;
 }
 
-export async function mergedWith(deps: FlowDeps, row: ChangeRow, mine: string, theirs: string, given?: MergeBase, other: ReviewSide = "github"): Promise<string | null> {
+export async function mergedWith(deps: FlowDeps, row: ChangeRow, mine: string, theirs: string, given?: MergeBase, other: ReviewSide = "github", handle?: OperationHandle): Promise<string | null> {
   const base = await baseText(deps, row, given);
   if (base === undefined) return null;
   const merged = mergeFile(row.change.path, base === null ? null : stripBom(toLf(base)), stripBom(toLf(mine)), stripBom(toLf(theirs)), deps.budget?.() ?? new Budget(400));
+  const ask = () => deps.chooseWhatToKeep(buildReviewRequest(row.change.path, merged.review, { other, signal: new AbortController().signal }));
+  const spec = { kind: "choose" as const, scope: "note" as const, entities: [row.change.path] };
   const resolved =
     merged.kind === "clean"
       ? merged.text
-      : await deps.chooseWhatToKeep(buildReviewRequest(row.change.path, merged.review, { other, signal: new AbortController().signal }));
+      : handle
+        ? await withHandleModalConfirm(handle, deps.model.operations, spec, ask, null)
+        : await withNestedModal(deps.model.operations, spec, ask, null);
   if (resolved === null) return null;
   return resolved !== "" && hasBom(mine) && !hasBom(resolved) ? `\uFEFF${resolved}` : resolved;
 }

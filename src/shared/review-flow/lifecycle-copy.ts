@@ -198,12 +198,39 @@ export const setSubmitTitle = (count: number): string => `Submit ${count} ${coun
 export interface PublishQuota {
   limit: number | null;
   used: number;
+  period?: "week" | "month";
+  resetAt?: number;
+  ownerLogin?: string;
+  ownerKind?: "user" | "organization";
+  canManageBilling?: boolean;
 }
 
-export function publishQuotaSentence(count: number, quota?: PublishQuota | null): string {
+export function formatPublishResetCountdown(resetAt: number, now: number = Date.now()): string {
+  const ms = resetAt - now;
+  if (!Number.isFinite(ms) || ms < 60_000) return "soon";
+  const days = Math.floor(ms / 86_400_000);
+  const hours = Math.floor((ms % 86_400_000) / 3_600_000);
+  const minutes = Math.floor((ms % 3_600_000) / 60_000);
+  if (days >= 1) return hours > 0 ? `in ${days}d ${hours}h` : `in ${days}d`;
+  if (hours >= 1) return minutes > 0 ? `in ${hours}h ${minutes}m` : `in ${hours}h`;
+  return `in ${minutes}m`;
+}
+
+export function publishResetLabel(resetAt?: number, now: number = Date.now()): string {
+  if (resetAt !== undefined && Number.isFinite(resetAt)) {
+    return `Resets ${formatPublishResetCountdown(resetAt, now)}`;
+  }
+  return "Resets Monday";
+}
+
+export function publishQuotaSentence(count: number, quota?: PublishQuota | null, now?: number): string {
   if (!quota || quota.limit === null || !Number.isFinite(quota.limit)) return "";
+  const unit = quota.period === "month" ? "this month" : "this week";
   const left = Math.max(0, quota.limit - quota.used - count);
-  return `This uses ${count} of your ${quota.limit} publishes this month (${left} left).`;
+  if (left === 0 && quota.resetAt !== undefined) {
+    return `This uses ${count} of your ${quota.limit} publishes ${unit} (0 left, resets ${formatPublishResetCountdown(quota.resetAt, now)}).`;
+  }
+  return `This uses ${count} of your ${quota.limit} publishes ${unit} (${left} left).`;
 }
 
 export const unsentSentence = (unsent: number, count: number): string | null =>

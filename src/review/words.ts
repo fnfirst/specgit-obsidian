@@ -1,3 +1,5 @@
+import { ACCESS_LOST_WORDS } from "../shared/review-flow";
+
 export const noticeText = (title: string, description?: string | null): string => (description ? `${title.replace(/[.!?…]+$/, "")}. ${description}` : title);
 
 export const STOP_REVIEW = {
@@ -56,7 +58,8 @@ export const DELETE_CONFIRM = {
 
 export const readOnlyRepo = (repo: string): string => `You can read ${repo} but not change it. Ask an owner for write access.`;
 
-export const writesOffWords = (offline: boolean, readOnly: boolean, repo: string): string | null => (offline ? OFFLINE_WHY : readOnly ? readOnlyRepo(repo) : null);
+export const writesOffWords = (offline: boolean, readOnly: boolean, repo: string, accessLost = false): string | null =>
+  accessLost ? ACCESS_LOST_WORDS : offline ? OFFLINE_WHY : readOnly ? readOnlyRepo(repo) : null;
 
 export const CATCH_UP_HERE = {
   title: "The published version changed",

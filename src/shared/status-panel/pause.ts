@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { PANEL_SETTLE_MS } from "./doing";
-import type { PanelAction, StatusDoing } from "./types";
+import type { Checkable } from "./logic";
+import type { PanelAction, StatusChipKey, StatusDoing, StatusPinned } from "./types";
 
 export const OPENING_TIMEOUT_MS = 10_000;
 const NAV_ROW_ACTIONS = new Set<string>(["open", "review", "show-changes", "catch-up", "choose"]);
@@ -66,38 +66,6 @@ export function useRowOpening(activeId: string | undefined): {
   return { openingId, run };
 }
 
-export function usePause(doing: StatusDoing | undefined, failed: boolean | undefined): { settling: boolean; rootProps: { "data-settling"?: "true"; onClickCapture: (event: { stopPropagation: () => void; preventDefault: () => void }) => void } } {
-  const pausing = useRef(false);
-  const timer = useRef<number | undefined>(undefined);
-  const had = useRef(false);
-  const [settling, setSettling] = useState(false);
-  useLayoutEffect(() => {
-    const now = !!doing;
-    const ended = had.current && !now && !failed;
-    had.current = now;
-    if (!ended) return;
-    window.clearTimeout(timer.current);
-    pausing.current = true;
-    setSettling(true);
-    timer.current = window.setTimeout(() => {
-      pausing.current = false;
-      setSettling(false);
-    }, PANEL_SETTLE_MS);
-  }, [doing, failed]);
-  useEffect(() => () => window.clearTimeout(timer.current), []);
-  return {
-    settling,
-    rootProps: {
-      ...(settling ? { "data-settling": "true" as const } : {}),
-      onClickCapture: (event) => {
-        if (!pausing.current) return;
-        event.stopPropagation();
-        event.preventDefault();
-      },
-    },
-  };
-}
-
 export function useSubmitHold(doing: StatusDoing | undefined, close: () => void): () => void {
   const [held, setHeld] = useState(false);
   const closeRef = useRef(close);
@@ -108,4 +76,44 @@ export function useSubmitHold(doing: StatusDoing | undefined, close: () => void)
     closeRef.current();
   }, [held, doing]);
   return () => setHeld(true);
+}
+
+export interface SubmitStepState {
+  ids: readonly string[];
+  documents: number;
+  pendingGroup?: true;
+  fromPinned?: true;
+}
+
+export function useControlledChipAndStep(input: {
+  controlledChip: StatusChipKey | undefined;
+  checkedRaw: ReadonlySet<string>;
+  checkables: ReadonlyMap<string, Checkable>;
+  step: SubmitStepState | null;
+  pinned: Pick<StatusPinned, "id" | "groupId" | "leftOut"> | null;
+  settling: boolean;
+  setChecked: (next: Set<string>) => void;
+  setStep: (next: SubmitStepState | null) => void;
+}): void {
+  const { controlledChip, checkedRaw, checkables, step, pinned, settling, setChecked, setStep } = input;
+  const prevControlledChipRef = useRef<StatusChipKey | undefined>(controlledChip);
+  useEffect(() => {
+    if (prevControlledChipRef.current === controlledChip) return;
+    prevControlledChipRef.current = controlledChip;
+    if (controlledChip === undefined) return;
+    const kept = [...checkedRaw].filter((id) => checkables.has(id));
+    if (kept.length !== checkedRaw.size) setChecked(new Set(kept));
+    else if (!step?.fromPinned) setStep(null);
+  }, [controlledChip, checkedRaw, checkables, step, setChecked, setStep]);
+  useEffect(() => {
+    if (!step || settling) return;
+    const allVisible = step.ids.every(
+      (id) => checkables.has(id) || (Boolean(step.fromPinned) && pinned !== null && (id === pinned.id || id === pinned.groupId)),
+    );
+    if (step.pendingGroup) {
+      if (allVisible) setStep({ ids: step.ids, documents: step.documents });
+      return;
+    }
+    if (!allVisible) setStep(null);
+  }, [step, checkables, pinned, settling, setStep]);
 }

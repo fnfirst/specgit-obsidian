@@ -5,6 +5,7 @@ import { useWatch } from "../panel/use-watch";
 import { Face } from "../people/face";
 import { OFFLINE_WHY } from "../review/words";
 import { plainQuote } from "../shared/anchoring/anchor";
+import { ACCESS_LOST_WORDS } from "../shared/review-flow";
 import {
   agentPrefixShown,
   anchorWords,
@@ -55,6 +56,7 @@ export interface CommentsTabEnv {
   server?: string;
   error(title: string, description: string): void;
   offline: { is: () => boolean; subscribe: (listener: () => void) => () => void };
+  accessLost: { is: () => boolean; subscribe: (listener: () => void) => () => void };
   now(): number;
 }
 
@@ -78,6 +80,7 @@ function NoteThreads({ env, note }: { env: CommentsTabEnv; note: NoteComments })
   const groups = groupThreads(visible, revisions);
   const openCount = openListedCount(visible);
   const offline = useWatch(env.offline.subscribe, env.offline.is);
+  const why = useWatch(env.accessLost.subscribe, env.accessLost.is) ? ACCESS_LOST_WORDS : OFFLINE_WHY;
 
   useEffect(() => {
     if (ui.selectedId === null) return;
@@ -99,9 +102,9 @@ function NoteThreads({ env, note }: { env: CommentsTabEnv; note: NoteComments })
             </button>
           ))}
         </div>
-        <CommentButton env={env} path={note.path} offline={offline} />
+        <CommentButton env={env} path={note.path} offline={offline} why={why} />
       </div>
-      {offline && <p class="specgit-hint" role="status" data-testid="comments-off">{OFFLINE_WHY}</p>}
+      {offline && <p class="specgit-hint" role="status" data-testid="comments-off">{why}</p>}
 
       {env.toolbar && <ToolbarOfferLine env={env} offer={env.toolbar} />}
 
@@ -151,7 +154,7 @@ function NoteThreads({ env, note }: { env: CommentsTabEnv; note: NoteComments })
   );
 }
 
-function CommentButton({ env, path, offline }: { env: CommentsTabEnv; path: string; offline: boolean }) {
+function CommentButton({ env, path, offline, why }: { env: CommentsTabEnv; path: string; offline: boolean; why: string }) {
   const [can, setCan] = useState(() => env.canComment(path));
   useEffect(() => {
     const check = (): void => setCan(env.canComment(path));
@@ -159,7 +162,7 @@ function CommentButton({ env, path, offline }: { env: CommentsTabEnv; path: stri
     return env.onSelection(check);
   }, [env, path]);
   return (
-    <button type="button" class="specgit-button is-primary" data-testid="comment-button" disabled={!can || offline} title={offline ? OFFLINE_WHY : can ? undefined : COMMENT_BUTTON.select} onClick={() => void env.startComment(path)}>
+    <button type="button" class="specgit-button is-primary" data-testid="comment-button" disabled={!can || offline} title={offline ? why : can ? undefined : COMMENT_BUTTON.select} onClick={() => void env.startComment(path)}>
       {COMMENT_BUTTON.label}
     </button>
   );

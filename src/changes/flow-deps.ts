@@ -10,6 +10,7 @@ import type { NoticeHandle } from "../notices";
 import type { BranchFile, MainFile } from "../auth/git-copy";
 import type { Reviewer, ReviewApi } from "../review/review-api";
 import type { ChangesContext } from "../review/words";
+import type { PublishLimitDetail } from "../shared/review-flow";
 import type { OwnRestarts } from "../room/own-restarts";
 import type { ChangesModel } from "./model";
 import type { SentRecord } from "./sent-memory";
@@ -33,6 +34,7 @@ export interface Dialogs {
   confirm(options: { title: string; confirmLabel: string; cancelLabel?: string; destructive?: boolean } & DialogWords): Promise<boolean>;
   choose(options: { title: string; confirmLabel: string; cancelLabel: string } & DialogWords): Promise<boolean | null>;
   alert(options: { title: string; href?: string | null; hrefLabel?: string } & DialogWords): Promise<void>;
+  publishLimit?(options: { detail: PublishLimitDetail; waitingReviews?: number }): Promise<void>;
   toast(title: string, description?: string): void;
   toastWithAction?(title: string, description: string | undefined, label: string, run: () => void): void;
   askNote(options: { title: string; description: string; label: string; placeholder: string; confirmLabel: string; required: string }): Promise<string | null>;

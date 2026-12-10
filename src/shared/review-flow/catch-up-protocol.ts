@@ -26,6 +26,7 @@ export type CatchUpPreview =
       merge: "clean" | "conflicts";
       conflicts: number;
       submitted: boolean;
+      renamed?: true;
     }
   | { kind: "unsupported"; reason: UnsupportedReason; message: string };
 

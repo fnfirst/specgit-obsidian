@@ -9,7 +9,7 @@ import { type Lease, rejoinDelay, type SocketPool } from "../network/sockets";
 import { ROOM_DELETED_MESSAGE, ROOM_DIVERGED_MESSAGE, ROOM_ENDED_REASON, ROOM_OVER_BUDGET, ROOM_TOO_LARGE, sessionSeedClaim } from "../protocol";
 import type { RoomSteps, RoomToken, TokenSource } from "../token-source";
 import { sameAccount, tokenSub } from "./account";
-import type { BridgeHint } from "./bridge-requests";
+import { type BridgeHint, positiveSeconds } from "./bridge-requests";
 import { GuardedProvider, sameLineage } from "./lineage";
 
 export type Stop = "diverged" | "too_large" | "deleted";
@@ -35,6 +35,7 @@ export type OpenTransport = (ref: DocumentRef, doc: Y.Doc, awareness: Awareness,
 
 const FIRST_TOKEN_MAX_AGE_MS = 60_000;
 const BUDGET_SETTLE_MS = 5_000;
+export const ACK_GRACE_MS = 5_000;
 
 interface TokenEvents {
   readOnly(readOnly: boolean): void;
@@ -49,7 +50,9 @@ interface TokenEvents {
 function hintOfToken(token: RoomTokenAnswer): BridgeHint | null {
   const wait = typeof token.bridgeWaitSeconds === "number" && Number.isFinite(token.bridgeWaitSeconds) && token.bridgeWaitSeconds > 0 ? token.bridgeWaitSeconds : undefined;
   const reason: BridgeReason | undefined = token.bridgeReason === "full" ? "full" : undefined;
-  return wait === undefined && reason === undefined ? null : { ...(wait === undefined ? {} : { waitSeconds: wait }), ...(reason === undefined ? {} : { reason }) };
+  const starting = positiveSeconds(token.bridgeStartingSeconds);
+  if (wait === undefined && reason === undefined && starting === undefined) return null;
+  return { ...(wait === undefined ? {} : { waitSeconds: wait }), ...(reason === undefined ? {} : { reason }), ...(starting === undefined ? {} : { startingSeconds: starting }) };
 }
 
 type ActiveTokenSource = Pick<TokenSource, "roomToken"> & {
@@ -130,6 +133,9 @@ class HocuspocusTransport implements Transport {
   private budgetSettle: number | null = null;
   private connectOnClose = false;
   private pendingRetryAfterMs: number | null = null;
+  private unacknowledgedTooLong = false;
+  private ackTimer: number | null = null;
+  private waitingEdits = 0;
 
   constructor(
     private readonly provider: GuardedProvider,
@@ -141,6 +147,7 @@ class HocuspocusTransport implements Transport {
     private latestBridgeHint: BridgeHint | null = null,
     private readonly random: () => number = Math.random,
   ) {
+    provider.on("unsyncedChanges", (event?: { number?: number }) => this.watchAcknowledgement(event?.number));
     provider.on("synced", () => {
       this.rejoins = 0;
       this.connectOnClose = false;
@@ -196,7 +203,38 @@ class HocuspocusTransport implements Transport {
   }
 
   get online(): boolean {
-    return this.live && this.lease.socket.status === WebSocketStatus.Connected && this.provider.isAuthenticated;
+    return this.live && this.lease.socket.status === WebSocketStatus.Connected && this.provider.isAuthenticated && !this.unacknowledgedTooLong;
+  }
+
+  private watchAcknowledgement(reported?: number): void {
+    const waiting = reported ?? (this.provider.hasUnsyncedChanges ? Math.max(this.waitingEdits, 1) : 0);
+    const progressed = waiting < this.waitingEdits;
+    this.waitingEdits = waiting;
+    if (waiting === 0) {
+      this.clearAckTimer();
+      if (!this.unacknowledgedTooLong) return;
+      this.unacknowledgedTooLong = false;
+      this.changed();
+      return;
+    }
+    if (progressed) {
+      this.clearAckTimer();
+      if (this.unacknowledgedTooLong) {
+        this.unacknowledgedTooLong = false;
+        this.changed();
+      }
+    }
+    if (this.ackTimer !== null || this.unacknowledgedTooLong) return;
+    this.ackTimer = window.setTimeout(() => {
+      this.ackTimer = null;
+      this.unacknowledgedTooLong = true;
+      this.changed();
+    }, ACK_GRACE_MS);
+  }
+
+  private clearAckTimer(): void {
+    if (this.ackTimer !== null) window.clearTimeout(this.ackTimer);
+    this.ackTimer = null;
   }
 
   get acknowledged(): boolean {
@@ -260,6 +298,7 @@ class HocuspocusTransport implements Transport {
 
   destroy(): void {
     this.listeners.clear();
+    this.clearAckTimer();
     this.stopRejoining();
     this.provider.destroy();
     this.lease.release();

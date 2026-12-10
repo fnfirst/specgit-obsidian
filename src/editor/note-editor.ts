@@ -12,9 +12,9 @@ import type { RoomSteps } from "../token-source";
 import type { Stop } from "../room/transport";
 import { Binding, ROOM_CHANGE } from "./binding";
 import { DELETED_WORDS } from "../deleted-words";
-import { Join, type Outcome, TOO_LARGE_MESSAGE } from "./join";
+import { Join, type Outcome, TOO_LARGE_MESSAGE, tooLargeDoc } from "./join";
 import { isNoteEditor } from "./kind";
-import { announceCameIn, BackgroundParkController, type BoundSession, buildNoteStatus, classifyDocUpdate, createLinkSink, detachLiveUi, LiveRemoteController, LocalHoldTimer, notifyDeletedOnSpecgit, notifyGiveUp, PhaseFocusController, recordEditorBase, resolveFollowerBind, seedAuthoredLinks, storedEditorBase } from "./note-editor-helpers";
+import { announceCameIn, BackgroundParkController, type BoundSession, buildNoteStatus, classifyDocUpdate, createLinkSink, detachLiveUi, keepConnecting, LiveRemoteController, LocalHoldTimer, notifyDeletedOnSpecgit, notifyGiveUp, PhaseFocusController, recordEditorBase, resolveFollowerBind, seedAuthoredLinks, storedEditorBase } from "./note-editor-helpers";
 import { JOIN_PATIENCE_MS, LOCAL_FALLBACK_MS, MAX_REBINDS, SAID } from "./note-words";
 import { OwnWrites } from "./own-write";
 import { NoteNotices } from "./note-notices";
@@ -99,6 +99,7 @@ export class NoteEditor implements PluginValue {
     });
     this.review = new Review(services, {
       name: () => noteName(this.path),
+      path: () => this.path,
       room: () => this.room,
       text: () => this.view.state.doc.toString(),
       meet: (text, room) => this.join.meet(text, room),
@@ -160,6 +161,7 @@ export class NoteEditor implements PluginValue {
       this.services.roomWrote?.(this.path, update.state.doc.toString());
     }
     this.carets?.update(update);
+    if (this.phase === "blocked" && update.docChanged && tooLargeDoc(update.startState.doc) !== tooLargeDoc(update.state.doc)) this.report();
     if (this.phase === "local" && this.ref && !this.destroyed && !this.shownNote && this.showsItsNote()) this.matchChoice();
   }
 
@@ -257,9 +259,8 @@ export class NoteEditor implements PluginValue {
     if (stopChoice) this.watching.push(stopChoice);
     if (this.services.onVisibilityChange) this.watching.push(this.services.onVisibilityChange(() => this.background.changed()));
     if (this.services.onRemoteBranchEvent) this.watching.push(this.services.onRemoteBranchEvent((event) => this.liveRemote.notified(event)));
-    if (this.services.onConflictChoice) {
-      this.watching.push(this.services.onConflictChoice(() => !this.destroyed && this.phase !== "off" && (this.services.hasConflictChoice?.(this.path) === true) !== this.lastReportedConflictChoice && this.report()));
-    }
+    if (this.services.onConflictChoice) this.watching.push(this.services.onConflictChoice(() => !this.destroyed && this.phase !== "off" && (this.services.hasConflictChoice?.(this.path) === true) !== this.lastReportedConflictChoice && this.report()));
+    if (this.services.onOperationsChange) this.watching.push(this.services.onOperationsChange(() => { if (!this.destroyed && this.phase === "joining" && this.leads() && !this.review.open && this.services.isPathSettling?.(this.path)) this.retireLocal(); }));
     const ref = this.services.documentFor(this.path);
     if (ref) this.enter(ref);
   }
@@ -334,6 +335,7 @@ export class NoteEditor implements PluginValue {
 
   private connect(ref: DocumentRef, options: { reconnecting?: boolean } = {}): void {
     if (this.services.signedIn?.() === false) return;
+    if (tooLargeDoc(this.view.state.doc)) return this.block(TOO_LARGE_MESSAGE);
     this.background.reset();
     this.patienceTimedOut = false;
     this.behind = false;
@@ -610,6 +612,7 @@ export class NoteEditor implements PluginValue {
 
   private giveUp(timedOut = false): void {
     if (this.phase !== "joining") return;
+    if (timedOut && keepConnecting(this.room, Date.now(), (ms) => (this.patience = window.setTimeout(() => this.giveUp(true), ms)))) return;
     if (timedOut && this.room?.state === "joining" && this.room.bridgeReason === null) this.room.nudgeBridge(false);
     this.patienceTimedOut = timedOut;
     this.join.letOut(this.view.state.doc.toString());
@@ -634,7 +637,7 @@ export class NoteEditor implements PluginValue {
       case "apart":
         return this.stayLocal(outcome.why);
       case "retire":
-        this.clearPatience(); this.dropRoom(true); this.moveTo("local"); return;
+        return this.retireLocal();
       case "review":
         return void this.chooseWhatToKeep(outcome);
       case "bind":
@@ -693,22 +696,22 @@ export class NoteEditor implements PluginValue {
     void this.record();
   }
 
+  private retireLocal(): void {
+    const targets = this.registry.editorsOf(this.path);
+    for (const editor of targets.length > 0 ? targets : [this]) { editor.clearPatience(); editor.pausedFromLive = false; editor.localFallback = true; editor.dropRoom(true); editor.moveTo("local"); }
+  }
+
   private async chooseWhatToKeep(outcome: Extract<Outcome, { kind: "review" }>): Promise<void> {
-    for (const editor of this.registry.editorsOf(this.path)) {
-      editor.clearLocalHold();
-      editor.localFallback = false;
-    }
+    if (this.services.isModalBusy?.(this.path)) return this.retireLocal();
+    for (const editor of this.registry.editorsOf(this.path)) { editor.clearLocalHold(); editor.localFallback = false; }
     this.choosing = outcome.other === "github" ? "github" : "live";
     this.setAll("joining");
     for (const editor of this.registry.editorsOf(this.path)) editor.clearPatience();
     if (outcome.other === "github") this.services.notify(SAID.changedInBoth(noteName(this.path)), this.path);
     let verdict: Awaited<ReturnType<Review["ask"]>>;
-    try {
-      verdict = await this.review.ask(outcome);
-    } finally {
-      this.choosing = "none";
-    }
+    try { verdict = await this.review.ask(outcome); } finally { this.choosing = "none"; }
     const room = this.room;
+    if (verdict === "blocked") return this.retireLocal();
     if (verdict === "withdrawn" || !room) return this.report();
     if (verdict === "closed") return this.stayLocal(SAID.declined);
     if (outcome.other === "github" && this.ref) {
@@ -841,10 +844,7 @@ export class NoteEditor implements PluginValue {
     this.services.notify(why);
   }
 
-  private unbind(): void {
-    this.binding?.stop();
-    this.binding = null;
-  }
+  private unbind(): void { this.binding?.stop(); this.binding = null; }
 
   private holdAll(phase: "blocked" | "locked"): void {
     for (const editor of this.registry.editorsOf(this.path)) {
@@ -993,6 +993,6 @@ export class NoteEditor implements PluginValue {
     const conflictChoice = this.services.hasConflictChoice?.(this.path) === true;
     this.lastReportedPaused = paused;
     this.lastReportedConflictChoice = conflictChoice;
-    this.services.report(this.path, buildNoteStatus({ phase: this.phase, room: this.localFallback ? null : this.room, paused, choosing: this.choosing !== "none", choosingBehind: this.choosing === "github", documentDeleted: this.documentDeleted, behind: this.behind, suppressBehind: conflictChoice, patienceTimedOut: this.patienceTimedOut, capParked: this.background.parked && this.phase === "offline", stayOn: this.services.stayOn?.() === true }));
+    this.services.report(this.path, buildNoteStatus({ phase: this.phase, room: this.localFallback ? null : this.room, paused, choosing: this.choosing !== "none", choosingBehind: this.choosing === "github", documentDeleted: this.documentDeleted, behind: this.behind, suppressBehind: conflictChoice, patienceTimedOut: this.patienceTimedOut, blockedForSize: this.phase === "blocked" && tooLargeDoc(this.view.state.doc), capParked: this.background.parked && this.phase === "offline", stayOn: this.services.stayOn?.() === true }));
   }
 }

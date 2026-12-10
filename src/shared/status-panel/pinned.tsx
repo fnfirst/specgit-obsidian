@@ -1,7 +1,8 @@
-import { anonymousDisplayName, APPROVE_IN_SPECGIT, saverWaitingLine, sitePreviewUrl, STATUS_CARD, STATUS_CONTROL_TIPS, STATUS_LABELS, STATUS_PINNED, STATUS_REVIEWER_MARK, STATUS_ROW_MENU, STATUS_TIPS, STATUS_VIEW_ONLY, statusApproveLabel, statusControlMoreTip, statusHere, statusPeopleHere, statusProposeLabel, statusPublishLabel, statusSubmitLabel } from "../review-flow";
+import { anonymousDisplayName, APPROVE_IN_SPECGIT, saverWaitingLine, sitePreviewUrl, STATUS_CARD, STATUS_CONTROL_TIPS, STATUS_LABELS, STATUS_PINNED, STATUS_REVIEWER_MARK, STATUS_ROW_MENU, STATUS_TIPS, STATUS_VIEW_ONLY, statusApproveLabel, statusControlMoreTip, statusHere, statusPeopleHere, statusProposeLabel, statusPublishLabel, statusSubmitLabel, type OperationKind } from "../review-flow";
+import { controlFor, entityBlocked, entityLabelOf } from "./command-state";
 import { CheckIcon, DotsIcon } from "./icons";
 import { shownName } from "./logic";
-import { buttonsOff, cx, DoBtn, doingFor, Face, noteDoing, othersOf, Pill, type Ctx } from "./shared";
+import { ActionBtn, cx, DoBtn, doingFor, Face, noteDoing, othersOf, Pill, type Ctx } from "./shared";
 import type { PinnedMenuItem, StatusPinned } from "./types";
 
 const RELOAD_WARNINGS = new Set([saverWaitingLine("no_lineage"), saverWaitingLine("uncompared")]);
@@ -45,11 +46,36 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
   const live = plugin ? liveControl(plugin) : null;
   const showTip = { picture: "changes" as const, name: STATUS_PINNED.showChanges, line: STATUS_TIPS.showChanges };
   const buttons = ctx.readOnly ? [] : cardButtons(pinned);
-  const doing = noteDoing(ctx, pinned.id);
-  const own = (kind: string): string | undefined => doingFor(ctx, `row:${pinned.id}:${kind}`, `pinned:${kind}`);
-  const liveDoing = plugin ? own("connect-live") : undefined;
-  const doingOn = (button: CardButton): string | undefined => (button === "submit" || button === "add" ? undefined : own(button));
-  const byButton = [...buttons.map((button) => doingOn(button)), liveDoing, own("catch-up"), own("choose"), own("move-to-trash")].some((words) => words !== undefined);
+  const pinnedEntities = pinned.groupId ? [pinned.id, pinned.groupId] : [pinned.id];
+  const doing = entityLabelOf(ctx.operations, pinnedEntities) ?? noteDoing(ctx, pinned.id);
+  const cardBlocked = entityBlocked(ctx.operations, pinnedEntities, ctx.offline, ctx.readOnly);
+  const moreBlocked = entityBlocked(ctx.operations, pinnedEntities, false, false) || (!ctx.scopedOps && ctx.running);
+  const switchState = controlFor(ctx.operations, { kind: "show-changes", scope: "action", entities: ["panel:show-changes"], offline: false, readOnly: false });
+  const switchBlocked = entityBlocked(ctx.operations, pinnedEntities, false, false) || switchState.disabled || (!ctx.scopedOps && ctx.running);
+  const ctrl = (kind: OperationKind, targets?: readonly string[], opts?: { offlineAllowed?: boolean; readOnlyAllowed?: boolean }) =>
+    controlFor(ctx.operations, { kind, scope: "note", entities: pinnedEntities, targets, offline: ctx.offline, readOnly: ctx.readOnly, ...opts });
+  const liveKind: OperationKind = live && (live.action === "disconnect" || live.action === "work-offline") ? "disconnect" : "connect-live";
+  const liveState = plugin && live ? ctrl(liveKind, [`pinned:${liveKind}`, "pinned:connect-live", "pinned:disconnect"], { offlineAllowed: liveKind === "disconnect", readOnlyAllowed: true }) : null;
+  const liveDoing = liveState?.label ?? (plugin ? doingFor(ctx, "pinned:connect-live", `row:${pinned.id}:connect-live`) : undefined);
+  const catchUpShown = !ctx.readOnly && pinned.state === "out-of-date" && !pinned.fixBelow;
+  const chooseShown = !ctx.readOnly && pinned.step === "choose" && !pinned.fixBelow;
+  const catchUpState = catchUpShown ? ctrl("catch-up", ["pinned:catch-up", `row:${pinned.id}:catch-up`]) : null;
+  const chooseState = chooseShown ? ctrl("choose", ["pinned:choose", `row:${pinned.id}:choose`]) : null;
+  const trashState = pinned.leftOut ? ctrl("discard", ["pinned:move-to-trash", `row:${pinned.id}:discard`]) : null;
+  const addReviewerState = pinned.reviewers ? ctrl("add-reviewer", ["pinned:add-reviewer", "reviewers"]) : null;
+  const buttonStateOf = (button: CardButton) => {
+    if (button === "add") return ctrl("submit", ["pinned:add"]);
+    if (button === "submit") return ctrl("submit", [`row:${pinned.id}:submit`, "pinned:submit"]);
+    return ctrl(button, [`row:${pinned.id}:${button}`, `pinned:${button}`]);
+  };
+  const buttonStates = buttons.length > 0 && !quiet ? buttons.map((button) => ({ button, state: buttonStateOf(button) })) : [];
+  const doingOnButton = (button: CardButton, label: string | undefined): string | undefined => (button === "submit" || button === "add" ? undefined : label);
+  const byButton =
+    buttonStates.some(({ button, state }) => doingOnButton(button, state.label) !== undefined) ||
+    (liveState !== null && (liveDoing !== undefined || Boolean(plugin?.joining))) ||
+    Boolean(catchUpState?.label) ||
+    Boolean(chooseState?.label) ||
+    Boolean(trashState?.label);
   const label = (button: CardButton): string => {
     switch (button) {
       case "add":
@@ -82,10 +108,10 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
             <p className="sp-view-only">{STATUS_VIEW_ONLY}</p>
           ) : (
             <div className="sp-card-actions">
-              <button type="button" className="sp-btn sp-primary" disabled={buttonsOff(ctx)} onClick={() => onButton("add")}>
+              <ActionBtn className="sp-btn sp-primary" off={cardBlocked} onPress={() => onButton("add")}>
                 {leftOut.add}
-              </button>
-              <DoBtn className="sp-btn" doing={own("move-to-trash")} disabled={buttonsOff(ctx)} onPress={() => ctx.act({ type: "pinned", action: "move-to-trash" })}>
+              </ActionBtn>
+              <DoBtn className="sp-btn" doing={trashState?.label} disabled={trashState?.disabled ?? cardBlocked} onPress={() => ctx.act({ type: "pinned", action: "move-to-trash" })}>
                 {leftOut.trash}
               </DoBtn>
             </div>
@@ -106,12 +132,12 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
               className="sp-more"
               aria-label={STATUS_LABELS.more(pinned.name)}
               aria-haspopup="menu"
-              aria-disabled={doing !== undefined ? true : undefined}
+              aria-disabled={doing !== undefined || moreBlocked ? true : undefined}
               aria-expanded={ctx.openMenuId === "pinned"}
               data-sp-menu="pinned"
               {...ctx.tips.bind(`${pinned.id}:more`, statusControlMoreTip(ctx.noun))}
               onClick={(event) => {
-                if (doing !== undefined) return;
+                if (doing !== undefined || moreBlocked) return;
                 ctx.tips.hide();
                 onMore(event.currentTarget);
               }}
@@ -139,13 +165,13 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
             {!ctx.readOnly && RELOAD_WARNINGS.has(pinned.warning) ? (
               <>
                 {" "}
-                <button
-                  type="button"
+                <ActionBtn
                   className="sp-link sp-live-connect"
                   data-testid="sp-card-warning-reload"
-                  disabled={Boolean(plugin?.joining) || buttonsOff(ctx)}
-                  onClick={() => {
-                    if (plugin?.joining || buttonsOff(ctx)) return;
+                  off={Boolean(plugin?.joining) || cardBlocked}
+                  onPress={() => {
+                    const liveNow = ctx.now();
+                    if (plugin?.joining || entityBlocked(liveNow.operations, pinnedEntities, liveNow.offline, ctx.readOnly)) return;
                     ctx.tips.hide();
                     if (plugin?.connected) ctx.act({ type: "pinned", action: "disconnect" });
                     ctx.act({ type: "pinned", action: "connect-live" });
@@ -153,7 +179,7 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
                   }}
                 >
                   Reload
-                </button>
+                </ActionBtn>
               </>
             ) : null}
           </p>
@@ -181,7 +207,7 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
               <DoBtn
                 className={cx("sp-btn sp-live-btn", !plugin.connected && "sp-live-connect")}
                 doing={liveDoing ?? (plugin.joining ? STATUS_CARD.connecting : undefined)}
-                disabled={plugin.joining}
+                disabled={plugin.joining || Boolean(liveState?.disabled) || (!ctx.scopedOps && ctx.running)}
                 {...(live.tip ? ctx.tips.bind(`${pinned.id}:live:${pinned.state}:${live.action}`, live.tip) : {})}
                 onPress={() => {
                   ctx.tips.hide();
@@ -196,9 +222,9 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
         {pinned.state !== "published" && !pinned.hideChanges ? (
           <div className="sp-switch-row">
             <span {...ctx.tips.bind(`${pinned.id}:changes`, showTip)}>{STATUS_LABELS.showChanges}</span>
-            <button type="button" role="switch" className="sp-switch" aria-checked={pinned.showChanges} aria-label={STATUS_LABELS.showChanges} {...ctx.tips.bind(`${pinned.id}:changes`, showTip)} onClick={() => ctx.act({ type: "show-changes", on: !pinned.showChanges })}>
+            <ActionBtn role="switch" className="sp-switch" aria-checked={pinned.showChanges} aria-label={STATUS_LABELS.showChanges} {...ctx.tips.bind(`${pinned.id}:changes`, showTip)} off={switchBlocked} onPress={() => ctx.act({ type: "show-changes", on: !pinned.showChanges })}>
               <span className="sp-switch-knob" />
-            </button>
+            </ActionBtn>
           </div>
         ) : null}
         {pinned.reviewers ? (
@@ -215,30 +241,30 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
                 {one.mark === "changes" ? <span className="sp-mark sp-mark-changes" /> : null}
               </span>
             ))}
-            <button type="button" className="sp-chip sp-chip-add" disabled={buttonsOff(ctx) || ctx.readOnly} onClick={() => ctx.act({ type: "pinned", action: "add-reviewer" })}>
+            <ActionBtn className="sp-chip sp-chip-add" off={Boolean(addReviewerState?.disabled) || ctx.readOnly} onPress={() => ctx.act({ type: "pinned", action: "add-reviewer" })}>
               {STATUS_PINNED.add}
-            </button>
+            </ActionBtn>
           </div>
         ) : null}
         {ctx.readOnly ? (
           <p className="sp-view-only">{STATUS_VIEW_ONLY}</p>
         ) : (
           <>
-            {pinned.state === "out-of-date" && !pinned.fixBelow ? (
+            {catchUpShown && catchUpState ? (
               <div className="sp-card-actions">
-                <DoBtn className="sp-btn sp-primary" doing={own("catch-up")} disabled={buttonsOff(ctx)} onPress={() => ctx.act({ type: "pinned", action: "catch-up" })}>
+                <DoBtn className="sp-btn sp-primary" doing={catchUpState.label} disabled={catchUpState.disabled} onPress={() => ctx.act({ type: "pinned", action: "catch-up" })}>
                   {STATUS_PINNED.catchUp}
                 </DoBtn>
               </div>
             ) : null}
-            {pinned.step === "choose" && !pinned.fixBelow ? (
+            {chooseShown && chooseState ? (
               <div className="sp-card-actions">
-                <DoBtn className="sp-btn sp-primary" doing={own("choose")} disabled={buttonsOff(ctx)} onPress={() => ctx.act({ type: "pinned", action: "choose" })}>
+                <DoBtn className="sp-btn sp-primary" doing={chooseState.label} disabled={chooseState.disabled} onPress={() => ctx.act({ type: "pinned", action: "choose" })}>
                   {STATUS_PINNED.choose}
                 </DoBtn>
               </div>
             ) : null}
-            {buttons.length > 0 && !quiet ? (
+            {buttonStates.length > 0 ? (
               <>
                 {buttons.includes("publish") && pinned.note ? (
                   <p className="sp-card-note" data-testid="sp-card-note">
@@ -246,8 +272,8 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
                   </p>
                 ) : null}
                 <div className="sp-card-actions">
-                  {buttons.map((button, index) => (
-                    <DoBtn key={button} className={cx("sp-btn", index === 0 && "sp-primary")} doing={doingOn(button)} disabled={buttonsOff(ctx)} onPress={() => onButton(button)}>
+                  {buttonStates.map(({ button, state }, index) => (
+                    <DoBtn key={button} className={cx("sp-btn", index === 0 && "sp-primary")} doing={doingOnButton(button, state.label)} disabled={state.disabled} onPress={() => onButton(button)}>
                       {label(button)}
                     </DoBtn>
                   ))}

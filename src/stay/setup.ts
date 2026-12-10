@@ -32,7 +32,8 @@ import { copyingWords } from "../pick/words";
 import { CopyTally, type CopyProgress } from "../changes/copy-tally";
 import { showNotice, showNoticeWithAction, showProgress } from "../notices";
 import { type ReviewApi, reviewIsOpen } from "../review/review-api";
-import { ENDING_WRITES_PER_HOUR } from "../shared/review-flow";
+import { ENDING_WRITES_PER_HOUR, GROUP_BUSY_WORDS, STATUS_DOING, type OperationHandle, type OperationSpec } from "../shared/review-flow";
+import { withNestedModal, wrapChoiceAction } from "../status/op-wiring";
 import type { Settings } from "../settings";
 import type { StatusBoard } from "../status";
 import type { ChangeRow, Looked } from "../changes/model";
@@ -254,6 +255,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     if (!isHydrationUnknown(pending)) tally.drafts(pending);
     return tally.progress();
   };
+  const registerOp = (spec: OperationSpec): OperationHandle | undefined => deps.model.operations?.registerExternal(spec);
   const nothing = (): CopyInResult => ({ created: 0, attachments: 0, existed: 0, gone: 0, left: 0, unreadable: [], skipped: [], leftOut: leftOutKinds([]), stopped: null });
   const copyNotesIn = async (files: readonly CopyInFile[], isCurrent: () => boolean = () => true, skipped: readonly string[] = []): Promise<CopyInResult> => {
     if (files.length === 0 && skipped.length === 0) return nothing();
@@ -271,6 +273,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     if (!isCurrent()) return { ...nothing(), left: files.length, stopped: "unloaded" };
     const mine: CopyJob = { key, active: true, wanted: [isCurrent], result: Promise.resolve(nothing()) };
     mine.result = (async (): Promise<CopyInResult> => {
+      const op = registerOp({ kind: "copy-in", scope: "repo", entities: [], label: STATUS_DOING.copying, source: "stay", phase: "executing" });
       let copiedNow = 0;
       tally.main(0, files.length);
       const first = sampleCopy() ?? { done: 0, total: files.length };
@@ -321,6 +324,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
         } finally {
           job = null;
           deps.model.copying(null);
+          op?.finish();
         }
       }
     })();
@@ -424,6 +428,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
 
   const git = new GitWatch(() => locateGit(app), activity);
 
+  const activeChoiceHandles = new Map<string, OperationHandle>();
   const ports: StayPorts = {
     copyIn: copyNotesIn,
     now: () => Date.now(),
@@ -436,6 +441,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     ...(deps.isRemoteDeleted ? { isRemoteDeleted: deps.isRemoteDeleted } : {}),
     disconnected: (doc) => deps.connections.isDisconnected(doc),
     ...(typeof deps.model.wasDeletedLocally === "function" ? { wasDeletedLocally: (path: string) => deps.model.wasDeletedLocally(path) } : {}),
+    ...(typeof deps.model.hasDoomedDraft === "function" ? { isDoomedDraft: (path: string) => deps.model.hasDoomedDraft(path) } : {}),
     ...(typeof deps.model.wasKeptOpen === "function" ? { keptOpenAfterDelete: (path: string, prNumber: number | null) => deps.model.wasKeptOpen(path, prNumber) } : {}),
     deletesForGood: () => deletesForGood(app),
     yieldChunk: () => new Promise<void>((resolve) => window.setTimeout(resolve, 16)),
@@ -462,12 +468,17 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     },
     recordBase: (path, doc, _text, raw) => recordMainBase(deps.bases, path, doc, raw),
     rebase: (path, sha) => deps.model.rebased(path, sha),
-    chooseWhatToKeep: deps.chooseWhatToKeep,
+    chooseWhatToKeep: (request) => withNestedModal(deps.model.operations, { kind: "choose", scope: "note", entities: request.path ? [request.path] : [] }, () => deps.chooseWhatToKeep(request), null),
     commit: async (row: ChangeRow, isCurrent, hooks): Promise<AutoCommitOutcome> => {
-      const done = await deps.flows.autoCommit(row, isCurrent, hooks);
-      if (done.result === "committed" && row.change.kind === "renamed" && row.change.from) engine?.noteLocalRename(row.change.from, row.change.path);
-      if (done.result === "committed" && done.inVault !== false && (row.change.kind === "new" || row.change.kind === "renamed")) deps.connections.defaultsChanged();
-      return done;
+      const op = registerOp({ kind: "save", scope: "note", entities: [row.change.path], label: STATUS_DOING.saving, source: "stay", phase: "executing" });
+      try {
+        const done = await deps.flows.autoCommit(row, isCurrent, hooks);
+        if (done.result === "committed" && row.change.kind === "renamed" && row.change.from) engine?.noteLocalRename(row.change.from, row.change.path);
+        if (done.result === "committed" && done.inVault !== false && (row.change.kind === "new" || row.change.kind === "renamed")) deps.connections.defaultsChanged();
+        return done;
+      } finally {
+        op?.finish();
+      }
     },
     localSentBase: (path, doc, draft) => deps.flows.localSentBase?.(path, doc, draft) ?? Promise.resolve(null),
     retryAttachments: (row, isCurrent, hooks) => deps.flows.autoAttachments(row, isCurrent, hooks),
@@ -505,7 +516,16 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     aware: () => deps.model.state().aware !== null,
     awareLine: (about) => void deps.model.checkNow(about),
     heldDeletes: (offer) => deps.model.holdDeletes(offer),
-    choice: (path, choice) => deps.model.offerChoice(path, choice),
+    choice: (path, choice) =>
+      deps.model.offerChoice(
+        path,
+        choice
+          ? wrapChoiceAction(deps.model.operations, path, choice, (handle) => {
+              if (handle) activeChoiceHandles.set(path, handle);
+              else activeChoiceHandles.delete(path);
+            })
+          : null,
+      ),
     resolved: (path, landing) => deps.model.resolved(path, landing),
     lookAgain,
     wakePromptly: (delayMs) => {
@@ -516,9 +536,10 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     openStatus: () => void deps.openStatus?.(),
     settleReview: (path) => {
       const row = deps.model.row(path) ?? deps.model.unchangedRow(path);
-      if (row) void deps.flows.settleFromMain(row);
+      const handle = activeChoiceHandles.get(path);
+      return row ? deps.flows.settleFromMain(row, { source: handle ? "user" : "stay", ...(handle ? { handle } : {}) }) : Promise.resolve(false);
     },
-    personBusy: () => deps.model.state().busy,
+    personBusy: () => (deps.model.operations ? deps.model.operations.hasAny((op) => op.source === "user") : deps.model.state().busy),
     forgetDelete: (path) => deps.model.settledDelete(path),
     groupsOn: () => deps.model.state().groupsOn,
     groupsLocked: () => deps.model.state().groupsLocked,
@@ -553,6 +574,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     oneShots.clear();
   };
   deps.flows.bindStayOn?.(() => deps.settings().stayConnected && deps.signedIn());
+  deps.flows.bindDoomedClosed?.((path) => engine?.forgetSeen(path));
   const stop = deps.model.onLooked((looked) => {
     lastLooked = looked;
     if (engine && engineIdentity !== identity()) settingsChanged();
@@ -580,15 +602,17 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
       );
       const freed = [...notLocal].filter((path) => !now.has(path));
       notLocal = now;
-      engine?.freed(freed);
       const nowDeleted = new Set(
         deps.status.paths().filter((path) => {
           const entry = deps.status.get?.(path);
           return entry?.phase === "locked" && entry.why === "deleted";
         }),
       );
+      const closedDeleted = [...seenLiveDeleted].filter((path) => !nowDeleted.has(path));
       for (const path of nowDeleted) if (!seenLiveDeleted.has(path)) engine?.liveDeletedOnSpecgit(path);
       seenLiveDeleted = nowDeleted;
+      const allFreed = [...new Set([...freed, ...closedDeleted])];
+      engine?.freed(allFreed);
     }),
   );
 
@@ -773,7 +797,14 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
   return {
     settingsChanged,
     flush: flushAll,
-    groupHeld: async () => void (await engine?.groupHeld()),
+    groupHeld: async () => {
+      const op = registerOp({ kind: "group-create", scope: "repo", entities: [], label: GROUP_BUSY_WORDS.create, source: "user", phase: "executing" });
+      try {
+        await engine?.groupHeld();
+      } finally {
+        op?.finish();
+      }
+    },
     isKept: (path) => engine?.isKept(path) === true,
     stopped: (path) => void engine?.holdStopped(path),
     deletedOnGithub: (path, at) => engine?.deletedOnGithub(path, at),
@@ -804,9 +835,23 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     heardDraft: (repoPath, sha) => engine?.heardDraft(deps.vaultPath(repoPath), undefined, undefined, sha),
     offered: () => engine?.offered() ?? [],
     policyFor: (path, draft) => engine?.policyFor(path, draft) ?? deps.settings().stayDrafts,
-    addOffered: () => engine?.addOffered(),
+    addOffered: () => {
+      const op = registerOp({ kind: "add-offered", scope: "repo", entities: [], source: "user", phase: "executing" });
+      try {
+        engine?.addOffered();
+      } finally {
+        op?.finish();
+      }
+    },
     addToMyNote: (path) => {
-      if (engine) return engine.addToMyNote(path);
+      const op = registerOp({ kind: "bring-in", scope: "note", entities: [path], label: STATUS_DOING.copying, source: "user", phase: "executing" });
+      if (engine) {
+        void engine
+          .addToMyNoteOnce(path, false)
+          .then(() => deps.model.refresh())
+          .finally(() => op?.finish());
+        return;
+      }
       if (!draftOnce || !oneShots.has(draftOnce.engine)) {
         const once = fresh(true);
         once.lookedAt(lastLooked);
@@ -815,16 +860,21 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
       }
       const slot = draftOnce;
       slot.pending++;
-      void slot.engine.addToMyNoteOnce(path).finally(() => {
-        slot.pending--;
-        if (slot.pending === 0) {
-          if (draftOnce === slot) draftOnce = null;
-          if (oneShots.delete(slot.engine)) slot.engine.stop();
-        }
-      });
+      void slot.engine
+        .addToMyNoteOnce(path)
+        .then(() => deps.model.refresh())
+        .finally(() => {
+          op?.finish();
+          slot.pending--;
+          if (slot.pending === 0) {
+            if (draftOnce === slot) draftOnce = null;
+            if (oneShots.delete(slot.engine)) slot.engine.stop();
+          }
+        });
     },
     heardReview: (branch) => engine?.heardReview(branch),
     bringInNewer: async () => {
+      const op = registerOp({ kind: "bring-in-newer", scope: "repo", entities: [], label: STATUS_DOING.bringingIn, source: "user", phase: "executing" });
       const box: { current: StayConnected | null } = { current: null };
       try {
         return await bringInNewer({
@@ -848,26 +898,32 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
         });
       } finally {
         if (box.current && oneShots.delete(box.current)) box.current.stop();
+        op?.finish();
       }
     },
     bringInDraft: async (path) => {
-      const brought = await bringInDraft(
-        {
-          draftOf: (one) => {
-            const draft = deps.model.draftFor(one);
-            const doc = mapped(one);
-            return draft && doc ? { doc, branch: draft.branch, blob: draft.blob } : null;
+      const op = registerOp({ kind: "bring-in", scope: "note", entities: [path], label: STATUS_DOING.copying, source: "user", phase: "executing" });
+      try {
+        const brought = await bringInDraft(
+          {
+            draftOf: (one) => {
+              const draft = deps.model.draftFor(one);
+              const doc = mapped(one);
+              return draft && doc ? { doc, branch: draft.branch, blob: draft.blob } : null;
+            },
+            ...(deps.gitBlobsByOid ? { gitBlobsByOid: deps.gitBlobsByOid } : {}),
+            branchFile: deps.branchFile,
+            vaultPaths: () => app.vault.getFiles().map((file) => file.path),
+            create: (target, text) => activity.during([target], () => (engine ? engine.createNew(target, text) : vault.create(target, text)), (result) => (result === "created" ? { [target]: gitBlobShaOfText(text) } : null)),
+            bringFor,
           },
-          ...(deps.gitBlobsByOid ? { gitBlobsByOid: deps.gitBlobsByOid } : {}),
-          branchFile: deps.branchFile,
-          vaultPaths: () => app.vault.getFiles().map((file) => file.path),
-          create: (target, text) => activity.during([target], () => (engine ? engine.createNew(target, text) : vault.create(target, text)), (result) => (result === "created" ? { [target]: gitBlobShaOfText(text) } : null)),
-          bringFor,
-        },
-        path,
-      );
-      if (brought.kind === "brought") engine?.clearHoldFor(path);
-      return brought;
+          path,
+        );
+        if (brought.kind === "brought") engine?.clearHoldFor(path);
+        return brought;
+      } finally {
+        op?.finish();
+      }
     },
     bringFor,
     touched: (path) => touched(path),

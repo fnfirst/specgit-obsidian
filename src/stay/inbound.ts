@@ -441,12 +441,12 @@ export class Inbound {
     this.askConflict(path, sha, () => this.settleNow(path, sha));
   }
 
-  private askConflict(path: string, sha: string, run: () => void): void {
+  private askConflict(path: string, sha: string, run: () => void | Promise<unknown>): void {
     const quiet = this.ctx.state.markConflictTold(path, this.looked?.files.get(path)?.sha ?? "", sha);
     this.askChoice(path, CHOICE_WORDS.main, CHOICE_WORDS.choose, run, changedInBothWords(noteName(path)), undefined, quiet);
   }
 
-  private askChoice(path: string, words: string, label: string, run: () => void, notice: string, plain: string = notice, quiet = false): void {
+  private askChoice(path: string, words: string, label: string, run: () => void | Promise<unknown>, notice: string, plain: string = notice, quiet = false): void {
     this.choices.add(path);
     notifyChoiceWithDedupe({ ports: this.ctx.ports, ...(this.ctx.notices ? { notices: this.ctx.notices } : {}), path, kind: "inbound-choice", words, label, run, notice, plain, quiet });
   }
@@ -465,20 +465,20 @@ export class Inbound {
     }
   }
 
-  private settleNow(path: string, sha: string): void {
-    if (!this.ctx.current()) return;
+  private settleNow(path: string, sha: string): Promise<void> {
+    if (!this.ctx.current()) return Promise.resolve();
     const looked = this.looked;
     if (!looked) {
       this.ctx.ports.notify(CHOOSE_UNREADABLE);
       this.ctx.ports.lookAgain();
-      return;
+      return Promise.resolve();
     }
     this.waiting.delete(path);
     this.declined.delete(path);
     this.announced.delete(path);
     this.settleReason.delete(path);
     this.opening.add(path);
-    void (async () => {
+    return (async () => {
       const said: Said = { updated: [], merged: [], created: [], moved: [], trashed: [], trashedSpecgit: [], came: [] };
       this.reads = 0;
       await this.guarded(path, sha, () => this.add(looked, path, sha, said));
@@ -568,7 +568,7 @@ export class Inbound {
         }
         if ((await this.openReview(path, doc)) === "open") {
           this.settleReason.set(path, "review");
-          this.ctx.ports.settleReview(path);
+          await this.ctx.ports.settleReview(path);
           return false;
         }
       }
@@ -586,7 +586,7 @@ export class Inbound {
     if (review === "open") {
       if (this.opening.has(path)) {
         this.settleReason.set(path, "review");
-        this.ctx.ports.settleReview(path);
+        await this.ctx.ports.settleReview(path);
         return false;
       }
       this.tellReview(path, sha);

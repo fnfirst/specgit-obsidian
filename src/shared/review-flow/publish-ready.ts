@@ -23,7 +23,7 @@ export function publishReason(pr: PublishablePr, err?: { message?: string; code?
     return "This hasn't been submitted for review yet. Submit it first.";
   }
   if (pr.mergeableState === "dirty") {
-    return "This review conflicts with the published version. Resolve the conflicts on GitHub, then try again.";
+    return "The published version changed since this review started. Catch up, then publish.";
   }
   const block = describePublishBlock(pr.mergeableState, pr.reviewPolicy, pr.autoMergeEnabled);
   if (block) return block.detail;

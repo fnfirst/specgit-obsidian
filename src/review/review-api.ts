@@ -43,6 +43,13 @@ export type PrDetail = PrInfo & { reviewers: DetailReviewer[]; behind: boolean }
 const DECISIONS: readonly string[] = ["approved", "changes_requested", "review_required"];
 const REVIEWER_STATES: readonly string[] = ["requested", "approved", "changes_requested"];
 
+function parseChecks(raw: unknown): { failed: string[]; running: boolean } | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const { failed, running } = raw as { failed?: unknown; running?: unknown };
+  if (!Array.isArray(failed)) return null;
+  return { failed: failed.filter((name): name is string => typeof name === "string"), running: running === true };
+}
+
 function parseDetail(one: PrInfo & { reviewers?: unknown; behind?: unknown }): PrDetail {
   const { reviewers, behind, reviewPolicy, ...rest } = one;
   const people: DetailReviewer[] = Array.isArray(reviewers)
@@ -54,7 +61,8 @@ function parseDetail(one: PrInfo & { reviewers?: unknown; behind?: unknown }): P
       })
     : [];
   const policy = reviewPolicy as Partial<NonNullable<PrInfo["reviewPolicy"]>> | null | undefined;
-  const kept = typeof policy === "object" && policy !== null && typeof policy.approvals === "number" ? { reviewPolicy: { reviewDecision: typeof policy.reviewDecision === "string" && DECISIONS.includes(policy.reviewDecision) ? policy.reviewDecision : null, approvals: policy.approvals, requiredApprovals: typeof policy.requiredApprovals === "number" ? policy.requiredApprovals : null, requiresCodeOwnerReview: policy.requiresCodeOwnerReview === true } } : {};
+  const checks = parseChecks(policy?.checks);
+  const kept = typeof policy === "object" && policy !== null && typeof policy.approvals === "number" ? { reviewPolicy: { reviewDecision: typeof policy.reviewDecision === "string" && DECISIONS.includes(policy.reviewDecision) ? policy.reviewDecision : null, approvals: policy.approvals, requiredApprovals: typeof policy.requiredApprovals === "number" ? policy.requiredApprovals : null, requiresCodeOwnerReview: policy.requiresCodeOwnerReview === true, ...(checks ? { checks } : {}) } } : {};
   return { ...rest, ...kept, reviewers: people, behind: behind === true };
 }
 
@@ -66,6 +74,35 @@ function parseSaverStatus(raw: unknown): SaverStatus | undefined {
   if (typeof one.at !== "number" || !Number.isFinite(one.at)) return undefined;
   if (one.retryAt !== null && (typeof one.retryAt !== "number" || !Number.isFinite(one.retryAt))) return undefined;
   return { state: one.state, reason: one.reason as SaverReason | null, at: one.at, retryAt: one.retryAt };
+}
+
+function parsePublishQuota(raw: unknown): PublishQuota | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const quota = raw as {
+    limit?: unknown;
+    used?: unknown;
+    period?: unknown;
+    resetAt?: unknown;
+    ownerLogin?: unknown;
+    ownerKind?: unknown;
+    canManageBilling?: unknown;
+  };
+  const limit = quota.limit === null ? null : typeof quota.limit === "number" && Number.isFinite(quota.limit) ? quota.limit : undefined;
+  if (limit === undefined || typeof quota.used !== "number" || !Number.isFinite(quota.used)) return undefined;
+  const period = quota.period === "week" || quota.period === "month" ? quota.period : undefined;
+  const resetAt = typeof quota.resetAt === "number" && Number.isFinite(quota.resetAt) ? quota.resetAt : undefined;
+  const ownerLogin = typeof quota.ownerLogin === "string" && quota.ownerLogin.trim() !== "" ? quota.ownerLogin.trim() : undefined;
+  const ownerKind = quota.ownerKind === "user" || quota.ownerKind === "organization" ? quota.ownerKind : undefined;
+  const canManageBilling = typeof quota.canManageBilling === "boolean" ? quota.canManageBilling : undefined;
+  return {
+    limit,
+    used: quota.used,
+    ...(period ? { period } : {}),
+    ...(resetAt !== undefined ? { resetAt } : {}),
+    ...(ownerLogin ? { ownerLogin } : {}),
+    ...(ownerKind ? { ownerKind } : {}),
+    ...(canManageBilling !== undefined ? { canManageBilling } : {}),
+  };
 }
 
 export const factsOf = (detail: PrDetail): ReviewFacts => factsFromDetail(detail);
@@ -132,9 +169,12 @@ export interface Reviewer {
 const isPathsMap = (value: unknown): boolean =>
   value === undefined || (typeof value === "object" && value !== null && !Array.isArray(value) && Object.values(value).every(Array.isArray));
 
-function isPersistedGroupsEntry(value: unknown): value is { etag: string; snapshot: GroupsSnapshot } {
+const GROUPS_CACHE_VERSION = 2;
+
+function isPersistedGroupsEntry(value: unknown): value is { v: typeof GROUPS_CACHE_VERSION; etag: string; snapshot: GroupsSnapshot } {
   if (typeof value !== "object" || value === null) return false;
-  const record = value as { etag?: unknown; snapshot?: unknown };
+  const record = value as { v?: unknown; etag?: unknown; snapshot?: unknown };
+  if (record.v !== GROUPS_CACHE_VERSION) return false;
   if (typeof record.etag !== "string" || record.etag === "" || typeof record.snapshot !== "object" || record.snapshot === null) return false;
   const snap = record.snapshot as Partial<GroupsSnapshot>;
   if (snap.stale === true || (typeof snap.unscanned === "number" && snap.unscanned > 0)) return false;
@@ -183,7 +223,10 @@ export class ReviewApi {
   private saveGroupsCache(cacheKey: string, entry: { etag: string; snapshot: GroupsSnapshot } | null): void {
     if (!this.storage) return;
     try {
-      const persist = entry && entry.snapshot.stale !== true && (entry.snapshot.unscanned ?? 0) === 0 ? entry : null;
+      const persist =
+        entry && entry.snapshot.stale !== true && (entry.snapshot.unscanned ?? 0) === 0
+          ? { v: GROUPS_CACHE_VERSION, ...entry }
+          : null;
       this.storage.save(this.groupsStorageKey(cacheKey), persist);
     } catch {
       void 0;
@@ -387,10 +430,10 @@ export class ReviewApi {
       const paths = typeof found === "object" && found !== null && !Array.isArray(found) ? { paths: found as InFlightMap } : {};
       const said = answer.body.saves;
       const saves: { saves?: SavesTo } = said === "shared" || said === "own" ? { saves: said } : {};
-      const quota = answer.body.publishQuota as { limit?: unknown; used?: unknown } | undefined;
+      const publishQuota = parsePublishQuota(answer.body.publishQuota);
       const known: { canPush?: boolean; publishQuota?: PublishQuota } = {
         ...(typeof answer.body.canPush === "boolean" ? { canPush: answer.body.canPush } : {}),
-        ...(quota && (quota.limit === null || typeof quota.limit === "number") && typeof quota.used === "number" ? { publishQuota: { limit: quota.limit, used: quota.used } } : {}),
+        ...(publishQuota ? { publishQuota } : {}),
       };
       const age = answer.body.ageMs;
       const asOf = typeof age === "number" && Number.isFinite(age) && age >= 0 ? { asOf: this.now() - age } : {};

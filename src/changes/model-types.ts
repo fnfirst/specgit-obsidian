@@ -1,4 +1,4 @@
-import type { ChangeSet, ChangeSetEntry, GroupHeld, GroupOverview, PrInfo, ReviewSectionId, Selection, StatusUnits } from "../shared/review-flow";
+import type { ActiveOperation, ChangeSet, ChangeSetEntry, GroupHeld, GroupOverview, OperationKind, OperationSource, PrInfo, ReviewSectionId, Selection, StatusUnits } from "../shared/review-flow";
 import type { DocumentRef } from "../mapping";
 import type { GroupsRead, PresenceRead, ReviewApi, ReviewStatus } from "../review/review-api";
 import type { AwareState } from "./aware";
@@ -50,6 +50,9 @@ export interface Doing {
   words: string;
   paths: readonly string[];
   kind?: StatusRunning;
+  opKind?: OperationKind;
+  groupId?: string;
+  source?: OperationSource;
 }
 
 export interface ChangesState {
@@ -67,6 +70,7 @@ export interface ChangesState {
   published: ChangeRow[];
   busy: boolean;
   doing: Doing | null;
+  operations: readonly ActiveOperation[];
   missing: number;
   hidden: number;
   leftOut: LeftOut;
@@ -85,6 +89,7 @@ export interface ChangesDeps {
   listFiles(): Listed[];
   vaultHas?(path: string): boolean;
   readBytes(path: string): Promise<ArrayBuffer>;
+  sliceClock?: () => number;
   cache: FileCache;
   mirror: MirrorClient;
   review: Pick<ReviewApi, "status"> & {

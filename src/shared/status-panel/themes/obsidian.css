@@ -42,6 +42,13 @@
 .sp-theme-obsidian .sp-btn.sp-primary:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--interactive-accent-hover);
 }
+.sp-theme-obsidian .sp-root button.sp-live-btn {
+  color: var(--text-normal);
+  border-color: var(--background-modifier-border);
+}
+.sp-theme-obsidian .sp-root .sp-switch-knob {
+  background: var(--text-on-accent, #fff);
+}
 .sp-theme-obsidian .sp-footer {
   background: var(--background-secondary);
 }

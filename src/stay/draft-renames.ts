@@ -1,6 +1,6 @@
 import type { RenamedTarget } from "../auth/git-copy";
 import { gitBlobShaOfText } from "../changes/blob-sha";
-import { agreedOf, clearSent, type CacheEntry } from "../changes/cache";
+import { agreedOf, clearSent, RACY_MS, type CacheEntry } from "../changes/cache";
 import type { Looked } from "../changes/model";
 import { unchangedHere } from "../changes/unchanged-here";
 import { type DocumentRef, noteName } from "../mapping";
@@ -13,7 +13,7 @@ import { changeKey } from "./outbound";
 import { BLANK_CANVAS_SHAS } from "./outbound-pass";
 import { rewriteCanvasFileRefsOnRename } from "./canvas-rename";
 import { type NewFilePermit, RenameVerdicts, type Verdict } from "./rename-verdicts";
-import { sameIgnoringTrailingNewlines, trailingNewlineMatch } from "./text-match";
+import { sameIgnoringTrailingNewlines, trailingNewlineMatch, trailingNewlineVariants } from "./text-match";
 import { DRAFT_SAID } from "./words";
 
 export const RENAME_HOLD_MS = 120_000;
@@ -232,6 +232,7 @@ export class DraftRenames {
   private readonly since = new Map<string, number>();
   private readonly knownRenames = new Map<string, RenamedTarget>();
   private readonly noRenames = new Map<string, { state: string; targets: Set<string>; at: number }>();
+  private readonly nlVariantCache = new Map<string, { sha: string; mtime: number; size: number; variants: Map<string, string> }>();
 
   private readonly rules: RenameVerdicts;
 
@@ -283,6 +284,12 @@ export class DraftRenames {
       const entry = looked.files.get(path);
       if (!entry || (byPath.has(path) && looked.repo.has(path)) || fileStateOf(entry) !== missed.state || now - missed.at >= RENAME_MISS_TTL_MS) {
         this.noRenames.delete(path);
+      }
+    }
+    for (const [path, cached] of this.nlVariantCache) {
+      const entry = looked.files.get(path);
+      if (!entry || entry.sha !== cached.sha || entry.mtime !== cached.mtime || entry.size !== cached.size) {
+        this.nlVariantCache.delete(path);
       }
     }
   }
@@ -586,6 +593,7 @@ export class DraftRenames {
         .map(([path, one]) => targetKeyOf(path, one)));
     const askedRenames = new Map<string, RenamedTarget | null | "unknown">();
     const pendingTargets = new Map<string, { from: string; paused: boolean }>();
+    const nlVariantsByPath = new Map<string, Map<string, string> | null>();
     for (const [to, draft] of byPath) {
       if (!this.ctx.current()) break;
       if (looked.files.has(to)) {
@@ -675,10 +683,34 @@ export class DraftRenames {
           }
         }
         for (const [candFrom, candEntry] of nlCandidates) {
-          const text = await ports.vault.read(candFrom);
-          if (!this.ctx.current()) break;
-          if (text === null) continue;
-          const variant = trailingNewlineMatch(text, draft.blob);
+          let variants = nlVariantsByPath.get(candFrom);
+          let fromCache = variants !== undefined;
+          if (variants === undefined) {
+            const cached = this.nlVariantCache.get(candFrom);
+            if (cached !== undefined && cached.sha === candEntry.sha && cached.mtime === candEntry.mtime && cached.size === candEntry.size && candEntry.at - candEntry.mtime > RACY_MS) {
+              variants = cached.variants;
+              nlVariantsByPath.set(candFrom, variants);
+              fromCache = true;
+            } else {
+              const text = await ports.vault.read(candFrom);
+              if (!this.ctx.current()) break;
+              variants = text === null ? null : trailingNewlineVariants(text);
+              nlVariantsByPath.set(candFrom, variants);
+              if (text !== null && variants !== null && variants.get(candEntry.sha) === text) {
+                if (this.nlVariantCache.size >= 256) this.nlVariantCache.clear();
+                this.nlVariantCache.set(candFrom, { sha: candEntry.sha, mtime: candEntry.mtime, size: candEntry.size, variants });
+              }
+            }
+          }
+          let variant = variants?.get(draft.blob) ?? null;
+          if (variant !== null && fromCache) {
+            const current = await ports.vault.read(candFrom);
+            if (!this.ctx.current()) break;
+            variants = current === null ? null : trailingNewlineVariants(current);
+            nlVariantsByPath.set(candFrom, variants);
+            if (current === null || variants === null || variants.get(candEntry.sha) !== current) this.nlVariantCache.delete(candFrom);
+            variant = variants?.get(draft.blob) ?? null;
+          }
           if (variant !== null) {
             found = [candFrom, candEntry];
             nlMatchedText = variant;
@@ -814,7 +846,7 @@ export class DraftRenames {
       if (nlMatchedText !== null) {
         const targetText = nlMatchedText;
         const afterMove = await ports.vault.read(to);
-        if (afterMove !== null && afterMove !== targetText) {
+        if (afterMove !== null && afterMove !== targetText && trailingNewlineMatch(afterMove, draft.blob) === targetText) {
           activity.ownWrite(to);
           if ((await ports.vault.process(to, (cur) => (cur === afterMove ? targetText : null))) === "written") {
             finalSha = gitBlobShaOfText(targetText);
@@ -823,6 +855,7 @@ export class DraftRenames {
           }
         }
       }
+      this.nlVariantCache.delete(from);
       if (from !== to && !looked.repo.has(from)) ports.forgetDelete(from);
       this.host.noteRenamed(from, to);
       this.ctx.renameOwnBlobs?.(from, to);

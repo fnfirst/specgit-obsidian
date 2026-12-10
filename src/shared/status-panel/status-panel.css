@@ -1,4 +1,5 @@
 @import "./overlays.css";
+@import "./quota.css";
 
 .sp-root {
   container-type: inline-size;
@@ -69,24 +70,16 @@
 .sp-btn.sp-primary:hover:not(:disabled):not([aria-disabled="true"]) {
   background: color-mix(in srgb, var(--sp-accent) 88%, var(--sp-fg));
 }
-.sp-btn:disabled,
-.sp-btn[aria-disabled="true"],
-.sp-link:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-.sp-root[aria-busy="true"] .sp-btn:disabled,
-.sp-btn.sp-doing,
-.sp-doing {
-  opacity: 1;
-  cursor: progress;
-}
+.sp-btn[aria-disabled="true"], .sp-link[aria-disabled="true"]:not(.sp-bar-dim), .sp-chip-add[aria-disabled="true"], .sp-more[aria-disabled="true"], .sp-icon-button[aria-disabled="true"], .sp-pill-step[aria-disabled="true"], .sp-switch[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
+.sp-btn.sp-primary[aria-disabled="true"]:not(.sp-doing) { opacity: 0.45; }
+.sp-btn.sp-doing, .sp-doing { opacity: 1; cursor: progress; }
+.sp-arriving { animation: sp-arrive 300ms ease-out both; }
+@keyframes sp-arrive { from { opacity: 0; } to { opacity: 0.5; } }
+.sp-btn, .sp-link, .sp-chip-add, .sp-more, .sp-icon-button, .sp-pill-step { transition: opacity 150ms ease; }
 .sp-sr-only { position: fixed; top: 0; left: 0; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; border: 0; white-space: nowrap; }
 .sp-doing::before { content: ""; flex: none; display: inline-block; vertical-align: -1px; margin-inline-end: 6px; width: 12px; height: 12px; border: 2px solid currentColor; border-inline-end-color: transparent; border-radius: 50%; animation: sp-turn 0.8s linear infinite; }
-.sp-check-wait,
-.sp-check-wait .sp-check {
-  cursor: progress;
-}
+.sp-check-wait, .sp-check-wait .sp-check { cursor: not-allowed; }
+.sp-check-wait .sp-check { opacity: 0.5; }
 @keyframes sp-turn {
   to {
     transform: rotate(360deg);
@@ -180,7 +173,7 @@
   color: var(--sp-row-fg-hover, var(--sp-fg));
 }
 .sp-rows > li:not(.sp-more-row):active, .sp-member:active { background: var(--sp-hover, color-mix(in srgb, var(--sp-muted) 16%, transparent)); }
-.sp-btn:active:not(:disabled):not([aria-disabled="true"]), .sp-chip-btn:active, .sp-chip-add:active:not(:disabled), .sp-pill-step:active, .sp-more:active, .sp-icon-button:active, .sp-twisty:active { transform: scale(0.97); transition: transform 80ms ease; }
+.sp-btn:active:not(:disabled):not([aria-disabled="true"]), .sp-chip-btn:active, .sp-chip-add:active:not([aria-disabled="true"]), .sp-pill-step:active, .sp-more:active, .sp-icon-button:active, .sp-twisty:active { transform: scale(0.97); transition: transform 80ms ease; }
 .sp-name-link:active { opacity: 0.7; }
 .sp-row-opening, [data-opening="true"] { background: var(--sp-hover, color-mix(in srgb, var(--sp-muted) 12%, transparent)); cursor: progress; }
 .sp-opening-spin { flex: none; width: 12px; height: 12px; border: 1.5px solid var(--sp-muted); border-inline-end-color: transparent; border-radius: 50%; opacity: 0; animation: sp-opening-show 0.12s ease 0.15s forwards, sp-turn 0.8s linear 0.15s infinite; }
@@ -642,13 +635,9 @@ button.sp-pill.sp-pill-step { display: inline-flex; align-items: center; gap: 4p
   color: var(--sp-muted);
   cursor: pointer;
 }
-.sp-chip-add:hover:not(:disabled) {
+.sp-chip-add:hover:not([aria-disabled="true"]) {
   background: var(--sp-hover, transparent);
   color: var(--sp-fg);
-}
-.sp-chip-add:disabled {
-  opacity: 0.5;
-  cursor: default;
 }
 .sp-face {
   width: 18px;
@@ -693,6 +682,7 @@ button.sp-pill.sp-pill-step { display: inline-flex; align-items: center; gap: 4p
   padding: 2px 8px;
   font-size: 0.9em;
   color: var(--sp-fg);
+  border-color: var(--sp-border);
 }
 .sp-link.sp-live-connect {
   color: var(--sp-fg);
@@ -784,7 +774,7 @@ button.sp-pill.sp-pill-step { display: inline-flex; align-items: center; gap: 4p
   align-self: flex-start;
   color: var(--sp-danger);
 }
-.sp-link.sp-discard:hover:not(:disabled) {
+.sp-link.sp-discard:hover:not([aria-disabled="true"]) {
   color: var(--sp-danger);
 }
 .sp-step-title {

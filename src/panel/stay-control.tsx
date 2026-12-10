@@ -1,4 +1,4 @@
-import { useRef } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { Tip, useTipOpen, useTipTouch } from "../brand/tip";
 import { STAY } from "../stay/words";
 
@@ -21,10 +21,28 @@ function StayArt() {
   );
 }
 
-export function StayControl({ on, set }: { on: boolean; set: (on: boolean) => void }) {
+export function StayControl({ on, set, disabled = false }: { on: boolean; set: (on: boolean) => void | Promise<unknown>; disabled?: boolean }) {
   const [open, setOpen] = useTipOpen();
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const alive = useRef(true);
+  useEffect(() => () => void (alive.current = false), []);
   const touch = useTipTouch(setOpen);
   const button = useRef<HTMLButtonElement>(null);
+  const off = disabled || busy;
+  const toggle = (): void => {
+    if (disabled || busyRef.current) return;
+    setOpen(false);
+    const result = set(!on);
+    if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+      busyRef.current = true;
+      setBusy(true);
+      void Promise.resolve(result).finally(() => {
+        busyRef.current = false;
+        if (alive.current) setBusy(false);
+      });
+    }
+  };
   return (
     <div class="specgit-stay" data-testid="stay-connected" onPointerLeave={(event) => event.pointerType !== "touch" && setOpen(false)}>
       <button
@@ -32,16 +50,15 @@ export function StayControl({ on, set }: { on: boolean; set: (on: boolean) => vo
         type="button"
         role="switch"
         aria-checked={on}
+        aria-disabled={off ? "true" : undefined}
+        aria-busy={busy ? "true" : undefined}
         aria-describedby={open ? "specgit-stay-tip" : undefined}
         class="specgit-stay-switch"
         data-testid="stay-switch"
         onPointerEnter={(event) => event.pointerType !== "touch" && setOpen(true)}
         onFocus={(event) => event.currentTarget.matches(":focus-visible") && setOpen(true)}
         onBlur={() => setOpen(false)}
-        onClick={touch.guardClick(() => {
-          setOpen(false);
-          set(!on);
-        })}
+        onClick={touch.guardClick(toggle)}
         {...touch.handlers}
       >
         <span class="specgit-switch" aria-hidden="true">

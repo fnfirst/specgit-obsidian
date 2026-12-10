@@ -2,7 +2,7 @@ import type { Looked } from "../changes/model";
 import type { Activity } from "./activity";
 import type { DraftInbound } from "./draft-inbound";
 import type { Draft, StayDrafts } from "./draft-state";
-import { NOTE_PHASE_POLICY } from "./inbound";
+import { allowsOutbound } from "./draft-batch";
 import { type BlockedNew, changeKey, type OutboundInput, type OutboundPlan } from "./outbound";
 import { buildSynthesizedUndoRows } from "./outbound-helpers";
 import { filterRowsForPartial, isBlankLocalNew, isFreshLocalUntitled } from "./outbound-pass";
@@ -50,7 +50,7 @@ export function buildPlanInput(env: PlanEnv, looked: Looked, use: PlanUse): Outb
   const counted = launchPass && edits
     ? baseRows.filter((row) => {
         if (row.change.kind !== "edited" || !edits.own(row) || edits.held(row) || edits.typed?.(row) === true || edits.after?.(row) === true) return false;
-        return !shown.has(row) || !NOTE_PHASE_POLICY[ports.phaseOf(row.change.path)].allowsStayOutbound;
+        return !shown.has(row) || !allowsOutbound(ports, row.change.path);
       })
     : [];
   const launchHeld = new Set(counted.filter((row) => shown.has(row)));
@@ -70,7 +70,7 @@ export function buildPlanInput(env: PlanEnv, looked: Looked, use: PlanUse): Outb
     allowed: (row) => {
       const entry = looked.files.get(row.change.path);
       return (
-        NOTE_PHASE_POLICY[ports.phaseOf(row.change.path)].allowsStayOutbound &&
+        allowsOutbound(ports, row.change.path) &&
         !env.isLiveDeleted(row.change.path) &&
         !ports.disconnected(row.doc) &&
         !isBlankLocalNew(row.change.path, entry) &&

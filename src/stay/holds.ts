@@ -581,7 +581,7 @@ export class StayHolds {
       const entry = looked.files.get(path);
       const draft = looked.drafts?.byPath.get(path);
       const reopened = this.isConfirmedReopen(looked, path, entry, draft);
-      const why = data.heldWhy?.[path];
+      const why = this.editHoldReason(path);
       if (why === "deleted" && entry !== undefined && data.deletedAt?.[path] !== undefined && draft === undefined && !looked.repo.has(path)) {
         data.editsHeld![path] = entry.sha;
         continue;
@@ -720,11 +720,12 @@ export class StayHolds {
     return this.state.data.editsHeld?.[path] === sha;
   }
 
+  editHoldReason(path: string): HoldReason | undefined {
+    return this.state.data.editsHeld?.[path] !== undefined ? (this.state.data.heldWhy?.[path] ?? "github") : undefined;
+  }
+
   isLaunchHeld(looked: Looked | null, path: string): boolean {
-    const { data } = this.state;
-    const heldSha = data.editsHeld?.[path];
-    if (heldSha === undefined) return false;
-    const why = data.heldWhy?.[path];
+    const why = this.editHoldReason(path);
     if (why === undefined || !LAUNCH_HOLD_REASONS.has(why)) return false;
     if (looked === null) return true;
     const reason = this.why(looked, path, true, null);
@@ -793,7 +794,7 @@ export class StayHolds {
     } else if (looked === null && (data.burst.some((key) => heldKeyForPath(key, path)) || (data.held.some((key) => heldKeyForPath(key, path)) && newWhy === "flurry"))) {
       return newWhy !== undefined ? STAY_HELD[newWhy] : STAY_HELD.flurry;
     }
-    if (data.heldWhy?.[path] === "flurry" && data.editsHeld?.[path] !== undefined && (looked === null || entry?.sha === data.editsHeld[path])) {
+    if (this.editHoldReason(path) === "flurry" && (looked === null || entry?.sha === data.editsHeld?.[path])) {
       return STAY_HELD.flurry;
     }
     return null;
@@ -820,13 +821,13 @@ export class StayHolds {
     const draft = looked?.drafts?.byPath.get(path);
     const index = looked !== null ? this.rowsIndex(looked) : null;
     const held = data.editsHeld?.[path];
-    const reason = data.heldWhy?.[path] ?? "github";
+    const reason = this.editHoldReason(path);
     const sticky = reason === "closedElsewhere" || reason === "removedOnBranch" || reason === "deleted" || reason === "github";
     const nrRow = index?.newOrRenamed.get(path);
     const onGithubNew = nrRow !== undefined && (hasOwnOrAgreedRow(nrRow, looked, this.ports.login()) || (nrRow.review?.pr?.number ?? 0) > 0);
     const syncedOwn = !sticky && (this.hasSyncedOpenDraft(entry, draft) || onGithubNew);
     const own =
-      !syncedOwn && held !== undefined && entry?.sha === held
+      !syncedOwn && held !== undefined && reason !== undefined && entry?.sha === held
         ? reason === "closedElsewhere" && draft !== undefined && !this.isStaleClosedDraft(looked, path, draft)
           ? STAY_HELD.closedElsewhereNew
           : STAY_HELD[reason]

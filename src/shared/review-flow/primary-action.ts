@@ -10,20 +10,21 @@ export function resolvePrimary(
   canResolve: boolean,
   upstream?: { owner: string; repo: string } | null,
 ): { kind: PrimaryKind; label: string } {
-  if (liveBranch || pr?.state === "merged") {
+  const active = pr?.state === "closed" ? null : pr;
+  if (liveBranch || active?.state === "merged") {
     return { kind: "published", label: "Published" };
   }
-  if (isEmptyOpenPr(pr)) {
+  if (isEmptyOpenPr(active)) {
     return { kind: "discard", label: `${CLOSE_REVIEW_LABEL}…` };
   }
   if (upstream) {
     return { kind: "propose", label: `Propose to ${upstream.owner}/${upstream.repo}` };
   }
-  if (canResolve && pr?.mergeableState === "dirty") return { kind: "resolve", label: "Resolve conflicts…" };
-  if (!pr || pr.isDraft || pr.state === "draft") {
+  if (canResolve && active?.mergeableState === "dirty") return { kind: "resolve", label: "Resolve conflicts…" };
+  if (!active || active.isDraft || active.state === "draft") {
     return { kind: "submit", label: "Submit for review…" };
   }
-  if (viewerCanApprove(pr, viewerLogin)) {
+  if (viewerCanApprove(active, viewerLogin)) {
     return { kind: "approve", label: "Approve" };
   }
   return { kind: "publish", label: "Publish…" };

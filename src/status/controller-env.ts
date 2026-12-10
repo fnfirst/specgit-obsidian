@@ -22,7 +22,7 @@ export interface StatusEnv {
   place: () => string;
   activePath: () => string | null;
   storage: { load: (key: string) => unknown; save: (key: string, value: unknown) => void };
-  note: { open: (path: string) => void; openInSpecgit: (path: string) => void; openUrl: (url: string) => void; join?: (path: string) => void };
+  note: { open: (path: string) => void; openInSpecgit: (path: string) => void; openUrl: (url: string) => void; join?: (path: string) => void | Promise<unknown> };
   copyIn: () => Promise<void>;
   bringInNewer: () => Promise<unknown>;
   bringInDraft: (path: string) => Promise<BroughtDraft>;
@@ -32,7 +32,7 @@ export interface StatusEnv {
   joinsByItself?: (path: string, input: { fresh: boolean; phase: NotePhase; now: number }) => boolean;
   openComments: (path: string) => number;
   offered?: () => readonly string[];
-  addOffered?: () => void;
+  addOffered?: () => void | Promise<unknown>;
   inVault: (path: string) => boolean;
   hydratingDraftsCount?: () => number;
   copyProgress?: () => CopyProgress | null;
@@ -51,6 +51,8 @@ export interface StatusEnv {
   touch?: boolean;
   since: SinceView;
   plansUrl: () => string;
+  serverUrl?: () => string;
+  onUpgradeOpened?: () => void;
   githubStatus?: GithubStatusReader;
   sitePreview?: SitePreviewReader;
   now?: () => number;

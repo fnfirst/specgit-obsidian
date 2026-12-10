@@ -154,5 +154,5 @@ export function buildReviewRequest(
   review: ReviewPayload,
   options: { other: ReviewSide; signal: AbortSignal },
 ): ReviewRequest {
-  return { name: noteName(path), ...review, other: options.other, signal: options.signal };
+  return { name: noteName(path), path, ...review, other: options.other, signal: options.signal };
 }

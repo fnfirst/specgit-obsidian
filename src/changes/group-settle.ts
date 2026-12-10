@@ -1,5 +1,6 @@
 import { CATCH_UP_HERE } from "../review/words";
-import { CATCH_UP, conflictingMembers, heldWords, GROUP_BRANCH_PREFIX, GROUP_BUSY_WORDS, GROUP_CAUGHT_UP_WORDS, GROUP_SAVED_TITLE, GROUP_SAVED_WORDS, GROUP_SETTLE_DONE_TITLE, groupNotInVaultWords, groupSettleDoneWords, groupSettleOpenWords, STATUS_ROW_BUTTONS } from "../shared/review-flow";
+import { CATCH_UP, conflictingMembers, heldWords, GROUP_BRANCH_PREFIX, GROUP_BUSY_WORDS, GROUP_CAUGHT_UP_WORDS, GROUP_SAVED_TITLE, GROUP_SAVED_WORDS, GROUP_SETTLE_DONE_TITLE, groupNotInVaultWords, groupSettleDoneWords, groupSettleOpenWords, STATUS_ROW_BUTTONS, type OperationHandle } from "../shared/review-flow";
+import { withHandleModalConfirm } from "../status/op-wiring";
 import { SAVE_FIRST, type CatchUpFlows } from "./catch-up-flows";
 import type { FlowDeps } from "./flow-deps";
 import type { ChangeRow, ChangesModel, Doing } from "./model";
@@ -10,7 +11,7 @@ export interface GroupSettleHost {
   readonly deps: FlowDeps;
   readonly model: ChangesModel;
   readonly catchUps: Pick<CatchUpFlows, "settleFromMain" | "unsavedText">;
-  busy<T>(work: () => Promise<T>, doing: Doing): Promise<T>;
+  busy<T>(work: () => Promise<T>, doing: Doing, opts?: { groupId?: string; handle?: OperationHandle }): Promise<T>;
 }
 
 const AGREE_EVERY_MS = 2_000;
@@ -33,34 +34,60 @@ export class GroupSettle {
 
   async settle(card: ChangeRow, mode: SettleMode, open?: (path: string) => void): Promise<void> {
     const group = card.group;
-    if (!group || this.host.model.state().busy) return;
+    if (!group) return;
+    const groupKey = `g:${group.id}`;
+    const allPaths = unique([...group.overview.paths, ...group.files.map((file) => file.path)]);
+    if (this.host.model.operations.conflicts({ kind: "group-settle", scope: "group", entities: [groupKey, ...allPaths] }) !== null) return;
     const overview = group.overview;
     const conflicting = mode === "settle" ? conflictingMembers(overview) : [];
     const behind = overview.hold === "behind" ? overview.holdPaths : [];
     const rows = unique([...conflicting, ...behind]).flatMap((path) => (this.host.model.vaultHas(path) ? (this.host.model.row(path) ?? []) : []));
     if (rows.length === 0) return this.report(overview.id, { picked: [], unlanded: [], wrote: 0, settled: [], gitHub: "unknown" }, open);
-    for (const row of rows) {
-      if (await this.host.catchUps.unsavedText(row.change.path)) return void this.host.deps.dialogs.toast(SAVE_FIRST);
-    }
-    if (!overview.isDraft && !(await this.host.deps.dialogs.confirm({ title: CATCH_UP.confirm.title, description: CATCH_UP.confirm.description, confirmLabel: CATCH_UP.confirm.confirmLabel }))) return;
-    const doing = { words: GROUP_BUSY_WORDS.resolve, paths: rows.map((row) => row.change.path) };
+    const doing = { words: GROUP_BUSY_WORDS.resolve, paths: rows.map((row) => row.change.path), groupId: groupKey };
+    const handle = this.host.model.operations.tryStart({
+      kind: "group-settle",
+      scope: "group",
+      entities: [groupKey, ...allPaths, ...doing.paths],
+      label: GROUP_BUSY_WORDS.resolve,
+      source: "user",
+      phase: "executing",
+    });
+    if (handle === null) return;
     const picked: string[] = [];
     const unlanded: string[] = [];
     let wrote = 0;
     let gitHub: GitHubSays = "unknown";
-    const finished = await this.host.busy(async () => {
+    let finished = false;
+    try {
       for (const row of rows) {
-        let chose = false;
-        let conflicted = false;
-        const settled = await this.host.catchUps.settleFromMain(row, { asked: true, quiet: true, groupBranch: `${GROUP_BRANCH_PREFIX}${overview.id}`, picked: () => void (chose = true), conflicted: () => void (conflicted = true), landed: (took) => void (wrote++, took || unlanded.push(row.change.path)) });
-        if (!settled && !conflicted) return false;
-        if (chose) picked.push(row.change.path);
-        this.host.model.setBusy(true, doing);
+        if (await this.host.catchUps.unsavedText(row.change.path)) return void this.host.deps.dialogs.toast(SAVE_FIRST);
       }
-      this.host.model.setBusy(true, { words: GROUP_BUSY_WORDS.check, paths: doing.paths });
-      gitHub = await this.untilGitHubAgrees(card.doc.repo, overview.prNumber);
-      return true;
-    }, doing);
+      if (!overview.isDraft) {
+        const confirmed = await withHandleModalConfirm(
+          handle,
+          this.host.model.operations,
+          { kind: "group-settle", scope: "group", entities: [groupKey, ...allPaths, ...doing.paths] },
+          () => this.host.deps.dialogs.confirm({ title: CATCH_UP.confirm.title, description: CATCH_UP.confirm.description, confirmLabel: CATCH_UP.confirm.confirmLabel }),
+          false,
+        );
+        if (!confirmed) return;
+      }
+      finished = await this.host.busy(async () => {
+        for (const row of rows) {
+          let chose = false;
+          let conflicted = false;
+          const settled = await this.host.catchUps.settleFromMain(row, { asked: true, quiet: true, groupBranch: `${GROUP_BRANCH_PREFIX}${overview.id}`, handle, picked: () => void (chose = true), conflicted: () => void (conflicted = true), landed: (took) => void (wrote++, took || unlanded.push(row.change.path)) });
+          if (!settled && !conflicted) return false;
+          if (chose) picked.push(row.change.path);
+          handle.setLabel(GROUP_BUSY_WORDS.resolve);
+        }
+        handle.setLabel(GROUP_BUSY_WORDS.check);
+        gitHub = await this.untilGitHubAgrees(card.doc.repo, overview.prNumber);
+        return true;
+      }, doing, { groupId: groupKey, handle });
+    } finally {
+      handle.finish();
+    }
     if (finished) await this.report(overview.id, { picked, unlanded, wrote, settled: doing.paths, gitHub }, open);
   }
 

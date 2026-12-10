@@ -5,7 +5,7 @@ import { jekyllPage } from "./site-page-jekyll";
 import type { SitePageAsk, SitePageSource } from "./site-page-text";
 import { sitePreviewUrl } from "./site-preview";
 
-export type SitePageGenerator = "jekyll" | "hugo" | "astro" | "docusaurus" | "mkdocs" | "eleventy" | "quartz" | "vitepress";
+export type SitePageGenerator = "jekyll" | "hugo" | "astro" | "docusaurus" | "mkdocs" | "eleventy" | "quartz" | "vitepress" | "v0-cms";
 
 export interface SitePage {
   path: string;
@@ -21,6 +21,7 @@ const RULES: Readonly<Record<SitePageGenerator, (ask: SitePageAsk) => Promise<st
   astro: astroPage,
   vitepress: vitepressPage,
   quartz: quartzPage,
+  "v0-cms": () => Promise.resolve(null),
 };
 
 export async function sitePageOf(generator: SitePageGenerator, root: string, path: string, source: SitePageSource): Promise<SitePage | null> {

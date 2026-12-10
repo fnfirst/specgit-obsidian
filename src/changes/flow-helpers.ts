@@ -1,6 +1,6 @@
 import { noteName } from "../mapping";
 import { isLostAnswerResult, type StepResult } from "../review/review-api";
-import { isBurstUnavailable } from "../shared/review-flow";
+import { ACCESS_LOST_CODE, ACCESS_LOST_WORDS, isBurstUnavailable } from "../shared/review-flow";
 import type { ChangeRow } from "./model";
 import { gitBlobSha } from "./blob-sha";
 
@@ -79,7 +79,7 @@ export async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (it
 }
 
 export const names = (rows: readonly ChangeRow[]) => rows.map((row) => noteName(row.change.path)).join(", ");
-export const failure = (result: Extract<StepResult, { ok: false }>, fallback: string): string => result.message || fallback;
+export const failure = (result: Extract<StepResult, { ok: false }>, fallback: string): string => (result.code === ACCESS_LOST_CODE ? ACCESS_LOST_WORDS : result.message || fallback);
 
 export async function blobShasOf(texts: ReadonlyArray<readonly [string, string]>): Promise<Array<readonly [string, string]>> {
   const out: Array<readonly [string, string]> = [];

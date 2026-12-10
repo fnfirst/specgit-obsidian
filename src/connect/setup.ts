@@ -11,7 +11,7 @@ import type { OnboardingWatch, PanelComments } from "../panel/panel";
 import { type PanelHandle, setUpPanel } from "../panel/setup";
 import type { CopyInProgressState } from "../pick/flow";
 import { showChanges } from "../review/modals";
-import type { PollSignals } from "../shared/review-flow";
+import { type OperationLedger, type PollSignals, STATUS_CARD } from "../shared/review-flow";
 import type { NotePhase, StatusBoard } from "../status";
 import { addNoteCommands } from "./commands";
 import type { Connections } from "./connections";
@@ -39,6 +39,7 @@ export interface ConnectDeps {
   peopleIn: (doc: DocumentRef) => Promise<number | null>;
   dialogs: Pick<Dialogs, "choose">;
   hasUnsentEdits: (path: string) => boolean;
+  accessLost: () => boolean;
   comments: PanelComments;
   disconnected?: () => void;
   applyPendingOfflineRename?: (path: string) => Promise<string | null>;
@@ -47,6 +48,7 @@ export interface ConnectDeps {
   unkeptSessionEnded?: () => boolean;
   copyingIn?: () => CopyInProgressState | null;
   isRemoteDeleted?: (path: string) => boolean;
+  operations?: OperationLedger;
 }
 
 export async function ensureOpen(plugin: Plugin, path: string): Promise<void> {
@@ -76,6 +78,7 @@ export function setUpConnect(plugin: Plugin, deps: ConnectDeps): PanelHandle {
     ...(deps.applyPendingOfflineRename ? { applyPendingOfflineRename: deps.applyPendingOfflineRename } : {}),
     choose: (options) => deps.dialogs.choose(options),
     hasUnsentEdits: deps.hasUnsentEdits,
+    accessLost: deps.accessLost,
   });
   const panelDeps = {
     activeNote: noteOpen,
@@ -103,18 +106,41 @@ export function setUpConnect(plugin: Plugin, deps: ConnectDeps): PanelHandle {
     plugin,
     panelDeps,
     {
-      connect: (path) => void flows.connect(path),
+      connect: async (path) => {
+        const op = deps.operations?.registerExternal({
+          kind: "connect-live",
+          scope: "note",
+          entities: [path],
+          label: STATUS_CARD.connecting,
+          source: "user",
+          phase: "executing",
+        });
+        try {
+          return await flows.connect(path);
+        } finally {
+          op?.finish();
+        }
+      },
       disconnect: (path) => flows.disconnect(path),
-      signIn: () => void deps.signIn(),
+      signIn: () => deps.signIn(),
       chooseRepository: deps.chooseRepository,
       onboard: deps.onboard,
       continueUpload: deps.continueUpload,
       onboarding: deps.onboarding,
-      setStayConnected: (on) => void deps.setStayConnected(on),
+      setStayConnected: async (on) => {
+        if (!deps.operations) {
+          await deps.setStayConnected(on);
+          return;
+        }
+        await deps.operations.run(
+          { kind: "stay-toggle", scope: "repo", entities: [], source: "user", phase: "executing" },
+          () => deps.setStayConnected(on),
+        );
+      },
       repo: deps.repo,
       ...(deps.tryNow ? { tryNow: deps.tryNow } : {}),
-      openInSpecgit: (path) => void flows.openInSpecgit(path),
-      copyLink: (path) => void flows.copyLink(path),
+      openInSpecgit: (path) => flows.openInSpecgit(path),
+      copyLink: (path) => flows.copyLink(path),
       seeChanges: (path) => {
         const shown = deps.cameIn.get(path);
         if (shown) {

@@ -19,6 +19,7 @@ const BLOCK_ICON: Record<PublishBlock["kind"], ReviewIcon> = {
   reviews: "user-check",
   changes_requested: "message-square-warning",
   checks: "hourglass",
+  check_failed: "message-square-warning",
   unknown: "hourglass",
 };
 
@@ -39,7 +40,7 @@ function stageState(
       return {
         kind: stage,
         label: block?.label ?? "Waiting on review",
-        short: "Waiting",
+        short: block?.kind === "check_failed" ? "A check failed" : "Waiting",
         icon: block ? BLOCK_ICON[block.kind] : "hourglass",
         tone: "muted",
         title: said(block?.detail ?? "Waiting on a required review or check"),

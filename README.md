@@ -81,7 +81,7 @@ The panel uses Obsidian's native colors and typography across light mode, dark m
 
 | Plan | Price | Includes |
 | --- | --- | --- |
-| **Free** | $0 | Unlimited collaborators, 1 repository, 5 publishes a month, Canvas boards, Bases files, the free MIT Obsidian plugin, and MCP access to read documents and comment |
+| **Free** | $0 | Unlimited collaborators, 1 repository, 5 publishes a week, Canvas boards, Bases files, the free MIT Obsidian plugin, and MCP access to read documents and comment |
 | **Pro** | $8/seat/month ($6.40/seat/month billed yearly) | Unlimited repositories, unlimited publishes, **Group together** |
 | **Pro Plus** | $16/seat/month ($12.80/seat/month billed yearly) | Everything in Pro, plus $10/month of agent usage per seat on specgit.com |
 

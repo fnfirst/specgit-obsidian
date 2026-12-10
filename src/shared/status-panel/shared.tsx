@@ -1,6 +1,7 @@
-import { useLayoutEffect, useRef, type ComponentPropsWithoutRef, type ReactNode } from "react";
-import { anonymousDisplayName, faceInitials, STATUS_DOING, STATUS_LABELS, STATUS_NO_STEP, STATUS_PILL_WORDS, STATUS_TIPS, statusControlMoreTip, statusControlSelectTip, STATUS_OTHER_STEP, statusOtherStepLine, statusWho, type StatusPillState } from "../review-flow";
-import { inNote } from "./doing";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ComponentPropsWithoutRef, type ReactNode, type RefObject } from "react";
+import { anonymousDisplayName, faceInitials, STATUS_DOING, STATUS_LABELS, STATUS_NO_STEP, STATUS_PILL_WORDS, STATUS_TIPS, statusControlMoreTip, statusControlSelectTip, STATUS_OTHER_STEP, statusOtherStepLine, statusWho, type ActiveOperation, type StatusPillState } from "../review-flow";
+import { entityLabelOf } from "./command-state";
+import { inNote, PANEL_ARRIVE_MS } from "./doing";
 import { loginsOf, type Checkable } from "./logic";
 import type { Tips, TipContent } from "./tips";
 import { DotsIcon } from "./icons";
@@ -11,12 +12,17 @@ export interface Ctx {
   readOnly: boolean;
   offline: boolean;
   busy: boolean;
+  running: boolean;
   doing: StatusDoing | undefined;
+  operations: readonly ActiveOperation[];
+  scopedOps: boolean;
+  groupMembers: ReadonlyMap<string, readonly string[]>;
   pinnedId: string | undefined;
   ageNow?: number | null;
   chip: StatusChipKey;
   checkables: ReadonlyMap<string, Checkable>;
   boxes: boolean;
+  held: ReadonlySet<string>;
   flashHeld: boolean;
   openMenuId: string | null;
   openingId?: string | null;
@@ -29,7 +35,7 @@ export interface Ctx {
   openItems: (items: readonly PanelMenuItem[], anchor: HTMLElement, id: string) => void;
   openNoteItems?: (id: string) => readonly PanelMenuItem[];
   act: (action: PanelAction) => void;
-  now: () => Pick<Ctx, "offline" | "busy"> & { saving?: boolean };
+  now: () => Pick<Ctx, "offline" | "busy" | "operations"> & { saving?: boolean };
 }
 
 export const cx = (...names: (string | false | null | undefined)[]): string => names.filter(Boolean).join(" ");
@@ -74,16 +80,22 @@ export interface PillStep {
 
 export const stepMenu = (reason: string | null | undefined, step: Omit<PanelMenuItem, "run"> & { run: () => void }): PanelMenuItem[] => [...(reason ? [{ label: reason, reason: true as const, run: () => undefined }] : []), step];
 
-export function StepPill({ className, text, step, ctx }: { className: string; text: string; step: PillStep; ctx: Ctx }) {
+export function StepPill({ className, text, step, ctx, disabled }: { className: string; text: string; step: PillStep; ctx: Ctx; disabled?: boolean }) {
+  const ref = useRef<HTMLButtonElement | null>(null);
+  const arriving = useArriving(ref, `${step.menuId}:${text}`);
+  const inactive = arriving || Boolean(disabled);
   return (
     <button
+      ref={ref}
       type="button"
-      className={`sp-pill sp-pill-step ${className}`}
+      className={cx("sp-pill sp-pill-step", className, arriving && "sp-arriving")}
       aria-haspopup="menu"
       aria-expanded={ctx.openMenuId === step.menuId}
       aria-label={step.label}
+      aria-disabled={inactive ? true : undefined}
       data-sp-menu={step.menuId}
       onClick={(event) => {
+        if (inactive) return;
         ctx.tips.hide();
         ctx.openItems(step.items, event.currentTarget, step.menuId);
       }}
@@ -155,15 +167,32 @@ export function noStepTip(item: StatusDoc | StatusGroup): TipContent {
   }
 }
 
-export function Check({ item, ctx, checked, otherKind, dimCount }: { item: StatusDoc | StatusGroup; ctx: Ctx; checked: boolean; otherKind: CheckKind | null; dimCount: number }) {
+export function Check({ item, ctx, checked, otherKind, dimCount, wait }: { item: StatusDoc | StatusGroup; ctx: Ctx; checked: boolean; otherKind: CheckKind | null; dimCount: number; wait?: boolean }) {
   const { id, name } = item;
   const tipKey = `${id}:check:${item.state ?? "none"}:${otherKind ?? "none"}`;
   const own = ctx.readOnly ? undefined : ctx.checkables.get(id);
+  const locked = wait ?? boxesWait(ctx);
+  if (!own && ctx.held.has(id)) return <HeldBox name={name} />;
   if (!own) return ctx.boxes ? <DimBox id={id} tipKey={tipKey} name={name} tip={noStepTip(item)} ctx={ctx} /> : null;
   if (otherKind && own.kind !== otherKind) return <DimBox id={id} tipKey={tipKey} name={name} tip={{ name: STATUS_OTHER_STEP, line: statusOtherStepLine(own.kind, otherKind, dimCount) }} ctx={ctx} />;
   return (
-    <label className={cx("sp-check-hit", boxesWait(ctx) && "sp-check-wait")} {...ctx.tips.bind(tipKey, statusControlSelectTip(ctx.noun))} onClick={checkClick(ctx.toggle, id)}>
-      <input type="checkbox" className="sp-check" aria-label={STATUS_LABELS.select(name)} aria-disabled={boxesWait(ctx) ? "true" : undefined} checked={checked} onChange={() => undefined} />
+    <label
+      className={cx("sp-check-hit", locked && "sp-check-wait")}
+      {...ctx.tips.bind(tipKey, statusControlSelectTip(ctx.noun))}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) event.preventDefault();
+        if (!locked) ctx.toggle(id, !!event.shiftKey);
+      }}
+    >
+      <input type="checkbox" className="sp-check" aria-label={STATUS_LABELS.select(name)} aria-disabled={locked ? "true" : undefined} checked={checked} onChange={() => undefined} />
+    </label>
+  );
+}
+
+function HeldBox({ name }: { name: string }) {
+  return (
+    <label className="sp-check-hit sp-check-wait">
+      <input type="checkbox" className="sp-check" aria-label={STATUS_LABELS.select(name)} aria-disabled="true" checked onChange={() => undefined} />
     </label>
   );
 }
@@ -189,12 +218,13 @@ export const savingNow = (ctx: Pick<Ctx, "doing">): boolean => ctx.doing?.words 
 
 export const buttonsOff = (ctx: Pick<Ctx, "offline" | "busy">): boolean => ctx.offline || ctx.busy;
 
-export const boxesWait = (ctx: Pick<Ctx, "doing">): boolean => ctx.doing?.target === "step" || ctx.doing?.target === "footer";
+export const boxesWait = (ctx: Pick<Ctx, "running">): boolean => ctx.running;
 
 export const doingFor = (ctx: Pick<Ctx, "doing">, ...targets: (string | false | undefined)[]): string | undefined => (ctx.doing && targets.includes(ctx.doing.target) ? ctx.doing.words : undefined);
 
-export const noteDoing = (ctx: Pick<Ctx, "doing" | "pinnedId">, id: string): string | undefined =>
-  ctx.doing && (inNote(ctx.doing.target, `row:${id}`) || (ctx.pinnedId === id && inNote(ctx.doing.target, "pinned"))) ? ctx.doing.words : undefined;
+export const noteDoing = (ctx: Pick<Ctx, "doing" | "pinnedId" | "operations">, id: string): string | undefined =>
+  entityLabelOf(ctx.operations, [id]) ??
+  (ctx.doing && (inNote(ctx.doing.target, `row:${id}`) || (ctx.pinnedId === id && inNote(ctx.doing.target, "pinned"))) ? ctx.doing.words : undefined);
 
 export function DoingLive({ words }: { words: string | undefined }) {
   return (
@@ -212,11 +242,88 @@ export function DoingPill({ words }: { words: string }) {
   );
 }
 
-type DoBtnProps = Omit<ComponentPropsWithoutRef<"button">, "onClick" | "type" | "children" | "className"> & { className?: string; doing: string | undefined; onPress: (anchor: HTMLButtonElement) => void; children: ReactNode };
+export interface ArrivalTracker {
+  box: DOMRect | null;
+  endedAt: number | null;
+}
+
+export const ArrivalContext = createContext<ArrivalTracker | null>(null);
+
+export function useArrivalTracker(rootRef: RefObject<HTMLElement | null>): ArrivalTracker & { was: boolean } {
+  const tracker = useRef<ArrivalTracker & { was: boolean }>({ box: null, endedAt: null, was: false }).current;
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    const record = (event: Event) => {
+      const hit = (event.target as Element | null)?.closest?.("button, [role=switch], label, input");
+      tracker.box = hit ? hit.getBoundingClientRect() : null;
+    };
+    root.addEventListener("click", record, true);
+    return () => root.removeEventListener("click", record, true);
+  }, [rootRef, tracker]);
+  return tracker;
+}
+
+export function ArrivalWatch({ tracker, running, failed }: { tracker: ArrivalTracker & { was: boolean }; running: boolean; failed: boolean }) {
+  useLayoutEffect(() => {
+    if (running) tracker.endedAt = null;
+    else if (tracker.was && !failed) tracker.endedAt = Date.now();
+    tracker.was = running;
+  }, [tracker, running, failed]);
+  return null;
+}
+
+const overlaps = (a: DOMRect, b: DOMRect): boolean => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+
+const identityOf = (node: unknown, label?: unknown): string => {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return (node as unknown[]).map((one) => (typeof one === "string" || typeof one === "number" ? String(one) : "")).join("");
+  return typeof label === "string" ? label : "";
+};
+
+export function useArriving(ref: RefObject<HTMLElement | null>, identity: string): boolean {
+  const tracker = useContext(ArrivalContext);
+  const [arriving, setArriving] = useState(false);
+  const was = useRef<string | null>(null);
+  const until = useRef(0);
+  useLayoutEffect(() => {
+    const before = was.current;
+    was.current = identity;
+    const el = ref.current;
+    if (before === identity || !tracker || tracker.endedAt === null || !tracker.box || !el) return;
+    const left = PANEL_ARRIVE_MS - (Date.now() - tracker.endedAt);
+    if (left <= 0 || !overlaps(el.getBoundingClientRect(), tracker.box)) return;
+    until.current = Date.now() + left;
+    setArriving(true);
+  }, [identity, ref, tracker]);
+  useEffect(() => {
+    if (!arriving) return;
+    const timer = window.setTimeout(() => setArriving(false), Math.max(0, until.current - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [arriving]);
+  return arriving;
+}
+
+type ActionBtnProps = Omit<ComponentPropsWithoutRef<"button">, "onClick" | "type" | "disabled" | "className"> & { className?: string; off?: boolean; onPress: (anchor: HTMLButtonElement) => void };
+
+export function ActionBtn({ off, onPress, className, children, ...rest }: ActionBtnProps) {
+  const ref = useRef<HTMLButtonElement | null>(null);
+  const arriving = useArriving(ref, identityOf(children, rest["aria-label"]));
+  const inactive = !!off || arriving;
+  return (
+    <button {...rest} ref={ref} type="button" className={cx(className, arriving && "sp-arriving")} aria-disabled={inactive ? true : rest["aria-disabled"]} onClick={(event) => (inactive ? undefined : onPress(event.currentTarget))}>
+      {children}
+    </button>
+  );
+}
+
+type DoBtnProps = Omit<ComponentPropsWithoutRef<"button">, "onClick" | "type" | "children" | "className" | "disabled"> & { className?: string; doing: string | undefined; disabled?: boolean; onPress: (anchor: HTMLButtonElement) => void; children: ReactNode };
 
 export function DoBtn({ doing, onPress, className, disabled, children, ...rest }: DoBtnProps) {
   const ref = useRef<HTMLButtonElement | null>(null);
   const on = doing !== undefined;
+  const arriving = useArriving(ref, identityOf(children, rest["aria-label"]));
+  const inactive = on || !!disabled || arriving;
   useLayoutEffect(() => {
     if (!on && ref.current) ref.current.style.removeProperty("min-width");
   }, [on]);
@@ -225,12 +332,11 @@ export function DoBtn({ doing, onPress, className, disabled, children, ...rest }
       {...rest}
       ref={ref}
       type="button"
-      className={cx(className, on && "sp-doing")}
-      disabled={on ? false : disabled}
+      className={cx(className, on && "sp-doing", arriving && "sp-arriving")}
       aria-busy={on ? true : undefined}
-      aria-disabled={on ? true : rest["aria-disabled"]}
+      aria-disabled={inactive ? true : rest["aria-disabled"]}
       onClick={(event) => {
-        if (on) return;
+        if (inactive) return;
         event.currentTarget.style.minWidth = `${event.currentTarget.offsetWidth}px`;
         onPress(event.currentTarget);
       }}
@@ -241,19 +347,22 @@ export function DoBtn({ doing, onPress, className, disabled, children, ...rest }
 }
 
 export function MoreButton({ id, name, ctx, disabled, open, expanded, busy }: { id: string; name: string; ctx: Ctx; disabled?: boolean; open?: (anchor: HTMLElement) => void; expanded?: boolean; busy?: boolean }) {
+  const ref = useRef<HTMLButtonElement | null>(null);
+  const arriving = useArriving(ref, id);
+  const inactive = !!disabled || !!busy || (!ctx.scopedOps && ctx.running) || arriving;
   return (
     <button
+      ref={ref}
       type="button"
-      className="sp-more"
-      disabled={disabled}
-      aria-disabled={busy ? true : undefined}
+      className={cx("sp-more", arriving && "sp-arriving")}
+      aria-disabled={inactive ? true : undefined}
       aria-label={STATUS_LABELS.more(name)}
       aria-haspopup="menu"
       aria-expanded={expanded ?? ctx.openMenuId === id}
       data-sp-menu={id}
       {...ctx.tips.bind(`${id}:more`, statusControlMoreTip(ctx.noun))}
       onClick={(event) => {
-        if (disabled || busy) return;
+        if (inactive) return;
         ctx.tips.hide();
         (open ?? ((anchor: HTMLElement) => ctx.menuFor(id, anchor)))(event.currentTarget);
       }}

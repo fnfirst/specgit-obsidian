@@ -428,15 +428,14 @@ export class StayConnected {
 
   noteLocalDelete(path: string): void {
     if (!this.on) return;
-    const tracked =
-      this.looked?.files.get(path)?.sent !== undefined ||
-      this.looked?.drafts?.byPath.has(path) === true ||
-      this.state.data.committed.includes(changeKey({ kind: "new", path }));
+    const tracked = this.looked?.files.get(path)?.sent !== undefined || this.looked?.drafts?.byPath.has(path) === true || this.state.data.committed.includes(changeKey({ kind: "new", path })) || this.ports.isDoomedDraft?.(path) === true;
     if (!tracked) return;
     this.draftInbound(() => this.on).noteLocalDelete(path);
     (this.state.data.deletedLocally ??= {})[path] = this.ports.now();
     this.saveSoon();
   }
+
+  forgetSeen(path: string): void { this.draftIn?.forgetSeen(path); }
 
   liveDeletedOnSpecgit(path: string): void {
     if (!this.on) return;
@@ -713,7 +712,7 @@ export class StayConnected {
   }
 
   addToMyNote = (path: string, always = false): void => void this.offers.add(path, always);
-  addToMyNoteOnce = (path: string): Promise<void> => this.offers.add(path, true);
+  addToMyNoteOnce = (path: string, always = true): Promise<void> => this.offers.add(path, always);
   offered = (): readonly string[] => this.offers.offered();
   policyFor(path: string, draft: Pick<Draft, "blob">): StayDrafts {
     return this.draftIn?.policyFor(path, draft) ?? this.ports.policy();
@@ -849,7 +848,8 @@ export class StayConnected {
     this.conflicts.delete(path);
     this.githubHeldBase.delete(path);
     this.draftIn?.clearConflict(path);
-    if (this.state.data.heldWhy?.[path] === "github") this.holds.clearEditHold(path);
+    if (this.holds.editHoldReason(path) === "github") this.holds.clearEditHold(path);
+    if (this.state.data.endedOwn?.[path] !== undefined) { delete this.state.data.endedOwn[path]; this.state.save(); }
   }
 
   conflictResolved(path: string, head?: string): void {

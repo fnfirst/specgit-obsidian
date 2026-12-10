@@ -26,17 +26,17 @@ const IDLE: OnboardState = { kind: "idle" };
 
 export interface PanelActions extends OnboardActions {
   onboarding?: OnboardingWatch;
-  connect: (path: string) => void;
-  disconnect: (path: string) => void;
-  signIn: () => void;
+  connect: (path: string) => void | Promise<unknown>;
+  disconnect: (path: string) => void | Promise<unknown>;
+  signIn: () => void | Promise<unknown>;
   chooseRepository: () => void;
-  openInSpecgit: (path: string) => void;
-  copyLink: (path: string) => void;
-  seeChanges: (path: string) => void;
+  openInSpecgit: (path: string) => void | Promise<unknown>;
+  copyLink: (path: string) => void | Promise<unknown>;
+  seeChanges: (path: string) => void | Promise<unknown>;
   dismissCameIn?: (path: string) => void;
-  setStayConnected: (on: boolean) => void;
+  setStayConnected: (on: boolean) => void | Promise<unknown>;
   repo?: () => string;
-  tryNow?: () => void;
+  tryNow?: () => void | Promise<unknown>;
 }
 
 export type { TabId };
@@ -69,7 +69,7 @@ export interface PanelComments {
 export interface RateLimitNotice {
   retryAfterMs: number | null;
   until: number | null;
-  tryAgain?: () => void;
+  tryAgain?: () => void | Promise<unknown>;
 }
 
 export type TabContents = Partial<Record<TabId, ComponentChildren>>;
@@ -78,6 +78,27 @@ export interface PanelTabs {
   badges: () => TabBadges;
   subscribe: (listener: () => void) => () => void;
   rateLimit?: () => RateLimitNotice | null;
+  stayBlocked?: () => boolean;
+}
+
+function usePendingAction(): { pending: boolean; run: (fn: () => void | Promise<unknown>) => void } {
+  const [pending, setPending] = useState(false);
+  const busyRef = useRef(false);
+  const alive = useRef(true);
+  useEffect(() => () => void (alive.current = false), []);
+  const run = (fn: () => void | Promise<unknown>): void => {
+    if (busyRef.current) return;
+    const result = fn();
+    if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+      busyRef.current = true;
+      setPending(true);
+      void Promise.resolve(result).finally(() => {
+        busyRef.current = false;
+        if (alive.current) setPending(false);
+      });
+    }
+  };
+  return { pending, run };
 }
 
 function rateLimitWords(notice: RateLimitNotice, now = Date.now()): string {
@@ -91,6 +112,7 @@ function rateLimitWords(notice: RateLimitNotice, now = Date.now()): string {
 
 function RateLimitBanner({ notice, coldStart }: { notice: RateLimitNotice; coldStart: boolean }) {
   const [now, setNow] = useState(Date.now);
+  const retrying = usePendingAction();
   useEffect(() => {
     const current = Date.now();
     setNow(current);
@@ -109,7 +131,15 @@ function RateLimitBanner({ notice, coldStart }: { notice: RateLimitNotice; coldS
       </p>
       {coldStart && notice.tryAgain && (
         <div class="specgit-said-actions">
-          <button type="button" class="specgit-button" data-testid="rate-limit-try-again" onClick={notice.tryAgain}>
+          <button
+            type="button"
+            class="specgit-button"
+            data-testid="rate-limit-try-again"
+            disabled={retrying.pending}
+            aria-disabled={retrying.pending ? "true" : undefined}
+            aria-busy={retrying.pending ? "true" : undefined}
+            onClick={() => retrying.run(notice.tryAgain!)}
+          >
             Try again
           </button>
         </div>
@@ -127,8 +157,10 @@ export function Panel({ model, actions, badges = NO_BADGES, comments }: { model:
   const mine = comments.tabs;
   const own = useWatch(mine?.subscribe ?? NEVER, () => mine?.badges() ?? badges);
   const limited = useWatch(mine?.subscribe ?? NEVER, () => mine?.rateLimit?.() ?? null);
+  const stayBlocked = useWatch(mine?.subscribe ?? NEVER, () => mine?.stayBlocked?.() ?? false);
   const shown: TabBadges = { ...own, comments: { open } };
   const onboarding = useWatch(actions.onboarding?.subscribe ?? NEVER, () => actions.onboarding?.state() ?? IDLE);
+  const seeing = usePendingAction();
   if (!state.signedIn || !state.mapped) {
     return (
       <div class="specgit-panel">
@@ -150,7 +182,7 @@ export function Panel({ model, actions, badges = NO_BADGES, comments }: { model:
   const statusTab = tab === "status" ? mine?.contents({ state, actions }).status : null;
   return (
     <div class="specgit-panel">
-      <Header state={state} actions={actions} cardShowsPeople={tab === "status" && statusTab != null} />
+      <Header state={state} actions={actions} cardShowsPeople={tab === "status" && statusTab != null} stayBlocked={stayBlocked} />
       <Tabs ids={ids} tab={tab} tabs={ALL_TABS} select={model.selectTab} badges={shown} />
       <div class={`specgit-panel-body${statusTab ? " specgit-panel-body-status" : ""}`} role="tabpanel" id={`${ids}-panel`} aria-labelledby={`${ids}-tab-${tab}`}>
         {tab === "status" && limited !== null && <RateLimitBanner notice={limited} coldStart={statusTab == null} />}
@@ -158,7 +190,14 @@ export function Panel({ model, actions, badges = NO_BADGES, comments }: { model:
           <p class="specgit-said" role="status">
             <span>{cameInWords(cameIn)}</span>
             <span class="specgit-said-actions">
-              <button type="button" class="specgit-button" onClick={() => actions.seeChanges(note.path)}>
+              <button
+                type="button"
+                class="specgit-button"
+                disabled={seeing.pending}
+                aria-disabled={seeing.pending ? "true" : undefined}
+                aria-busy={seeing.pending ? "true" : undefined}
+                onClick={() => seeing.run(() => actions.seeChanges(note.path))}
+              >
                 See changes
               </button>
               <button
@@ -193,6 +232,7 @@ function toneFor(word: NoteWord, status: PanelState["status"]): "quiet" | "live"
 }
 
 function NotLiveWhy({ status, actions, outdated }: { status: PanelState["status"]; actions: PanelActions; outdated?: string | null }) {
+  const signingIn = usePendingAction();
   const bridgeRetryAt = status?.bridgeRetryAt ?? null;
   const retryAt = bridgeRetryAt !== null && status?.retryAt != null ? Math.max(bridgeRetryAt, status.retryAt) : (bridgeRetryAt ?? status?.retryAt ?? null);
   switch (status?.why) {
@@ -202,7 +242,16 @@ function NotLiveWhy({ status, actions, outdated }: { status: PanelState["status"
       return (
         <>
           <p class="specgit-hint" data-testid="not-live-why">{NOT_LIVE.revoked}</p>
-          <button type="button" class="specgit-button is-primary" onClick={actions.signIn}>{NOT_LIVE.signIn}</button>
+          <button
+            type="button"
+            class="specgit-button is-primary"
+            disabled={signingIn.pending}
+            aria-disabled={signingIn.pending ? "true" : undefined}
+            aria-busy={signingIn.pending ? "true" : undefined}
+            onClick={() => signingIn.run(actions.signIn)}
+          >
+            {NOT_LIVE.signIn}
+          </button>
         </>
       );
     case "github-reconnect":
@@ -249,8 +298,9 @@ function NotLiveWhy({ status, actions, outdated }: { status: PanelState["status"
   }
 }
 
-function Retrying({ at, disableUntil = null, tryNow }: { at: number | null; disableUntil?: number | null; tryNow?: (() => void) | undefined }) {
+function Retrying({ at, disableUntil = null, tryNow }: { at: number | null; disableUntil?: number | null; tryNow?: (() => void | Promise<unknown>) | undefined }) {
   const [now, setNow] = useState(Date.now);
+  const retrying = usePendingAction();
   useEffect(() => {
     setNow(Date.now());
     if (at === null && disableUntil === null) return;
@@ -258,7 +308,8 @@ function Retrying({ at, disableUntil = null, tryNow }: { at: number | null; disa
     return () => window.clearInterval(timer);
   }, [at, disableUntil]);
   const seconds = at === null ? 0 : Math.ceil((at - now) / 1_000);
-  const disabled = disableUntil !== null && disableUntil > now;
+  const waiting = disableUntil !== null && disableUntil > now;
+  const disabled = waiting || retrying.pending;
   return (
     <p class="specgit-hint specgit-retrying" data-testid="not-live-retry" role="status">
       <span>{seconds > 0 ? NOT_LIVE.retryIn(seconds) : NOT_LIVE.trying}</span>
@@ -268,8 +319,9 @@ function Retrying({ at, disableUntil = null, tryNow }: { at: number | null; disa
           class="specgit-retry-now"
           disabled={disabled}
           aria-disabled={disabled ? "true" : undefined}
-          title={disabled ? NOT_LIVE.retryWaiting : undefined}
-          onClick={tryNow}
+          aria-busy={retrying.pending ? "true" : undefined}
+          title={waiting ? NOT_LIVE.retryWaiting : undefined}
+          onClick={() => retrying.run(tryNow)}
         >
           {NOT_LIVE.tryNow}
         </button>
@@ -318,7 +370,7 @@ function effectiveStatusOf(state: PanelState): PanelState["status"] {
   return state.status?.phase === "locked" && state.status.why === "deleted" ? state.status : REMOTE_DELETED_STATUS;
 }
 
-function Header({ state, actions, cardShowsPeople }: { state: PanelState; actions: PanelActions; cardShowsPeople: boolean }) {
+function Header({ state, actions, cardShowsPeople, stayBlocked }: { state: PanelState; actions: PanelActions; cardShowsPeople: boolean; stayBlocked: boolean }) {
   const { note } = state;
   const effectiveStatus = effectiveStatusOf(state);
   const word = effectiveStatus ? wordFor(effectiveStatus) : "Local";
@@ -326,7 +378,7 @@ function Header({ state, actions, cardShowsPeople }: { state: PanelState; action
   return (
     <Top
       repo={state.repo}
-      tools={<StayControl on={state.stay} set={actions.setStayConnected} />}
+      tools={<StayControl on={state.stay} set={actions.setStayConnected} disabled={stayBlocked} />}
       bar={note && <StatePill word={word} status={effectiveStatus} />}
     >
       {note ? noteLines(state, actions, outdated, cardShowsPeople) : state.file ? <FileBlock file={state.file} actions={actions} /> : <NoNote elsewhere={state.elsewhere} repo={state.repo} folder={state.folder} />}
@@ -347,13 +399,29 @@ function FileBlock({ file, actions }: { file: NonNullable<PanelState["file"]>; a
 }
 
 function Links({ path, actions }: { path: string; actions: PanelActions }) {
+  const opening = usePendingAction();
+  const copying = usePendingAction();
   return (
     <div class="specgit-links">
-      <button type="button" class="specgit-button" onClick={() => actions.openInSpecgit(path)}>
+      <button
+        type="button"
+        class="specgit-button"
+        disabled={opening.pending}
+        aria-disabled={opening.pending ? "true" : undefined}
+        aria-busy={opening.pending ? "true" : undefined}
+        onClick={() => opening.run(() => actions.openInSpecgit(path))}
+      >
         <Icon name="external-link" />
         Open in specgit
       </button>
-      <button type="button" class="specgit-button" onClick={() => actions.copyLink(path)}>
+      <button
+        type="button"
+        class="specgit-button"
+        disabled={copying.pending}
+        aria-disabled={copying.pending ? "true" : undefined}
+        aria-busy={copying.pending ? "true" : undefined}
+        onClick={() => copying.run(() => actions.copyLink(path))}
+      >
         <Icon name="copy" />
         Copy link
       </button>

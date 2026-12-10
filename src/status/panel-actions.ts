@@ -7,11 +7,12 @@ import type { ChangeRow } from "../changes/model";
 import type { ChangesFlows } from "../changes/flows";
 import type { NoteChoice } from "../changes/awareness";
 import type { Reviewer } from "../review/review-api";
-import { BUSY_WORDS, sameLogin } from "../shared/review-flow";
+import { ACCESS_LOST_WORDS, BUSY_WORDS, sameLogin } from "../shared/review-flow";
 import { comparedOf, type VaultFile } from "../changes/vault-state";
 import { noteName } from "../mapping";
 import { staleClosedReviewWords } from "../changes/words";
 import { classifyLocalHold, type HeldResolveKind } from "./held-rows";
+import type { AskMeta } from "./op-wiring";
 import type { Units } from "./panel-model";
 import { groupId } from "./panel-model";
 
@@ -37,6 +38,7 @@ export type StatusFlows = Pick<
   | "renameGroup"
   | "preview"
   | "settleFromMain"
+  | "askAndCatchUp"
   | "settleGroup"
 > & {
   publish: (...args: Parameters<ChangesFlows["publish"]>) => Promise<unknown>;
@@ -56,20 +58,20 @@ export interface StatusPorts {
   inVault: (path: string) => boolean;
   openNote: (path: string) => void;
   openInSpecgit: (path: string) => void;
-  openNoteInSpecgit: (path: string) => void;
+  openNoteInSpecgit: (path: string) => void | Promise<unknown>;
   openUrl: (url: string) => void;
-  join: (path: string) => void;
-  connect: (path: string) => void;
-  disconnect: (path: string) => void;
-  copyLink: (path: string) => void;
+  join: (path: string) => void | Promise<unknown>;
+  connect: (path: string) => void | Promise<unknown>;
+  disconnect: (path: string) => void | Promise<unknown>;
+  copyLink: (path: string) => void | Promise<unknown>;
   copyIn: () => Promise<void>;
-  moveHeldDeletes: () => void;
-  addOffered: () => void;
+  moveHeldDeletes: () => void | Promise<unknown>;
+  addOffered: () => void | Promise<unknown>;
   vaultFile: (path: string) => VaultFile | undefined;
   bringInNewer: () => Promise<unknown>;
   bringInDraft: (path: string) => Promise<BroughtDraft>;
-  showSince: (path: string, on: boolean) => void;
-  ask: (question: ConfirmQuestion, signal?: AbortSignal) => Promise<string>;
+  showSince: (path: string, on: boolean) => void | Promise<unknown>;
+  ask: (question: ConfirmQuestion, signal?: AbortSignal, meta?: AskMeta) => Promise<string>;
   subscribe?: (listener: () => void) => () => void;
   isReviewOpen?: (path: string, group?: string) => boolean;
   confirmCatchUp: (row: ChangeRow, preview: CatchUpPreview | null) => Promise<boolean>;
@@ -80,10 +82,12 @@ export interface StatusPorts {
   done: (step: "submit" | "publish", id: string, publishedBefore?: ReadonlySet<string>) => boolean;
   refresh: () => Promise<void>;
   busy: () => boolean;
+  busyFor?: (entities: readonly string[]) => boolean;
   rowAfterLook?: (path: string, doing?: { words: string; adopt: false }) => Promise<ChangeRow | undefined>;
   leftOutRow?: (path: string) => ChangeRow | undefined;
   toast: (title: string, description?: string) => void;
   notBrought: string;
+  accessLost: () => boolean;
 }
 
 const asReviewer = (one: Reviewer): StatusReviewer => ({ login: one.login, ...(one.avatarUrl ? { avatarUrl: one.avatarUrl } : {}) });
@@ -115,7 +119,12 @@ async function askWhileOpen(
   question: ConfirmQuestion,
   target: { path: string; group?: string; name?: string },
 ): Promise<string> {
-  if (!ports.subscribe || !ports.isReviewOpen) return ports.ask(question);
+  const meta: AskMeta = {
+    kind: target.group ? "group-take-out" : "resolve",
+    scope: target.group ? "group" : "note",
+    entities: target.group ? [target.group, target.path] : [target.path],
+  };
+  if (!ports.subscribe || !ports.isReviewOpen) return ports.ask(question, undefined, meta);
   const label = target.name ?? noteName(target.path);
   if (!ports.isReviewOpen(target.path, target.group)) {
     ports.toast(staleClosedReviewWords(label));
@@ -130,7 +139,7 @@ async function askWhileOpen(
     abort.abort();
   });
   try {
-    const picked = await ports.ask(question, abort.signal);
+    const picked = await ports.ask(question, abort.signal, meta);
     if (stale) {
       ports.toast(staleClosedReviewWords(label));
       return "";
@@ -144,6 +153,11 @@ async function askWhileOpen(
 async function resolveHeldRow(ports: StatusPorts, path: string, kind: HeldResolveKind, row: ChangeRow | undefined): Promise<void> {
   const name = noteName(path);
   const { flows } = ports;
+  const lost = ports.accessLost();
+  if (lost && kind !== "removed-on-github" && kind !== "closed-on-github") {
+    ports.toast(ACCESS_LOST_WORDS);
+    return;
+  }
   if (kind === "missing-draft" || kind === "missing-review") {
     const isReview = kind === "missing-review";
     const closeId = isReview ? "stop-review" : "delete-everywhere";
@@ -182,13 +196,17 @@ async function resolveHeldRow(ports: StatusPorts, path: string, kind: HeldResolv
     return;
   }
   if (kind === "removed-on-github") {
-    const picked = await ports.ask({
-      title: STATUS_RESOLVE.removedOnGitHub.title(name),
-      choices: [
-        { id: "keep-copy", label: STATUS_RESOLVE.removedOnGitHub.keepCopy, primary: true },
-        { id: "move-to-trash", label: STATUS_RESOLVE.removedOnGitHub.moveToTrash },
-      ],
-    });
+    const picked = await ports.ask(
+      {
+        title: STATUS_RESOLVE.removedOnGitHub.title(name),
+        choices: [
+          ...(lost ? [] : [{ id: "keep-copy", label: STATUS_RESOLVE.removedOnGitHub.keepCopy, primary: true }]),
+          { id: "move-to-trash", label: STATUS_RESOLVE.removedOnGitHub.moveToTrash, ...(lost ? { primary: true } : {}) },
+        ],
+      },
+      undefined,
+      { kind: "resolve", scope: "note", entities: [path] },
+    );
     if (picked === "keep-copy") {
       if (flows.saveHeldNow) await flows.saveHeldNow(path);
       else if (flows.startNewDraftAfterClose) await flows.startNewDraftAfterClose(path);
@@ -199,13 +217,17 @@ async function resolveHeldRow(ports: StatusPorts, path: string, kind: HeldResolv
     }
     return;
   }
-  const picked = await ports.ask({
-    title: STATUS_RESOLVE.closedOnGitHub.title(name),
-    choices: [
-      { id: "start-new-draft", label: STATUS_RESOLVE.closedOnGitHub.startNewDraft, primary: true },
-      { id: "discard-local", label: STATUS_RESOLVE.closedOnGitHub.discardLocal },
-    ],
-  });
+  const picked = await ports.ask(
+    {
+      title: STATUS_RESOLVE.closedOnGitHub.title(name),
+      choices: [
+        ...(lost ? [] : [{ id: "start-new-draft", label: STATUS_RESOLVE.closedOnGitHub.startNewDraft, primary: true }]),
+        { id: "discard-local", label: STATUS_RESOLVE.closedOnGitHub.discardLocal, ...(lost ? { primary: true } : {}) },
+      ],
+    },
+    undefined,
+    { kind: "resolve", scope: "note", entities: [path] },
+  );
   if (picked === "start-new-draft") {
     if (flows.startNewDraftAfterClose) await flows.startNewDraftAfterClose(path);
     else if (flows.saveHeldNow) await flows.saveHeldNow(path);
@@ -250,30 +272,42 @@ async function bulk(ports: StatusPorts, rows: readonly ChangeRow[], step: "submi
   ports.setNotice(noticeOf(did, rows.map((row) => ({ id: keyOf(row), ok: ports.done(step, keyOf(row), before) }))));
 }
 
+function groupEntitiesOf(card: ChangeRow): string[] {
+  const group = card.group;
+  if (!group) return [card.change.path];
+  return [...new Set([groupId(group.id), ...group.overview.paths, ...group.files.map((file) => file.path)])];
+}
+
 async function chooseForGroup(ports: StatusPorts, card: ChangeRow): Promise<void> {
   const overview = card.group!.overview;
   const controls = groupControls(overview);
-  const picks = ports.busy() ? { mine: false, theirs: false } : controls.picks;
+  const blocked = ports.busyFor ? ports.busyFor(groupEntitiesOf(card)) : ports.busy();
+  const picks = blocked ? { mine: false, theirs: false } : controls.picks;
   const choices = [
     ...(picks.mine ? [{ id: "mine", label: HOLD_PICKS.mine, primary: true }] : []),
     ...(picks.theirs ? [{ id: "theirs", label: HOLD_PICKS.theirs }] : []),
     ...(controls.stop ? [{ id: "stop", label: ENDING_STOP, ...(picks.mine ? {} : { primary: true }) }] : []),
   ];
   if (choices.length === 0) return;
-  const picked = await ports.ask({ title: card.group!.held?.words ?? heldWords(overview) ?? card.group!.overview.name, choices });
+  const picked = await ports.ask(
+    { title: card.group!.held?.words ?? heldWords(overview) ?? card.group!.overview.name, choices },
+    undefined,
+    { kind: picks.mine || picks.theirs ? "group-resolve" : "group-stop", scope: "group", entities: groupEntitiesOf(card) },
+  );
   if (picked === "mine" || picked === "theirs") await ports.flows.resolveGroup(card, picked);
   else if (picked === "stop") await ports.flows.stopEnding(card);
 }
 
 function settleGroup(ports: StatusPorts, card: ChangeRow, mode: "settle" | "catch-up"): Promise<void> | undefined {
-  return ports.busy() ? undefined : ports.flows.settleGroup(card, mode, (path) => ports.openInSpecgit(path));
+  const blocked = ports.busyFor ? ports.busyFor(groupEntitiesOf(card)) : ports.busy();
+  return blocked ? undefined : ports.flows.settleGroup(card, mode, (path) => ports.openInSpecgit(path));
 }
 
 const CHOOSE_MATCHED = "This note already matches GitHub. Nothing to resolve.";
 
 async function chooseForNote(ports: StatusPorts, path: string, row: ChangeRow | undefined): Promise<void> {
   const choice = ports.stayOn?.() === false ? undefined : ports.choice(path);
-  if (choice) return choice.run();
+  if (choice) return void (await choice.run());
   if (row) return void (await ports.flows.settleFromMain(row));
   await ports.refresh();
   ports.toast(CHOOSE_MATCHED);
@@ -281,8 +315,7 @@ async function chooseForNote(ports: StatusPorts, path: string, row: ChangeRow | 
 
 async function catchUp(ports: StatusPorts, row: ChangeRow | undefined): Promise<void> {
   if (!row) return;
-  const preview = await ports.flows.preview(row.doc);
-  if (await ports.confirmCatchUp(row, preview)) await ports.flows.settleFromMain(row, { asked: true });
+  await ports.flows.askAndCatchUp(row, async () => ports.confirmCatchUp(row, await ports.flows.preview(row.doc)));
 }
 
 async function approve(ports: StatusPorts, rows: readonly ChangeRow[]): Promise<void> {
@@ -302,7 +335,7 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
         case "review":
           return ports.inVault(action.id) ? ports.openNote(action.id) : ports.openInSpecgit(action.id);
         case "join":
-          return ports.join(action.id);
+          return void (await ports.join(action.id));
         case "show-changes": {
           const file = ports.vaultFile(action.id);
           const compared = file ? comparedOf(file.state) : null;
@@ -346,7 +379,7 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
         case "save-now":
           return flows.saveHeldNow ? void (await flows.saveHeldNow(action.id)) : ports.refresh();
         case "resume-sync":
-          return ports.connect(action.id);
+          return void (await ports.connect(action.id));
         case "submit-only":
         case "publish-only":
           return;
@@ -399,13 +432,13 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
         case "catch-up":
           return catchUp(ports, note);
         case "connect-live":
-          return path === null ? undefined : ports.connect(path);
+          return path === null ? undefined : void (await ports.connect(path));
         case "disconnect":
-          return path === null ? undefined : ports.disconnect(path);
+          return path === null ? undefined : void (await ports.disconnect(path));
         case "open-in-specgit":
-          return path === null ? undefined : ports.openNoteInSpecgit(path);
+          return path === null ? undefined : void (await ports.openNoteInSpecgit(path));
         case "copy-link":
-          return path === null ? undefined : ports.copyLink(path);
+          return path === null ? undefined : void (await ports.copyLink(path));
         case "discard":
           return note ? flows.discard([note]) : undefined;
         case "move-to-trash": {
@@ -425,9 +458,9 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
         case "newer":
           return void (await ports.bringInNewer());
         case "deleted":
-          return ports.moveHeldDeletes();
+          return void (await ports.moveHeldDeletes());
         case "offered":
-          return ports.addOffered();
+          return void (await ports.addOffered());
       }
       return;
     case "fold-item": {
@@ -439,7 +472,7 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
       return ports.setReviewers((was) => was.filter((one) => !sameLogin(one.login, action.login)));
     case "show-changes": {
       const path = ports.active();
-      return path === null ? undefined : ports.showSince(path, action.on);
+      return path === null ? undefined : void (await ports.showSince(path, action.on));
     }
     case "submit": {
       const rows = await rowsAfterLook(ports, units, action.ids);

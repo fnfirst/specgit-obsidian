@@ -3,6 +3,7 @@ import { MarkdownView, type Plugin } from "obsidian";
 import { bindLocalNewModel, coalesceDuringUntitled, isFreshUntitled, trackFreshLocalNotes } from "./local-new";
 import type { ChangesModel } from "./model";
 import { PANEL_TYPE } from "../panel/view";
+import { noteBarOpState } from "../status/op-wiring";
 import { barLines, noteBar, showBar } from "./note-bar";
 
 export interface NoteBarSetup {
@@ -15,6 +16,7 @@ export interface NoteBarSetup {
   panelOffer?: { drawn: () => boolean; subscribe: (listener: () => void) => () => void };
   stayOn?: () => boolean;
   settleFromMain?: (path: string) => void;
+  settling?: (path: string) => boolean;
 }
 
 export function setUpNoteBar(plugin: Plugin, deps: NoteBarSetup): void {
@@ -24,7 +26,7 @@ export function setUpNoteBar(plugin: Plugin, deps: NoteBarSetup): void {
   plugin.registerEditorExtension(noteBar);
   let hadAnyBar = false;
   const runRefresh = (): void => {
-    const { aware, choices } = deps.model.state();
+    const { aware, choices, operations } = deps.model.state();
     if (aware === null && choices.size === 0 && !hadAnyBar) return;
     const panelShown = workspace.getLeavesOfType(PANEL_TYPE).some((leaf) => leaf.view.containerEl.isShown());
     let anyBar = false;
@@ -37,18 +39,35 @@ export function setUpNoteBar(plugin: Plugin, deps: NoteBarSetup): void {
       const freshUntitled = isFreshUntitled(plugin, path);
       const row = freshUntitled ? undefined : (aware?.live.find((one) => one.path === path) ?? aware?.progress.find((one) => one.path === path));
       const rawChoice = freshUntitled ? undefined : choices.get(path);
+      const opState = noteBarOpState(operations, path);
       const choice =
         rawChoice === undefined
           ? undefined
           : {
               ...rawChoice,
+              ...(opState.choiceLabel !== undefined ? { buttonLabel: opState.choiceLabel } : {}),
+              disabled: opState.choiceDisabled || deps.settling?.(path) === true,
               run: () => {
                 const active = deps.stayOn?.() === false ? undefined : deps.model.state().choices.get(path);
-                if (active) active.run();
+                if (active) void active.run();
                 else deps.settleFromMain?.(path);
               },
             };
-      const lines = barLines(row, deps.isLive(path), { join: () => deps.join(path), add: () => deps.addToMyNote(path) }, panelShown, choice, deps.panelOffer?.drawn() === true && deps.offered?.().includes(path) === true);
+      const lines = barLines(
+        row,
+        deps.isLive(path),
+        {
+          join: () => deps.join(path),
+          add: () => deps.addToMyNote(path),
+          ...(opState.joinDisabled ? { joinDisabled: true } : {}),
+          ...(opState.joinLabel !== undefined ? { joinLabel: opState.joinLabel } : {}),
+          ...(opState.addDisabled ? { addDisabled: true } : {}),
+          ...(opState.addLabel !== undefined ? { addLabel: opState.addLabel } : {}),
+        },
+        panelShown,
+        choice,
+        deps.panelOffer?.drawn() === true && deps.offered?.().includes(path) === true,
+      );
       if (lines.length > 0) anyBar = true;
       if (lines.length === 0 && (cm.state.field(noteBar, false)?.length ?? 0) === 0) return;
       showBar(cm, lines);

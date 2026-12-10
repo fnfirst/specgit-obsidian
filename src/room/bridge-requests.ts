@@ -28,9 +28,19 @@ export const LEAVE_WAIT_MAX_MS = 5_000;
 
 const MOST_TOLD_S = 600;
 
+export const positiveSeconds = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined);
+
 export interface BridgeHint {
   waitSeconds?: number;
   reason?: BridgeReason;
+  startingSeconds?: number;
+}
+
+function startingFrom(answer: unknown): number {
+  if (typeof answer !== "object" || answer === null) return 0;
+  const raw = answer as { bridgeStartingSeconds?: unknown; bridge?: { startingSeconds?: unknown } | null };
+  const seconds = positiveSeconds(raw.bridgeStartingSeconds ?? raw.bridge?.startingSeconds);
+  return seconds === undefined ? 0 : Math.min(seconds, MOST_TOLD_S) * 1000;
 }
 
 function waitFrom(answer: unknown): number {
@@ -58,6 +68,7 @@ export class BridgeRequests {
   private told = 0;
   private holdUntil: number | null = null;
   private latestReason: BridgeReason | null = null;
+  private startingUntilMs: number | null = null;
 
   constructor(
     private readonly ask: () => Promise<unknown>,
@@ -74,6 +85,10 @@ export class BridgeRequests {
     return this.latestReason;
   }
 
+  get startingUntil(): number | null {
+    return this.startingUntilMs !== null && this.startingUntilMs > this.now() ? this.startingUntilMs : null;
+  }
+
   seed(hint: BridgeHint | null | undefined): void {
     if (this.stopped || !hint) return;
     let changed = false;
@@ -81,6 +96,11 @@ export class BridgeRequests {
     if (wait > 0) {
       this.told = wait;
       this.holdUntil = this.now() + wait;
+      changed = true;
+    }
+    const starting = positiveSeconds(hint.startingSeconds);
+    if (starting !== undefined) {
+      this.startingUntilMs = this.now() + Math.min(starting, MOST_TOLD_S) * 1000;
       changed = true;
     }
     if (hint.reason === "full" && this.latestReason !== "full") {
@@ -103,10 +123,11 @@ export class BridgeRequests {
       this.clear();
       this.tries = 0;
       if (!clearHint) return;
-      const had = this.told > 0 || this.holdUntil !== null || this.latestReason !== null;
+      const had = this.told > 0 || this.holdUntil !== null || this.latestReason !== null || this.startingUntilMs !== null;
       this.told = 0;
       this.holdUntil = null;
       this.latestReason = null;
+      this.startingUntilMs = null;
       if (had) this.onChange?.();
     } else this.wait();
   }
@@ -132,6 +153,7 @@ export class BridgeRequests {
     this.clear();
     this.told = 0;
     this.holdUntil = null;
+    this.startingUntilMs = null;
   }
 
   private clear(): void {
@@ -157,8 +179,11 @@ export class BridgeRequests {
       const answer = await this.ask();
       this.told = waitFrom(answer);
       this.latestReason = reasonFrom(answer);
+      const starting = startingFrom(answer);
+      this.startingUntilMs = starting > 0 ? this.now() + starting : null;
       this.holdUntil = this.told > 0 ? this.now() + this.told : null;
     } catch (error) {
+      this.startingUntilMs = null;
       if (isTerminalBridgeError(error)) {
         this.stop();
         this.latestReason = null;
