@@ -49,8 +49,8 @@ Canvas live editing, Writing mode, Riff, and Ask Agent live on [specgit.com](htt
 
 You and your teammates can also join your live Obsidian note room from Claude, ChatGPT, Cursor, Gemini, or Grok using the specgit MCP server at `https://specgit.com/api/agent` (setup instructions at [specgit.com/developers](https://specgit.com/developers)).
 
-- **Free:** connected agents can read notes and participate in inline review comments.
-- **Pro and Pro Plus:** agents can co-edit live beside your Obsidian cursor and open an embedded live editor right inside Claude, ChatGPT, and Cursor.
+- **Free:** connected agents can read notes, review them, and participate in inline comments across all repositories, and can co-edit live beside your Obsidian cursor and open the embedded live editor in your 1 active repository (up to 1,000 edits, 100 new or renamed files, and 50 images a month, at 15 writes a minute and 120 an hour; zero specgit agent usage).
+- **Pro and Pro Plus:** unlimited MCP co-editing and embedded live editor across all repositories with no monthly cap (zero specgit agent usage).
 
 ### Put a local vault on GitHub, free
 
@@ -90,8 +90,8 @@ The panel uses Obsidian's native colors and typography across light mode, dark m
 
 | Plan | Price | Includes |
 | --- | --- | --- |
-| **Free** | $0 | Unlimited collaborators, unlimited edits and Obsidian sync in 1 active repository (switchable once every 30 days, first switch immediate), 5 shared publishes a week (resets Monday 00:00 UTC), 1 Ask Agent Review and 1 Triage run/month, Canvas boards, Bases files, the free MIT Obsidian plugin, and MCP access to read and comment |
-| **Pro** | $8/seat/month ($6.40/seat/month billed annually) | Unlimited repositories and publishes across your account, **Group together**, full MCP edit access (Claude, ChatGPT, and Cursor can edit and open the embedded live editor), and pay-as-you-go Ask Agent co-editing with a one-time $10 first-month credit plus 3 Review and 3 Triage runs/month |
+| **Free** | $0 | Unlimited collaborators, unlimited edits and Obsidian sync in 1 active repository (switchable once every 30 days, first switch immediate), 5 shared publishes a week (resets Monday 00:00 UTC), 1 Ask Agent Review and 1 Triage run/month, Canvas boards, Bases files, the free MIT Obsidian plugin, MCP reading and commenting across all repositories, and MCP live editing plus embedded editor in your active repository (up to 1,000 edits, 100 new or renamed files, and 50 images a month; 15 writes/min, 120/hr) |
+| **Pro** | $8/seat/month ($6.40/seat/month billed annually) | Unlimited repositories and publishes across your account, **Group together**, unlimited MCP editing across all repositories (Claude, ChatGPT, and Cursor can edit and open the embedded live editor with no monthly cap), and pay-as-you-go Ask Agent co-editing with a one-time $10 first-month credit plus 3 Review and 3 Triage runs/month |
 | **Pro Plus** | $16/seat/month ($12.80/seat/month billed annually) | Everything in Pro, assigned to named GitHub users with reserved editor slots, plus $10/month of included Ask Agent usage per seat and 10% off on-demand rates |
 
 Viewing and commenting are always free; only editors and publishers use paid seats (personal Pro counts the account owner as seat #1). On Stripe plans, **Auto-increase seats** is off by default (opt in with an optional max seat cap), and on monthly plans optional **Auto-prune unused seats** (off by default, with a minimum seat floor) is available when **Auto-increase seats** is enabled. Annual plans save 20% and commit seats for the full year (increase-only mid-year, prorated immediately). Full details are at [specgit.com/pricing](https://specgit.com/pricing).
