@@ -39,10 +39,13 @@ export function newSinceLock<T extends { item: Listed }>(entries: readonly T[], 
   return entries.reduce((count, entry) => count + (locked.has(entry.item.id) || isKnown(entry.item, known) ? 0 : 1), 0);
 }
 
-export function useStableListOrder(scopeKey: string, root?: { current: HTMLElement | null }) {
+export function useStableListOrder(scopeKey: string, root?: { current: HTMLElement | null }, holdLocked = false) {
   const [lockedOrder, setLockedOrder] = useState<readonly string[] | null>(null);
   const hoveringRef = useRef(false);
   const pressingRef = useRef(false);
+  const holdRef = useRef(holdLocked);
+  holdRef.current = holdLocked;
+  const lastVisibleRef = useRef<{ ids: readonly string[]; known: ReadonlySet<string> } | null>(null);
   const [lockedKnown, setLockedKnown] = useState<ReadonlySet<string> | null>(null);
   const lockedRef = useRef<readonly string[] | null>(null);
   const knownRef = useRef<ReadonlySet<string> | null>(null);
@@ -83,7 +86,7 @@ export function useStableListOrder(scopeKey: string, root?: { current: HTMLEleme
       releaseTimer.current = window.setTimeout(() => {
         releaseTimer.current = null;
         pressingRef.current = false;
-        if (!hoveringRef.current) unlock();
+        if (!hoveringRef.current && !holdRef.current) unlock();
       }, 0);
     };
     windowReleaseRef.current = onWindowUp;
@@ -122,10 +125,21 @@ export function useStableListOrder(scopeKey: string, root?: { current: HTMLEleme
     setLockedKnown(known);
   }, []);
 
+  useEffect(() => {
+    if (holdLocked) {
+      if (lockedRef.current === null && lastVisibleRef.current) {
+        lockIds(lastVisibleRef.current.ids, lastVisibleRef.current.known);
+      }
+      return;
+    }
+    if (!hoveringRef.current && !pressingRef.current) unlock();
+  }, [holdLocked, lockIds, unlock]);
+
   const bind = useCallback(
     (visible: readonly { item: StatusItem }[]) => {
       const visibleIds = visible.map((entry) => entry.item.id);
       const known = knownIdsOf(visible);
+      lastVisibleRef.current = { ids: visibleIds, known };
       return {
         onPointerEnter: (event: { pointerType?: string }) => {
           if (event.pointerType === "touch") return;
@@ -134,7 +148,7 @@ export function useStableListOrder(scopeKey: string, root?: { current: HTMLEleme
         },
         onPointerLeave: () => {
           hoveringRef.current = false;
-          if (!pressingRef.current) unlock();
+          if (!pressingRef.current && !holdRef.current) unlock();
         },
         onPointerDown: () => {
           clearTimer();
@@ -146,14 +160,14 @@ export function useStableListOrder(scopeKey: string, root?: { current: HTMLEleme
           detachWindowRelease();
           clearTimer();
           pressingRef.current = false;
-          if (!hoveringRef.current) unlock();
+          if (!hoveringRef.current && !holdRef.current) unlock();
         },
         onClick: () => {
           detachWindowRelease();
           if (!pressingRef.current) return;
           clearTimer();
           pressingRef.current = false;
-          if (!hoveringRef.current) unlock();
+          if (!hoveringRef.current && !holdRef.current) unlock();
         },
       };
     },

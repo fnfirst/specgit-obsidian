@@ -1,0 +1,76 @@
+.sp-pinned-group {
+  margin: -2px 0 0;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--sp-muted);
+}
+
+.sp-review-note {
+  margin: 2px 0 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--sp-subtle, var(--sp-hover));
+  border-left: 2px solid var(--sp-warn, #d97706);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--sp-fg);
+}
+
+.sp-review-note-text {
+  margin: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.sp-review-note-expanded .sp-review-note-text {
+  display: block;
+  overflow: visible;
+}
+
+.sp-review-note-who {
+  font-weight: 600;
+}
+
+.sp-review-note-toggle {
+  margin-top: 2px;
+  font-size: 11px;
+}
+
+.sp-face-agent {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--sp-subtle, var(--sp-hover));
+  color: var(--sp-fg);
+}
+
+.sp-face-agent-photo {
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  object-fit: cover;
+  display: block;
+}
+
+.sp-face-agent-badge {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  background: var(--sp-bg);
+  color: var(--sp-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sp-face-agent-badge svg {
+  width: 8px;
+  height: 8px;
+}

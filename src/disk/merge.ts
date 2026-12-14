@@ -1,6 +1,7 @@
 import { Budget, codePoints, diffTokens, splitLines, withoutFinalBreaks, WORD_GAP } from "./diff";
 import { diff3 } from "./diff3";
 import type { Change, Conflict, Region, Same, Shown } from "./regions";
+import { sentenceTokens, writesNewSentence } from "./sentences";
 
 const CHARACTER_MERGE_LIMIT = 20_000;
 
@@ -13,7 +14,9 @@ function append(parts: Array<Place | Same>, text: string): void {
   else parts.push({ kind: "same", text });
 }
 
-export function mergeRegions(base: string, mine: string, theirs: string, budget: Budget): Region[] {
+type MergeRule = "same-sentence" | "overlap";
+
+export function mergeRegions(base: string, mine: string, theirs: string, budget: Budget, rule: MergeRule = "same-sentence"): Region[] {
   const regions: Region[] = [];
   if (mine === theirs || base === theirs) append(regions, mine);
   else if (base === mine) append(regions, theirs);
@@ -25,11 +28,37 @@ export function mergeRegions(base: string, mine: string, theirs: string, budget:
       }
       const conflict: Conflict = { kind: "conflict", mine: chunk.mine.join(""), theirs: chunk.theirs.join("") };
       const merged = mergeCharacters(chunk.base.join(""), conflict.mine, conflict.theirs, budget);
-      if (merged === null) regions.push(conflict);
-      else append(regions, merged);
+      if (merged !== null && (rule === "overlap" || !writesNewSentence(merged, conflict.mine, conflict.theirs))) {
+        append(regions, merged);
+        continue;
+      }
+      const parts = merged === null ? null : mergeSentences(chunk.base.join(""), conflict.mine, conflict.theirs, budget);
+      for (const part of parts ?? [conflict]) {
+        if (part.kind === "same") append(regions, part.text);
+        else regions.push(part);
+      }
     }
   }
   return regions;
+}
+
+function mergeSentences(base: string, mine: string, theirs: string, budget: Budget): Array<Conflict | Same> | null {
+  if (base.length + mine.length + theirs.length > CHARACTER_MERGE_LIMIT || budget.over) return null;
+  const parts: Array<Conflict | Same> = [];
+  for (const chunk of diff3(sentenceTokens(base), sentenceTokens(mine), sentenceTokens(theirs), budget)) {
+    if (chunk.kind === "conflict") {
+      parts.push({ kind: "conflict", mine: chunk.mine.join(""), theirs: chunk.theirs.join("") });
+      continue;
+    }
+    const last = parts.at(-1);
+    const endsLine = last?.kind === "conflict" && chunk.tokens[0] === "\n";
+    if (endsLine) {
+      last.mine += "\n";
+      last.theirs += "\n";
+    }
+    append(parts, chunk.tokens.slice(endsLine ? 1 : 0).join(""));
+  }
+  return parts;
 }
 
 function mergeCharacters(base: string, mine: string, theirs: string, budget: Budget): string | null {

@@ -10,7 +10,7 @@ export interface PanelHandle {
   reveal(tab?: TabId): Promise<void>;
 }
 
-const OPEN_PANEL = "Open specgit";
+const OPEN_PANEL = "Open specgit panel";
 
 function guardTabSubscribe(plugin: Plugin, tabs: PanelTabs): PanelTabs {
   return {

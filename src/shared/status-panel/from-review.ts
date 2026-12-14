@@ -1,4 +1,5 @@
 import {
+  EMPTY_REVIEW_DETAIL,
   draftWorkItems,
   groupEntry,
   groupHeld,
@@ -9,6 +10,7 @@ import {
   inFlightEntries,
   isSomeoneElses,
   openedBy,
+  renameLinks,
   reviewStage,
   sameLogin,
   timeAgo,
@@ -18,11 +20,12 @@ import {
   type ChangeSetEntry,
   type GroupOverview,
   type InFlightBranch,
+  type InFlightMap,
   type InFlightResponse,
   type PrMergeableState,
   type PrReviewDecision,
 } from "../review-flow";
-import type { CheckKind, Lane, StatusDoc, StatusGroup, StatusItem, StatusPerson, StatusPillState, StatusReviewer } from "./types";
+import type { CheckKind, Lane, StatusDoc, StatusGroup, StatusItem, StatusPerson, StatusPillState, StatusReviewer, StatusReviewNote } from "./types";
 
 export interface ReviewFacts {
   isDraft: boolean;
@@ -31,11 +34,13 @@ export interface ReviewFacts {
   mergeableState: PrMergeableState | null;
   headSha?: string | null;
   behind?: boolean;
+  behindFiles?: readonly string[];
+  emptyDiff?: boolean;
   reviewDecision: PrReviewDecision | null;
   requestedReviewers: readonly string[];
   authorLogin: string | null;
   autoMergeEnabled?: boolean;
-  reviewers: readonly { login: string; avatarUrl?: string; state: "requested" | "approved" | "changes_requested" }[];
+  reviewers: readonly { login: string; avatarUrl?: string; state: "requested" | "approved" | "changes_requested"; body?: string }[];
 }
 
 export interface ReviewDetail {
@@ -46,11 +51,13 @@ export interface ReviewDetail {
   mergeableState?: PrMergeableState | null;
   headSha?: string | null;
   behind?: boolean;
+  behindFiles?: readonly string[] | null;
+  emptyDiff?: boolean;
   reviewPolicy?: { reviewDecision?: PrReviewDecision | null } | null;
   requestedReviewers?: readonly string[] | null;
   authorLogin?: string | null;
   autoMergeEnabled?: boolean;
-  reviewers?: readonly { login: string; avatarUrl?: string | null; state: "requested" | "approved" | "changes_requested" }[] | null;
+  reviewers?: readonly { login: string; avatarUrl?: string | null; state: "requested" | "approved" | "changes_requested"; body?: string | null }[] | null;
 }
 
 export function factsFromDetail(detail: ReviewDetail): ReviewFacts {
@@ -62,12 +69,44 @@ export function factsFromDetail(detail: ReviewDetail): ReviewFacts {
     mergeableState: detail.mergeable === false ? "dirty" : (detail.mergeableState ?? null),
     ...(detail.headSha === undefined ? {} : { headSha: detail.headSha }),
     behind: detail.behind === true,
+    ...(detail.behindFiles ? { behindFiles: [...detail.behindFiles] } : {}),
+    ...(detail.emptyDiff === true ? { emptyDiff: true } : {}),
     reviewDecision: detail.reviewPolicy?.reviewDecision ?? null,
     requestedReviewers: [...(detail.requestedReviewers ?? reviewers.filter((one) => one.state === "requested").map((one) => one.login))],
     authorLogin: detail.authorLogin ?? null,
     ...(detail.autoMergeEnabled === undefined ? {} : { autoMergeEnabled: detail.autoMergeEnabled }),
-    reviewers: reviewers.map((one) => ({ login: one.login, ...(one.avatarUrl ? { avatarUrl: one.avatarUrl } : {}), state: one.state })),
+    reviewers: reviewers.map((one) => {
+      const body = typeof one.body === "string" ? one.body.trim() : "";
+      return {
+        login: one.login,
+        ...(one.avatarUrl ? { avatarUrl: one.avatarUrl } : {}),
+        state: one.state,
+        ...(body ? { body } : {}),
+      };
+    }),
   };
+}
+
+export const isApprovedFacts = (facts: Pick<ReviewFacts, "reviewDecision" | "reviewers"> | null | undefined): boolean =>
+  Boolean(
+    facts &&
+      (facts.reviewDecision === "approved" ||
+        (facts.reviewDecision !== "changes_requested" && facts.reviewers.some((one) => one.state === "approved"))),
+  );
+
+export function changesRequestedNotesOf(
+  facts: Pick<ReviewFacts, "reviewers"> | null | undefined,
+  viewer: string,
+): StatusReviewNote[] {
+  if (!facts) return [];
+  const notes: StatusReviewNote[] = [];
+  for (const one of facts.reviewers) {
+    if (one.state !== "changes_requested") continue;
+    const body = one.body?.trim();
+    if (!body) continue;
+    notes.push({ login: sameLogin(one.login, viewer) ? "you" : one.login, body });
+  }
+  return notes;
 }
 
 export interface PillInput {
@@ -77,6 +116,7 @@ export interface PillInput {
   changedInBoth?: boolean;
   held?: string | null;
   behind?: boolean;
+  fileBehind?: boolean;
   facts?: ReviewFacts | null;
   without?: "draft" | "in-review" | "published";
 }
@@ -88,7 +128,7 @@ export function pillOf(input: PillInput): StatusPillState {
   if (input.changedInBoth || facts?.mergeableState === "dirty") return "changed-in-both";
   if (input.held != null) return "held";
   if (input.edited) return "edited";
-  if (facts?.behind || input.behind) return "out-of-date";
+  if (input.fileBehind === undefined ? facts?.behind || input.behind : input.behind || input.fileBehind) return "out-of-date";
   if (!facts || facts.state === "closed") return input.without ?? "draft";
   if (facts.state === "merged") return "published";
   if (facts.isDraft) return "draft";
@@ -110,12 +150,30 @@ export function asksYouOf(entry: ChangeSetEntry, facts: ReviewFacts | null | und
   if (author !== null && sameLogin(author, viewer)) return false;
   if (facts.requestedReviewers.some((login) => sameLogin(login, viewer))) return true;
   if (facts.requestedReviewers.length > 0) return false;
+  if (facts.reviewDecision === "changes_requested") {
+    return facts.reviewers.some((one) => one.state === "changes_requested" && sameLogin(one.login, viewer));
+  }
   return waitsOnViewer(withReviewFacts(entry, facts), viewer);
 }
 
-const asYou = (login: string, viewer: string): string => (sameLogin(login, viewer) ? "you" : login);
-const asYous = (logins: readonly string[], viewer: string): string[] => logins.map((login) => asYou(login, viewer));
-const withoutViewer = (people: readonly StatusPerson[] | undefined, viewer: string): StatusPerson[] => (people ?? []).filter((one) => !sameLogin(one.login, viewer));
+const asYou = (login: string, viewer: string, names?: ReadonlyMap<string, string>): string | StatusPerson => {
+  if (sameLogin(login, viewer)) return "you";
+  const name = names?.get(login.toLowerCase());
+  return name && !sameLogin(name, login) ? { login, name } : login;
+};
+const asYous = (logins: readonly string[], viewer: string, names?: ReadonlyMap<string, string>): (string | StatusPerson)[] => logins.map((login) => asYou(login, viewer, names));
+const withoutViewer = (people: readonly StatusPerson[] | undefined, viewer: string): StatusPerson[] => (people ?? []).filter((one) => one.agent === true || !sameLogin(one.login, viewer));
+const namesOf = (branches: readonly (InFlightBranch | null | undefined)[], people?: readonly StatusPerson[]): Map<string, string> => {
+  const out = new Map<string, string>();
+  const put = (login: string | null | undefined, raw: string | null | undefined) => {
+    const name = raw?.trim();
+    if (!login || !name || sameLogin(name, login)) return;
+    out.set(login.toLowerCase(), name);
+  };
+  for (const one of branches) put(one?.authorLogin, one?.authorName);
+  for (const one of people ?? []) put(one.login, one.name);
+  return out;
+};
 
 export interface DocExtra {
   deleted?: boolean;
@@ -124,6 +182,7 @@ export interface DocExtra {
   changedInBoth?: boolean;
   held?: string | null;
   behind?: boolean;
+  fileBehind?: boolean;
   renamedFrom?: string;
   hasChanges?: boolean;
   bringIn?: boolean;
@@ -146,30 +205,43 @@ export function docItemOf({ entry, branch = null, facts = null, here, viewer, no
   const known = facts ?? null;
   const enriched = known ? withReviewFacts(entry, known) : entry;
   const isDraft = known ? known.isDraft : entry.isDraft;
+  const nothingToPublish = known !== null && known.emptyDiff === true && known.state === "open" && !known.isDraft && !extra.deleted && !extra.offline;
   const author = enriched.authorLogin;
   const writers = branch?.writers && branch.writers.length > 0 ? branch.writers : author ? [author] : [];
   const coWroteDraft = isDraft && viewer !== "" && writers.some((login) => sameLogin(login, viewer));
-  const asksYou = asksYouOf(entry, known, viewer);
+  const asksYou = !nothingToPublish && asksYouOf(entry, known, viewer);
+  const unassignedReview =
+    asksYou &&
+    known !== null &&
+    known.reviewDecision === "review_required" &&
+    !known.requestedReviewers.some((login) => sameLogin(login, viewer));
   const coWroteTeammateDraft = coWroteDraft && isSomeoneElses(enriched, viewer) && !asksYou;
-  const teammate = isSomeoneElses(enriched, viewer) && !asksYou && !coWroteDraft;
+  const inferredTeammate =
+    author === null && !extra.edited && viewer !== "" && writers.length > 0 && !writers.some((login) => sameLogin(login, viewer));
+  const teammate = (isSomeoneElses(enriched, viewer) || inferredTeammate) && !asksYou && !coWroteDraft;
   const without = entry.prNumber > 0 && !entry.isDraft ? "in-review" : "draft";
   const mergeabilityUncomputed =
     known === null || known.mergeable === null || known.mergeableState === "unknown" || known.mergeableState === null;
   const draftBehindFallback =
     known !== null && known.isDraft && !known.behind && known.mergeableState !== "dirty" && known.mergeable !== false;
-  const state = pillOf({
-    deleted: extra.deleted,
-    offline: extra.offline,
-    edited: extra.edited,
-    changedInBoth: extra.changedInBoth || known?.mergeable === false || (mergeabilityUncomputed && branch?.prMergeableState === "dirty"),
-    held: extra.held,
-    behind:
-      extra.behind ||
-      ((known === null || draftBehindFallback || (known.behind === undefined && known.mergeableState !== "dirty" && known.mergeable !== false)) &&
-        branch?.prMergeableState === "behind"),
-    facts: known,
-    without,
-  });
+  const fileBehind = extra.fileBehind ?? (known?.behindFiles ? known.behindFiles.includes(entry.path) : undefined);
+  const state: StatusPillState = nothingToPublish
+    ? "held"
+    : pillOf({
+        deleted: extra.deleted,
+        offline: extra.offline,
+        edited: extra.edited,
+        changedInBoth: extra.changedInBoth || known?.mergeable === false || (mergeabilityUncomputed && branch?.prMergeableState === "dirty"),
+        held: extra.held,
+        behind:
+          extra.behind ||
+          (fileBehind === undefined &&
+            (known === null || draftBehindFallback || (known.behind === undefined && known.mergeableState !== "dirty" && known.mergeable !== false)) &&
+            branch?.prMergeableState === "behind"),
+        fileBehind,
+        facts: known,
+        without,
+      });
   const people = asksYou && author ? [author] : writers;
   const check: CheckKind | undefined = teammate
     ? undefined
@@ -180,13 +252,16 @@ export function docItemOf({ entry, branch = null, facts = null, here, viewer, no
         : state === "ready" || state === "deleted"
           ? "publish"
           : undefined;
+  const changesRequesters = (known?.reviewers ?? [])
+    .filter((one) => one.state === "changes_requested")
+    .map((one) => (sameLogin(one.login, viewer) ? "you" : one.login));
   const tipPeople =
-    asksYou && author
-      ? [author]
-      : state === "in-review"
-        ? [...(known?.requestedReviewers ?? entry.requestedReviewers)]
-        : state === "changes-requested"
-          ? (known?.reviewers ?? []).filter((one) => one.state === "changes_requested").map((one) => one.login)
+    state === "changes-requested"
+      ? changesRequesters
+      : asksYou && author
+        ? [author]
+        : state === "in-review"
+          ? [...(known?.requestedReviewers ?? entry.requestedReviewers)]
           : undefined;
   const ownedByViewer = viewer !== "" && enriched.authorLogin !== null && sameLogin(enriched.authorLogin, viewer);
   const coldMergeable = branch?.prMergeableState ?? null;
@@ -210,10 +285,11 @@ export function docItemOf({ entry, branch = null, facts = null, here, viewer, no
     name: titleOf(entry.path),
     ...(extra.renamedFrom ? { renamedFrom: extra.renamedFrom } : {}),
     state,
-    ...(whenIso ? { when: timeAgo(whenIso, now) } : {}),
+    ...(whenIso ? { when: timeAgo(whenIso, now, true) } : {}),
     ...(changed !== undefined && changed > 0 ? { changed } : {}),
-    people: asYous(people, viewer),
+    people: asYous(people, viewer, namesOf([branch], here)),
     asksYou,
+    ...(unassignedReview ? { unassignedReview: true } : {}),
     here: withoutViewer(here, viewer),
     teammate,
     ...(lane ? { lane } : {}),
@@ -223,11 +299,11 @@ export function docItemOf({ entry, branch = null, facts = null, here, viewer, no
     ...(coWroteTeammateDraft ? { noStopReview: true } : {}),
     ...(isDraft ? { draft: true } : {}),
     ...(known?.autoMergeEnabled === true ? { autoPublish: true } : {}),
-    ...(known?.reviewDecision === "approved" ? { approved: true } : {}),
+    ...(isApprovedFacts(known) && !nothingToPublish ? { approved: true } : {}),
     ...(extra.hasChanges ? { hasChanges: true } : {}),
     ...(extra.bringIn ? { bringIn: true } : {}),
     ...(tipPeople ? { tipPeople } : {}),
-    ...(extra.reason ? { reason: extra.reason } : state === "held" && extra.held ? { reason: extra.held } : {}),
+    ...(extra.reason ? { reason: extra.reason } : nothingToPublish ? { reason: EMPTY_REVIEW_DETAIL } : state === "held" && extra.held ? { reason: extra.held } : {}),
     ...(extra.folder ? { folder: extra.folder } : {}),
   };
 }
@@ -251,16 +327,30 @@ export function groupItemOf({ overview, entries, facts = null, rooms, viewer, no
   const fallbackAuthor = overviewAuthor ?? entryAuthors[0] ?? null;
   const own: ReviewFacts = { isDraft: overview.isDraft, state: "open", mergeableState: overview.mergeableState, reviewDecision: null, requestedReviewers: [], authorLogin: fallbackAuthor, reviewers: [] };
   const awaitingFacts = facts === null && overview.prNumber > 0 && !overview.isDraft;
+  const freshMergeable = facts && facts.mergeableState !== null && facts.mergeableState !== "unknown" ? facts.mergeableState : overview.mergeableState;
   const merged: ReviewFacts | null = facts
-    ? { ...facts, authorLogin: facts.authorLogin ?? fallbackAuthor, mergeableState: overview.mergeableState }
+    ? { ...facts, authorLogin: facts.authorLogin ?? fallbackAuthor, mergeableState: freshMergeable }
     : awaitingFacts
       ? null
       : own;
   const held = groupHeld(overview);
   const behind = overview.hold === "behind" && !overview.ending;
+  const fileBehind = facts?.behindFiles ? overview.paths.some((path) => facts.behindFiles!.includes(path)) : undefined;
   const without = overview.prNumber > 0 && !overview.isDraft ? "in-review" : "draft";
-  const state = pillOf({ changedInBoth: overview.mergeableState === "dirty", held: held && !behind ? held.words : null, behind, facts: merged, without });
+  const state = pillOf({
+    changedInBoth: freshMergeable === "dirty" || (facts === null && overview.mergeableState === "dirty"),
+    held: held && !behind ? held.words : null,
+    behind,
+    fileBehind,
+    facts: merged,
+    without,
+  });
   const asksYou = asksYouOf(unit, merged, viewer);
+  const unassignedReview =
+    asksYou &&
+    merged !== null &&
+    merged.reviewDecision === "review_required" &&
+    !merged.requestedReviewers.some((login) => sameLogin(login, viewer));
   const writers = groupWriters(entries);
   const owners = [merged?.authorLogin ?? null, overviewAuthor, ...entryAuthors, ...writers].filter((login): login is string => login !== null && login !== "");
   const teammate = viewer !== "" && !asksYou && owners.length > 0 && !owners.some((login) => sameLogin(login, viewer));
@@ -287,13 +377,14 @@ export function groupItemOf({ overview, entries, facts = null, rooms, viewer, no
     name: overview.name,
     members: overview.paths.map((path) => ({ id: path, name: titleOf(path), ...(notInVault?.has(path) ? { notInVault: true } : {}) })),
     state,
-    ...(lastCommitAt ? { when: timeAgo(lastCommitAt, now), changed: Date.parse(lastCommitAt) } : {}),
+    ...(lastCommitAt ? { when: timeAgo(lastCommitAt, now, true), changed: Date.parse(lastCommitAt) } : {}),
     ...(words ? { reason: words } : {}),
     ...(button ? { button } : {}),
     ...(fix === "conflict" ? { settle: true as const } : {}),
     ...(overview.ending ? { ending: true } : {}),
-    people: asYous(people, viewer),
+    people: asYous(people, viewer, namesOf(entries, [...here.values()])),
     asksYou,
+    ...(unassignedReview ? { unassignedReview: true } : {}),
     ...(teammate ? { teammate: true } : {}),
     ...(lane ? { lane } : {}),
     ...(check ? { check } : {}),
@@ -301,9 +392,19 @@ export function groupItemOf({ overview, entries, facts = null, rooms, viewer, no
     hasReview: overview.prNumber > 0,
     ...((facts ? facts.isDraft : overview.isDraft) ? { draft: true } : {}),
     ...(facts?.autoMergeEnabled === true ? { autoPublish: true } : {}),
-    ...(facts?.reviewDecision === "approved" ? { approved: true } : {}),
+    ...(isApprovedFacts(facts) ? { approved: true } : {}),
     here: withoutViewer([...here.values()], viewer),
-    ...(asksYou && merged?.authorLogin ? { tipPeople: [merged.authorLogin] } : state === "in-review" ? { tipPeople: [...(merged?.requestedReviewers ?? [])] } : state === "changes-requested" ? { tipPeople: (merged?.reviewers ?? []).filter((one) => one.state === "changes_requested").map((one) => one.login) } : {}),
+    ...(state === "changes-requested"
+      ? {
+          tipPeople: (merged?.reviewers ?? [])
+            .filter((one) => one.state === "changes_requested")
+            .map((one) => (sameLogin(one.login, viewer) ? "you" : one.login)),
+        }
+      : asksYou && merged?.authorLogin
+        ? { tipPeople: [merged.authorLogin] }
+        : state === "in-review"
+          ? { tipPeople: [...(merged?.requestedReviewers ?? [])] }
+          : {}),
   };
 }
 
@@ -343,6 +444,22 @@ export function itemsFromInFlight({ inFlight, facts, rooms, viewer, now, exclude
     items.push({ kind: "doc", id: path, name: titleOf(path), people: here.map((one) => one.login), here });
   }
   return disambiguateDocTitles(items);
+}
+
+export function withRenameLinks(items: readonly StatusItem[], paths: InFlightMap, base: string, place?: (repoPath: string) => string): StatusItem[] {
+  const links = renameLinks(paths, base, place);
+  if (links.from.size === 0) return [...items];
+  const named = new Map(items.flatMap((item) => (item.kind === "doc" ? [[item.id, item.name] as const] : [])));
+  return items.map((item) => {
+    if (item.kind !== "doc") return item;
+    const to = links.to.get(item.id);
+    const from = links.from.get(item.id);
+    if (to !== undefined) {
+      const { check: _check, ...rest } = item;
+      return { ...rest, renamedTo: { id: to, name: named.get(to) ?? titleOf(to) } };
+    }
+    return from !== undefined && !item.renamedFrom ? { ...item, renamedFrom: titleOf(from) } : item;
+  });
 }
 
 export function disambiguateDocTitles(items: readonly StatusItem[]): StatusItem[] {

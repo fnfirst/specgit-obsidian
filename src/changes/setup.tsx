@@ -4,7 +4,8 @@ import type { BlobsAnswer } from "../auth/git-copy";
 import { clientPollOffset, createPollGateFor, GROUP_PRO_ONLY, type LiveEvent, type PollSignals } from "../shared/review-flow";
 import { Platform, type Plugin, TFile } from "obsidian";
 import type { SpecgitApi } from "../api";
-import { NOTE_BRANCH } from "../auth/config";
+import { isDefaultServer, normalizeServer, NOTE_BRANCH } from "../auth/config";
+import { RoomPool } from "../room/pool";
 import { giveAccessUrl, openExternalUrl } from "../links";
 import type { BaseStore } from "../disk/bases";
 import { guardedVault } from "../disk/guarded-vault";
@@ -16,7 +17,7 @@ import { cameInWords, changesIn } from "../disk/regions";
 import { stripBom, toLf } from "../disk/line-endings";
 import { type DocumentRef, fileFor, LISTED_FILE, type MappingSettings, normalizeFolder, underFolder } from "../mapping";
 import { pageSignals } from "../comments/setup";
-import { showNoticeWithAction } from "../notices";
+import { showNoticeWithAction, showProgress } from "../notices";
 import type { PanelTabs } from "../panel/panel";
 import { PANEL_TYPE } from "../panel/view";
 import { nativeHost } from "../status/host";
@@ -95,6 +96,7 @@ export interface ChangesSetup {
   deletedAt?: (path: string) => number | null;
   restored?: (path: string) => void;
   conflictResolved?: (path: string, head?: string) => void;
+  chose?: (doc: DocumentRef, mine: string, resolved: string) => () => void;
   touchNote?: (path: string) => void;
   bringFor?: (path: string, text: string) => Promise<void>;
   attachmentProblems?: (path: string, problems: ReadonlyArray<{ name: string; why: string }>) => void;
@@ -167,23 +169,26 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
   const heldCommits = new Set<string>();
   const placeKey = (): string => `${repo()}\n${folder()}`;
   let lookedAt = placeKey();
-  let current: { key: string; cache: FileCache; mirror: MirrorClient; attachments: AttachmentMemory } | null = null;
+  let current: { key: string; cacheKey: string; cache: FileCache; mirror: MirrorClient; attachments: AttachmentMemory } | null = null;
   const placed = (): { cache: FileCache; mirror: MirrorClient; attachments: AttachmentMemory } => {
     const key = placeKey();
-    if (current?.key !== key) {
+    const server = deps.server();
+    const repoIdentity = isDefaultServer(server) ? undefined : normalizeServer(server);
+    const cacheKey = repoIdentity ? `${repoIdentity}\0${key}` : key;
+    if (current?.cacheKey !== cacheKey) {
       const left = current;
       left?.cache.flush();
       sentText.clear();
       if (left) for (const path of dirtyPaths) forgottenOnSwitch.add(path);
       dirtyPaths.clear();
       heldCommits.clear();
-      const cache = new FileCache(key, localState);
+      const cache = new FileCache(key, localState, undefined, undefined, undefined, repoIdentity);
       if (left) {
         const leftRepo = left.key.split("\n")[0] ?? "";
         cache.inherit(left.cache.foreignFiles(), (path) => left.cache.foreignOrigin(path) ?? "");
         cache.inherit(left.cache.matchedFiles(), () => leftRepo);
       }
-      current = { key, cache, mirror: new MirrorClient(deps.api, repo(), folder(), localState, undefined, localState), attachments: new AttachmentMemory(key, localState) };
+      current = { key, cacheKey, cache, mirror: new MirrorClient(deps.api, repo(), folder(), localState, undefined, localState), attachments: new AttachmentMemory(key, localState) };
     }
     return current;
   };
@@ -433,6 +438,9 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
       if (yours) token = since.opened(() => modal.close());
     },
     notifyDeleteWithUndo: (message, actionLabel, run) => showNoticeWithAction(message, actionLabel, run),
+    showProgress,
+    keepRoom: (doc) => RoomPool.keepFor(doc),
+    settleText,
     liveText,
     openNote: (path) => openNote(app, path),
     publishedBranch: NOTE_BRANCH,
@@ -441,8 +449,16 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     ...(deps.deletedAt ? { deletedAt: deps.deletedAt } : {}),
     ...(deps.restored ? { restored: deps.restored } : {}),
     ...(deps.conflictResolved ? { conflictResolved: deps.conflictResolved } : {}),
+    ...(deps.chose ? { chose: deps.chose } : {}),
     ...(deps.onSavedHeld ? { onSavedHeld: deps.onSavedHeld } : {}),
     ...(deps.isPaused ? { isPausedOffline: deps.isPaused } : {}),
+    activePath,
+    onActivePathChange: (listener) => {
+      const ref = app.workspace.on("active-leaf-change", () => listener(activePath()));
+      return () => {
+        if (typeof app.workspace.offref === "function") app.workspace.offref(ref);
+      };
+    },
   });
   const actions = {
     openNote: (path: string, event?: MouseEvent | KeyboardEvent) => openNote(app, path, event),
@@ -916,9 +932,10 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
         : { status: <StatusPanelTab controller={status} view={view ?? null} actions={actions} /> },
     badges: () => ({ comments: { open: 0 } }),
     stayBlocked: () => staySwitchBlocked(model.state().operations),
+    stepActive: status.stepActive,
     rateLimit: () => {
       const state = model.state();
-      return state.phase === "rate-limited" ? { retryAfterMs: state.retryAfterMs ?? null, until: state.rateLimitedUntil ?? null, tryAgain: () => model.refresh({ fresh: true }) } : null;
+      return state.phase === "rate-limited" ? { retryAfterMs: state.retryAfterMs ?? null, until: state.rateLimitedUntil ?? null, by: state.limitedBy ?? "github", checkedAt: state.limitedCheckedAt ?? null, tryAgain: () => model.refresh({ fresh: true }) } : null;
     },
   };
 }

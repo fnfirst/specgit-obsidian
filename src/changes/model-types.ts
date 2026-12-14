@@ -1,4 +1,4 @@
-import type { ActiveOperation, ChangeSet, ChangeSetEntry, GroupHeld, GroupOverview, OperationKind, OperationSource, PrInfo, ReviewSectionId, Selection, StatusUnits } from "../shared/review-flow";
+import type { ActiveOperation, ChangeSet, ChangeSetEntry, GroupHeld, GroupOverview, OperationKind, OperationSource, PauseCause, PrInfo, ReviewSectionId, Selection, StatusUnits } from "../shared/review-flow";
 import type { DocumentRef } from "../mapping";
 import type { GroupsRead, PresenceRead, ReviewApi, ReviewStatus } from "../review/review-api";
 import type { AwareState } from "./aware";
@@ -24,6 +24,7 @@ export interface ChangeRow {
   light?: true;
   group?: GroupInfo;
   unchanged?: true;
+  hasLocalViewerEdit?: boolean;
 }
 
 export interface GroupInfo {
@@ -83,6 +84,8 @@ export interface ChangesState {
   heldDeletes: HeldDeletes | null;
   retryAfterMs?: number | null;
   rateLimitedUntil?: number | null;
+  limitedBy?: PauseCause | null;
+  limitedCheckedAt?: number | null;
 }
 
 export interface ChangesDeps {
@@ -96,7 +99,7 @@ export interface ChangesDeps {
     details?: (
       repo: string,
       numbers: readonly number[],
-    ) => Promise<Map<number, PrInfo> | null | "failed" | { limited: true; retryAfterMs?: number } | { unavailable: true; retryAfterMs?: number; fastFail?: boolean }>;
+    ) => Promise<Map<number, PrInfo> | null | "failed" | { limited: true; retryAfterMs?: number; by?: PauseCause } | { unavailable: true; retryAfterMs?: number; fastFail?: boolean }>;
     invalidateDetails?: (repo?: string, numbers?: readonly number[]) => void;
   };
   groups?(options?: { fresh?: boolean }): Promise<GroupsRead>;

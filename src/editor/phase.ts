@@ -1,4 +1,4 @@
-import { EditorState, Prec, StateEffect, StateField } from "@codemirror/state";
+import { EditorState, Facet, Prec, StateEffect, StateField } from "@codemirror/state";
 import { EditorView, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 import { setIcon } from "obsidian";
 import { MARK_ICON } from "../brand/mark";
@@ -11,13 +11,25 @@ export type Phase = "off" | NotePhase;
 export const setPhase = StateEffect.define<Phase>();
 export const setReader = StateEffect.define<boolean>();
 export const setDeleted = StateEffect.define<boolean>();
+export const setPausedOffline = StateEffect.define<boolean>();
 export const setJoiningEditable = StateEffect.define<boolean>();
+export const openStatusFacet = Facet.define<(() => void) | undefined, (() => void) | null>({
+  combine: (values) => values.find((value): value is () => void => typeof value === "function") ?? null,
+});
 
 export const deletedField = StateField.define<boolean>({
   create: () => false,
   update: (deleted, transaction) => {
     for (const effect of transaction.effects) if (effect.is(setDeleted)) return effect.value;
     return deleted;
+  },
+});
+
+export const pausedOfflineField = StateField.define<boolean>({
+  create: () => false,
+  update: (paused, transaction) => {
+    for (const effect of transaction.effects) if (effect.is(setPausedOffline)) return effect.value;
+    return paused;
   },
 });
 
@@ -90,13 +102,34 @@ export const phaseBadge = ViewPlugin.fromClass(
       setIcon(mark, MARK_ICON);
       const words = this.badge.createSpan({ cls: "specgit-room-badge-words" });
       this.words.observe(words, { childList: true, characterData: true, subtree: true });
+      const onOpenStatus = view.state.facet(openStatusFacet);
+      if (onOpenStatus) {
+        this.badge.setAttribute("role", "button");
+        this.badge.tabIndex = 0;
+        this.badge.addEventListener("click", () => {
+          if (!this.badge.hidden) onOpenStatus();
+        });
+        this.badge.addEventListener("keydown", (event: KeyboardEvent) => {
+          if (!this.badge.hidden && (event.key === "Enter" || event.key === " ")) {
+            event.preventDefault();
+            onOpenStatus();
+          }
+        });
+      }
       this.draw();
       this.place();
     }
 
     update(update: ViewUpdate): void {
       if (!this.badge.isConnected || !this.badge.classList.contains("is-in-header")) this.place();
-      if (update.startState.field(phaseField) !== update.state.field(phaseField) || update.startState.field(readerField) !== update.state.field(readerField) || update.startState.field(deletedField, false) !== update.state.field(deletedField, false)) this.draw();
+      if (
+        update.startState.field(phaseField) !== update.state.field(phaseField) ||
+        update.startState.field(readerField) !== update.state.field(readerField) ||
+        update.startState.field(deletedField, false) !== update.state.field(deletedField, false) ||
+        update.startState.field(pausedOfflineField, false) !== update.state.field(pausedOfflineField, false)
+      ) {
+        this.draw();
+      }
     }
 
     destroy(): void {
@@ -137,12 +170,15 @@ export const phaseBadge = ViewPlugin.fromClass(
     private draw(): void {
       const phase = this.view.state.field(phaseField);
       const readOnly = this.view.state.field(readerField);
-      const hidden = phase === "off" || phase === "local";
+      const paused = this.view.state.field(pausedOfflineField, false) === true;
+      const offline = phase === "local" && paused;
+      const hidden = phase === "off" || (phase === "local" && !paused);
       this.badge.hidden = hidden;
+      this.badge.classList.toggle("is-offline", offline);
       if (hidden) return;
-      this.badge.setAttribute("aria-label", statusTip({ phase, readOnly, ...(this.view.state.field(deletedField, false) ? { why: "deleted" as const } : {}) }));
-      this.badge.setAttribute("data-phase", phase);
-      const words = statusText({ phase, online: true, readOnly, others: 0 });
+      this.badge.setAttribute("aria-label", statusTip({ phase, readOnly, ...(paused ? { paused: true } : {}), ...(this.view.state.field(deletedField, false) ? { why: "deleted" as const } : {}) }));
+      this.badge.setAttribute("data-phase", offline ? "offline" : phase);
+      const words = statusText({ phase, online: true, readOnly, others: 0, ...(paused ? { paused: true } : {}) });
       if (this.shown !== words) this.badge.querySelector(".specgit-room-badge-words")!.textContent = words;
       this.shown = words;
       this.fit();

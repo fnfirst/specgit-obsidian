@@ -7,6 +7,57 @@
   box-shadow: inset 2px 0 0 var(--sp-warning);
   color: var(--sp-fg);
 }
+.sp-quota-band-compact {
+  display: none;
+}
+.sp-quota-band-details {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sp-quota-band-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 32px;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  color: var(--sp-fg);
+  font-weight: 600;
+  font-size: 0.9em;
+  text-align: start;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.sp-quota-band-toggle svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--sp-muted);
+  transition: transform 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+.sp-quota-band-expanded .sp-quota-band-toggle svg {
+  transform: rotate(90deg);
+}
+.sp-quota-band-expanded .sp-quota-band-compact-cta {
+  display: none;
+}
+.sp-quota-band-compact-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sp-btn.sp-quota-band-compact-cta {
+  flex: none;
+  min-height: 28px;
+  padding: 2px 10px;
+  font-size: 0.88em;
+  text-decoration: none;
+}
 .sp-quota-band-title {
   font-weight: 600;
   font-size: 0.94em;
@@ -106,6 +157,30 @@
 .sp-link.sp-quota-link:hover:not(:disabled):not([aria-disabled="true"]) {
   color: var(--sp-accent);
   text-decoration: underline;
+}
+@container sp (max-width: 399px) {
+  .sp-quota-band-compact {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    min-width: 0;
+  }
+  .sp-band.sp-quota-band:not(.sp-quota-band-expanded) {
+    padding-block: 4px;
+    gap: 0;
+  }
+  .sp-band.sp-quota-band.sp-band-last:not(.sp-quota-band-expanded) {
+    padding-bottom: max(4px, var(--sp-safe-bottom, 0px));
+  }
+  .sp-band.sp-quota-band:not(.sp-quota-band-expanded) .sp-quota-band-details {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sp-quota-band-toggle svg {
+    transition: none;
+  }
 }
 @container sp (max-width: 279px) {
   .sp-band.sp-quota-band,

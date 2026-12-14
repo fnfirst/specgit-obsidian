@@ -135,6 +135,57 @@ const COLOR = /^(?:#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})|(?:rgb|hsl)a?\([\d
 
 export const safeColor = (value: unknown): string => (typeof value === "string" && value.length <= COLOR_CHARS && COLOR.test(value) ? value : FALLBACK_COLOR);
 
+const DARK_INK = "#111827";
+const LIGHT_INK = "#FFFFFF";
+const INV_255 = Math.pow(255, -1);
+const INV_1292 = Math.pow(12.92, -1);
+const INV_1055 = Math.pow(1.055, -1);
+
+function hexNibble(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 65 && code <= 70) return code - 55;
+  if (code >= 97 && code <= 102) return code - 87;
+  return -1;
+}
+
+function linearChannel(channel: number): number {
+  const s = channel * INV_255;
+  return s <= 0.03928 ? s * INV_1292 : Math.pow((s + 0.055) * INV_1055, 2.4);
+}
+
+const DARK_INK_LUMINANCE = 0.2126 * linearChannel(0x11) + 0.7152 * linearChannel(0x18) + 0.0722 * linearChannel(0x27);
+const CONTRAST_CROSSOVER_SQ = 1.05 * (DARK_INK_LUMINANCE + 0.05);
+
+export function contrastInk(bgColor: string): "#111827" | "#FFFFFF" {
+  if (typeof bgColor !== "string") return LIGHT_INK;
+  const trimmed = bgColor.trim();
+  if (!trimmed.startsWith("#")) return LIGHT_INK;
+  const hex = trimmed.slice(1);
+  let r: number;
+  let g: number;
+  let b: number;
+  if (hex.length === 3 || hex.length === 4) {
+    const r0 = hexNibble(hex.charCodeAt(0));
+    const g0 = hexNibble(hex.charCodeAt(1));
+    const b0 = hexNibble(hex.charCodeAt(2));
+    const a0 = hex.length === 4 ? hexNibble(hex.charCodeAt(3)) : 0;
+    if (r0 < 0 || g0 < 0 || b0 < 0 || a0 < 0) return LIGHT_INK;
+    r = r0 * 17;
+    g = g0 * 17;
+    b = b0 * 17;
+  } else if (hex.length === 6 || hex.length === 8) {
+    const nibbles = [0, 1, 2, 3, 4, 5].map((i) => hexNibble(hex.charCodeAt(i)));
+    const alphaOk = hex.length === 6 || (hexNibble(hex.charCodeAt(6)) >= 0 && hexNibble(hex.charCodeAt(7)) >= 0);
+    if (!alphaOk || nibbles.some((n) => n < 0)) return LIGHT_INK;
+    r = nibbles[0]! * 16 + nibbles[1]!;
+    g = nibbles[2]! * 16 + nibbles[3]!;
+    b = nibbles[4]! * 16 + nibbles[5]!;
+  } else return LIGHT_INK;
+  const lum = 0.2126 * linearChannel(r) + 0.7152 * linearChannel(g) + 0.0722 * linearChannel(b);
+  const shifted = lum + 0.05;
+  return shifted * shifted >= CONTRAST_CROSSOVER_SQ ? DARK_INK : LIGHT_INK;
+}
+
 export function initialsOf(name: string): string {
   const words = name.split(/\s+/).map((word) => [...word.matchAll(/[\p{L}\p{N}]/gu)].map((match) => match[0])).filter((letters) => letters.length > 0);
   const initials = words.length === 1 ? words[0]!.slice(0, 2) : words.slice(0, 2).map((letters) => letters[0]!);
@@ -149,6 +200,7 @@ export const nameInObsidian = (name: string): string => (name.endsWith(IN_OBSIDI
 export const USER_FIELD = "user";
 export const ACTOR_FIELD = "actor";
 export const LOGIN_FIELD = "login";
+export const RENAMING_FIELD = "renaming";
 export const OBSIDIAN_ACTOR = { kind: "person", surface: "obsidian" } as const;
 
 export function actorInObsidian(actor: unknown): boolean {
@@ -169,6 +221,8 @@ export interface RoomPerson {
 }
 
 const read = (from: unknown, field: string): unknown => (typeof from === "object" && from !== null ? (from as Record<string, unknown>)[field] : undefined);
+
+export const isRenaming = (state: unknown): boolean => read(state, RENAMING_FIELD) === true;
 
 export function roomPerson(state: unknown): RoomPerson {
   const user = read(state, USER_FIELD);
@@ -259,5 +313,57 @@ export function pictureFailed(address: string): boolean {
 }
 
 export const pictureLoaded = (address: string): boolean => pictures.get(address)?.how === "loaded";
+
+export interface RoomAgent {
+  label: string;
+  agentName: string | null;
+  workstream?: string;
+  onBehalfOf: string | null;
+  onBehalfOfName?: string;
+  onBehalfOfAvatar?: string;
+  surface: string | null;
+}
+
+export function formatAgentLabel(input: {
+  agentName?: string | null;
+  workstream?: string | null;
+  onBehalfOf?: string | null;
+  onBehalfOfName?: string | null;
+  fallback?: string | null;
+}): string {
+  const shown = safeText(input.workstream, 40) || safeText(input.agentName, 40);
+  if (shown === "") return safeText(input.fallback, 40) || "An agent";
+  const behalf = safeText(input.onBehalfOfName, 40) || safeText(input.onBehalfOf, 40);
+  return behalf === "" ? shown : `${shown} for ${behalf}`;
+}
+
+export function agentPresenceOf(state: unknown): RoomAgent | null {
+  const actor = read(state, ACTOR_FIELD);
+  if (read(actor, "kind") !== "agent") return null;
+  const user = read(state, USER_FIELD);
+  const agentName = safeText(read(actor, "agentName"), 40) || null;
+  const workstream = safeText(read(actor, "workstream"), 40);
+  const onBehalfOf = safeText(read(actor, "onBehalfOf"), 40) || null;
+  const onBehalfOfName = safeText(read(actor, "onBehalfOfName"), 40);
+  const onBehalfOfAvatar = drawableAvatar(read(actor, "onBehalfOfAvatar"));
+  const rawSurface = read(actor, "surface");
+  const surface = typeof rawSurface === "string" && rawSurface !== "" && rawSurface.length <= 20 ? rawSurface : null;
+  const label = formatAgentLabel({
+    agentName,
+    workstream: workstream || null,
+    onBehalfOf,
+    onBehalfOfName: onBehalfOfName || null,
+    fallback: safeText(read(user, "name"), 40) || null,
+  });
+  return {
+    label,
+    agentName,
+    ...(workstream ? { workstream } : {}),
+    onBehalfOf,
+    ...(onBehalfOfName ? { onBehalfOfName } : {}),
+    ...(onBehalfOfAvatar ? { onBehalfOfAvatar } : {}),
+    surface,
+  };
+}
 
 export const sameLogin = (a: string | null | undefined, b: string | null | undefined): boolean => a != null && b != null && a !== "" && b !== "" && a.toLowerCase() === b.toLowerCase();

@@ -1,6 +1,6 @@
 import type { Awareness } from "y-protocols/awareness";
 import { ACTOR_FIELD, BRIDGE_FIELD, LOGIN_FIELD, OBSIDIAN_ACTOR } from "./protocol";
-import { drawableAvatar, faceInitials, nameInObsidian, type OwnPlaces, ownPlaces, type RoomPerson, roomPerson } from "./shared/review-flow";
+import { agentPresenceOf, drawableAvatar, faceInitials, nameInObsidian, type OwnPlaces, ownPlaces, type RoomPerson, roomPerson } from "./shared/review-flow";
 
 export interface Identity {
   name: string;
@@ -10,13 +10,13 @@ export interface Identity {
 }
 
 const HEX = /^#[0-9a-f]{6}$/i;
-const PALETTE = ["#958DF1", "#F98181", "#FBBC88", "#FAF594", "#70CFF8", "#94FADB", "#B9F18D"];
+const PALETTE = ["#7C3AED", "#2563EB", "#0891B2", "#059669", "#D97706", "#DC2626", "#DB2777", "#4F46E5"];
 
 export function colorFor(identity: Identity): string {
   if (HEX.test(identity.color)) return identity.color;
   let hash = 0;
   for (const unit of identity.login) hash = (hash * 31 + unit.charCodeAt(0)) >>> 0;
-  return PALETTE[hash % PALETTE.length] ?? "#958DF1";
+  return PALETTE[hash % PALETTE.length] ?? "#7C3AED";
 }
 
 export function publishIdentity(awareness: Awareness, identity: Identity): void {
@@ -39,7 +39,7 @@ export function othersIn(awareness: Awareness): number {
 }
 
 export function otherPeople(awareness: Awareness): Here[] {
-  return [...othersOf(awareness).values()]
+  const people: Here[] = [...othersOf(awareness).values()]
     .filter((person) => person.gaveName || person.login !== null)
     .map((person) => {
       if (person.gaveName) return { name: person.label, login: person.login, initials: person.initials, picture: person.picture };
@@ -51,6 +51,23 @@ export function otherPeople(awareness: Awareness): Here[] {
         picture: person.picture,
       };
     });
+  const agents = new Map<string, Here>();
+  for (const [client, state] of awareness.getStates()) {
+    if (client === awareness.clientID || fieldOf(state, BRIDGE_FIELD) !== undefined || !isAgentState(state)) continue;
+    const agent = agentPresenceOf(state);
+    if (agent === null) continue;
+    const key = `agent:${agent.label.toLowerCase()}`;
+    if (agents.has(key)) continue;
+    agents.set(key, {
+      name: agent.label,
+      login: key,
+      initials: faceInitials(agent.workstream ?? agent.agentName ?? agent.label),
+      picture: null,
+      agent: true,
+      ...(agent.onBehalfOfAvatar ? { onBehalfOfAvatar: agent.onBehalfOfAvatar } : {}),
+    });
+  }
+  return [...people, ...agents.values()];
 }
 
 const OBSIDIAN_SUFFIX = " in Obsidian";
@@ -62,6 +79,8 @@ export interface Here {
   login: string | null;
   initials: string;
   picture: string | null;
+  agent?: boolean;
+  onBehalfOfAvatar?: string | null;
 }
 
 export function ownPlacesIn(awareness: Awareness): OwnPlaces {

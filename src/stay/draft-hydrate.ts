@@ -20,13 +20,10 @@ import { NOTE_PHASE_POLICY } from "./inbound";
 import type { StayNoticeDedupe } from "./notice-dedupe";
 import { changeKey } from "./outbound";
 import { type DraftMergeBase, isFreshLocalUntitled, RETRY_WAITS_MS, stepBackoff } from "./outbound-pass";
+import { CHOOSE_MATCHED, CHOOSE_UNREADABLE, chooseBlockedWords, type LivePauseGuard, pauseLiveForSettle, type ResolvedChoice } from "./settle-choice";
 import type { StayState } from "./state";
 import type { StayPorts } from "./types";
 import { CHOICE_WORDS, DRAFT_SAID } from "./words";
-
-const CHOOSE_MATCHED = "This note already matches GitHub. Nothing to resolve.";
-const CHOOSE_BLOCKED = "Save or disconnect this note first, then try Choose what to keep again.";
-const CHOOSE_UNREADABLE = "specgit couldn't read GitHub's version just now. Try again in a moment.";
 
 export async function checkBranchFileRemoved(input: {
   path: string;
@@ -222,14 +219,23 @@ export async function runSettleDraftNow(input: {
   onResolved?: (path: string) => void;
 }): Promise<void> {
   const { path, doc, draft, looked, ports } = input;
+  let pause: LivePauseGuard | null = null;
+  let resolvedChoice: ResolvedChoice | undefined;
   try {
     if (!input.isCurrent() || input.signal.aborted) return;
     const phase = ports.phaseOf(path);
     if (!NOTE_PHASE_POLICY[phase].allowsStayOutbound) {
       const mainMoved = looked.repo.has(path) && looked.files.get(path)?.base !== looked.repo.get(path);
-      if (draft && phase === "live" && mainMoved && !(await ports.vault.hasUnsavedText(path))) await ports.settleReview(path);
-      else ports.notify(CHOOSE_BLOCKED);
-      return;
+      if (draft && phase === "live" && mainMoved && !(await ports.vault.hasUnsavedText(path))) {
+        await ports.settleReview(path);
+        return;
+      }
+      const paused = await pauseLiveForSettle(ports, path, doc);
+      if (paused === "blocked") {
+        ports.notify(chooseBlockedWords(ports.enabled()));
+        return;
+      }
+      pause = paused;
     }
     if (!draft) {
       await input.endOwn(path, doc, looked);
@@ -254,6 +260,7 @@ export async function runSettleDraftNow(input: {
     const entry = looked.files.get(path);
     if (isFreshLocalUntitled(path, entry)) return;
     if (stripBom(toLf(mine)) === stripBom(toLf(there.text))) {
+      resolvedChoice = { text: mine, base: there.text };
       input.agreeDraft(path, entry, { sent: there.sha, to: draftKey(draft), agreed: gitBlobShaOfText(mine) });
       input.clearConflict(path);
       input.onResolved?.(path);
@@ -278,6 +285,7 @@ export async function runSettleDraftNow(input: {
     const wrote = await input.writeText(path, mine, chosen);
     if (!wrote.ok) return;
     const holdsDraft = stripBom(toLf(wrote.text)) === stripBom(toLf(there.text));
+    resolvedChoice = { text: wrote.text, base: holdsDraft ? wrote.text : base };
     input.agreeDraft(path, entry, { sent: there.sha, to: draftKey(draft), ...(holdsDraft ? { agreed: gitBlobShaOfText(wrote.text) } : {}) });
     input.clearConflict(path);
     input.onResolved?.(path);
@@ -285,6 +293,8 @@ export async function runSettleDraftNow(input: {
   } catch {
     ports.diagnose(draft ? "a choice between a note and its draft could not be applied" : "a choice between a note and the published version could not be applied");
     ports.notify(CHOOSE_UNREADABLE);
+  } finally {
+    pause?.resume(resolvedChoice);
   }
 }
 
@@ -720,7 +730,8 @@ export async function checkDraftEnded(input: {
     notifyRemovedOnBranch({ path, looked, ports, holds: input.holds, ...(input.notices ? { notices: input.notices } : {}), settled: input.settled });
     return { done: true, changed: false };
   }
-  if (end === "open" && seen !== undefined && seen.prNumber !== null && !ports.disconnected(doc)) {
+  const listStillHoldsIt = looked.drafts?.level !== true && looked.drafts?.byPath.has(path) === true;
+  if (end === "open" && seen !== undefined && seen.prNumber !== null && !ports.disconnected(doc) && !listStillHoldsIt) {
     const fakeDraft: Draft = { branch: seen.branch, blob: null, by: null, prNumber: seen.prNumber };
     const removed = await handleRemovedOnBranchCheck({ path, doc, draft: fakeDraft, looked, ports, holds: input.holds, ...(input.notices ? { notices: input.notices } : {}), checked: input.branchRemovedChecked, isCurrent: input.isCurrent, ready: () => input.ready(true), spendRead: input.spendRead, wait: input.wait, settled: input.settled });
     if (removed) {

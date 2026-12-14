@@ -5,7 +5,7 @@ import { markedRanges, marksChanged } from "../comments/marks";
 import { renderedLayer } from "../cursors/rendered";
 import { NoteEditor } from "./note-editor";
 import { NoteNotices } from "./note-notices";
-import { deletedField, phaseBadge, phaseField, readerField } from "./phase";
+import { deletedField, openStatusFacet, pausedOfflineField, phaseBadge, phaseField, readerField } from "./phase";
 import { NoteRegistry } from "./registry";
 import type { EditorServices } from "./services";
 import type { RoomUndo } from "./undo";
@@ -23,6 +23,8 @@ export function liveEditor(services: EditorServices): Extension {
   return [
     readerField,
     deletedField,
+    pausedOfflineField,
+    openStatusFacet.of(services.openStatus ? () => services.openStatus?.() : undefined),
     phaseField,
     Platform.isMobile ? phaseBadge : [],
     Prec.highest([

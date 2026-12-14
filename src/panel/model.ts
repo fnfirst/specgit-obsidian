@@ -1,5 +1,5 @@
 import type { Board } from "../board";
-import { changesIn, type Shown } from "../disk/regions";
+import { cameInWords, changesIn, type Shown } from "../disk/regions";
 import { type DocumentRef, docKey, type FileKind, noteName, type PathKind, type Place } from "../mapping";
 import type { CopyInProgressState } from "../pick/flow";
 import { IDLE_AFTER_MS, IDLE_FOCUSED_AFTER_MS, type PollSignals } from "../shared/review-flow";
@@ -78,11 +78,15 @@ export class PanelModel {
   private readonly listeners = new Set<() => void>();
   private readonly asked = new Map<string, { people: number | null; at: number }>();
   private readonly asking = new Set<string>();
-  private open = 0;
+  private readonly attached = new Set<() => boolean>();
   private stopShown: (() => void) | null = null;
   private tabId: TabId = "status";
   private seenCameIn: { path: string; shown: Shown[] } | null = null;
   private readonly now: () => number;
+
+  private get open(): number {
+    return this.attached.size;
+  }
 
   constructor(private readonly deps: PanelDeps) {
     this.now = deps.now ?? Date.now;
@@ -112,6 +116,12 @@ export class PanelModel {
     return this.current;
   }
 
+  isStatusTabVisible(path: string): boolean {
+    if (this.tabId !== "status" || !this.current.signedIn || !this.current.mapped || this.current.note?.path !== path) return false;
+    for (const visible of this.attached) if (visible()) return true;
+    return false;
+  }
+
   tab = (): TabId => this.tabId;
 
   selectTab = (tab: TabId): void => {
@@ -132,9 +142,10 @@ export class PanelModel {
     return () => this.listeners.delete(listener);
   };
 
-  attach(): () => void {
+  attach(isVisible: () => boolean = () => true): () => void {
     const wasClosed = this.open === 0;
-    this.open++;
+    const check = (): boolean => isVisible();
+    this.attached.add(check);
     if (wasClosed && this.deps.signals) {
       this.stopShown = this.deps.signals.onShown(() => this.askPeople());
     }
@@ -143,7 +154,7 @@ export class PanelModel {
     return () => {
       if (detached) return;
       detached = true;
-      this.open = Math.max(0, this.open - 1);
+      this.attached.delete(check);
       if (this.open === 0) {
         this.stopShown?.();
         this.stopShown = null;
@@ -235,4 +246,23 @@ export class PanelModel {
       }
     }
   }
+}
+
+export function reportCameIn(
+  host: {
+    board: Board<Shown[]>;
+    isStatusVisible: (path: string) => boolean;
+    notify: (words: string, onSee: () => void) => ((words: string) => void) | void;
+    showChanges: (shown: Shown[]) => void;
+  },
+  path: string,
+  shown: Shown[] | null,
+  words?: string,
+): ((words: string) => void) | void {
+  host.board.set(path, shown);
+  if (shown === null || host.isStatusVisible(path)) return;
+  return host.notify(words ?? cameInWords(changesIn(shown)), () => {
+    if (host.board.get(path) === shown) host.board.set(path, null);
+    host.showChanges(shown);
+  });
 }

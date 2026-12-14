@@ -53,6 +53,8 @@ export interface StayPorts {
   disconnected(doc: DocumentRef): boolean;
   wasDeletedLocally?(path: string): boolean;
   isDoomedDraft?(path: string): boolean;
+  isMoving?(path: string): boolean;
+  movedAway?(path: string): boolean;
   keptOpenAfterDelete?(path: string, prNumber: number | null): boolean;
   deletesForGood?(): boolean;
   yieldChunk?(): Promise<void>;
@@ -100,7 +102,8 @@ export interface StayPorts {
   bringFor?(path: string, text: string): Promise<void>;
   bringAttachments?(doc: DocumentRef, branch: string, notePath: string, text: string, said: (words: string | null) => void, options?: { replace?: boolean }): Promise<void>;
   openStatus?(): void;
-  settleReview(path: string): void | Promise<unknown>;
+  pauseLiveForChoice?(path: string, doc: DocumentRef): Promise<{ resume: () => void } | null>;
+  settleReview(path: string): Promise<unknown>;
   lookAgain(): void;
   wakePromptly?(delayMs?: number): void;
   personBusy(): boolean;

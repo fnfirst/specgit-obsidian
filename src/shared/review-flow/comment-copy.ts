@@ -5,6 +5,10 @@ export const COMMENT_WORDS = {
   loadFailed: "Failed to load comments",
   emptyWriter: "Select text in the document and choose “Comment” to start a thread.",
   emptyReader: "No comments on this document yet.",
+  emptyOpen: "No open comments.",
+  emptyResolved: "No resolved comments.",
+  emptyAll: "No comments yet.",
+  showAll: "Show all comments",
   historyLoading: "Loading earlier revisions…",
 
   selectionFallback: "(selection)",

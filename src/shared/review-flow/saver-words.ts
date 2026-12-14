@@ -26,7 +26,7 @@ export interface SaverStatus {
 
 export const SAVER_PAUSED_LABEL = "Saving paused";
 
-export function saverWaitingLine(reason: string | null | undefined): string {
+export function saverWaitingLine(reason: string | null | undefined, noun: "document" | "note" = "document"): string {
   switch (reason) {
     case "no_credential":
       return "Paused saving to GitHub. Reconnect GitHub to resume.";
@@ -38,7 +38,7 @@ export function saverWaitingLine(reason: string | null | undefined): string {
       return "Paused saving to GitHub. Catch up with newer changes first.";
     case "no_lineage":
     case "uncompared":
-      return "Paused saving to GitHub. Reload this document to resync.";
+      return `Paused saving to GitHub. Reload this ${noun === "note" ? "note" : "document"} to resync.`;
     case "ended":
       return "This review was closed on GitHub. Your changes stay in this vault.";
     default:

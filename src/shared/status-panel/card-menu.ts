@@ -2,13 +2,13 @@ import type { StatusGroupMenuItem } from "../review-flow";
 import type { Layout } from "./logic";
 import { PINNED_MENU_LABEL, cardButtons } from "./pinned";
 import { groupMenuItems, groupMenuLabel, isViewOnlyGroupMenuItem, isViewOnlyRowMenuItem, menuInOrder, rowMenuItems, rowMenuLabel } from "./rows";
-import type { PanelMenuItem, PinnedMenuItem, StatusNoun, StatusRowMenuItem } from "./types";
+import type { PanelMenuItem, PinnedMenuItem, StatusDraftEnd, StatusNoun, StatusRowMenuItem } from "./types";
 
-const GROUP_CARD_ITEMS: readonly StatusGroupMenuItem[] = ["add-reviewer", "move-back", "stop-review"];
+const GROUP_CARD_ITEMS: readonly StatusGroupMenuItem[] = ["add-reviewer", "move-back", "stop-review", "view-on-github"];
 
 export function cardMenuItemsFor(
   layout: Pick<Layout, "pinned" | "entries">,
-  options: { noun: StatusNoun; readOnly: boolean; cardOnly: boolean; singleOpen: boolean; busy?: boolean },
+  options: { noun: StatusNoun; readOnly: boolean; cardOnly: boolean; singleOpen: boolean; busy?: boolean; draftEnd?: StatusDraftEnd },
   callbacks: {
     onPinned: (action: PinnedMenuItem) => void;
     onRow: (id: string, action: StatusRowMenuItem) => void;
@@ -53,7 +53,7 @@ export function cardMenuItemsFor(
       .map((item): PanelMenuItem => {
         const mutating = !isViewOnlyRowMenuItem(item);
         return {
-          label: rowMenuLabel(item),
+          label: rowMenuLabel(item, options.draftEnd, row.state),
           ...(options.busy && mutating ? { disabled: true } : {}),
           run: () => {
             if (options.busy && mutating) return;
@@ -68,7 +68,7 @@ export function cardMenuItemsFor(
       .map((item): PanelMenuItem => {
         const mutating = !isViewOnlyGroupMenuItem(item);
         return {
-          label: groupMenuLabel(item, group.name),
+          label: groupMenuLabel(item, group.name, options.draftEnd, group.state),
           ...(options.busy && mutating ? { disabled: true } : {}),
           run: () => {
             if (options.busy && mutating) return;

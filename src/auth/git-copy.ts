@@ -25,6 +25,7 @@ export type BranchFile = MainFile;
 export interface RenamedTarget {
   path: string;
   branch: string;
+  by?: string;
 }
 
 export type BlobRead = { kind: "text"; text: string } | { kind: "too_large" | "not_text" | "changed" };
@@ -105,8 +106,9 @@ export class SpecgitGitCopy {
     if (moved === null) return null;
     if (moved === undefined) return body.exists === true || body.exists === false ? null : "unknown";
     if (typeof moved !== "object" || Array.isArray(moved)) return "unknown";
-    const { path, branch } = moved as { path?: unknown; branch?: unknown };
-    return typeof path === "string" && path !== "" && typeof branch === "string" && branch !== "" ? { path, branch } : "unknown";
+    const { path, branch, by } = moved as { path?: unknown; branch?: unknown; by?: unknown };
+    if (typeof path !== "string" || path === "" || typeof branch !== "string" || branch === "") return "unknown";
+    return typeof by === "string" && by !== "" ? { path, branch, by } : { path, branch };
   }
 
   async readBranchFile(doc: DocumentRef, branch: string, signal?: AbortSignal): Promise<BranchFile> {

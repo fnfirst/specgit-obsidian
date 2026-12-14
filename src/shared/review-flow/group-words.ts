@@ -1,3 +1,4 @@
+import { DISCARD_DRAFT } from "./lifecycle-copy";
 import type { GroupLabel } from "./pr-info";
 
 const files = (n: number): string => `${n} ${n === 1 ? "file" : "files"}`;
@@ -23,7 +24,7 @@ export const GROUP_BUSY_WORDS = {
   rename: "Renaming…",
   resolve: "Settling…",
   check: "Checking with GitHub…",
-  abandon: "Stopping the review…",
+  abandon: DISCARD_DRAFT.busy,
 } as const;
 
 export type GroupBusyAction = keyof typeof GROUP_BUSY_WORDS;

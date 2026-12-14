@@ -46,8 +46,8 @@ export function CanvasConflictReview(props: CanvasConflictReviewProps) {
     props.apply(text);
   };
 
-  const intro = total > 0 ? (props.fromBase ? MERGE.intro(words.theirs, "board", total) : words.unknown) : null;
-  const clean = total === 0 ? { title: MERGE.clean.title, body: MERGE.clean.body(words.theirs, "board") } : null;
+  const intro = total > 0 ? (props.fromBase ? MERGE.intro(words.theirs, total) : words.unknown) : null;
+  const clean = total === 0 ? { title: MERGE.clean.title, body: MERGE.clean.body(words.theirs) } : null;
   const summary = total === 0 ? canvasCleanSummary(props.result) : [];
 
   return (

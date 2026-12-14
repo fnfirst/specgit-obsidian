@@ -15,7 +15,14 @@ export interface RepoModalDeps {
   onboard?(): void;
 }
 
-export const accessWords = (repo: RepoChoice): string => (repo.access === "writable" ? CAN_WRITE : repo.access === "read_only" ? READ_ONLY : NOT_INSTALLED);
+const accessWords = (repo: RepoChoice): string => {
+  if (repo.access === "writable") return CAN_WRITE;
+  if (repo.access === "read_only") return READ_ONLY;
+  if (repo.access === "plan_locked") {
+    return repo.activeRepo ? `Read & comment on Free (active slot: ${repo.activeRepo})` : "Read & comment on Free";
+  }
+  return NOT_INSTALLED;
+};
 
 export class RepoSuggestModal extends SuggestModal<Row> {
   private list: RepoList | null = null;

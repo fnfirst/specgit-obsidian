@@ -82,7 +82,7 @@ export class Discard {
     const paths = files.map((file) => file.change.path);
     if (model.operations.conflicts({ kind: "discard", scope: paths.length > 0 ? "note" : "repo", entities: paths }) !== null) return;
     if (files.length === 0) {
-      const said = nothingToDiscard(model.state().phase);
+      const said = nothingToDiscard(model.state().phase, model.state().limitedBy ?? "github");
       return deps.dialogs.toast(said.title, said.description);
     }
     const rows = await this.host.readReviewsFromMap(files);

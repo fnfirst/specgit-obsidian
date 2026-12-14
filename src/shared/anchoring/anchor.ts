@@ -249,7 +249,11 @@ export function placeHtml(
   );
 }
 
-export function reanchor(anchor: Anchor, newSource: string): ReanchorResult {
+export function reanchor(
+  anchor: Anchor,
+  newSource: string,
+  options: { allowExactTextFallback?: boolean } = {},
+): ReanchorResult {
   const lines = newSource.split("\n");
 
   const exactAtRange = lines.slice(anchor.lineStart - 1, anchor.lineEnd).join("\n");
@@ -276,12 +280,79 @@ export function reanchor(anchor: Anchor, newSource: string): ReanchorResult {
     return { status: "outdated", lineStart: anchor.lineStart, lineEnd: anchor.lineEnd, confidence: 0 };
   }
 
+  const exact = options.allowExactTextFallback === false ? undefined : anchor.exactText?.trim();
+  if (exact) {
+    const exactMatch = reanchorByExactText(lines, exact, anchor);
+    if (exactMatch) return exactMatch;
+  }
+
   return { status: "outdated", lineStart: anchor.lineStart, lineEnd: anchor.lineEnd, confidence: 0 };
 }
 
 interface Occurrence {
   start: number;
   end: number;
+}
+
+function findExactOccurrences(lines: string[], exact: string): Occurrence[] {
+  if (!exact) return [];
+  const span = exact.split("\n").length;
+  const out: Occurrence[] = [];
+  for (let i = 0; i <= lines.length - span; i++) {
+    const slice = span === 1 ? lines[i]! : lines.slice(i, i + span).join("\n");
+    if (slice.includes(exact)) out.push({ start: i + 1, end: i + span });
+  }
+  return out;
+}
+
+function shortExactAllowed(lines: string[], occ: Occurrence, exact: string, anchor: Anchor): boolean {
+  if (occ.start === anchor.lineStart && occ.end === anchor.lineEnd) return true;
+  if (looseText(exact).length >= SHORT_SINGLE_QUOTE_MIN) return true;
+  if (anchor.prefix.trim().length === 0 && anchor.suffix.trim().length === 0) return true;
+  return shortContextMatches(lines, occ, anchor);
+}
+
+function nearestOccurrence(occurrences: Occurrence[], anchor: Anchor): Occurrence | null {
+  const ranked = occurrences
+    .map((occ) => ({ occ, distance: Math.abs(occ.start - anchor.lineStart) }))
+    .sort((a, b) => a.distance - b.distance);
+  const best = ranked[0]!;
+  const runnerUp = ranked[1];
+  if (runnerUp && best.distance === runnerUp.distance) return null;
+  return best.occ;
+}
+
+function contextScore(lines: string[], occ: Occurrence, anchor: Anchor): number {
+  const before = lines.slice(0, occ.start - 1).join("\n");
+  const after = lines.slice(occ.end).join("\n");
+  const prefixActual = before.slice(Math.max(0, before.length - anchor.prefix.length));
+  const suffixActual = after.slice(0, anchor.suffix.length);
+  return similarity(prefixActual, anchor.prefix) + similarity(suffixActual, anchor.suffix);
+}
+
+function reanchorByExactText(lines: string[], exact: string, anchor: Anchor): ReanchorResult | null {
+  const occurrences = findExactOccurrences(lines, exact);
+  if (occurrences.length === 0) return null;
+  if (occurrences.length === 1) {
+    const occ = occurrences[0]!;
+    if (!shortExactAllowed(lines, occ, exact, anchor)) return null;
+    return { status: "fuzzy", lineStart: occ.start, lineEnd: occ.end, confidence: 0.8 };
+  }
+  const byContext = disambiguate(lines, occurrences, anchor);
+  if (byContext) {
+    if (!shortExactAllowed(lines, byContext, exact, anchor)) return null;
+    return { status: "fuzzy", lineStart: byContext.start, lineEnd: byContext.end, confidence: 0.7 };
+  }
+  const sameLine = occurrences.filter((occ) => occ.start === anchor.lineStart && occ.end === anchor.lineEnd);
+  if (sameLine.length === 1) {
+    return { status: "fuzzy", lineStart: sameLine[0]!.start, lineEnd: sameLine[0]!.end, confidence: 0.7 };
+  }
+  const hasContext = anchor.prefix.trim().length > 0 || anchor.suffix.trim().length > 0;
+  const eligible = hasContext ? occurrences.filter((occ) => contextScore(lines, occ, anchor) >= MIN_FUZZY_SCORE) : occurrences;
+  if (eligible.length === 0) return null;
+  const nearest = nearestOccurrence(eligible, anchor);
+  if (!nearest || !shortExactAllowed(lines, nearest, exact, anchor)) return null;
+  return { status: "fuzzy", lineStart: nearest.start, lineEnd: nearest.end, confidence: 0.65 };
 }
 
 function findOccurrences(lines: string[], quoted: string): Occurrence[] {

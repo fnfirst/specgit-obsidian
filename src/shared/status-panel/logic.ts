@@ -40,11 +40,13 @@ export function laneOf(item: { lane?: Lane; check?: CheckKind; state?: StatusDoc
 
 export function pinnedCheck(pinned: StatusPinned): CheckKind | undefined {
   if (pinned.check) return pinned.check;
-  if (pinned.nothingToSend) return pinned.state === "in-review" && pinned.asksYou ? "approve" : undefined;
+  const reviewable = pinned.state === "in-review" || pinned.state === "changes-requested";
+  const canReview = Boolean(pinned.asksYou || (pinned.canApprove && (!pinned.teammate || pinned.viewerRequestedChanges)));
+  if (pinned.nothingToSend) return reviewable && canReview ? "approve" : undefined;
   const unsent = pinned.state === "draft" || pinned.state === "edited";
   if (unsent && pinned.propose) return undefined;
   if (unsent) return "submit";
-  if (pinned.state === "in-review" && pinned.asksYou) return "approve";
+  if (reviewable && canReview) return "approve";
   if (pinned.state === "ready") return "publish";
   return undefined;
 }
@@ -103,7 +105,7 @@ export function layoutOf(model: StatusPanelModel): Layout {
     const ids = item.kind === "group" ? [item.id, ...item.members.map((member) => member.id)] : [item.id];
     if (ids.some((id) => seen.has(id))) return;
     for (const id of ids) seen.add(id);
-    const checkOf = open && pinned && !ownCheck ? pinnedCheck(pinned) : item.check;
+    const checkOf = item.kind === "doc" && item.renamedTo ? undefined : open && pinned && !ownCheck ? pinnedCheck(pinned) : item.check;
     entries.push({ item, lane: laneOf({ ...item, check: checkOf }), open, live: loginsOf(item.here).length > 0, needs: needs.has(item.id), check: model.readOnly ? undefined : checkOf });
   };
   const openGroup = pinned?.groupId ? model.items.find((item) => item.kind === "group" && item.id === pinned.groupId) : undefined;
@@ -118,9 +120,11 @@ export function layoutOf(model: StatusPanelModel): Layout {
         name: pinned.name,
         ...(matchingDoc?.folder ? { folder: matchingDoc.folder } : {}),
         ...(matchingDoc?.renamedFrom ? { renamedFrom: matchingDoc.renamedFrom } : {}),
+        ...(matchingDoc?.renamedTo ? { renamedTo: matchingDoc.renamedTo } : {}),
         state: pinned.state,
         people: pinned.people,
         asksYou: pinned.asksYou,
+        ...(pinned.unassignedReview ? { unassignedReview: true } : {}),
         when: pinned.when,
         changed: pinned.changed,
         here: pinned.here,
@@ -138,7 +142,7 @@ export function layoutOf(model: StatusPanelModel): Layout {
         autoPublish: pinned.autoPublish,
         ...(pinned.approved ? { approved: true } : {}),
         ...(pinned.propose ? { propose: pinned.propose } : {}),
-        check: pinnedCheck(pinned),
+        ...(matchingDoc?.renamedTo ? {} : { check: pinnedCheck(pinned) }),
         views: pinned.views,
       },
       true,
@@ -158,7 +162,7 @@ export function layoutOf(model: StatusPanelModel): Layout {
     pinned,
     entries: sorted,
     byLane,
-    all: sorted.filter((entry) => entry.lane !== "none" || isUnsavedHeld(entry.item)),
+    all: sorted.filter((entry) => entry.lane !== "none" || (!entry.open && entry.live) || isUnsavedHeld(entry.item)),
     live: sorted.filter((entry) => entry.live && !entry.open),
     counts,
     empty: entries.length === 0,

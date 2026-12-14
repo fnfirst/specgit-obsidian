@@ -16,9 +16,10 @@ import { setUpEvents } from "./events/setup";
 import { pendingMoveHooks, setUpStay, type StayHandle } from "./stay/setup";
 import { type Draft, follows } from "./stay/draft-state";
 import { Connections } from "./connect/connections";
-import { ensureOpen, setUpConnect } from "./connect/setup";
+import { launchHeldFor } from "./connect/launch-held";
+import { connectPressed, ensureOpen, setUpConnect } from "./connect/setup";
 import { setUpNoteBar } from "./changes/note-bar-setup";
-import { cameInWords, changesIn, type Shown } from "./disk/regions";
+import type { Shown } from "./disk/regions";
 import { GitBases } from "./disk/git-bases";
 import { type Eol, eolOf, stripBom, toLf, withBomAndEol } from "./disk/line-endings";
 import { diskPath } from "./disk/vault";
@@ -39,6 +40,7 @@ import { chooseWhatToKeep, showChanges } from "./review/modals";
 import { closeMenus } from "./brand/menu";
 import { closeDialogs } from "./brand/modal";
 import { openOnFirstRun } from "./panel/first-run";
+import { reportCameIn } from "./panel/model";
 import type { PanelHandle } from "./panel/setup";
 import { within } from "./patience";
 import { setUpReport } from "./report/setup";
@@ -149,13 +151,13 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
     const deferredNew = new Map<string, string>();
     let isDeferredLocalNew = (_doc: DocumentRef): boolean => false;
     let isDeferredTeammateDraft = (_doc: DocumentRef): boolean => false;
-    let isLaunchHeld = (_path: string): boolean => false;
+    let isLaunchHeld = (_path: string, _parked?: boolean): boolean => false;
     let changesPathFor = (doc: DocumentRef): string => doc.path;
     const remoteDeleted = new RemoteDeletedStore({ load: (key) => this.app.loadLocalStorage(key) as unknown, save: (key, value) => this.app.saveLocalStorage(key, value) });
     const currentPlace = (): string => `${this.config.repo}\n${normalizeFolder(this.config.folder)}`;
     const isRemoteDeletedPath = (path: string): boolean => (board.get(path)?.phase === "locked" && board.get(path)?.why === "deleted") || remoteDeleted.has(currentPlace(), path);
     const connections = new Connections(
-      (doc) => isSignedIn() && this.config.stayConnected && !isDeferredLocalNew(doc) && !isDeferredTeammateDraft(doc) && !isRemoteDeletedPath(changesPathFor(doc)) && !isLaunchHeld(changesPathFor(doc)),
+      (doc, parked) => isSignedIn() && this.config.stayConnected && !isDeferredLocalNew(doc) && !isDeferredTeammateDraft(doc) && !isRemoteDeletedPath(changesPathFor(doc)) && !isLaunchHeld(changesPathFor(doc), parked),
       {
         load: () => {
           const stored = this.app.loadLocalStorage(DISCONNECTED_KEY) as unknown;
@@ -226,6 +228,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
     let unsent = (): Promise<number | null> => Promise.resolve(null);
     let operationsOf = (): OperationLedger | undefined => undefined;
     const reading = new ReadingBars();
+    let panel: PanelHandle | null = null;
     this.registerMarkdownPostProcessor((el, ctx) => reading.process(el, ctx));
     this.register(() => reading.destroy());
     this.registerEditorExtension(
@@ -266,7 +269,8 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
         roomAcked: (path, text, pin) => this.stay?.roomAcked(path, text, pin),
         hasLocalEdit: (path, text) => this.stay?.hasLocalEdit(path, text) === true,
         sentBase: (path, doc, since, signal) => sentBase(path, doc, since, signal),
-        cameIn: (path, shown, words) => this.tellWhatCameIn(cameIn, path, shown, words),
+        cameIn: (path, shown, words) => reportCameIn({ board: cameIn, isStatusVisible: (p) => panel?.model.isStatusTabVisible(p) === true, notify: (text, onSee) => showNoticeWithAction(text, "See changes", onSee), showChanges: (s) => showChanges(this.app, s) }, path, shown, words),
+        openStatus: () => void panel?.reveal("status"),
         gitCopy: (doc, signal) => gitCopy.read(doc, signal),
         gitFile: (doc, signal) => gitCopy.readFile(doc, undefined, signal),
         stayOn: () => this.config.stayConnected,
@@ -298,6 +302,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
         isRemoteDeleted: (path, text) => remoteDeleted.has(currentPlace(), path, gitBlobShaOfText(stripBom(toLf(text)))),
         isRetiredPublished: (path) => isRetiredPublished(path),
         isKnownPublished: (path) => isKnownPublished(path),
+        renameOutcome: (from) => this.stay?.renameOutcome(from) ?? null,
         gitBases,
         ownRestarts,
         ownLinks,
@@ -346,7 +351,6 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
       apply,
       repoChosen: () => isRepoName(this.config.repo),
     });
-    let panel: PanelHandle | null = null;
     let pickerCopyProgress: { repo: string; done: number; total: number } | null = null;
     const picker = setUpPick(this, {
       api,
@@ -390,6 +394,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
       dialogs,
       live: () => events.connected(),
       signals,
+      rooms,
     });
     this.register(() => comments.hub.setActive(null));
     this.register(
@@ -438,6 +443,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
       deletedAt: (path) => this.stay?.deletedAt(path) ?? null,
       restored: (path) => this.stay?.restored(path),
       conflictResolved: (path, head) => this.stay?.conflictResolved(path, head),
+      chose: (doc, mine, resolved) => remoteBranch.chose(doc, mine, resolved),
       heldWhy: (path) => this.stay?.heldWhy(path) ?? null,
       hydratingDraftsCount: () => this.stay?.hydratingDraftsCount() ?? 0,
       copyProgress: () => this.stay?.copyProgress() ?? null,
@@ -618,13 +624,13 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
       dialogs,
       isRemoteDeleted: (path) => isRemoteDeletedPath(path),
     });
-    isLaunchHeld = (path) => {
-      if (this.stay?.isLaunchHeld(path) !== true || isLocallyCreated(this, path)) return false;
-      const phase = changes.model.state().phase;
-      if (phase === "offline" || phase === "rate-limited" || phase === "not-installed") return false;
-      const file = this.app.vault.getFileByPath(path);
-      return file !== null && (file.stat.size > 0 || repoShaOf(path) !== null);
-    };
+    isLaunchHeld = launchHeldFor({
+      stayHolds: (path) => this.stay?.isLaunchHeld(path) === true,
+      isLocallyCreated: (path) => isLocallyCreated(this, path),
+      phase: () => changes.model.state().phase,
+      hasContent: (path) => { const file = this.app.vault.getFileByPath(path); return file !== null && (file.stat.size > 0 || repoShaOf(path) !== null); },
+      hasActiveRoom: (path) => { const doc = documentFor(this.config, path); return doc !== null && rooms.hasActive(doc); },
+    });
     this.register(this.settingsSaved.subscribe(() => this.stay?.settingsChanged()));
     const defaultsChanged = deferDuringUntitled(this, () => {
       if (this.config.stayConnected) connections.defaultsChanged();
@@ -735,7 +741,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
       if (!doc || !auth.isSignedIn()) return;
       disk.bases.flushForget(path);
       await ensureOpen(this, path);
-      connections.choose(doc, true);
+      connectPressed(connections, doc);
       forgetFreshUntitled(this, path);
     };
     unsent = async () => {
@@ -876,7 +882,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
     const turningOn = on && !this.config.stayConnected;
     const turningOff = !on && this.config.stayConnected;
     if (turningOff) {
-      this.connections?.pinOn(this.rooms?.activeRefs() ?? []);
+      this.connections?.pinOn(this.rooms?.liveRefs() ?? []);
     }
     this.config.stayConnected = on;
     this.config.stayOffered = true;
@@ -987,11 +993,5 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
 
   private showStatus(board: StatusBoard, openPanel: () => void, isRemoteDeleted: (path: string) => boolean, onRemoteDeleted: (fn: () => void) => () => void, joinsByItself: (path: string, phase: NotePhase) => boolean): void {
     showStatusBar(this, { board, openPanel, isRemoteDeleted, onRemoteDeleted, joinsByItself });
-  }
-
-  private tellWhatCameIn(board: Board<Shown[]>, path: string, shown: Shown[] | null, words?: string): ((words: string) => void) | void {
-    board.set(path, shown);
-    if (shown === null) return;
-    return showNoticeWithAction(words ?? cameInWords(changesIn(shown)), "See changes", () => { if (board.get(path) === shown) board.set(path, null); showChanges(this.app, shown); });
   }
 }

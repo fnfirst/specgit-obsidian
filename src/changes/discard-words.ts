@@ -1,4 +1,4 @@
-import { STATUS_DOING } from "../shared/review-flow";
+import { CLOSE_DRAFT, type PauseCause, slowedBy, STATUS_DOING } from "../shared/review-flow";
 import type { DialogWords, Point } from "./flow-deps";
 import type { ChangesPhase } from "./model";
 
@@ -10,7 +10,7 @@ export const DISCARD = {
   footer: (files: number): string => `Discard changes to ${files} ${files === 1 ? "file" : "files"}…`,
 } as const;
 
-export function nothingToDiscard(phase: ChangesPhase): { title: string; description: string } {
+export function nothingToDiscard(phase: ChangesPhase, by: PauseCause = "github"): { title: string; description: string } {
   switch (phase) {
     case "ready":
       return { title: "Nothing to discard", description: "Your notes already match the versions in GitHub." };
@@ -21,7 +21,7 @@ export function nothingToDiscard(phase: ChangesPhase): { title: string; descript
     case "offline":
       return { title: "Can't check right now", description: "specgit can't reach GitHub, so it can't tell what you've changed. Try again when you're back online." };
     case "rate-limited":
-      return { title: "Can't check right now", description: "GitHub asked specgit to slow down. Try again in a moment." };
+      return { title: "Can't check right now", description: `${slowedBy(by)}. Try again in a moment.` };
     case "not-installed":
     case "unmapped":
       return { title: "Nothing to compare yet", description: "Choose a repository for this vault first, and give specgit access to it." };
@@ -69,9 +69,35 @@ export function discardAsk(counts: DiscardCounts, world: DiscardWorld, left: rea
   const closing = counts.reviews - counts.grouped;
   if (closing > 0) points.push({ icon: ICON.review, text: one ? "Its review on GitHub will be closed" : `${plural(closing, "review", "reviews")} on GitHub will be closed` });
   if (counts.grouped > 0) points.push({ icon: ICON.group, text: one ? "It will be removed from its group" : `${plural(counts.grouped, "note", "notes")} will be removed from ${counts.grouped === 1 ? "its group" : "their groups"}` });
-  for (const { name, why } of left) points.push({ icon: ICON.left, text: `${name} won't be changed: ${SKIPPED[why].why}` });
+  points.push(...leftPoints(left));
   const lost = counts.edited + counts.renamed > 0 || (counts.added > 0 && world.deletesForGood);
   return { description: one ? oneNote(counts, world) : manyNotes(counts), points, ...(lost ? { note: CANT_UNDO } : {}) };
+}
+
+function pluralSkipWhy(why: SkipReason): string {
+  if (why === "theirs") return "they are in teammates' reviews.";
+  const raw = SKIPPED[why].why;
+  if (raw.startsWith("it is ")) return `they are ${raw.slice(6)}`;
+  if (raw.startsWith("it was ")) return `they were ${raw.slice(7)}`;
+  if (raw.startsWith("it isn't ")) return `they aren't ${raw.slice(9)}`;
+  if (raw.startsWith("its ")) return `their ${raw.slice(4)}`;
+  return raw;
+}
+
+function leftPoints(left: readonly LeftAlone[]): Point[] {
+  if (left.length <= 2) return left.map(({ name, why }) => ({ icon: ICON.left, text: `${name} won't be changed: ${SKIPPED[why].why}` }));
+  const grouped = new Map<SkipReason, string[]>();
+  for (const { name, why } of left) {
+    const names = grouped.get(why) ?? [];
+    names.push(name);
+    grouped.set(why, names);
+  }
+  const out: Point[] = [];
+  for (const [why, names] of grouped) {
+    if (names.length === 1) out.push({ icon: ICON.left, text: `${names[0]!} won't be changed: ${SKIPPED[why].why}` });
+    else out.push({ icon: ICON.left, text: `${names.length} notes won't be changed: ${pluralSkipWhy(why)}`, details: names });
+  }
+  return out;
 }
 
 function oneNote(counts: DiscardCounts, world: DiscardWorld): string {
@@ -120,8 +146,8 @@ export const SKIPPED: Record<SkipReason, { why: string; next?: string }> = {
   unreadable: { why: "the version in GitHub couldn't be loaded", next: "Try again in a moment." },
   absent: { why: "it is no longer in GitHub" },
   exists: { why: "another note already has that name" },
-  review: { why: "its review on GitHub couldn't be closed", next: "Open the note and choose Stop the review in the Status tab." },
-  reviewUnsure: { why: "specgit didn't answer, so its review on GitHub may still be open", next: "If it is, open the note and choose Stop the review in the Status tab." },
+  review: { why: "its review on GitHub couldn't be closed", next: `Open the note and choose ${CLOSE_DRAFT.confirm} in the Status tab.` },
+  reviewUnsure: { why: "specgit didn't answer, so its review on GitHub may still be open", next: `If it is, open the note and choose ${CLOSE_DRAFT.confirm} in the Status tab.` },
   reviewChanged: { why: "its review changed on GitHub just then, so specgit left it as it is" },
   keptTyping: { why: "it was replaced with the version in GitHub", next: "What you typed in the last moments was kept." },
   notReset: { why: "specgit couldn't reach the people editing it with you", next: "Try again in a moment." },

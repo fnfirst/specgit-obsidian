@@ -1,14 +1,16 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ComponentPropsWithoutRef, type ReactNode, type RefObject } from "react";
-import { anonymousDisplayName, faceInitials, STATUS_DOING, STATUS_LABELS, STATUS_NO_STEP, STATUS_PILL_WORDS, STATUS_TIPS, statusControlMoreTip, statusControlSelectTip, STATUS_OTHER_STEP, statusOtherStepLine, statusWho, type ActiveOperation, type StatusPillState } from "../review-flow";
+import { anonymousDisplayName, faceInitials, publishRenamedWords, renamedToWords, STATUS_DOING, STATUS_LABELS, STATUS_NO_STEP, STATUS_PILL_WORDS, STATUS_TIPS, statusControlMoreTip, statusControlSelectTip, STATUS_OTHER_STEP, statusOtherStepLine, statusWho, type ActiveOperation, type StatusPillState } from "../review-flow";
 import { entityLabelOf } from "./command-state";
 import { inNote, PANEL_ARRIVE_MS } from "./doing";
 import { loginsOf, type Checkable } from "./logic";
 import type { Tips, TipContent } from "./tips";
-import { DotsIcon } from "./icons";
+import { DotsIcon, RobotIcon } from "./icons";
 import type { CheckKind, PanelAction, PanelMenuItem, StatusChipKey, StatusDoc, StatusGroup, StatusGroupMember, StatusDoing, StatusNoun, StatusPerson } from "./types";
 
 export interface Ctx {
   noun: StatusNoun;
+  changesAsModal?: boolean;
+  stepActive?: (active: boolean) => void;
   readOnly: boolean;
   offline: boolean;
   busy: boolean;
@@ -18,6 +20,8 @@ export interface Ctx {
   scopedOps: boolean;
   groupMembers: ReadonlyMap<string, readonly string[]>;
   pinnedId: string | undefined;
+  publishQuotaExhausted?: boolean;
+  publishResetLabel?: string;
   ageNow?: number | null;
   chip: StatusChipKey;
   checkables: ReadonlyMap<string, Checkable>;
@@ -40,7 +44,23 @@ export interface Ctx {
 
 export const cx = (...names: (string | false | null | undefined)[]): string => names.filter(Boolean).join(" ");
 
-export function pillTip(state: StatusPillState, tipPeople: readonly string[] = [], reason?: string, asksYou?: boolean, autoPublish?: boolean, approved?: boolean): TipContent | null {
+interface PillTipContext {
+  teammate?: boolean;
+  author?: string;
+  unassignedReview?: boolean;
+}
+
+export function pillTip(
+  state: StatusPillState,
+  tipPeople: readonly string[] = [],
+  reason?: string,
+  asksYou?: boolean,
+  autoPublish?: boolean,
+  approved?: boolean,
+  publishQuotaExhausted?: boolean,
+  publishResetLabel?: string,
+  context?: PillTipContext,
+): TipContent | null {
   const name = STATUS_PILL_WORDS[state];
   switch (state) {
     case "edited":
@@ -48,11 +68,33 @@ export function pillTip(state: StatusPillState, tipPeople: readonly string[] = [
     case "draft":
       return { picture: "ladder", lit: "draft", name, line: reason ?? STATUS_TIPS.draft };
     case "in-review":
-      return { picture: "ladder", lit: "in-review", name, line: autoPublish ? STATUS_TIPS.autoPublish : asksYou ? STATUS_TIPS.waitingForYou(tipPeople) : STATUS_TIPS.inReview(tipPeople) };
+      return {
+        picture: "ladder",
+        lit: "in-review",
+        name,
+        line: autoPublish
+          ? STATUS_TIPS.autoPublish
+          : context?.unassignedReview
+            ? STATUS_TIPS.needsApproval
+            : asksYou
+              ? STATUS_TIPS.waitingForYou(tipPeople)
+              : STATUS_TIPS.inReview(tipPeople),
+      };
     case "changes-requested":
       return { picture: "ladder", lit: "in-review", name, line: STATUS_TIPS.changesRequested(tipPeople) };
     case "ready":
-      return { picture: "ladder", lit: "ready", name, line: approved ? STATUS_TIPS.ready : STATUS_TIPS.readyUnblocked };
+      return {
+        picture: "ladder",
+        lit: "ready",
+        name,
+        line: context?.teammate
+          ? STATUS_TIPS.readyForAuthor(context.author, approved)
+          : publishQuotaExhausted
+            ? STATUS_TIPS.readyQuotaWaiting(publishResetLabel)
+            : approved
+              ? STATUS_TIPS.ready
+              : STATUS_TIPS.readyUnblocked,
+      };
     case "out-of-date":
       return { picture: "ladder", lit: "ready", name, line: reason ?? STATUS_TIPS.outOfDate };
     case "changed-in-both":
@@ -105,11 +147,11 @@ export function StepPill({ className, text, step, ctx, disabled }: { className: 
   );
 }
 
-export function Pill({ state, tipPeople, reason, asksYou, autoPublish, approved, id, ctx, step, doing }: { state: StatusPillState; tipPeople?: readonly string[]; reason?: string; asksYou?: boolean; autoPublish?: boolean; approved?: boolean; id: string; ctx: Ctx; step?: PillStep; doing?: string | undefined }) {
+export function Pill({ state, tipPeople, reason, asksYou, autoPublish, approved, teammate, author, unassignedReview, id, ctx, step, doing }: { state: StatusPillState; tipPeople?: readonly string[]; reason?: string; asksYou?: boolean; autoPublish?: boolean; approved?: boolean; teammate?: boolean; author?: string; unassignedReview?: boolean; id: string; ctx: Ctx; step?: PillStep; doing?: string | undefined }) {
   if (doing !== undefined) return <DoingPill words={doing} />;
   const word = STATUS_PILL_WORDS[state];
   if (step) return <StepPill className={`sp-pill-${state}`} text={word} step={step} ctx={ctx} />;
-  const tip = pillTip(state, tipPeople, reason, asksYou, autoPublish, approved);
+  const tip = pillTip(state, tipPeople, reason, asksYou, autoPublish, approved, ctx.publishQuotaExhausted, ctx.publishResetLabel, { teammate, author, unassignedReview });
   if (!tip) return <span className={`sp-pill sp-pill-${state}`}>{word}</span>;
   const key = `${id}:pill:${state}`;
   return (
@@ -124,8 +166,9 @@ export const checkClick = (toggle: Ctx["toggle"], id: string) => (event: { targe
   toggle(id, !!event.shiftKey);
 };
 
-export function noStepTip(item: StatusDoc | StatusGroup): TipContent {
+function noStepTip(item: StatusDoc | StatusGroup, noun: StatusNoun): TipContent {
   const card = (words: { name: string; line: string }): TipContent => ({ picture: "ladder", lit: item.state, name: words.name, line: words.line });
+  if (item.kind === "doc" && item.renamedTo) return card({ name: renamedToWords(item.renamedTo.name), line: publishRenamedWords(noun, item.renamedTo.name) });
   if (item.kind === "doc" && item.teammate) {
     const step = item.state === "draft" || item.state === "edited" ? "submit" : "publish";
     return card({ name: STATUS_NO_STEP.teammate.name, line: STATUS_NO_STEP.teammate.line(statusWho(loginsOf(item.people)), step) });
@@ -173,7 +216,7 @@ export function Check({ item, ctx, checked, otherKind, dimCount, wait }: { item:
   const own = ctx.readOnly ? undefined : ctx.checkables.get(id);
   const locked = wait ?? boxesWait(ctx);
   if (!own && ctx.held.has(id)) return <HeldBox name={name} />;
-  if (!own) return ctx.boxes ? <DimBox id={id} tipKey={tipKey} name={name} tip={noStepTip(item)} ctx={ctx} /> : null;
+  if (!own) return ctx.boxes ? <DimBox id={id} tipKey={tipKey} name={name} tip={noStepTip(item, ctx.noun)} ctx={ctx} /> : null;
   if (otherKind && own.kind !== otherKind) return <DimBox id={id} tipKey={tipKey} name={name} tip={{ name: STATUS_OTHER_STEP, line: statusOtherStepLine(own.kind, otherKind, dimCount) }} ctx={ctx} />;
   return (
     <label
@@ -236,8 +279,8 @@ export function DoingLive({ words }: { words: string | undefined }) {
 
 export function DoingPill({ words }: { words: string }) {
   return (
-    <span className="sp-pill sp-pill-doing sp-doing" aria-busy="true" aria-disabled="true">
-      {words}
+    <span className="sp-pill sp-pill-doing sp-doing" aria-busy="true" aria-disabled="true" title={words} aria-label={words}>
+      <span className="sp-doing-label">{words}</span>
     </span>
   );
 }
@@ -322,11 +365,27 @@ type DoBtnProps = Omit<ComponentPropsWithoutRef<"button">, "onClick" | "type" | 
 export function DoBtn({ doing, onPress, className, disabled, children, ...rest }: DoBtnProps) {
   const ref = useRef<HTMLButtonElement | null>(null);
   const on = doing !== undefined;
-  const arriving = useArriving(ref, identityOf(children, rest["aria-label"]));
-  const inactive = on || !!disabled || arriving;
+  const locked = on || !!disabled;
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
+  const clearFrameRef = useRef<number | null>(null);
+  const identity = identityOf(children, rest["aria-label"]);
+  const arriving = useArriving(ref, identity);
+  const inactive = locked || arriving;
+  const cancelFrame = () => {
+    if (clearFrameRef.current !== null) {
+      window.cancelAnimationFrame(clearFrameRef.current);
+      clearFrameRef.current = null;
+    }
+  };
   useLayoutEffect(() => {
-    if (!on && ref.current) ref.current.style.removeProperty("min-width");
-  }, [on]);
+    if (locked) {
+      cancelFrame();
+      return;
+    }
+    ref.current?.style.removeProperty("min-width");
+  }, [locked, identity]);
+  useEffect(() => cancelFrame, []);
   return (
     <button
       {...rest}
@@ -337,8 +396,15 @@ export function DoBtn({ doing, onPress, className, disabled, children, ...rest }
       aria-disabled={inactive ? true : rest["aria-disabled"]}
       onClick={(event) => {
         if (inactive) return;
-        event.currentTarget.style.minWidth = `${event.currentTarget.offsetWidth}px`;
-        onPress(event.currentTarget);
+        const target = event.currentTarget;
+        const width = target.offsetWidth;
+        if (width > 0) target.style.minWidth = `${width}px`;
+        cancelFrame();
+        clearFrameRef.current = window.requestAnimationFrame(() => {
+          clearFrameRef.current = null;
+          if (!lockedRef.current) ref.current?.style.removeProperty("min-width");
+        });
+        onPress(target);
       }}
     >
       {on ? doing : children}
@@ -372,24 +438,46 @@ export function MoreButton({ id, name, ctx, disabled, open, expanded, busy }: { 
   );
 }
 
-export function Face({ login, url, name }: { login: string; url?: string; name?: string }) {
-  return url ? <img className="sp-face" src={url} alt="" /> : <span className="sp-face sp-face-letter" aria-hidden="true">{name ? faceInitials(name) : login.slice(0, 1).toUpperCase()}</span>;
+const displayOf = (one: StatusPerson): string => one.name || anonymousDisplayName(one.login);
+
+export function authorOf(people: readonly (string | StatusPerson)[] | undefined): string | undefined {
+  const first = othersOf(people ?? [])[0];
+  return first ? displayOf(first) : undefined;
+}
+
+export function Face({ login, url, name, agent, onBehalfOfAvatar }: { login: string; url?: string; name?: string; agent?: boolean; onBehalfOfAvatar?: string | null }) {
+  if (agent) {
+    return (
+      <span className="sp-face sp-face-agent" aria-hidden="true">
+        {onBehalfOfAvatar ? <img className="sp-face-agent-photo" src={onBehalfOfAvatar} alt="" /> : <RobotIcon />}
+        {onBehalfOfAvatar ? (
+          <span className="sp-face-agent-badge">
+            <RobotIcon />
+          </span>
+        ) : null}
+      </span>
+    );
+  }
+  return url ? <img className="sp-face" src={url} alt="" /> : <span className="sp-face sp-face-letter" aria-hidden="true">{faceInitials(displayOf({ login, name }))}</span>;
 }
 
 export function othersOf(people: readonly (string | StatusPerson)[]): StatusPerson[] {
   return people.map((one) => (typeof one === "string" ? { login: one } : one)).filter((one) => one.login !== "you");
 }
 
-export type FacesKind = "live" | "asked" | "worked";
-
-const displayOf = (one: StatusPerson): string => one.name || anonymousDisplayName(one.login);
+type FacesKind = "live" | "asked" | "unassigned" | "worked";
 
 function WhoInitials({ people }: { people: readonly StatusPerson[] }) {
+  const first = people[0]!;
   return (
     <>
-      <span className="sp-face sp-face-letter" aria-hidden="true">
-        {faceInitials(displayOf(people[0]!))}
-      </span>
+      {first.agent ? (
+        <Face login={first.login} name={first.name} agent onBehalfOfAvatar={first.onBehalfOfAvatar} />
+      ) : (
+        <span className="sp-face sp-face-letter" aria-hidden="true">
+          {faceInitials(displayOf(first))}
+        </span>
+      )}
       {people.length > 1 ? (
         <span className="sp-who-more" aria-hidden="true">
           +{people.length - 1}
@@ -403,7 +491,15 @@ export function Faces({ people, id, kind, ctx }: { people: readonly (string | St
   const others = othersOf(people);
   if (others.length === 0) return null;
   const names = others.map(displayOf).join(", ");
-  const tip: TipContent = { picture: kind === "live" ? "join" : "changes", name: names, line: kind === "live" ? STATUS_TIPS.live(others.length) : kind === "asked" ? STATUS_TIPS.asked : STATUS_TIPS.worked };
+  const line =
+    kind === "live"
+      ? STATUS_TIPS.live(others.length)
+      : kind === "asked"
+        ? STATUS_TIPS.asked
+        : kind === "unassigned"
+          ? STATUS_TIPS.needsApproval
+          : STATUS_TIPS.worked;
+  const tip: TipContent = { picture: kind === "live" ? "join" : "changes", name: names, line };
   return (
     <span className="sp-who" tabIndex={0} role="group" aria-label={names} {...ctx.tips.bind(`${id}:faces`, tip)}>
       <WhoInitials people={others} />

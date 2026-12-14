@@ -119,6 +119,15 @@ export class Join {
     this.cancelRemote();
   }
 
+  prepareResume(
+    connections: { consumeResuming(doc: DocumentRef): boolean; consumeSettledChoice?(doc: DocumentRef): { text: string; base: string | null } | null },
+    ref: DocumentRef,
+  ): void {
+    const settled = connections.consumeSettledChoice?.(ref) ?? null;
+    if (settled !== null) this.resolveWith(settled.text, settled.base);
+    else if (connections.consumeResuming(ref)) this.expectResume();
+  }
+
   private cancelRemote(): void {
     this.remote = undefined;
     this.remoteAbort?.abort();

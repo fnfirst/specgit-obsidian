@@ -1,6 +1,6 @@
-import type { ActiveOperation, GithubStatusSnapshot, PublishQuota, StatusChipKey, StatusGroupMenuItem, StatusListScope, StatusNoun, StatusPillState, StatusRowButton, StatusRowMenuItem, StatusRunning } from "../review-flow";
+import type { ActiveOperation, GithubStatusSnapshot, PublishQuota, StatusChipKey, StatusDraftEnd, StatusGroupMenuItem, StatusListScope, StatusNoun, StatusPillState, StatusRowButton, StatusRowMenuItem, StatusRunning } from "../review-flow";
 
-export type { ActiveOperation, GithubStatusSnapshot, PublishQuota, StatusChipKey, StatusGroupMenuItem, StatusListScope, StatusNoun, StatusPillState, StatusRowButton, StatusRowMenuItem, StatusRunning };
+export type { ActiveOperation, GithubStatusSnapshot, PublishQuota, StatusChipKey, StatusDraftEnd, StatusGroupMenuItem, StatusListScope, StatusNoun, StatusPillState, StatusRowButton, StatusRowMenuItem, StatusRunning };
 
 export type Lane = "approve" | "publish" | "drafts" | "others" | "none";
 
@@ -10,11 +10,19 @@ export interface StatusPerson {
   login: string;
   name?: string;
   avatarUrl?: string;
+  agent?: boolean;
+  onBehalfOfAvatar?: string | null;
+}
+
+export interface StatusReviewNote {
+  login: string;
+  body: string;
 }
 
 export interface StatusPeople {
   people: readonly (string | StatusPerson)[];
   asksYou?: boolean;
+  unassignedReview?: boolean;
 }
 
 export interface StatusDoc extends StatusPeople {
@@ -22,6 +30,7 @@ export interface StatusDoc extends StatusPeople {
   id: string;
   name: string;
   renamedFrom?: string;
+  renamedTo?: { id: string; name: string };
   state?: StatusPillState;
   when?: string;
   here?: readonly (string | StatusPerson)[];
@@ -92,6 +101,11 @@ export interface StatusReviewer {
 
 export type PluginLiveAction = "connect" | "disconnect" | "work-offline" | "resume-sync";
 
+export interface PluginHint {
+  state: "local" | "connecting" | "live";
+  onClose: () => void;
+}
+
 export interface StatusPinned extends StatusPeople {
   id: string;
   name: string;
@@ -110,6 +124,7 @@ export interface StatusPinned extends StatusPeople {
   warning?: string;
   site?: { state: "building" | "ready" | "failed"; label: string; link: string | null; url: string | null; tip: string };
   groupId?: string;
+  group?: { name: string; files: number };
   hasReview?: boolean;
   draft?: boolean;
   reviewMenu?: boolean;
@@ -117,6 +132,8 @@ export interface StatusPinned extends StatusPeople {
   nothingToSend?: boolean;
   publishable?: boolean;
   canApprove?: boolean;
+  viewerRequestedChanges?: boolean;
+  changesRequestedNotes?: readonly StatusReviewNote[];
   propose?: string;
   menu?: readonly PinnedMenuItem[];
   reason?: string;
@@ -129,7 +146,7 @@ export interface StatusPinned extends StatusPeople {
   autoPublish?: boolean;
   approved?: boolean;
   leftOut?: { pill: string; line: string; add: string; trash: string };
-  plugin?: { connected: boolean; joining?: boolean; people?: number; action?: PluginLiveAction };
+  plugin?: { connected: boolean; joining?: boolean; people?: number; action?: PluginLiveAction; hint?: PluginHint };
 }
 
 export type StatusTarget = string;
@@ -260,8 +277,11 @@ export interface ConfirmQuestion {
 export interface PanelHost {
   noun: StatusNoun;
   touch?: boolean;
+  changesAsModal?: boolean;
+  draftEnd?: StatusDraftEnd;
   openMenu?: (items: readonly PanelMenuItem[], anchor: HTMLElement) => void;
   confirm?: (question: ConfirmQuestion, signal?: AbortSignal) => Promise<string>;
   openUrl?: (url: string) => void;
   offeredFold?: (drawn: boolean) => void;
+  stepActive?: (active: boolean) => void;
 }

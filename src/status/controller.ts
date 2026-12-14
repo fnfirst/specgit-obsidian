@@ -1,4 +1,4 @@
-import { ACCESS_LOST_WORDS, type CatchUpPreview, TRY_AGAIN } from "../shared/review-flow";
+import { ACCESS_LOST_WORDS, type CatchUpPreview, STATUS_DRAFT_END, TRY_AGAIN } from "../shared/review-flow";
 import { ActionTrack, type ActionAnswer, type PanelAction, type PanelHost, type ReviewFacts, type StatusNotice, type StatusReviewer } from "../shared/status-panel";
 import { onGitHubFiles, type VaultStates } from "../changes/vault-state";
 import { type Built, panelModelFromVault, type VaultPanelBase, vaultPanelOf } from "./panel-model";
@@ -9,8 +9,8 @@ import type { ChangeRow, ChangesPhase, ChangesState, Looked } from "../changes/m
 import type { PanelState } from "../panel/model";
 import type { PanelActions } from "../panel/panel";
 import { factsOf } from "../review/review-api";
-import { pathKind } from "../mapping";
 import { isNotLive, isRetiredOnGitHub, phaseOf } from "../status";
+import { activeFileOf, BaseChangeTracker } from "./base-refresh";
 import { JoinsWatch } from "./joins-watch";
 import { needsGitHub } from "./needs-github";
 import { outdatedRooms } from "../room/outdated";
@@ -45,6 +45,7 @@ export class StatusController {
   private readonly holds: DraftHold;
   private readonly trackers = new ControllerTrackers();
   private readonly renames = new OptimisticRenames();
+  private readonly baseTracker = new BaseChangeTracker();
   private seq = 0;
   private asked = "";
   private askedSet = new Set<number>();
@@ -66,7 +67,7 @@ export class StatusController {
   private reviewers: readonly StatusReviewer[] = [];
   private notice: StatusNotice | null = null;
   private editing: string | null = null;
-  private behind: { path: string; blob: string; behind: boolean } | null = null;
+  private verdict: { path: string; is: "behind" | "up_to_date" | "unknown" } | null = null;
   private previewing = "";
   private previewRead = 0;
   private previewPath: string | null = null;
@@ -140,6 +141,7 @@ export class StatusController {
     this.holds.clear();
     this.trackers.clear();
     this.renames.clear();
+    this.baseTracker.reset();
     this.stops.forEach((stop) => stop());
     this.listeners.clear();
   }
@@ -247,6 +249,7 @@ export class StatusController {
     this.holds.clear();
     this.trackers.clear();
     this.renames.clear();
+    this.baseTracker.reset();
   }
 
   private syncNumbers(current: readonly number[]): void {
@@ -377,6 +380,7 @@ export class StatusController {
   private modelChanged(): void {
     if (this.disposed) return;
     this.syncRepo();
+    if (this.baseTracker.moved(this.env.model)) { this.env.review.invalidateDetails?.(this.env.repo()); this.fullRefreshPending = true; }
     const state = this.env.model.state();
     const vault = this.env.model.vault();
     const sameVault = state === this.lastModelState && vault === this.lastModelVault;
@@ -421,6 +425,7 @@ export class StatusController {
     this.trackers.lookedOnce();
     if (this.renames.prune(looked)) this.changed(true);
     this.syncRepo();
+    if (this.baseTracker.moved(this.env.model)) { this.env.review.invalidateDetails?.(this.env.repo()); this.fullRefreshPending = true; }
     void this.env.githubStatus?.refresh();
     const dirtyMoved = this.dirtyDraftsMoved();
     this.trackCurrentFlight(true);
@@ -549,6 +554,9 @@ export class StatusController {
         this.uncomputed.watch([...this.facts.keys()]);
         this.changed();
         if (clearedConflict) this.repreviewDeferred([...deferredConflicts], true);
+        const open = this.env.activePath();
+        const unchangedPr = open === null ? undefined : this.env.model.unchangedRow(open)?.entry?.prNumber;
+        if (unchangedPr !== undefined && next.has(unchangedPr)) { this.previewing = ""; this.preview(open); }
       }
     })()
       .catch(() => undefined)
@@ -571,10 +579,11 @@ export class StatusController {
       else { this.vaultVersion++; this.version++; }
     }
     const state = this.env.model.state();
-    const row = path === null ? undefined : this.env.model.row(path);
+    const row = path === null ? undefined : (this.env.model.row(path) ?? this.env.model.unchangedRow(path));
     if (!path || !row || !row.entry || state.busy) return false;
     const draftSig = this.draftSigs.get(row.entry.prNumber) ?? "";
-    const key = `${path}|${row.entry.prNumber}|${row.change.sha}|${row.change.repoSha ?? ""}|${draftSig}`;
+    const mainSha = row.unchanged ? this.env.model.vault()?.files.get(path)?.repoSha : row.change.repoSha;
+    const key = `${path}|${row.entry.prNumber}|${row.change.sha}|${mainSha ?? ""}|${draftSig}`;
     if (key === this.previewing) return true;
     this.previewing = key;
     const read = ++this.previewRead;
@@ -585,37 +594,27 @@ export class StatusController {
       if (this.disposed || this.previewing !== key || this.previewRead !== read) return;
       if (answer?.kind === "behind" && answer.merge === "conflicts" && lineMerge !== false) {
         this.trackers.notePreviewConflict(path, row.entry!.prNumber, draftSig, { ...(answer.reviewTip === undefined ? {} : { reviewTip: answer.reviewTip }), mainBlob: answer.mainBlob });
-        this.behind = { path, blob: "", behind: false };
+        this.verdict = { path, is: "unknown" };
         this.changed();
         return;
       }
       if (answer?.kind === "up_to_date" || answer?.kind === "no_review") {
         this.trackers.clearPreviewConflict(path, row.entry!.prNumber);
-        this.behind = { path, blob: "", behind: false };
+        this.verdict = { path, is: answer.kind === "up_to_date" ? "up_to_date" : "unknown" };
         this.changed();
         return;
       }
       const clear = pending || (answer?.kind === "behind" && this.trackers.hasMovedConflictSig(path, row.entry!.prNumber, draftSig));
       if (clear) this.trackers.clearPreviewConflict(path, row.entry!.prNumber);
       const isBehind = answer?.kind === "behind" && !this.trackers.hasConfirmedConflict(row.entry!.prNumber);
-      this.behind = { path, blob: isBehind ? answer.mainBlob : "", behind: isBehind };
+      this.verdict = { path, is: isBehind ? "behind" : "unknown" };
       this.changed(clear);
     });
     return true;
   }
 
   private activeFile(view: StatusView | null): { path: string; liveCapable: boolean } | null {
-    if (view) {
-      if (view.state.note) return this.env.documentFor(view.state.note.path) === null ? null : { path: view.state.note.path, liveCapable: true };
-      const file = view.state.file;
-      if (file && (file.kind === "board" || file.kind === "base") && this.env.documentFor(file.path) !== null) return { path: file.path, liveCapable: false };
-      return null;
-    }
-    const path = this.env.activePath();
-    if (path === null) return null;
-    const kind = pathKind(path);
-    if (kind === "other" || this.env.documentFor(path) === null) return null;
-    return { path, liveCapable: kind === "note" };
+    return activeFileOf(view, this.env.activePath, this.env.documentFor);
   }
 
   private shownPath(view: StatusView | null): string | null {
@@ -767,6 +766,7 @@ export class StatusController {
         ...(vault ? { repoShaOf: (one) => vault.files.get(one)?.repoSha ?? null } : {}),
         openComments: (one) => this.env.openComments(one),
         mtimeOf: (one) => model.mtimeOf?.(one),
+        vaultPathOf: (one) => model.vaultPathFor(one),
         linked,
         editingGroup: this.editing,
       });
@@ -774,7 +774,8 @@ export class StatusController {
       this.vaultBuilt = { key: vaultKey, value: vaultBase };
     }
     const status = liveCapable ? (view?.state.status ?? null) : null;
-    const behind = path !== null && this.behind?.path === path && this.behind.behind;
+    const verdict = path !== null && this.verdict?.path === path ? this.verdict.is : "unknown";
+    const behind = verdict === "unknown" ? undefined : verdict === "behind";
     const activeOrig = path !== null ? origFor(path) : null;
     const saver = path !== null ? (model.saverOf(path) ?? (activeOrig && activeOrig !== path ? model.saverOf(activeOrig) : null)) : null;
     const paused = path !== null && (this.env.isPaused?.(path) === true || (activeOrig !== null && activeOrig !== path && this.env.isPaused?.(activeOrig) === true));
@@ -872,15 +873,21 @@ export class StatusController {
   private remember(ids: readonly string[]): void { this.checked = ids; }
 
   private offerOnScreen = false;
+  private stepOnScreen = false;
   private readonly offerListeners = new Set<() => void>();
   private readonly reportOffer = (drawn: boolean): void => { this.offerOnScreen = drawn; this.offerListeners.forEach((listener) => listener()); };
+  private readonly reportStep = (active: boolean): void => { if (this.stepOnScreen !== active) { this.stepOnScreen = active; this.changed(false); } };
   offerDrawn = (): boolean => this.offerOnScreen;
+  stepActive = (): boolean => this.stepOnScreen;
   onOfferDrawn = (listener: () => void): (() => void) => { this.offerListeners.add(listener); return () => void this.offerListeners.delete(listener); };
 
   get host(): PanelHost {
     return {
       noun: "note",
+      changesAsModal: true,
+      draftEnd: STATUS_DRAFT_END.plugin,
       offeredFold: this.reportOffer,
+      stepActive: this.reportStep,
       openUrl: this.env.note.openUrl,
       ...(this.env.openMenu ? { openMenu: this.env.openMenu } : {}),
       ...(this.env.ask ? { confirm: this.modalAsk } : {}),

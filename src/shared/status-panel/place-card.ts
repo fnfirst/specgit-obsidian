@@ -18,7 +18,7 @@ export interface Placement {
 
 const overlaps = (a: Box, b: Box): boolean => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
 
-export function placeCard(input: { control: Box; card: { width: number; height: number }; clip: Box; others?: readonly Box[]; edge?: number; gap?: number }): Placement {
+export function placeCard(input: { control: Box; card: { width: number; height: number }; clip: Box; others?: readonly Box[]; avoid?: readonly Box[]; edge?: number; gap?: number }): Placement {
   const edge = input.edge ?? CARD_EDGE;
   const gap = input.gap ?? CARD_GAP;
   const { control, clip } = input;
@@ -31,11 +31,14 @@ export function placeCard(input: { control: Box; card: { width: number; height: 
   const box = (top: number): Box => ({ left, top, right: left + width, bottom: top + height });
   const below = box(control.bottom + gap);
   const above = box(control.top - gap - height);
-  const clear = (candidate: Box): boolean => !(input.others ?? []).some((other) => overlaps(candidate, other));
+  const avoid = input.avoid ?? [];
+  const hits = (candidate: Box, boxes: readonly Box[]): boolean => boxes.some((other) => overlaps(candidate, other));
+  const clear = (candidate: Box): boolean => !hits(candidate, input.others ?? []) && !hits(candidate, avoid);
   const fitsBelow = roomBelow >= height;
   const fitsAbove = roomAbove >= height;
   if (fitsBelow && clear(below)) return { left, top: below.top, width, height: null, side: "below" };
   if (fitsAbove && clear(above)) return { left, top: above.top, width, height: null, side: "above" };
+  if (fitsBelow && fitsAbove && hits(below, avoid) && !hits(above, avoid)) return { left, top: above.top, width, height: null, side: "above" };
   if (fitsBelow) return { left, top: below.top, width, height: null, side: "below" };
   if (fitsAbove) return { left, top: above.top, width, height: null, side: "above" };
   if (roomBelow >= roomAbove) return { left, top: below.top, width, height: Math.max(0, roomBelow), side: "below" };
@@ -50,6 +53,7 @@ const rectOf = (el: Element): Box => {
 const intersect = (a: Box, b: Box): Box => ({ left: Math.max(a.left, b.left), top: Math.max(a.top, b.top), right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) });
 
 const INTERACTIVE = "button, a[href], input, select, textarea, summary, [role='button'], [role='switch'], [role='tab'], [role='checkbox'], [tabindex]:not([tabindex='-1'])";
+const AVOID_CONTROLS = ".sp-footer, .sp-footer button, .sp-footer a[href], .sp-pinned-head button, .sp-pinned-head a[href], .sp-pinned .sp-card-actions button";
 
 export function positionCard(card: HTMLElement, anchor: HTMLElement, pane: Element | null): Placement | null {
   const doc = anchor.ownerDocument;
@@ -69,14 +73,17 @@ export function positionCard(card: HTMLElement, anchor: HTMLElement, pane: Eleme
   card.style.maxWidth = `${Math.max(0, clip.right - clip.left - 2 * CARD_EDGE)}px`;
   const size = { width: card.offsetWidth, height: card.offsetHeight };
   const control = rectOf(anchor);
-  const others = [...(pane ?? doc.body).querySelectorAll<HTMLElement>(INTERACTIVE)].filter((el) => {
+  const isOther = (el: HTMLElement): boolean => {
     if (el === anchor || el.contains(anchor) || anchor.contains(el) || card.contains(el)) return false;
     const box = rectOf(el);
     if (box.right <= box.left || box.bottom <= box.top) return false;
     const shared = intersect(box, control);
     return !(shared.right > shared.left && shared.bottom > shared.top && (shared.right - shared.left) * (shared.bottom - shared.top) > 0.5 * (box.right - box.left) * (box.bottom - box.top));
-  }).map(rectOf);
-  const placement = placeCard({ control, card: size, clip, others });
+  };
+  const root = pane ?? doc.body;
+  const others = [...root.querySelectorAll<HTMLElement>(INTERACTIVE)].filter(isOther).map(rectOf);
+  const avoid = [...root.querySelectorAll<HTMLElement>(AVOID_CONTROLS)].filter(isOther).map(rectOf);
+  const placement = placeCard({ control, card: size, clip, others, avoid });
   let origin = { left: 0, top: 0 };
   if (view.getComputedStyle(card).position !== "fixed" && card.offsetParent) {
     const parent = card.offsetParent.getBoundingClientRect();

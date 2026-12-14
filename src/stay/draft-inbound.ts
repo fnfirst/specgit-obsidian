@@ -193,7 +193,7 @@ export class DraftInbound {
     return retired !== undefined && this.ctx.ports.now() - retired.at < RETIRED_DRAFT_TTL_MS && !isFreshDraftAtRetired(retired, draft);
   }
   hydratingPaths(looked: Looked | null): Set<string> {
-    return pendingHydrationPaths({ looked, ports: this.ctx.ports, isRetired: (p, d) => this.isRetired(p) || this.isLocallyRetiredFor(p, d), isDeletedLocally: (p) => this.isDeletedLocally(p), isCaseHeld: (p) => this.holds.isCaseHeld(p), policyFor: (p, d) => this.policyFor(p, d), follows });
+    return pendingHydrationPaths({ looked, ports: this.ctx.ports, isRetired: (p, d) => this.isRetired(p) || this.isLocallyRetiredFor(p, d) || this.renames.movedAway(p), isDeletedLocally: (p) => this.isDeletedLocally(p), isCaseHeld: (p) => this.holds.isCaseHeld(p), policyFor: (p, d) => this.policyFor(p, d), follows });
   }
   evictRetiredOnHeard(path: string, sha?: string): boolean {
     const retired = this.retiredInboundSources.get(path);

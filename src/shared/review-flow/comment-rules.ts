@@ -208,6 +208,17 @@ export function emptyListWords(canWrite: boolean): string {
   return canWrite ? COMMENT_WORDS.emptyWriter : COMMENT_WORDS.emptyReader;
 }
 
+interface EmptyListView {
+  words: string;
+  offersAll: boolean;
+  howTo: boolean;
+}
+
+export function emptyListView(filter: ThreadFilter, canWrite: boolean, threadsExist: boolean): EmptyListView {
+  if (filter === "all") return { words: canWrite ? COMMENT_WORDS.emptyAll : COMMENT_WORDS.emptyReader, offersAll: false, howTo: canWrite };
+  return { words: filter === "open" ? COMMENT_WORDS.emptyOpen : COMMENT_WORDS.emptyResolved, offersAll: threadsExist, howTo: canWrite && !threadsExist };
+}
+
 export function historyPending(filter: ThreadFilter, historyLoaded: boolean | undefined, revisions: readonly RevisionView[] | undefined): boolean {
   return filter !== "open" && historyLoaded === false && (revisions?.length ?? 0) > 1;
 }
@@ -231,13 +242,25 @@ export function canSendReply(body: string, sending: boolean): boolean {
   return body.trim() !== "" && !sending;
 }
 
-export function timeAgo(iso: string, now: number): string {
-  const mins = Math.floor((now - new Date(iso).getTime()) / 60000);
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] as const;
+
+export function timeAgo(iso: string, now: number, compact = false): string {
+  const then = new Date(iso);
+  const thenMs = then.getTime();
+  if (!Number.isFinite(thenMs)) return "";
+  const mins = Math.floor((now - thenMs) / 60000);
   if (mins < 1) return "just now";
   if (mins < 60) return `${mins}m`;
   const hours = Math.floor(mins / 60);
   if (hours < 24) return `${hours}h`;
-  return `${Math.floor(hours / 24)}d`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days}d`;
+  const month = MONTHS[then.getUTCMonth()]!;
+  const day = then.getUTCDate();
+  const year = then.getUTCFullYear();
+  const nowYear = new Date(now).getUTCFullYear();
+  if (year === nowYear) return `${month} ${day}`;
+  return compact ? `${month} '${String(year).slice(-2)}` : `${month} ${day}, ${year}`;
 }
 
 export const COMMENT_SAVE_WAIT = { everyMs: 2_000, maxMs: 60_000 } as const;

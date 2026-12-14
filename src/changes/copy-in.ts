@@ -1,7 +1,7 @@
 import type { BlobsAnswer, AttachmentFile, MainFile } from "../auth/git-copy";
 import type { CommitScope, StreamCreateResult } from "../disk/vault-binary";
 import { type DocumentRef, isHiddenPath, noteName } from "../mapping";
-import { MAX_ATTACHMENT_BYTES } from "../shared/review-flow";
+import { MAX_ATTACHMENT_BYTES, type PauseCause, slowedBy } from "../shared/review-flow";
 import { gitBlobSha, gitBlobShaOfText, readStreamBounded } from "./blob-sha";
 import { attachmentTarget, fileAttachmentLinks } from "./attachment-links";
 import { type LeftOut, leftOutKinds, leftOutTotal } from "./left-out";
@@ -34,6 +34,7 @@ export interface CopyInPorts {
   notWritten(path: string): void;
   during<T>(paths: string[], run: () => Promise<T>, left?: (result: T) => Readonly<Record<string, string>> | null): Promise<T>;
   blockedFor(): number;
+  blockedBy?(): PauseCause;
   quietWaitMs?(): number;
   pause(ms: number): Promise<void>;
   clock(): number;
@@ -51,6 +52,7 @@ export interface CopyInResult {
   skipped: string[];
   leftOut: LeftOut;
   stopped: "slow" | "unreadable" | "unloaded" | null;
+  slowBy?: PauseCause;
 }
 
 export const COPY_AT_ONCE = 4;
@@ -103,6 +105,7 @@ export async function copyIn(ports: CopyInPorts, files: readonly CopyInFile[], s
     }
     if (ports.blockedFor() > 0) {
       result.stopped = "slow";
+      if (ports.blockedBy?.() === "allowance") result.slowBy = "allowance";
       return false;
     }
     return true;
@@ -344,7 +347,7 @@ export function copiedWords(result: CopyInResult): string {
   if (result.skipped.length > 0) parts.push(`${named(result.skipped)} ${result.skipped.length === 1 ? "was" : "were"} left out: another note has the same name in different capitals.`);
   const unreached = result.left - result.unreadable.length;
   if (unreached > 0 && result.stopped !== null) {
-    const why = result.stopped === "slow" ? "GitHub asked specgit to slow down" : result.stopped === "unloaded" ? "copying was stopped" : "specgit couldn't read them just now";
+    const why = result.stopped === "slow" ? slowedBy(result.slowBy ?? "github") : result.stopped === "unloaded" ? "copying was stopped" : "specgit couldn't read them just now";
     parts.push(`${notes(unreached)} ${unreached === 1 ? "wasn't" : "weren't"} copied because ${why}. The Status tab offers them again.`);
   }
   if (leftOutTotal(result.leftOut) > 0) parts.push(leftOutWords(result.leftOut));

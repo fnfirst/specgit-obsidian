@@ -1,19 +1,31 @@
-import { anonymousDisplayName, APPROVE_IN_SPECGIT, saverWaitingLine, sitePreviewUrl, STATUS_CARD, STATUS_CONTROL_TIPS, STATUS_LABELS, STATUS_PINNED, STATUS_REVIEWER_MARK, STATUS_ROW_MENU, STATUS_TIPS, STATUS_VIEW_ONLY, statusApproveLabel, statusControlMoreTip, statusHere, statusPeopleHere, statusProposeLabel, statusPublishLabel, statusSubmitLabel, type OperationKind } from "../review-flow";
+import { useState } from "react";
+import { anonymousDisplayName, APPROVE_IN_SPECGIT, saverWaitingLine, sitePreviewUrl, STATUS_CARD, STATUS_CONTROL_TIPS, STATUS_LABELS, STATUS_NOTE_HINT, STATUS_PINNED, STATUS_REVIEWER_MARK, STATUS_ROW_MENU, STATUS_TIPS, STATUS_VIEW_ONLY, statusApproveLabel, statusControlMoreTip, statusGroupSubmit, statusHere, statusPeopleHere, statusPinnedGroup, statusProposeLabel, statusPublishLabel, statusSubmitLabel, type OperationKind } from "../review-flow";
 import { controlFor, entityBlocked, entityLabelOf } from "./command-state";
 import { CheckIcon, DotsIcon } from "./icons";
 import { shownName } from "./logic";
-import { ActionBtn, cx, DoBtn, doingFor, Face, noteDoing, othersOf, Pill, type Ctx } from "./shared";
+import { ActionBtn, authorOf, cx, DoBtn, doingFor, Face, noteDoing, othersOf, Pill, type Ctx } from "./shared";
 import type { PinnedMenuItem, StatusPinned } from "./types";
 
-const RELOAD_WARNINGS = new Set([saverWaitingLine("no_lineage"), saverWaitingLine("uncompared")]);
+const RELOAD_WARNINGS = new Set([
+  saverWaitingLine("no_lineage", "document"),
+  saverWaitingLine("uncompared", "document"),
+  saverWaitingLine("no_lineage", "note"),
+  saverWaitingLine("uncompared", "note"),
+]);
 
 export type CardButton = "add" | "propose" | "submit" | "approve" | "ask-changes" | "publish";
 
 export const PINNED_MENU_LABEL: Record<PinnedMenuItem, string> = { "open-in-specgit": STATUS_CARD.openInSpecgit, "copy-link": STATUS_CARD.copyLink, discard: STATUS_ROW_MENU.discard, "view-on-github": STATUS_CARD.viewOnGitHub };
 
-export function cardButtons(pinned: Pick<StatusPinned, "leftOut" | "state" | "asksYou" | "canApprove" | "publishable" | "propose" | "approveInSpecgit" | "local" | "nothingToSend">): CardButton[] {
+export function cardButtons(pinned: Pick<StatusPinned, "leftOut" | "state" | "asksYou" | "canApprove" | "viewerRequestedChanges" | "publishable" | "propose" | "approveInSpecgit" | "local" | "nothingToSend">): CardButton[] {
   if (pinned.local || pinned.leftOut) return [];
-  const reviewer: CardButton[] | null = pinned.state === "in-review" && (pinned.asksYou || pinned.canApprove) ? (pinned.approveInSpecgit ? ["approve"] : ["approve", "ask-changes"]) : null;
+  const reviewable = pinned.state === "in-review" || pinned.state === "changes-requested";
+  const reviewer: CardButton[] | null =
+    reviewable && (pinned.asksYou || pinned.canApprove)
+      ? pinned.approveInSpecgit || (pinned.state === "changes-requested" && pinned.viewerRequestedChanges)
+        ? ["approve"]
+        : ["approve", "ask-changes"]
+      : null;
   if (pinned.nothingToSend) return reviewer ?? [];
   const unsent = pinned.state === "draft" || pinned.state === "edited";
   if (pinned.propose && unsent) return ["propose"];
@@ -40,7 +52,14 @@ function liveControl(plugin: NonNullable<StatusPinned["plugin"]>): { action: "jo
 }
 
 export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, onButton, onMore }: { pinned: StatusPinned; ctx: Ctx; quiet: boolean; hasMore: boolean; showReason?: boolean; onButton: (button: CardButton) => void; onMore: (anchor: HTMLElement) => void }) {
+  const [expandedNoteKey, setExpandedNoteKey] = useState<string | null>(null);
   const here = othersOf(pinned.here ?? []);
+  const hereNames = here.map((one) => anonymousDisplayName(shownName(one))).join(", ");
+  const reviewNotes = pinned.state === "changes-requested" ? (pinned.changesRequestedNotes ?? []) : [];
+  const latestNote = reviewNotes.length > 0 ? reviewNotes[reviewNotes.length - 1]! : null;
+  const latestNoteKey = latestNote ? `${pinned.id}\0${latestNote.login}\0${latestNote.body}` : null;
+  const noteExpanded = latestNoteKey !== null && expandedNoteKey === latestNoteKey;
+  const latestNoteWho = latestNote ? (latestNote.login === "you" ? "You" : anonymousDisplayName(latestNote.login)) : "";
   const plugin = pinned.plugin;
   const siteHref = pinned.site?.url ? sitePreviewUrl(pinned.site.url) : null;
   const live = plugin ? liveControl(plugin) : null;
@@ -83,7 +102,7 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
       case "propose":
         return statusProposeLabel(pinned.propose ?? "");
       case "submit":
-        return statusSubmitLabel(1, true, ctx.noun);
+        return pinned.group ? statusGroupSubmit(pinned.group.name) : statusSubmitLabel(1, true, ctx.noun);
       case "approve":
         return pinned.approveInSpecgit ? APPROVE_IN_SPECGIT : statusApproveLabel(1, true, ctx.noun);
       case "publish":
@@ -125,7 +144,7 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
       <div className="sp-card">
         <div className={cx("sp-pinned-head", hasMore && "sp-pinned-head-more")}>
           <span className="sp-name sp-grow">{pinned.name}</span>
-          <Pill state={pinned.state} tipPeople={pinned.tipPeople} reason={pinned.reason} asksYou={pinned.asksYou} autoPublish={pinned.autoPublish} approved={pinned.approved} id={pinned.id} ctx={ctx} doing={byButton ? undefined : doing} />
+          <Pill state={pinned.state} tipPeople={pinned.tipPeople} reason={pinned.reason} asksYou={pinned.asksYou} autoPublish={pinned.autoPublish} approved={pinned.approved} teammate={pinned.teammate} author={authorOf(pinned.people)} unassignedReview={pinned.unassignedReview} id={pinned.id} ctx={ctx} doing={byButton ? undefined : doing} />
           {hasMore ? (
             <button
               type="button"
@@ -146,6 +165,23 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
             </button>
           ) : null}
         </div>
+        {pinned.group ? (
+          <p className="sp-pinned-group" data-testid="sp-pinned-group">
+            {statusPinnedGroup(pinned.group.name, pinned.group.files)}
+          </p>
+        ) : null}
+        {latestNote ? (
+          <div className={cx("sp-review-note", noteExpanded && "sp-review-note-expanded")} data-testid="sp-review-note" title={`${latestNoteWho}: ${latestNote.body}`}>
+            <p className="sp-review-note-text">
+              <strong className="sp-review-note-who">{latestNoteWho}:</strong> {latestNote.body}
+            </p>
+            {latestNote.body.length > 140 ? (
+              <ActionBtn className="sp-link sp-review-note-toggle" onPress={() => setExpandedNoteKey(noteExpanded ? null : latestNoteKey)}>
+                {noteExpanded ? "Show less" : "Show more"}
+              </ActionBtn>
+            ) : null}
+          </div>
+        ) : null}
         {pinned.site ? (
           <p className="sp-site" data-state={pinned.site.state} data-testid="sp-site">
             <span {...ctx.tips.bind(`${pinned.id}:site`, { name: pinned.site.label, line: pinned.site.tip })}>{pinned.site.label}</span>
@@ -193,12 +229,12 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
           <div className="sp-pinned-here">
             {here.length > 0 ? (
               <>
-                <span className="sp-faces" tabIndex={0} role="group" aria-label={here.map((one) => anonymousDisplayName(shownName(one))).join(", ")} {...ctx.tips.bind(`${pinned.id}:faces`, { picture: "join", name: here.map((one) => anonymousDisplayName(shownName(one))).join(", "), line: STATUS_TIPS.live(here.length) })}>
+                <span className="sp-faces" tabIndex={0} role="group" aria-label={hereNames} {...ctx.tips.bind(`${pinned.id}:faces`, { picture: "join", name: hereNames, line: STATUS_TIPS.live(here.length) })}>
                   {here.slice(0, 3).map((one) => (
-                    <Face key={one.login} login={one.login} url={one.avatarUrl} name={one.name} />
+                    <Face key={one.login} login={one.login} url={one.avatarUrl} name={one.name} agent={one.agent} onBehalfOfAvatar={one.onBehalfOfAvatar} />
                   ))}
                 </span>
-                <span className="sp-grow">{statusHere(here.map(shownName))}</span>
+                <span className="sp-grow" title={hereNames}>{statusHere(here.map(shownName))}</span>
               </>
             ) : plugin && !plugin.connected && (plugin.people ?? 0) > 0 ? (
               <span className="sp-grow">{statusPeopleHere(plugin.people ?? 0)}</span>
@@ -219,13 +255,35 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
             ) : null}
           </div>
         ) : null}
-        {pinned.state !== "published" && !pinned.hideChanges ? (
-          <div className="sp-switch-row">
-            <span {...ctx.tips.bind(`${pinned.id}:changes`, showTip)}>{STATUS_LABELS.showChanges}</span>
-            <ActionBtn role="switch" className="sp-switch" aria-checked={pinned.showChanges} aria-label={STATUS_LABELS.showChanges} {...ctx.tips.bind(`${pinned.id}:changes`, showTip)} off={switchBlocked} onPress={() => ctx.act({ type: "show-changes", on: !pinned.showChanges })}>
-              <span className="sp-switch-knob" />
+        {plugin?.hint && !ctx.readOnly && !pinned.warning ? (
+          <div className="sp-hint" role="note" data-testid="sp-card-hint" data-hint={plugin.hint.state}>
+            <p>{STATUS_NOTE_HINT[plugin.hint.state]}</p>
+            {plugin.hint.state !== "connecting" ? (
+              <p className="sp-hint-stay">
+                <b>{STATUS_NOTE_HINT.stay.name}</b>
+                {STATUS_NOTE_HINT.stay.what}
+              </p>
+            ) : null}
+            <ActionBtn className="sp-link sp-hint-close" onPress={plugin.hint.onClose}>
+              {STATUS_NOTE_HINT.close}
             </ActionBtn>
           </div>
+        ) : null}
+        {pinned.state !== "published" && !pinned.hideChanges ? (
+          ctx.changesAsModal ? (
+            <div className="sp-card-actions">
+              <ActionBtn className="sp-btn" {...ctx.tips.bind(`${pinned.id}:changes`, showTip)} off={switchBlocked} onPress={() => { ctx.tips.hide(); ctx.act({ type: "show-changes", on: true }); }}>
+                {STATUS_PINNED.showChangesModal}
+              </ActionBtn>
+            </div>
+          ) : (
+            <div className="sp-switch-row">
+              <span {...ctx.tips.bind(`${pinned.id}:changes`, showTip)}>{STATUS_LABELS.showChanges}</span>
+              <ActionBtn role="switch" className="sp-switch" aria-checked={pinned.showChanges} aria-label={STATUS_LABELS.showChanges} {...ctx.tips.bind(`${pinned.id}:changes`, showTip)} off={switchBlocked} onPress={() => ctx.act({ type: "show-changes", on: !pinned.showChanges })}>
+                <span className="sp-switch-knob" />
+              </ActionBtn>
+            </div>
+          )
         ) : null}
         {pinned.reviewers ? (
           <div className="sp-chips">
@@ -273,7 +331,7 @@ export function PinnedCard({ pinned, ctx, quiet, hasMore, showReason = false, on
                 ) : null}
                 <div className="sp-card-actions">
                   {buttonStates.map(({ button, state }, index) => (
-                    <DoBtn key={button} className={cx("sp-btn", index === 0 && "sp-primary")} doing={doingOnButton(button, state.label)} disabled={state.disabled} onPress={() => onButton(button)}>
+                    <DoBtn key={button} className={cx("sp-btn", index === 0 && !(button === "publish" && ctx.publishQuotaExhausted) && "sp-primary")} doing={doingOnButton(button, state.label)} disabled={state.disabled} onPress={() => onButton(button)}>
                       {label(button)}
                     </DoBtn>
                   ))}

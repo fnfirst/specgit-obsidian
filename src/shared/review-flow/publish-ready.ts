@@ -40,6 +40,9 @@ export function canMergeNow(
 ): boolean {
   if (pr.state === "merged" || pr.isDraft) return false;
   if (pr.mergeableState === "dirty" || pr.mergeableState === "blocked") return false;
-  if (err && classifyRefusal(err, pr) === "method") return false;
+  if (err) {
+    const kind = classifyRefusal(err, pr);
+    if (kind === "method" || kind === "behind") return false;
+  }
   return pr.mergeable !== false;
 }

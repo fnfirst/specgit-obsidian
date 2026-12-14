@@ -80,6 +80,10 @@ export function watchChips<Caret>(editor: CaretEditor<Caret>): { stop(): void; r
 
 export const CARET_HOVERED = "is-hovered";
 export const CARET_NAMED = "is-active";
+export const CARET_FLIPPED = "is-flipped-left";
+const CARET_EDGE_MARGIN = 8;
+const CARET_LABEL_OFFSET = 6;
+const CARET_LABEL_FALLBACK_WIDTH = 120;
 
 export interface CaretWindow {
   requestAnimationFrame(run: () => void): number;
@@ -95,7 +99,9 @@ interface InWindow {
 }
 
 export interface CaretElement extends InWindow {
-  classList: { add(name: string): void; remove(name: string): void };
+  classList: { add(name: string): void; remove(name: string): void; toggle?(name: string, force?: boolean): boolean };
+  getBoundingClientRect?: () => Box;
+  querySelector?: (selector: string) => { getBoundingClientRect(): Box } | null;
 }
 
 interface ChipElement {
@@ -105,6 +111,7 @@ interface ChipElement {
 
 export interface CaretRoot extends InWindow {
   querySelectorAll(selector: string): ArrayLike<ChipElement>;
+  getBoundingClientRect?: () => Box;
   addEventListener(type: string, listener: (event: unknown) => void, options?: { passive?: boolean }): void;
   removeEventListener(type: string, listener: (event: unknown) => void): void;
 }
@@ -132,26 +139,61 @@ export function forgetCaretName(caret: CaretElement): void {
   timers.delete(caret);
 }
 
-export function watchCaretChips(root: CaretRoot, marks: { chip: string; caret: string }): { stop(): void; redrawn(): void } {
+function toggleCaretFlipped(caret: CaretElement, flippedClass: string, flip: boolean): void {
+  if (typeof caret.classList.toggle === "function") caret.classList.toggle(flippedClass, flip);
+  else if (flip) caret.classList.add(flippedClass);
+  else caret.classList.remove(flippedClass);
+}
+
+function clampCaretEdge(caret: CaretElement, root: CaretRoot, chipBox?: Box, labelSelector?: string, flippedClass: string = CARET_FLIPPED): void {
+  const rootRect = root.getBoundingClientRect?.();
+  if (!rootRect || rootRect.right <= rootRect.left) return;
+  const caretRect = caret.getBoundingClientRect?.();
+  const hasCaretRect = caretRect !== undefined && (caretRect.right > 0 || caretRect.left > 0);
+  const anchorRight = hasCaretRect ? caretRect.right : chipBox?.right;
+  if (anchorRight === undefined) return;
+  const labelRect = labelSelector ? caret.querySelector?.(labelSelector)?.getBoundingClientRect() : undefined;
+  const labelWidth = labelRect && labelRect.right > labelRect.left ? labelRect.right - labelRect.left : CARET_LABEL_FALLBACK_WIDTH;
+  const flip = anchorRight + CARET_LABEL_OFFSET + labelWidth > rootRect.right - CARET_EDGE_MARGIN;
+  toggleCaretFlipped(caret, flippedClass, flip);
+}
+
+export function watchCaretChips(root: CaretRoot, marks: { chip: string; caret: string; label?: string; flipped?: string }): { stop(): void; redrawn(): void } {
   const at = (event: unknown): PointerAt => {
     const { clientX, clientY, pointerType } = event as PointerShape;
     return { x: clientX, y: clientY, touch: pointerType === "touch" };
   };
+  const clampAll = (): void => {
+    for (const chip of Array.from(root.querySelectorAll(marks.chip))) {
+      const caret = chip.closest(marks.caret);
+      if (caret !== null) clampCaretEdge(caret, root, chip.getBoundingClientRect(), marks.label, marks.flipped);
+    }
+  };
   let scrollIn: CaretWindow | null = null;
-  const scrolled = (): void => names.scrolled();
+  const scrolled = (): void => {
+    clampAll();
+    names.scrolled();
+  };
+  const resized = (): void => clampAll();
   const follow = (): void => {
     const now = root.ownerDocument.defaultView;
     if (now === null || now === scrollIn) return;
     scrollIn?.removeEventListener("scroll", scrolled, { capture: true });
+    scrollIn?.removeEventListener("resize", resized);
     now.addEventListener("scroll", scrolled, { capture: true, passive: true });
+    now.addEventListener("resize", resized, { passive: true });
     scrollIn = now;
+    clampAll();
   };
   const names = watchChips<CaretElement>({
     chips: () => {
       const found: { box: Box; caret: CaretElement }[] = [];
       for (const chip of Array.from(root.querySelectorAll(marks.chip))) {
         const caret = chip.closest(marks.caret);
-        if (caret !== null) found.push({ box: chip.getBoundingClientRect(), caret });
+        if (caret !== null) {
+          const box = chip.getBoundingClientRect();
+          found.push({ box, caret });
+        }
       }
       return found;
     },
@@ -174,6 +216,7 @@ export function watchCaretChips(root: CaretRoot, marks: { chip: string; caret: s
         root.removeEventListener("pointerdown", pressed);
         root.removeEventListener("pointerleave", left);
         scrollIn?.removeEventListener("scroll", scrolled, { capture: true });
+        scrollIn?.removeEventListener("resize", resized);
         scrollIn = null;
       };
     },
@@ -185,11 +228,23 @@ export function watchCaretChips(root: CaretRoot, marks: { chip: string; caret: s
     },
     hover: (caret, was) => {
       was?.classList.remove(CARET_HOVERED);
-      caret?.classList.add(CARET_HOVERED);
+      if (caret !== null) {
+        clampAll();
+        caret.classList.add(CARET_HOVERED);
+      }
     },
-    show: showCaretName,
+    show: (caret) => {
+      clampAll();
+      showCaretName(caret);
+    },
   });
-  return { stop: () => names.stop(), redrawn: () => names.redrawn() };
+  return {
+    stop: () => names.stop(),
+    redrawn: () => {
+      clampAll();
+      names.redrawn();
+    },
+  };
 }
 
 export interface ChipImage {

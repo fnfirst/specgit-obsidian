@@ -4,10 +4,84 @@ import type { Noun } from "./status-list";
 
 type LifecycleBusy = "submit" | "publish" | "ask-review" | "unsubmit" | "abandon" | "approve" | "ask-changes";
 
+interface CountedWords {
+  title: string;
+  confirm: string;
+  done: string;
+}
+
+const REVIEWERS_CLAUSE = ", and its reviewers will no longer see it";
+const SENTENCE_MAX = 140;
+const TARGET_NAME_MAX = 60;
+
+const clipTargetName = (name: string | undefined): string => {
+  if (typeof name !== "string") return "";
+  const trimmed = name.trim();
+  if (trimmed === "") return "";
+  return trimmed.length <= TARGET_NAME_MAX ? trimmed : `${trimmed.slice(0, TARGET_NAME_MAX - 1).trimEnd()}…`;
+};
+
+const whole = (count: number): number => (Number.isInteger(count) && count > 0 ? count : 0);
+
+function including(riffChanges: number, waitingOptions: number): string {
+  const changes = whole(riffChanges);
+  const options = whole(waitingOptions);
+  const named = [
+    ...(changes > 0 ? [changes === 1 ? "1 Riff change" : `${changes} Riff changes`] : []),
+    ...(options > 0 ? [options === 1 ? "1 waiting option" : `${options} waiting options`] : []),
+  ];
+  return named.length === 0 ? "" : `, including ${named.join(" and ")},`;
+}
+
+function discardBody(file: string, inReview: boolean, riffChanges: number, waitingOptions: number): string {
+  const named = including(riffChanges, waitingOptions);
+  const plain = `Your unpublished edits to ${file}${named} will be deleted`;
+  const withReviewers = `${plain}${REVIEWERS_CLAUSE}.`;
+  return inReview && (named === "" || withReviewers.length <= SENTENCE_MAX) ? withReviewers : `${plain}.`;
+}
+
+export const DISCARD_DRAFT = {
+  item: "Discard draft…",
+  itemMany: "Discard drafts…",
+  title: "Discard this draft?",
+  body: (file: string, inReview: boolean, riffChanges = 0, waitingOptions = 0): string => discardBody(file, inReview, riffChanges, waitingOptions),
+  bodyGroup: (group: string): string => `Your unpublished edits in ${group} will be deleted.`,
+  bodyMany: (count: number): string => `Your unpublished edits to these ${count} files will be deleted.`,
+  confirm: "Discard draft",
+  busy: "Discarding…",
+  done: "Draft discarded",
+  forCount: (count: number): CountedWords =>
+    count > 1 ? { title: `Discard ${count} drafts?`, confirm: "Discard drafts", done: `${count} drafts discarded` } : { title: DISCARD_DRAFT.title, confirm: DISCARD_DRAFT.confirm, done: DISCARD_DRAFT.done },
+  failed: "Couldn't discard the draft",
+} as const;
+
+export const CLOSE_DRAFT = {
+  item: "Close draft…",
+  itemMany: "Close drafts…",
+  title: "Close this draft?",
+  body: "Its review closes, and your note stays exactly as it is.",
+  bodyGroup: (group: string): string => `Their reviews close, and your notes in ${group} stay exactly as they are.`,
+  confirm: "Close draft",
+  busy: "Closing…",
+  done: "Draft closed",
+  forCount: (count: number): CountedWords =>
+    count > 1 ? { title: `Close ${count} drafts?`, confirm: "Close drafts", done: `${count} drafts closed` } : { title: CLOSE_DRAFT.title, confirm: CLOSE_DRAFT.confirm, done: CLOSE_DRAFT.done },
+  failed: "Couldn't close the draft",
+} as const;
+
+export const closeDraftConfirm = (name?: string) => {
+  const target = clipTargetName(name);
+  return {
+    title: target ? `Close ${target}?` : CLOSE_DRAFT.title,
+    description: CLOSE_DRAFT.body,
+    confirm: CLOSE_DRAFT.confirm,
+  } as const;
+};
+
 export const BUSY_WORDS: Record<LifecycleBusy, string> = {
   submit: "Submitting…",
   publish: "Publishing…",
-  abandon: "Abandoning…",
+  abandon: DISCARD_DRAFT.busy,
   "ask-review": "Asking…",
   unsubmit: "Moving back…",
   approve: "Approving…",
@@ -46,13 +120,16 @@ export const ADD_REVIEWER_DESCRIPTION = "They'll get a GitHub notification with 
 export const MOVED_BACK: Words = { title: "Moved back to draft", description: "Submit it again when it's ready." };
 export const MOVE_BACK_FAILED = "Couldn't move it back to a draft";
 
-export const publishConfirm = (noun: Noun = "document", options?: { deleted?: boolean }) => ({
-  title: `Publish this ${noun}?`,
-  description: options?.deleted
-    ? `This removes the ${noun} from the official version.`
-    : "Your changes become the official version everyone sees.",
-  confirm: "Publish",
-}) as const;
+export const publishConfirm = (noun: Noun = "document", options?: { deleted?: boolean; name?: string }) => {
+  const target = clipTargetName(options?.name);
+  return {
+    title: target ? `Publish ${target}?` : `Publish this ${noun}?`,
+    description: options?.deleted
+      ? `This removes the ${noun} from the official version.`
+      : "Your changes become the official version everyone sees.",
+    confirm: "Publish",
+  } as const;
+};
 export const PUBLISH_CONFIRM = publishConfirm();
 export const PUBLISHED: Words = { title: "Published", description: "Your changes are now live." };
 export const ALREADY_PUBLISHED: Words = { title: "Already published", description: "This review was already published on GitHub." };
@@ -60,8 +137,6 @@ export const VIEW_ON_GITHUB = "View it on GitHub";
 export const VIEW_ON_GITHUB_LINK = "View the review on GitHub";
 export const VIEW_DRAFT_ON_GITHUB_LINK = "View the draft on GitHub";
 export const viewOnGithubLink = (draft: boolean): string => (draft ? VIEW_DRAFT_ON_GITHUB_LINK : VIEW_ON_GITHUB_LINK);
-
-export const ABANDON_REVIEW_ITEM = "Abandon review…";
 
 export const upToDateWords = (branch: string): string => `Up to date with ${branch}. Your next edit starts a draft.`;
 
@@ -89,15 +164,10 @@ export const STILL_CANT_PUBLISH = "Still can't publish";
 const CANT_PUBLISH_YET = "Can't publish yet";
 const ARM_OFFER = { confirm: "Publish when approved", cancel: "Not now", question: "Want it published automatically as soon as that happens?" } as const;
 
-export const ABANDON_CONFIRM = {
-  title: "Abandon this review?",
-  confirm: "Abandon review",
-  description: (comments: string, publishedBranch: string, riff = "") =>
-    `Your draft edits will be permanently discarded.${riff ? ` ${riff}` : ""} The review will be closed on GitHub and its branch deleted. ${comments} The published document on ${publishedBranch} is not affected.`,
-} as const;
-export const approveConfirm = (count: number, noun: Noun = "document", autoMerge = false) =>
-  ({
-    title: count === 1 ? `Approve this ${noun}?` : `Approve ${count} ${noun}s?`,
+export const approveConfirm = (count: number, noun: Noun = "document", autoMerge = false, name?: string) => {
+  const target = count === 1 ? clipTargetName(name) : "";
+  return {
+    title: count === 1 ? (target ? `Approve ${target}?` : `Approve this ${noun}?`) : `Approve ${count} ${noun}s?`,
     description:
       count === 1
         ? autoMerge
@@ -105,7 +175,8 @@ export const approveConfirm = (count: number, noun: Noun = "document", autoMerge
           : "You're signing off on this version. Your approval is recorded, and publishing unlocks once every required approval is in."
         : "You're signing off on these versions. Your approvals are recorded, and each one can be published once every required approval is in.",
     confirm: "Approve",
-  }) as const;
+  } as const;
+};
 export const APPROVE_FAILED = "Couldn't approve";
 export const REVIEW_NOT_ACCEPTED = "GitHub didn't accept this review.";
 export const approved = (autoMerge: boolean): Words => ({
@@ -122,18 +193,6 @@ export const ASK_CHANGES_PROMPT = {
 } as const;
 export const ASK_CHANGES_SENT: Words = { title: "Sent to the author", description: "Publishing is paused until you approve an updated version." };
 export const ASK_CHANGES_FAILED = "Couldn't send that";
-export const abandonGroupConfirm = (name: string, files: number, noun: Noun = "document") =>
-  ({
-    title: `Stop the review of ${name}?`,
-    description:
-      files <= 0
-        ? `The draft edits in this group will be permanently discarded, and the review closes. Comments started in it are marked resolved. The published ${noun}s are not affected.`
-        : `The draft edits of its ${files} ${files === 1 ? noun : `${noun}s`} will be permanently discarded, and the review closes. Comments started in it are marked resolved. The published ${files === 1 ? noun : `${noun}s`} are not affected.`,
-    confirm: "Stop the review",
-  }) as const;
-export const ABANDONED: Words = { title: "Review abandoned", description: "The draft was discarded." };
-export const ABANDON_FAILED = "Couldn't abandon the review";
-
 export interface BlockedPublish {
   mergeableState?: PrMergeableState | null;
   canMerge?: boolean;

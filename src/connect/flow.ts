@@ -2,8 +2,10 @@ import type { Dialogs } from "../changes/flow-deps";
 import { ACCESS_LOST_WORDS } from "../shared/review-flow";
 import { type DocumentRef, isRepoFile, noteName, type Place } from "../mapping";
 import { placeWords } from "../pick/words";
+import { NOT_LIVE } from "../review/words";
 import { isNotLive, NOT_CONNECTED, type StatusBoard } from "../status";
 import type { Connections } from "./connections";
+import { pressedControl } from "./press";
 
 export interface FlowDeps {
   placeOf(path: string): Place;
@@ -63,7 +65,12 @@ export class NoteFlows {
     const place = this.deps.placeOf(target);
     if (place.kind !== "note") return this.refuse(placeWords(place, this.deps.linked()));
     const { doc } = place;
-    if (this.deps.status.phaseOf(target) === "live") return "live";
+    const currentStatus = this.deps.status.get(target);
+    if (currentStatus?.phase === "live") return "live";
+    if (currentStatus && isNotLive(currentStatus.phase) && currentStatus.why === "full") {
+      this.deps.notify(NOT_LIVE.full);
+      return "failed";
+    }
     await this.deps.ensureOpen(target);
     return new Promise<Ended>((resolve) => {
       let sawJoining = this.deps.status.phaseOf(target) === "joining";
@@ -74,19 +81,23 @@ export class NoteFlows {
         resolve(ended);
       };
       const settle = (): void => {
-        const phase = this.deps.status.phaseOf(target);
+        const current = this.deps.status.get(target);
+        const phase = current?.phase ?? "local";
         if (phase === "joining") sawJoining = true;
         if (phase === "live") end("live");
         else if (!this.deps.connections.wants(doc)) end("withdrawn");
         else if (sawJoining && phase === "local") end("withdrawn");
-        else if (isNotLive(phase)) end("failed");
+        else if (isNotLive(phase)) {
+          if (current?.why === "full") this.deps.notify(NOT_LIVE.full);
+          end("failed");
+        }
       };
       const stopStatus = this.deps.status.subscribe(settle);
       const stopChoice = this.deps.connections.subscribe(settle);
       const timer = window.setTimeout(() => {
         if (this.deps.status.phaseOf(target) === "local") end("failed");
       }, NOT_STARTED_MS);
-      this.deps.connections.choose(doc, true);
+      this.deps.connections.choose(doc, true, true, pressedControl());
     });
   }
 

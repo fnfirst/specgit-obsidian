@@ -21,6 +21,7 @@ export interface VerdictEnv {
   inGroup(path: string): boolean;
   hasDocument(path: string): boolean;
   vaultHas(path: string): boolean;
+  movedAway(path: string): boolean;
   keptBoth(from: string, to: string): boolean;
   lookAgain(): void;
 }
@@ -82,6 +83,7 @@ export class RenameVerdicts {
     const twins: string[] = [];
     for (const [from, entry] of this.tiedFiles(looked)) {
       if (from === to || !tiedTo(entry, draft) || this.env.inGroup(from) || !this.env.hasDocument(from) || !this.env.vaultHas(from)) continue;
+      if (draft.renamedFrom !== undefined && draft.renamedFrom !== from) continue;
       const listed = byPath.get(from);
       if (listed !== undefined && !sameDraft(listed, draft)) continue;
       const removed = draft.removes?.has(from) === true || draft.renamedFrom === from;
@@ -138,10 +140,15 @@ export class RenameVerdicts {
 
   permitNew(looked: Looked, to: string, draft: Draft, expires = true): NewFilePermit | null {
     this.latest = looked;
+    if (this.movedAway(to)) return null;
     const verdict = this.compute(looked, to, draft, false, expires);
     if (verdict.kind === "new" || (verdict.kind === "conflict" && this.env.keptBoth(verdict.from, to))) return mint(to);
     this.env.lookAgain();
     return null;
+  }
+
+  movedAway(path: string): boolean {
+    return this.env.movedAway(path);
   }
 
   permitUnrelated(path: string): NewFilePermit | null {

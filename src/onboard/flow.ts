@@ -1,6 +1,6 @@
 import type { ApiAnswer } from "../api";
 import { isRepoName } from "../mapping";
-import { VAULT_MAX_FILES, VAULT_MAX_TOTAL_BYTES, type VaultNextStep } from "../shared/review-flow";
+import { type PauseCause, VAULT_MAX_FILES, VAULT_MAX_TOTAL_BYTES, type VaultNextStep } from "../shared/review-flow";
 import { type VaultPlan, safeRepoName } from "./plan";
 import type { UploadRecord } from "./record";
 import type { UploadProgress } from "./upload";
@@ -47,6 +47,7 @@ export interface UploadView {
   done: number;
   total: number;
   waiting: "slow" | "offline" | null;
+  slowBy?: PauseCause;
 }
 
 export type OnboardView =
@@ -121,7 +122,7 @@ interface Session {
   problem: string | null;
   view: OnboardView | null;
   windowOpen: boolean;
-  upload: { repo: string; counts: { kind: "reading" | "uploading"; done: number; total: number } | null; waiting: "slow" | "offline" | null } | null;
+  upload: { repo: string; counts: { kind: "reading" | "uploading"; done: number; total: number } | null; waiting: "slow" | "offline" | null; slowBy?: PauseCause } | null;
   stopRequested: boolean;
   notice: { set(message: string): void; hide(): void } | null;
   watching: object | null;
@@ -570,7 +571,7 @@ export class VaultOnboarding {
 
   private uploadView(s: Session): OnboardView {
     const counts = s.upload?.counts ?? { kind: "reading", done: 0, total: 0 };
-    return { step: "upload", progress: { ...counts, waiting: s.upload?.waiting ?? null } };
+    return { step: "upload", progress: { ...counts, waiting: s.upload?.waiting ?? null, ...(s.upload?.waiting === "slow" && s.upload.slowBy ? { slowBy: s.upload.slowBy } : {}) } };
   }
 
   private noticeLine(s: Session): string {
@@ -598,9 +599,12 @@ export class VaultOnboarding {
       case "uploading":
         upload.counts = state;
         upload.waiting = null;
+        delete upload.slowBy;
         break;
       case "waiting":
         upload.waiting = state.why;
+        if (state.why === "slow" && state.by === "allowance") upload.slowBy = "allowance";
+        else delete upload.slowBy;
         break;
       case "done":
         this.deps.record.markUploaded();

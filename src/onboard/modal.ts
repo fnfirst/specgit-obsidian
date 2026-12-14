@@ -38,7 +38,7 @@ import {
   progressLine,
   reading,
   SETTINGS_LINE,
-  SLOW_DOWN,
+  slowDown,
   START_AGAIN,
   STOP,
   TITLE,
@@ -274,11 +274,11 @@ export class OnboardModal extends SpecgitModal {
 
   private drawUpload(view: Extract<OnboardView, { step: "upload" }>): void {
     const { contentEl } = this;
-    const { kind, done, total, waiting } = view.progress;
+    const { kind, done, total, waiting, slowBy } = view.progress;
     contentEl.createEl("progress", { cls: "specgit-onboard-progress", attr: { max: String(total), value: String(done) } });
     contentEl.createEl("p", { text: kind === "reading" ? reading(done, total) : progressLine(done, total), cls: "specgit-dialog-text" });
     contentEl.createEl("p", { text: KEEP_OPEN, cls: "specgit-hint" });
-    if (waiting !== null) contentEl.createEl("p", { text: waiting === "slow" ? SLOW_DOWN : OFFLINE, cls: "specgit-hint" });
+    if (waiting !== null) contentEl.createEl("p", { text: waiting === "slow" ? slowDown(slowBy ?? "github") : OFFLINE, cls: "specgit-hint" });
     this.drawButtons([
       { label: STOP, run: () => this.on?.stop() },
       { label: HIDE, run: () => this.close(), main: true },

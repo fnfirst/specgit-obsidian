@@ -1,6 +1,8 @@
+import { STATUS_NOTE_HINT } from "../shared/review-flow";
+
 export const STAY = {
-  name: "Stay connected",
-  what: "Saves your edits for review as you go, and brings in other people's.",
+  name: STATUS_NOTE_HINT.stay.name,
+  what: STATUS_NOTE_HINT.stay.what,
   whileOpen: "It works while Obsidian is open, and catches up when you come back.",
   on: "On",
   off: "Off",
@@ -8,15 +10,15 @@ export const STAY = {
 } as const;
 
 export const OFFER = {
-  title: "Stay connected?",
+  title: `${STATUS_NOTE_HINT.stay.name}?`,
   description: (repo: string): string => `Saves your edits to ${repo} for review as you go, and brings in other people's. Nothing is published until you click Publish.`,
   confirm: "Turn on",
   cancel: "Not now",
 } as const;
 
 export const CHOICE_WORDS = {
-  draft: "This note and its unpublished changes both changed it.",
-  main: "This note and GitHub both changed it.",
+  draft: "This note changed both here and in an unpublished draft.",
+  main: "This note changed both here and on GitHub.",
   review: "This note is in review, and GitHub changed it too.",
   choose: "Choose what to keep",
   catchUp: "Catch up",
@@ -86,7 +88,7 @@ export const STAY_DRAFTS_WORDS = {
   description: "Other people's saved but unpublished changes. Your own from other devices are always added.",
 } as const;
 
-export const STAY_PAUSED_NOTICE = "Stay connected is paused here because this vault's repository changed on another device.";
+export const STAY_PAUSED_NOTICE = `${STATUS_NOTE_HINT.stay.name} is paused here because this vault's repository changed on another device.`;
 
 export const customServerQuestion = (host: string): string => `Sign in to ${host} instead of specgit.com?`;
 

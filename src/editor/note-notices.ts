@@ -17,9 +17,13 @@ export class NoteNotices {
     else this.deleted.delete(path);
   }
 
-  typingDue(path: string, now: number): boolean {
+  typingWaits(path: string, now: number): boolean {
     const last = this.typing.get(path);
-    if (last !== undefined && now - last < TYPING_TOLD_MS) return false;
+    return last !== undefined && now - last < TYPING_TOLD_MS;
+  }
+
+  typingDue(path: string, now: number): boolean {
+    if (this.typingWaits(path, now)) return false;
     this.typing.set(path, now);
     return true;
   }

@@ -135,10 +135,22 @@ export function buildChangeSet(boardPath: string, boardPr: PrInfo | null, status
 
 export type NextAction = { kind: ChangeSetAction; targets: readonly ChangeSetEntry[] } | { kind: "none"; targets: readonly ChangeSetEntry[] };
 
-export function waitsOnViewer(e: { stage: ReviewStage; authorLogin: string | null; block: PublishBlock | null }, viewerLogin: string): boolean {
+export function viewerRequestedOn(requestedReviewers: readonly string[] | undefined, viewerLogin: string): boolean {
+  return Boolean(requestedReviewers && requestedReviewers.some((r) => sameLogin(r, viewerLogin)));
+}
+
+export function waitsOnViewer(
+  e: { stage: ReviewStage; authorLogin: string | null; block: PublishBlock | null; requestedReviewers?: readonly string[] },
+  viewerLogin: string,
+): boolean {
   if (e.stage !== "waiting" && e.stage !== "auto_publish") return false;
   if (e.authorLogin === null || sameLogin(e.authorLogin, viewerLogin)) return false;
-  return e.block === null || e.block.kind === "reviews" || e.block.kind === "changes_requested";
+  if (e.requestedReviewers && e.requestedReviewers.length > 0) {
+    if (!viewerRequestedOn(e.requestedReviewers, viewerLogin)) return false;
+    return e.block === null || e.block.kind === "reviews" || e.block.kind === "changes_requested";
+  }
+  if (e.block?.kind === "changes_requested") return false;
+  return e.block === null || e.block.kind === "reviews";
 }
 
 export const canTakeBack = (authorLogin: string | null | undefined, viewerLogin: string) => sameLogin(authorLogin, viewerLogin);

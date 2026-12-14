@@ -3,7 +3,7 @@ import { useEffect, useId, useRef, useState } from "preact/hooks";
 import { CommentsTab, type CommentsTabEnv } from "../comments/tab";
 import { EmptyState, Icon, Mark, Wordmark } from "../brand/parts";
 import { Tip, useTipOpen, useTipTouch } from "../brand/tip";
-import { STATUS_CONTROL_TIPS, statusWho } from "../shared/review-flow";
+import { allowancePauseWords, lastCheckedSentence, type PauseCause, slowedBy, STATUS_CONTROL_TIPS, statusWho } from "../shared/review-flow";
 import type { OnboardState } from "../onboard/flow";
 import { ChooseRepository, CopyInProgress, OnboardProgress, type OnboardActions, Welcome } from "./states";
 import { StayControl } from "./stay-control";
@@ -11,8 +11,10 @@ import { cameInWords } from "../disk/regions";
 import { CHANGED_IN_BOTH_WORD, isNotLive, type NoteWord, phaseOf, statusTip, wordFor } from "../status";
 import { FILE_WORDS, outsideFolderWords } from "../pick/words";
 import { type PanelModel, type PanelState, REMOTE_DELETED_STATUS, type TabId } from "./model";
+import type { NoteHint } from "./note-hint";
 import { NEVER, useWatch } from "./use-watch";
 import { NOT_LIVE } from "../review/words";
+import { typing } from "../phone/above-keyboard";
 import { shownIn } from "../presence";
 import { outdatedRooms } from "../room/outdated";
 import type { StatusView } from "../status/controller";
@@ -37,6 +39,7 @@ export interface PanelActions extends OnboardActions {
   setStayConnected: (on: boolean) => void | Promise<unknown>;
   repo?: () => string;
   tryNow?: () => void | Promise<unknown>;
+  noteHint?: NoteHint;
 }
 
 export type { TabId };
@@ -69,6 +72,8 @@ export interface PanelComments {
 export interface RateLimitNotice {
   retryAfterMs: number | null;
   until: number | null;
+  by?: PauseCause;
+  checkedAt?: number | null;
   tryAgain?: () => void | Promise<unknown>;
 }
 
@@ -79,6 +84,7 @@ export interface PanelTabs {
   subscribe: (listener: () => void) => () => void;
   rateLimit?: () => RateLimitNotice | null;
   stayBlocked?: () => boolean;
+  stepActive?: () => boolean;
 }
 
 function usePendingAction(): { pending: boolean; run: (fn: () => void | Promise<unknown>) => void } {
@@ -102,12 +108,15 @@ function usePendingAction(): { pending: boolean; run: (fn: () => void | Promise<
 }
 
 function rateLimitWords(notice: RateLimitNotice, now = Date.now()): string {
+  if (notice.by === "allowance") return allowancePauseWords(notice.checkedAt == null ? null : now - notice.checkedAt, now);
   const ms = notice.until !== null ? Math.max(0, notice.until - now) : (notice.retryAfterMs ?? 0);
+  const checked = lastCheckedSentence(notice.checkedAt == null ? null : now - notice.checkedAt, now);
+  const kept = `${checked === null ? "" : `${checked} `}Your changes are kept.`;
   if (ms >= 60_000) {
     const mins = Math.max(1, Math.round(ms / 60_000));
-    return `GitHub asked specgit to slow down. Trying again in about ${mins} min. Your changes are kept.`;
+    return `${slowedBy("github")}. Trying again in about ${mins} min. ${kept}`;
   }
-  return "GitHub asked specgit to slow down. Trying again in a moment. Your changes are kept.";
+  return `${slowedBy("github")}. Trying again in a moment. ${kept}`;
 }
 
 function RateLimitBanner({ notice, coldStart }: { notice: RateLimitNotice; coldStart: boolean }) {
@@ -116,6 +125,11 @@ function RateLimitBanner({ notice, coldStart }: { notice: RateLimitNotice; coldS
   useEffect(() => {
     const current = Date.now();
     setNow(current);
+    if (notice.by === "allowance") {
+      if (notice.checkedAt == null) return;
+      const ticking = window.setInterval(() => setNow(Date.now()), 15_000);
+      return () => window.clearInterval(ticking);
+    }
     if (notice.until === null || current >= notice.until) return;
     const timer = window.setInterval(() => {
       const next = Date.now();
@@ -123,7 +137,7 @@ function RateLimitBanner({ notice, coldStart }: { notice: RateLimitNotice; coldS
       if (notice.until !== null && next >= notice.until) window.clearInterval(timer);
     }, 1_000);
     return () => window.clearInterval(timer);
-  }, [notice.until, notice.retryAfterMs]);
+  }, [notice.until, notice.retryAfterMs, notice.by, notice.checkedAt]);
   return (
     <>
       <p class="specgit-said" role="status" data-testid="rate-limit-banner">
@@ -158,9 +172,15 @@ export function Panel({ model, actions, badges = NO_BADGES, comments }: { model:
   const own = useWatch(mine?.subscribe ?? NEVER, () => mine?.badges() ?? badges);
   const limited = useWatch(mine?.subscribe ?? NEVER, () => mine?.rateLimit?.() ?? null);
   const stayBlocked = useWatch(mine?.subscribe ?? NEVER, () => mine?.stayBlocked?.() ?? false);
+  const stepOpen = useWatch(mine?.subscribe ?? NEVER, () => mine?.stepActive?.() ?? false);
   const shown: TabBadges = { ...own, comments: { open } };
   const onboarding = useWatch(actions.onboarding?.subscribe ?? NEVER, () => actions.onboarding?.state() ?? IDLE);
   const seeing = usePendingAction();
+  const typingNow = useWatch(typing.subscribe, typing.is);
+  const hint = actions.noteHint;
+  useEffect(() => {
+    hint?.observe(state);
+  }, [hint, state]);
   if (!state.signedIn || !state.mapped) {
     return (
       <div class="specgit-panel">
@@ -180,13 +200,17 @@ export function Panel({ model, actions, badges = NO_BADGES, comments }: { model:
     );
   }
   const statusTab = tab === "status" ? mine?.contents({ state, actions }).status : null;
+  const showCameIn = tab === "status" && note !== null && cameIn !== null && !stepOpen;
+  const said = tab === "status" && (limited !== null || showCameIn);
+  const onPhoneComments = tab === "comments" && comments.env.phone;
   return (
-    <div class="specgit-panel">
-      <Header state={state} actions={actions} cardShowsPeople={tab === "status" && statusTab != null} stayBlocked={stayBlocked} />
+    <div class={`specgit-panel${onPhoneComments && typingNow ? " is-typing" : ""}`}>
+      <Header state={state} actions={actions} cardShowsPeople={tab === "status" && statusTab != null} stayBlocked={stayBlocked} folded={onPhoneComments} />
       <Tabs ids={ids} tab={tab} tabs={ALL_TABS} select={model.selectTab} badges={shown} />
-      <div class={`specgit-panel-body${statusTab ? " specgit-panel-body-status" : ""}`} role="tabpanel" id={`${ids}-panel`} aria-labelledby={`${ids}-tab-${tab}`}>
+      <div class={`specgit-panel-body${statusTab ? " specgit-panel-body-status" : ""}${said ? " specgit-panel-body-has-said" : ""}`} role="tabpanel" id={`${ids}-panel`} aria-labelledby={`${ids}-tab-${tab}`}>
+        {tab === "comments" ? <CommentsTab env={comments.env} path={note?.path ?? null} file={state.file?.kind} /> : statusTab}
         {tab === "status" && limited !== null && <RateLimitBanner notice={limited} coldStart={statusTab == null} />}
-        {tab === "status" && note !== null && cameIn !== null && (
+        {showCameIn && (
           <p class="specgit-said" role="status">
             <span>{cameInWords(cameIn)}</span>
             <span class="specgit-said-actions">
@@ -210,7 +234,6 @@ export function Panel({ model, actions, badges = NO_BADGES, comments }: { model:
             </span>
           </p>
         )}
-        {tab === "comments" ? <CommentsTab env={comments.env} path={note?.path ?? null} file={state.file?.kind} /> : statusTab}
       </div>
     </div>
   );
@@ -265,7 +288,7 @@ function NotLiveWhy({ status, actions, outdated }: { status: PanelState["status"
       return (
         <>
           <p class="specgit-hint" data-testid="not-live-why">{NOT_LIVE.full}</p>
-          <Retrying at={retryAt} disableUntil={retryAt} tryNow={actions.tryNow} />
+          {retryAt !== null && <Retrying at={retryAt} />}
         </>
       );
     case "timeout":
@@ -370,18 +393,18 @@ function effectiveStatusOf(state: PanelState): PanelState["status"] {
   return state.status?.phase === "locked" && state.status.why === "deleted" ? state.status : REMOTE_DELETED_STATUS;
 }
 
-function Header({ state, actions, cardShowsPeople, stayBlocked }: { state: PanelState; actions: PanelActions; cardShowsPeople: boolean; stayBlocked: boolean }) {
+function Header({ state, actions, cardShowsPeople, stayBlocked, folded }: { state: PanelState; actions: PanelActions; cardShowsPeople: boolean; stayBlocked: boolean; folded: boolean }) {
   const { note } = state;
   const effectiveStatus = effectiveStatusOf(state);
   const word = effectiveStatus ? wordFor(effectiveStatus) : "Local";
   const outdated = useWatch(outdatedRooms.subscribe, () => outdatedRooms.messageForNote(state.repo, state.folder, note?.path));
   return (
     <Top
-      repo={state.repo}
-      tools={<StayControl on={state.stay} set={actions.setStayConnected} disabled={stayBlocked} />}
+      repo={folded ? undefined : state.repo}
+      tools={folded ? undefined : <StayControl on={state.stay} set={actions.setStayConnected} disabled={stayBlocked} />}
       bar={note && <StatePill word={word} status={effectiveStatus} />}
     >
-      {note ? noteLines(state, actions, outdated, cardShowsPeople) : state.file ? <FileBlock file={state.file} actions={actions} /> : <NoNote elsewhere={state.elsewhere} repo={state.repo} folder={state.folder} />}
+      {note ? noteLines(state, actions, outdated, cardShowsPeople || folded) : state.file ? <FileBlock file={state.file} actions={actions} /> : <NoNote elsewhere={state.elsewhere} repo={state.repo} folder={state.folder} />}
     </Top>
   );
 }

@@ -85,8 +85,6 @@ function kindFromWords(words: string | undefined): OperationKind {
     case GROUP_BUSY_WORDS.resolve:
     case GROUP_BUSY_WORDS.check:
       return "group-settle";
-    case GROUP_BUSY_WORDS.abandon:
-      return "stop-review";
     case "Proposing…":
       return "propose";
     default:

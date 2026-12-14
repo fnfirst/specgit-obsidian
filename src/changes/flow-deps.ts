@@ -18,6 +18,7 @@ import type { SentRecord } from "./sent-memory";
 export interface Point {
   icon: string;
   text: string;
+  details?: readonly string[];
 }
 
 export interface DialogWords {
@@ -31,15 +32,15 @@ export function dialogText({ description, points, note }: DialogWords): string {
 }
 
 export interface Dialogs {
-  confirm(options: { title: string; confirmLabel: string; cancelLabel?: string; destructive?: boolean } & DialogWords): Promise<boolean>;
+  confirm(options: { title: string; confirmLabel: string; cancelLabel?: string; destructive?: boolean; signal?: AbortSignal } & DialogWords): Promise<boolean>;
   choose(options: { title: string; confirmLabel: string; cancelLabel: string } & DialogWords): Promise<boolean | null>;
   alert(options: { title: string; href?: string | null; hrefLabel?: string } & DialogWords): Promise<void>;
   publishLimit?(options: { detail: PublishLimitDetail; waitingReviews?: number }): Promise<void>;
   planLimit?(options: { detail: PlanLimitDetail }): Promise<void>;
   toast(title: string, description?: string): void;
   toastWithAction?(title: string, description: string | undefined, label: string, run: () => void): void;
-  askNote(options: { title: string; description: string; label: string; placeholder: string; confirmLabel: string; required: string }): Promise<string | null>;
-  pickReviewer(candidates: readonly Reviewer[], description: string): Promise<Reviewer | null>;
+  askNote(options: { title: string; description: string; label: string; placeholder: string; confirmLabel: string; required: string; signal?: AbortSignal }): Promise<string | null>;
+  pickReviewer(candidates: readonly Reviewer[], description: string, options?: { title?: string; actionLabel?: string }): Promise<Reviewer | null>;
 }
 
 export interface AttachmentQuery {
@@ -89,13 +90,19 @@ export interface FlowDeps {
   deletedAt?(path: string): number | null;
   restored?(path: string): void;
   conflictResolved?(path: string, head?: string): void;
+  chose?(doc: DocumentRef, mine: string, resolved: string): () => void;
   publishedBranch: string;
   budget?: () => Budget;
   deleteCloseDelayMs?: number;
   scheduleTimer?: (fn: () => void, ms: number) => () => void;
   notifyDeleteWithUndo?: (message: string, label: string, run: () => void) => NoticeHandle;
+  showProgress?: (message: string) => { set(message: string): void; hide(): void };
+  keepRoom?: (doc: DocumentRef) => void;
+  settleText?: (path: string) => Promise<void>;
   liveText?: (path: string) => string | null;
   openNote?: (path: string) => void;
   onSavedHeld?: (path: string) => void;
   isPausedOffline?: (path: string) => boolean;
+  activePath?: () => string | null;
+  onActivePathChange?: (listener: (path: string | null) => void) => () => void;
 }

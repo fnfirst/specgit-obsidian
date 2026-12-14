@@ -4,6 +4,7 @@ import { isValidCanvas } from "../disk/structured-merge";
 import { wordDiff } from "../disk/word-diff";
 import { type Choice, type Conflict, chosen, isConflict, type Region, resolved, type Shown } from "../disk/regions";
 import type { ReviewFormat, ReviewSide, Settle } from "../editor/services";
+import { keepAboveKeyboard } from "../phone/above-keyboard";
 import { MERGE, type MergeKeep } from "../shared/review-flow/merge-copy";
 import { ReviewShell, ShownList, Side, Unchanged } from "./parts";
 import { INVALID_BASE_YAML, INVALID_CANVAS_JSON, MERGED_REVIEW } from "./words";
@@ -149,8 +150,8 @@ export function ConflictReview(props: ConflictReviewProps) {
     const index = conflicts.indexOf(region);
     return <Card key={at} number={index + 1} total={total} conflict={region} choice={choices[index]} pick={(choice) => pick(index, choice)} words={words} rule={rule} />;
   });
-  const intro = total > 0 ? (props.fromBase ? MERGE.intro(words.theirs, rule.noun, total) : words.unknown) : props.merged ? MERGED_REVIEW.intro : null;
-  const clean = total === 0 && !props.merged ? { title: MERGE.clean.title, body: MERGE.clean.body(words.theirs, rule.noun) } : null;
+  const intro = total > 0 ? (props.fromBase ? MERGE.intro(words.theirs, total) : words.unknown) : props.merged ? MERGED_REVIEW.intro : null;
+  const clean = total === 0 && !props.merged ? { title: MERGE.clean.title, body: MERGE.clean.body(words.theirs) } : null;
   const extraProgress =
     text !== null ? (
       <button type="button" class="specgit-button is-link" aria-expanded={preview} onClick={() => setPreview(!preview)}>
@@ -175,7 +176,7 @@ export function ConflictReview(props: ConflictReviewProps) {
       onApply={apply}
       afterBody={afterBody}
     >
-      {total === 0 && props.merged ? <ShownList shown={props.merged} words={MERGED_WORDS} /> : body}
+      {total === 0 && props.merged ? <ShownList shown={props.merged} words={MERGED_WORDS} marked /> : body}
     </ReviewShell>
   );
 }
@@ -222,6 +223,7 @@ function Card({ number, total, conflict, choice, pick, words, rule }: CardProps)
           aria-label={MERGE.editAria}
           value={choice.edited}
           onInput={(event) => pick({ edited: event.currentTarget.value })}
+          onFocus={(event) => keepAboveKeyboard(event.currentTarget, { dock: event.currentTarget.closest(".specgit-review")?.querySelector<HTMLElement>(".specgit-review-footer") })}
         />
       )}
     </section>

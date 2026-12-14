@@ -1,0 +1,65 @@
+@container sp (max-width: 380px) {
+  .sp-root .sp-line {
+    gap: 6px;
+  }
+  .sp-root .sp-edge {
+    width: 28px;
+  }
+  .sp-root .sp-edge .sp-when {
+    display: none;
+  }
+}
+@container sp (max-width: 360px) {
+  .sp-row .sp-pill-doing {
+    display: inline-flex;
+    align-items: center;
+  }
+}
+@container sp (max-width: 339px) {
+  .sp-group-row .sp-pill:not(.sp-doing),
+  .sp-row-one .sp-pill:not(.sp-doing) {
+    width: 10px;
+    height: 10px;
+    padding: 0;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--pill) 70%, var(--sp-fg));
+    font-size: 0;
+    line-height: 0;
+  }
+  .sp-group-row .sp-pill:not(.sp-doing)::after,
+  .sp-row-one .sp-pill:not(.sp-doing)::after {
+    content: "";
+    position: absolute;
+    inset: -7px;
+    z-index: 1;
+  }
+  .sp-group-row .sp-pill-step::before,
+  .sp-row-one .sp-pill-step::before {
+    display: none;
+  }
+  .sp-pinned-here {
+    flex-wrap: wrap;
+  }
+  .sp-pinned-here > .sp-live-btn {
+    flex-basis: 100%;
+    width: 100%;
+  }
+}
+@container sp (max-width: 299px) {
+  .sp-row .sp-pill-doing {
+    padding-inline: 5px;
+  }
+  .sp-line-doing .sp-who,
+  .sp-line-doing .sp-live-names,
+  .sp-line-doing .sp-group-count {
+    display: none;
+  }
+}
+@container sp (max-width: 239px) {
+  .sp-group-row .sp-who,
+  .sp-group-row .sp-live-names,
+  .sp-row-one .sp-who,
+  .sp-row-one .sp-live-names {
+    display: none;
+  }
+}

@@ -151,6 +151,7 @@ export class CaretLayer {
       () => this.names.stop(),
     );
     this.decorations = this.draw();
+    this.measureFlags();
   }
 
   listen(listener: (peers: readonly PeerCaret[]) => void): () => void {
@@ -165,12 +166,48 @@ export class CaretLayer {
         held.to = update.changes.mapPos(held.to);
       }
     }
-    if (update.docChanged || update.transactions.some((transaction) => transaction.effects.some((effect) => effect.is(redrawCarets)))) {
+    const redrawn = update.docChanged || update.transactions.some((transaction) => transaction.effects.some((effect) => effect.is(redrawCarets)));
+    if (redrawn) {
       this.decorations = this.draw();
       this.listeners.forEach((listener) => listener(this.peers));
     }
     this.publish();
     this.names.redrawn();
+    if (redrawn || update.geometryChanged || update.viewportChanged) this.measureFlags();
+  }
+
+  private measureFlags(): void {
+    if (this.peers.length === 0) return;
+    this.view.requestMeasure({
+      key: this,
+      read: () => {
+        const scroller = this.view.scrollDOM.getBoundingClientRect();
+        const hasWidth = scroller.right > scroller.left;
+        const hasHeight = scroller.bottom > scroller.top;
+        if (!hasWidth && !hasHeight) return [] as Array<{ flag: HTMLElement; flipX: boolean; flipY: boolean }>;
+        const out: Array<{ flag: HTMLElement; flipX: boolean; flipY: boolean }> = [];
+        for (const caret of this.view.contentDOM.querySelectorAll<HTMLElement>(".specgit-caret")) {
+          const flag = caret.querySelector<HTMLElement>(".specgit-caret-flag");
+          if (!flag) continue;
+          const caretRect = caret.getBoundingClientRect();
+          const flagRect = flag.getBoundingClientRect();
+          const width = flagRect.width || flag.offsetWidth;
+          const height = flagRect.height || flag.offsetHeight;
+          const wasFlipX = flag.classList.contains("specgit-caret-flag-flip-x");
+          const wasFlipY = flag.classList.contains("specgit-caret-flag-flip-y");
+          const flipX = hasWidth && (wasFlipX ? caretRect.right + width + 12 > scroller.right : flagRect.right > scroller.right);
+          const flipY = hasHeight && (wasFlipY ? caretRect.top - height - 8 < scroller.top : flagRect.top < scroller.top);
+          out.push({ flag, flipX, flipY });
+        }
+        return out;
+      },
+      write: (results) => {
+        for (const { flag, flipX, flipY } of results) {
+          flag.classList.toggle("specgit-caret-flag-flip-x", flipX);
+          flag.classList.toggle("specgit-caret-flag-flip-y", flipY);
+        }
+      },
+    });
   }
 
   destroy(): void {

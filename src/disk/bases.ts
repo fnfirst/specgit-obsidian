@@ -65,6 +65,15 @@ export class BaseStore {
     }
   }
 
+  intact(path: string): boolean {
+    if (this.pendingForgets.has(path)) return false;
+    try {
+      return readRecord(this.state.load(noteKey(path)), path) !== null;
+    } catch {
+      return false;
+    }
+  }
+
   read(path: string): BaseRead {
     if (this.pendingForgets.has(path)) return { status: "none" };
     let stored: unknown;

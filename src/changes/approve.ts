@@ -15,6 +15,7 @@ import {
   outcomeLine,
   type PrInfo,
 } from "../shared/review-flow";
+import { watchActiveNote } from "./active-abort";
 import type { Dialogs, FlowDeps } from "./flow-deps";
 import { failure } from "./flow-helpers";
 import type { ChangeRow, Doing } from "./model";
@@ -32,40 +33,59 @@ export interface ApproveHost {
 export class ApproveFlows {
   constructor(private readonly host: ApproveHost) {}
 
-  async approve(asked: readonly ChangeRow[]): Promise<ItemOutcome[]> {
-    const rows = await this.host.readUnits(asked);
-    if (rows.length === 0) return [];
-    const words = this.confirmWords(rows);
-    const paths = this.pathsOf(rows);
-    const ok = await withModalConfirm(
-      this.host.deps.model.operations,
-      { kind: "approve", scope: rows.some((row) => row.group !== undefined) ? "group" : "note", entities: this.entitiesOf(rows, paths) },
-      () => this.host.deps.dialogs.confirm({ title: words.title, description: words.description, confirmLabel: words.confirm }),
-      false,
-    );
-    if (!ok) return [];
+  async approve(asked: readonly ChangeRow[], options: { document?: boolean } = {}): Promise<ItemOutcome[]> {
+    const expectedPath = this.host.deps.activePath?.() ?? (asked.length === 1 ? asked[0]!.change.path : null);
+    const guard = options.document === true ? watchActiveNote(this.host.deps, expectedPath) : null;
+    let rows: ChangeRow[];
+    let ok: boolean;
+    let paths: string[];
+    try {
+      rows = await this.host.readUnits(asked);
+      if (rows.length === 0 || guard?.stale()) return [];
+      const words = this.confirmWords(rows);
+      paths = this.pathsOf(rows);
+      ok = await withModalConfirm(
+        this.host.deps.model.operations,
+        { kind: "approve", scope: rows.some((row) => row.group !== undefined) ? "group" : "note", entities: this.entitiesOf(rows, paths) },
+        () => this.host.deps.dialogs.confirm({ title: words.title, description: words.description, confirmLabel: words.confirm, ...(guard ? { signal: guard.signal } : {}) }),
+        false,
+      );
+      if (!ok || guard?.stale()) return [];
+    } finally {
+      guard?.stop();
+    }
     return this.host.busy(() => this.each(rows, "approve", undefined, APPROVE_FAILED), { words: BUSY_WORDS.approve, paths, kind: "approve" });
   }
 
-  async askForChanges(asked: readonly ChangeRow[]): Promise<ItemOutcome[]> {
-    const rows = await this.host.readUnits(asked);
-    if (rows.length === 0) return [];
-    const paths = this.pathsOf(rows);
-    const note = await withModalConfirm(
-      this.host.deps.model.operations,
-      { kind: "ask-changes", scope: rows.some((row) => row.group !== undefined) ? "group" : "note", entities: this.entitiesOf(rows, paths) },
-      () =>
-        this.host.deps.dialogs.askNote({
-          title: ASK_CHANGES_PROMPT.title,
-          description: ASK_CHANGES_PROMPT.description,
-          label: ASK_CHANGES_PROMPT.label,
-          placeholder: ASK_CHANGES_PROMPT.placeholder,
-          confirmLabel: ASK_CHANGES_PROMPT.confirm,
-          required: ASK_CHANGES_PROMPT.required,
-        }),
-      null,
-    );
-    if (note === null) return [];
+  async askForChanges(asked: readonly ChangeRow[], options: { document?: boolean } = {}): Promise<ItemOutcome[]> {
+    const expectedPath = this.host.deps.activePath?.() ?? (asked.length === 1 ? asked[0]!.change.path : null);
+    const guard = options.document === true ? watchActiveNote(this.host.deps, expectedPath) : null;
+    let rows: ChangeRow[];
+    let note: string | null;
+    let paths: string[];
+    try {
+      rows = await this.host.readUnits(asked);
+      if (rows.length === 0 || guard?.stale()) return [];
+      paths = this.pathsOf(rows);
+      note = await withModalConfirm(
+        this.host.deps.model.operations,
+        { kind: "ask-changes", scope: rows.some((row) => row.group !== undefined) ? "group" : "note", entities: this.entitiesOf(rows, paths) },
+        () =>
+          this.host.deps.dialogs.askNote({
+            title: ASK_CHANGES_PROMPT.title,
+            description: ASK_CHANGES_PROMPT.description,
+            label: ASK_CHANGES_PROMPT.label,
+            placeholder: ASK_CHANGES_PROMPT.placeholder,
+            confirmLabel: ASK_CHANGES_PROMPT.confirm,
+            required: ASK_CHANGES_PROMPT.required,
+            ...(guard ? { signal: guard.signal } : {}),
+          }),
+        null,
+      );
+      if (note === null || guard?.stale()) return [];
+    } finally {
+      guard?.stop();
+    }
     return this.host.busy(() => this.each(rows, "request_changes", note, ASK_CHANGES_FAILED), { words: BUSY_WORDS["ask-changes"], paths });
   }
 
@@ -83,7 +103,8 @@ export class ApproveFlows {
 
   private confirmWords(rows: readonly ChangeRow[]): { title: string; description: string; confirm: string } {
     const one = rows[0]!;
-    const asking = approveConfirm(rows.length, "note", rows.length === 1 && this.autoMerges(one));
+    const targetName = rows.length === 1 && !one.group ? noteName(one.change.path) : undefined;
+    const asking = approveConfirm(rows.length, "note", rows.length === 1 && this.autoMerges(one), targetName);
     if (rows.length === 1 && one.group) return { ...groupApproveWords({ name: one.group.overview.name, files: one.group.files.length }), confirm: asking.confirm };
     return asking;
   }

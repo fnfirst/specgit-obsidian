@@ -16,6 +16,7 @@ import type { NotePhase, StatusBoard } from "../status";
 import { addNoteCommands } from "./commands";
 import type { Connections } from "./connections";
 import { NoteFlows } from "./flow";
+import { pressedControl } from "./press";
 
 export interface ConnectDeps {
   placeOf: (path: string) => Place;
@@ -57,6 +58,10 @@ export async function ensureOpen(plugin: Plugin, path: string): Promise<void> {
   if (shows) return shows.loadIfDeferred();
   const file = vault.getFileByPath(path);
   if (file) await workspace.getLeaf("tab").openFile(file);
+}
+
+export function connectPressed(connections: Connections, doc: DocumentRef): void {
+  connections.choose(doc, true, true, pressedControl());
 }
 
 export function setUpConnect(plugin: Plugin, deps: ConnectDeps): PanelHandle {
@@ -154,6 +159,6 @@ export function setUpConnect(plugin: Plugin, deps: ConnectDeps): PanelHandle {
   );
   panelModel = panel.model;
   plugin.register(deps.account.onChange(() => panel.model.update()));
-  addNoteCommands(plugin, { openNote: noteOpen, placeOf: deps.placeOf, status: deps.status, flows });
+  addNoteCommands(plugin, { openNote: noteOpen, placeOf: deps.placeOf, status: deps.status, flows, stayConnected: deps.stayConnected });
   return panel;
 }

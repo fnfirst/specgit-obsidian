@@ -1,7 +1,7 @@
 import { docKey, noteName } from "../mapping";
 import type { StepResult } from "../review/review-api";
 import { STOP_REVIEW } from "../review/words";
-import { abandonGroupConfirm, unitKey } from "../shared/review-flow";
+import { CLOSE_DRAFT, closeDraftConfirm, unitKey } from "../shared/review-flow";
 import { withModalConfirm } from "../status/op-wiring";
 import type { Dialogs, FlowDeps } from "./flow-deps";
 import { failure, REVIEW_UNCHECKED, REVIEW_UNCHECKED_TITLE } from "./flow-helpers";
@@ -32,18 +32,12 @@ export class StopReview {
     const shown = new Map(files.map((row) => [row.change.path, row.entry?.prNumber ?? null]));
     const moved = rows.filter((row) => row.entry === null || row.entry.prNumber !== shown.get(row.change.path));
     if (moved.length > 0) return this.host.alert({ title: STOP_REVIEW.moved.title, description: moved.length === 1 ? STOP_REVIEW.moved.one(noteName(moved[0]!.change.path)) : STOP_REVIEW.moved.many });
-    const one = rows.length === 1;
     const paths = rows.map((row) => row.change.path);
+    const title = rows.length === 1 ? closeDraftConfirm(noteName(rows[0]!.change.path)).title : STOP_REVIEW.title;
     const ok = await withModalConfirm(
       model.operations,
       { kind: "stop-review", scope: "note", entities: paths },
-      () =>
-        deps.dialogs.confirm({
-          title: one ? STOP_REVIEW.title(noteName(rows[0]!.change.path)) : STOP_REVIEW.titleMany(rows.length),
-          points: one ? STOP_REVIEW.points : STOP_REVIEW.pointsMany,
-          confirmLabel: one ? STOP_REVIEW.confirm : STOP_REVIEW.confirmMany(rows.length),
-          destructive: true,
-        }),
+      () => deps.dialogs.confirm({ title, description: STOP_REVIEW.description, confirmLabel: STOP_REVIEW.confirm, destructive: true }),
       false,
     );
     if (!ok) return;
@@ -59,7 +53,7 @@ export class StopReview {
           const failed = await this.close(row, bases.get(row.change.path)!);
           if (failed) return this.host.alert({ title: STOP_REVIEW.failed, description: failure(failed, STOP_REVIEW.failed) });
         }
-        deps.dialogs.toast(STOP_REVIEW.done.title, STOP_REVIEW.done.description);
+        deps.dialogs.toast(STOP_REVIEW.done);
       },
       { words: STOP_REVIEW.busy, paths: rows.map((row) => row.change.path), opKind: "stop-review" },
     );
@@ -70,11 +64,11 @@ export class StopReview {
     const info = group.group;
     if (!info) return;
     const { id, overview, files, members } = info;
-    const words = abandonGroupConfirm(overview.name, files.length, "note");
+    const words = CLOSE_DRAFT.forCount(files.length);
     const ok = await withModalConfirm(
       model.operations,
       { kind: "stop-review", scope: "group", entities: [`g:${id}`, ...files.map((file) => file.path)] },
-      () => deps.dialogs.confirm({ title: words.title, description: words.description, confirmLabel: words.confirm, destructive: true }),
+      () => deps.dialogs.confirm({ title: words.title, description: CLOSE_DRAFT.bodyGroup(overview.name), confirmLabel: words.confirm, destructive: true }),
       false,
     );
     if (!ok) return;
@@ -128,7 +122,7 @@ export class StopReview {
           model.learn(row.change.path, { reviewBranch: null, pr: null });
         }
         void model.refresh({ fresh: true });
-        deps.dialogs.toast(STOP_REVIEW.done.title, STOP_REVIEW.done.description);
+        deps.dialogs.toast(words.done);
       },
       { words: STOP_REVIEW.busy, paths: files.map((file) => file.path), groupId: `g:${id}`, opKind: "stop-review" },
     );

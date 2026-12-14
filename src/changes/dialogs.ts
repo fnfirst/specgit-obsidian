@@ -3,6 +3,7 @@ import { h, render } from "preact";
 import { buttonRow, SpecgitModal } from "../brand/modal";
 import { openExternalUrl, plansPageUrl, publishCopyUrl, publishUpgradeUrl, safeExternalUrl, safeRelativeBillingPath, serverBaseFromUrl } from "../links";
 import { Face } from "../people/face";
+import { keepAboveKeyboard } from "../phone/above-keyboard";
 import type { Reviewer } from "../review/review-api";
 import { showNotice, showNoticeWithAction } from "../notices";
 import { noticeText } from "../review/words";
@@ -41,25 +42,35 @@ class AskModal extends SpecgitModal {
   ) {
     super(app);
     this.setTitle(options.title);
+    this.modalEl.addClass("has-sticky-footer");
     this.modalEl.setAttribute("role", options.alertOnly ? "alertdialog" : "dialog");
   }
 
   override onOpen(): void {
     const { options } = this;
     ignoreEarlyBackdropPresses(this.containerEl);
-    if (options.description) this.contentEl.createEl("p", { text: options.description, cls: "specgit-dialog-text" });
+    const body = this.contentEl.createDiv({ cls: "specgit-modal-body" });
+    if (options.description) body.createEl("p", { text: options.description, cls: "specgit-dialog-text" });
     if (options.points?.length) {
-      const list = this.contentEl.createEl("ul", { cls: "specgit-dialog-points" });
+      const list = body.createEl("ul", { cls: "specgit-dialog-points" });
       for (const point of options.points) {
         const line = list.createEl("li");
         setIcon(line.createSpan({ cls: "specgit-dialog-point-icon" }), point.icon);
-        line.createSpan({ text: point.text });
+        if (point.details?.length) {
+          const details = line.createEl("details", { cls: "specgit-dialog-details" });
+          details.createEl("summary", { text: point.text });
+          const nested = details.createEl("ul", { cls: "specgit-dialog-details-list" });
+          for (const item of point.details) nested.createEl("li", { text: item });
+        } else {
+          line.createSpan({ text: point.text });
+        }
       }
     }
-    if (options.note) this.contentEl.createEl("p", { text: options.note, cls: "specgit-dialog-note" });
+    if (options.note) body.createEl("p", { text: options.note, cls: "specgit-dialog-note" });
     const safeHref = options.href ? safeExternalUrl(options.href, options.server) : null;
-    if (safeHref !== null) this.contentEl.createEl("a", { text: options.hrefLabel ?? "Open", cls: "specgit-dialog-link", attr: { href: safeHref, rel: "noopener noreferrer" } });
-    const row = buttonRow(this.contentEl);
+    if (safeHref !== null) body.createEl("a", { text: options.hrefLabel ?? "Open", cls: "specgit-dialog-link", attr: { href: safeHref, rel: "noopener noreferrer" } });
+    const footer = this.contentEl.createDiv({ cls: "specgit-modal-footer" });
+    const row = buttonRow(footer);
     const { reportThis } = options;
     if (reportThis) {
       row.addButton((button) => {
@@ -508,32 +519,53 @@ class ReviewerModal extends SpecgitModal {
     private readonly candidates: readonly Reviewer[],
     private readonly description: string,
     private readonly done: (reviewer: Reviewer | null) => void,
+    private readonly options?: { title?: string; actionLabel?: string },
   ) {
     super(app);
-    this.setTitle("Ask for review");
+    this.setTitle(options?.title ?? "Ask for review");
+    this.modalEl.addClass("has-sticky-footer");
   }
 
   override onOpen(): void {
     const { contentEl } = this;
-    contentEl.createEl("p", { text: this.description });
+    const actionLabel = this.options?.actionLabel ?? "Ask";
+    const body = contentEl.createDiv({ cls: "specgit-modal-body" });
+    body.createEl("p", { text: this.description });
     for (const reviewer of this.candidates) {
-      const row = new Setting(contentEl).setName(reviewer.login).addButton((button) => button.setButtonText("Ask").onClick(() => this.choose(reviewer)));
+      const displayName = reviewer.name?.trim() || "";
+      const hasDisplay = displayName !== "" && displayName.toLowerCase() !== reviewer.login.toLowerCase();
+      const row = new Setting(body)
+        .setName(hasDisplay ? displayName : reviewer.login)
+        .addButton((button) => button.setButtonText(actionLabel).onClick(() => this.choose(reviewer)));
+      if (hasDisplay) row.setDesc(`@${reviewer.login}`);
+      row.settingEl.addClass("specgit-reviewer-row");
       row.nameEl.classList.add("specgit-reviewer-name");
       const face = row.nameEl.createSpan();
       row.nameEl.prepend(face);
-      render(h(Face, { src: reviewer.avatarUrl, name: reviewer.login }), face);
+      render(h(Face, { src: reviewer.avatarUrl, name: hasDisplay ? displayName : reviewer.login }), face);
     }
-    const error = contentEl.createEl("p", { cls: "specgit-dialog-error" });
+    const error = body.createEl("p", { cls: "specgit-dialog-error" });
     let typed = "";
-    new Setting(contentEl)
+    new Setting(body)
       .setName(this.candidates.length ? "Or type a GitHub username" : "Their GitHub username")
-      .addText((text) => text.setPlaceholder("Username").onChange((value) => (typed = value.trim())))
+      .addText((text) => {
+        text.setPlaceholder("Username").onChange((value) => (typed = value.trim()));
+        text.inputEl.setAttribute("autocapitalize", "none");
+        text.inputEl.setAttribute("autocorrect", "off");
+        text.inputEl.setAttribute("spellcheck", "false");
+        text.inputEl.addEventListener("focus", () => keepAboveKeyboard(text.inputEl, { reach: text.inputEl.closest(".setting-item") }));
+      })
       .addButton((button) =>
         button.setButtonText("OK").setCta().onClick(() => {
           if (!LOGIN.test(typed)) error.setText(NOT_A_LOGIN);
           else this.choose({ login: typed, avatarUrl: null });
         }),
       );
+    const footer = contentEl.createDiv({ cls: "specgit-modal-footer" });
+    buttonRow(footer).addButton((button) => {
+      button.setButtonText("Cancel").onClick(() => this.close());
+      button.buttonEl.addClass("mod-cancel");
+    });
   }
 
   private choose(reviewer: Reviewer): void {
@@ -555,7 +587,21 @@ export function obsidianDialogs(
 ): Dialogs {
   const currentServer = (): string | undefined => server?.();
   return {
-    confirm: (options) => new Promise((resolve) => new AskModal(app, { ...options, server: currentServer() }, (answer) => resolve(answer === "confirm")).open()),
+    confirm: (options) =>
+      new Promise((resolve) => {
+        const { signal, ...rest } = options;
+        if (signal?.aborted) {
+          resolve(false);
+          return;
+        }
+        const modal = new AskModal(app, { ...rest, server: currentServer() }, (answer) => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(answer === "confirm");
+        });
+        const onAbort = (): void => modal.close();
+        signal?.addEventListener("abort", onAbort, { once: true });
+        modal.open();
+      }),
     choose: (options) => new Promise((resolve) => new AskModal(app, { ...options, server: currentServer() }, (answer) => resolve(answer === "closed" ? null : answer === "confirm")).open()),
     alert: (options) =>
       new Promise((resolve) => {
@@ -565,7 +611,21 @@ export function obsidianDialogs(
     planLimit: (options) => new Promise((resolve) => new PlanLimitModal(app, options, currentServer(), onUpgradeOpened, resolve).open()),
     toast: (title, description) => showNotice(noticeText(title, description)),
     toastWithAction: (title, description, label, run) => void showNoticeWithAction(noticeText(title, description), label, run, true),
-    askNote: (options) => new Promise((resolve) => new NoteModal(app, options, resolve).open()),
-    pickReviewer: (candidates, description) => new Promise((resolve) => new ReviewerModal(app, candidates, description, resolve).open()),
+    askNote: (options) =>
+      new Promise((resolve) => {
+        const { signal, ...rest } = options;
+        if (signal?.aborted) {
+          resolve(null);
+          return;
+        }
+        const modal = new NoteModal(app, rest, (note) => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(note);
+        });
+        const onAbort = (): void => modal.close();
+        signal?.addEventListener("abort", onAbort, { once: true });
+        modal.open();
+      }),
+    pickReviewer: (candidates, description, options) => new Promise((resolve) => new ReviewerModal(app, candidates, description, resolve, options).open()),
   };
 }

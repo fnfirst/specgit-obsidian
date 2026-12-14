@@ -1,6 +1,8 @@
 import { anonymousDisplayName } from "./dog-names";
 import { GROUP_BUSY_WORDS } from "./group-words";
-import { BUSY_WORDS, openCommentsWarning, PUBLISH_ONLY_THIS, SUBMIT_ONLY_THIS } from "./lifecycle-copy";
+import { BUSY_WORDS, CLOSE_DRAFT, DISCARD_DRAFT, openCommentsWarning, PUBLISH_ONLY_THIS, SUBMIT_ONLY_THIS } from "./lifecycle-copy";
+import { CONFLICTS_NAME } from "./merge-copy";
+import { ALLOWANCE_PAUSE_WORDS, type PauseCause } from "./pause-copy";
 
 export const STATUS_PILL_STATES = ["edited", "draft", "in-review", "changes-requested", "ready", "out-of-date", "held", "offline", "published", "changed-in-both", "deleted"] as const;
 export type StatusPillState = (typeof STATUS_PILL_STATES)[number];
@@ -15,7 +17,7 @@ export const STATUS_PILL_WORDS = {
   held: "Needs attention",
   offline: "Offline",
   published: "Published",
-  "changed-in-both": "Changed in both",
+  "changed-in-both": CONFLICTS_NAME,
   deleted: "Deleted",
 } as const satisfies Record<StatusPillState, string>;
 
@@ -71,7 +73,7 @@ export const STATUS_CHIPS = {
   live: "Live",
   approve: "To approve",
   publish: "To publish",
-  drafts: "Drafts",
+  drafts: "My drafts",
   others: "With others",
 } as const;
 export const STATUS_COUNTS_LOADING = "Still loading.";
@@ -102,7 +104,12 @@ export const STATUS_NO_STEP = {
   nothingToSend: { name: "No step right now", line: "There's nothing to submit or publish here." },
 } as const;
 
-export const statusHere = (logins: readonly string[]): string => `${statusWho(logins)} ${logins.length > 1 ? "are" : "is"} here`;
+export const statusHere = (logins: readonly string[]): string => {
+  const shown = logins.map(anonymousDisplayName);
+  if (shown.length <= 2) return `${statusWho(logins)} ${shown.length > 1 ? "are" : "is"} here`;
+  const rest = shown.length - 2;
+  return `${shown[0]}, ${shown[1]}, and ${rest} ${rest === 1 ? "other" : "others"} are here`;
+};
 
 export const STATUS_CARD = {
   connect: "Connect Live",
@@ -113,6 +120,17 @@ export const STATUS_CARD = {
   openInSpecgit: "Open in specgit",
   copyLink: "Copy link",
   viewOnGitHub: "View on GitHub",
+} as const;
+
+export const STATUS_NOTE_HINT = {
+  local: "Local keeps your edits in this vault, and Live lets others see them as you type.",
+  connecting: "Your edits stay in this vault until this note is live.",
+  live: "This note is live, so everyone editing it sees your changes as you type.",
+  close: "Got it",
+  stay: {
+    name: "Stay connected",
+    what: "Saves your edits for review as you go, and brings in other people's.",
+  },
 } as const;
 
 export const statusPeopleHere = (count: number): string => `${count} ${count === 1 ? "person" : "people"} here`;
@@ -136,6 +154,7 @@ export const statusShowMore = (count: number): string => `Show ${count} more`;
 export const statusNewRows = (count: number): string => `${count} new`;
 export const statusGroupCount = (count: number, noun: StatusNoun): string => counted(count, noun);
 export const statusGroupMark = (count: number): string => `· ${count}`;
+export const statusPinnedGroup = (name: string, files: number): string => `In ${name} · ${files}`;
 const GROUP_NAME_MAX = 28;
 export const statusGroupSubmit = (name: string): string => `Submit ${name.length <= GROUP_NAME_MAX ? name : name.slice(0, GROUP_NAME_MAX - 1).trimEnd()}…`;
 export const STATUS_GROUP_MEMBER_DELETED = "Deleted here, still in group";
@@ -230,6 +249,16 @@ export const STATUS_RESOLVE = {
   },
 } as const;
 
+export interface StatusDraftEnd {
+  one: string;
+  group: string;
+  review?: string;
+}
+export const STATUS_DRAFT_END = {
+  web: { one: DISCARD_DRAFT.item, group: DISCARD_DRAFT.itemMany },
+  plugin: { one: CLOSE_DRAFT.item, group: CLOSE_DRAFT.itemMany, review: "Stop the review…" },
+} as const satisfies Record<string, StatusDraftEnd>;
+
 export const STATUS_ROW_MENU = {
   open: "Open",
   "show-changes": "Show changes",
@@ -239,7 +268,7 @@ export const STATUS_ROW_MENU = {
   "publish-only": PUBLISH_ONLY_THIS,
   "add-reviewer": "Add reviewer…",
   "move-back": "Move back to draft",
-  "stop-review": "Stop the review…",
+  "stop-review": STATUS_DRAFT_END.web.one,
   discard: "Discard my changes…",
   "view-on-github": "View on GitHub",
   "bring-in": "Bring into this vault",
@@ -253,7 +282,7 @@ export const STATUS_GROUP_MENU = {
   "publish-only": PUBLISH_ONLY_THIS,
   "add-reviewer": "Add reviewer…",
   "move-back": "Move back to draft",
-  "stop-review": "Stop the review…",
+  "stop-review": STATUS_DRAFT_END.web.group,
   "view-on-github": "View on GitHub",
 } as const;
 export type StatusGroupMenuItem = keyof typeof STATUS_GROUP_MENU;
@@ -292,7 +321,10 @@ export const STATUS_SEPARATE = {
 } as const;
 
 export const STATUS_SUBMIT_STEP = {
-  title: (count: number, noun: StatusNoun): string => `Submit ${counted(count, noun)}`,
+  title: (count: number, noun: StatusNoun, groupName?: string): string =>
+    typeof groupName === "string" && groupName.trim() !== ""
+      ? `Submit ${groupName.trim()} (${counted(count, noun)})`
+      : `Submit ${counted(count, noun)}`,
   reviewers: "Reviewers",
   add: "+ Add",
   remove: (login: string): string => `Don't ask ${login}`,
@@ -304,6 +336,7 @@ export const statusOpenComments = (comments: number, documents: number, noun: St
 
 export const STATUS_PINNED = {
   showChanges: "Show changes",
+  showChangesModal: "Show changes…",
   add: "+ Add",
   catchUp: "Catch up",
   askChanges: "Ask for changes…",
@@ -319,7 +352,8 @@ export const ACCESS_LOST_WORDS = "You no longer have access to this repository o
 export const ACCESS_LOST_CODE = "access_lost";
 export const STATUS_SLOW = "Still waiting for GitHub. It's slower than usual.";
 export const STATUS_RATE_LIMITED = "GitHub asked specgit to slow down. Status will refresh in a moment.";
-export const statusRateLimited = (retryAfterMs?: number | null): string => {
+export const statusRateLimited = (retryAfterMs?: number | null, cause: PauseCause = "github"): string => {
+  if (cause === "allowance") return ALLOWANCE_PAUSE_WORDS;
   if (typeof retryAfterMs !== "number" || !Number.isFinite(retryAfterMs) || retryAfterMs < 60_000) return STATUS_RATE_LIMITED;
   const mins = Math.max(1, Math.round(retryAfterMs / 60_000));
   return `GitHub asked specgit to slow down. Status will refresh in about ${mins} min.`;
@@ -348,10 +382,23 @@ export const STATUS_TIPS = {
   },
   changesRequested: (logins: readonly string[]): string => {
     const named = nonEmptyLogins(logins);
-    return named.length === 0 ? "Changes were requested." : `${peopleList(named)} asked for changes.`;
+    if (named.length === 0) return "Changes were requested.";
+    const list = peopleList(named);
+    const who = list === "you" || list.startsWith("you ") || list.startsWith("you,") ? `You${list.slice(3)}` : list;
+    return `${who} asked for changes.`;
   },
   ready: "Approved. Publish when you like.",
   readyUnblocked: "Nothing blocks publishing. Publish when you like.",
+  readyForAuthor: (author?: string, approved?: boolean): string => {
+    const who = typeof author === "string" && author.trim() !== "" ? anonymousDisplayName(author.trim()) : "";
+    if (who !== "") return approved ? `Approved. Ready for ${who} to publish.` : `Ready for ${who} to publish.`;
+    return approved ? "Approved. Ready for the author to publish." : "Ready for the author to publish.";
+  },
+  needsApproval: "Needs an approval.",
+  readyQuotaWaiting: (resetLabel?: string): string =>
+    typeof resetLabel === "string" && resetLabel.trim() !== ""
+      ? `Ready once free publishes reset (${resetLabel}).`
+      : "Ready once free publishes reset.",
   outOfDate: "The published version changed.",
   offline: "Working offline on this note only.",
   waitingForYou: (logins: readonly string[]): string => {
@@ -374,7 +421,7 @@ export const STATUS_CONTROL_TIPS = {
   all: { name: "All", line: "Everything in this list, yours and your teammates'." },
   select: { name: "Select", line: "Check notes to act on them together." },
   more: { name: "More", line: "Other things you can do with this note." },
-  workOffline: { name: "Work offline", line: "Pause live editing and auto-sync for this note only. Your other notes stay connected." },
+  workOffline: { name: "Work offline", line: "Pause live editing and saving for this note only. Your other notes stay connected." },
   disconnect: { name: "Disconnect", line: "Disconnect this note from live editing." },
   resumeSync: { name: "Resume sync", line: "Reconnect this note and merge any changes with GitHub." },
 } as const;

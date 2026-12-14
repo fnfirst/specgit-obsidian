@@ -12,7 +12,9 @@ import { EMPTY_BLOB, READS_PER_PASS } from "./inbound";
 import { changeKey } from "./outbound";
 import { BLANK_CANVAS_SHAS } from "./outbound-pass";
 import { rewriteCanvasFileRefsOnRename } from "./canvas-rename";
+import { renamedWords } from "./rename-notice";
 import { type NewFilePermit, RenameVerdicts, type Verdict } from "./rename-verdicts";
+import { runTellSiblingRename } from "./sibling-rename";
 import { sameIgnoringTrailingNewlines, trailingNewlineMatch, trailingNewlineVariants } from "./text-match";
 import { DRAFT_SAID } from "./words";
 
@@ -247,6 +249,7 @@ export class DraftRenames {
       inGroup: (path) => ports.inGroup(path),
       hasDocument: (path) => ports.documentFor(path) !== null,
       vaultHas: (path) => ports.vault.exists(path),
+      movedAway: (path) => ports.movedAway?.(path) === true,
       keptBoth: (from, to) => Object.keys(state.data.renameTold ?? {}).some((key) => key.startsWith(`${from}|${to}|`)),
     });
   }
@@ -261,6 +264,10 @@ export class DraftRenames {
 
   permitUnrelated(path: string): NewFilePermit | null {
     return this.rules.permitUnrelated(path);
+  }
+
+  movedAway(path: string): boolean {
+    return this.rules.movedAway(path);
   }
 
   dropSettled(looked: Looked, byPath: ReadonlyMap<string, Draft>): void {
@@ -427,6 +434,7 @@ export class DraftRenames {
     const known = this.knownRenames.get(from);
     if (known !== undefined) return ports.documentFor(to)?.path === known.path;
     if (isRenamedFrom(draft, from, to)) return true;
+    if (draft.renamedFrom !== undefined) return false;
     if (isRemovedBy(draft, from)) return draft.blob === null || bytesMatch(entry, draft.blob);
     if (matchesDraftIdentity(entry, draft) && !listedAsOtherDraft(byPath, from, draft)) return true;
     if (draft.blob === null) return looked.drafts?.level === true && isOwnDraftAuthor(draft, ports.login()) && entry.sent !== undefined && !byPath.has(from);
@@ -472,21 +480,9 @@ export class DraftRenames {
     }
   }
 
-  async tellSiblingRename(looked: Looked, to: string, draft: Draft): Promise<void> {
-    const { ports, state } = this.ctx;
-    if (draft.inGroup === true) return;
-    const byPath = looked.drafts?.byPath ?? new Map<string, Draft>();
-    for (const [from, entry] of looked.files) {
-      if (from === to || entry.sha === draft.blob || !matchesDraftIdentity(entry, draft) || ports.inGroup(from) || ports.documentFor(from) === null) continue;
-      const token = looked.repo.get(from) ?? state.data.seen?.[from] ?? draft.branch;
-      let { clean } = isCleanRenameSource(looked, byPath, from, to, entry, draft);
-      if (!clean && draft.blob !== null && draft.blob !== EMPTY_BLOB && !hasConcurrentDraft(looked, byPath, from, draft)) {
-        const localText = await ports.vault.read(from);
-        clean = localText !== null && trailingNewlineMatch(localText, draft.blob) !== null;
-      }
-      if (state.noteRenameTold(from, to, token, ports.now())) ports.notify(DRAFT_SAID.renameKept(noteName(from), noteName(to), !clean));
-      return;
-    }
+  tellSiblingRename(looked: Looked, to: string, draft: Draft): Promise<void> {
+    const env = { ports: this.ctx.ports, state: this.ctx.state, emptyBlob: EMPTY_BLOB, matchesDraftIdentity, listedAsOtherDraft, isRenamedFrom, isRemovedBy, isCleanRenameSource, hasConcurrentDraft, trailingNewlineMatch };
+    return runTellSiblingRename(env, looked, to, draft);
   }
 
   async pair(looked: Looked, byPath: ReadonlyMap<string, Draft>): Promise<{ changed: number; paths: Set<string>; heldFrom: Set<string> }> {
@@ -806,7 +802,7 @@ export class DraftRenames {
           if (!byPath.has(from)) out.heldFrom.add(from);
           continue;
         }
-        this.keepBothOnRename(looked, byPath, from, to, entry, draft, out, true);
+        this.keepBothOnRename(looked, byPath, from, to, entry, draft, out, !unchangedHere(entry));
         continue;
       }
       if (wasPaused) {
@@ -873,7 +869,7 @@ export class DraftRenames {
         const cur = looked.files.get(canvasPath);
         return cur === undefined || (cur.sha !== pending.blob && cur.same !== pending.blob);
       });
-      if (from !== to) ports.notify(DRAFT_SAID.renamed(noteName(from), noteName(to)));
+      if (from !== to) ports.notify(await renamedWords(ports, this.knownRenames.get(from), from, to, draft));
       out.paths.add(from);
       out.paths.add(to);
       out.changed += 1 + updatedCanvases;
@@ -983,7 +979,7 @@ export class DraftRenames {
       this.ctx.clearOwnBlobs?.(from);
       this.host.forgetEnded(from);
       this.host.settled(from);
-      if (sameReview && !isRenamedFrom(draft, from, to) && !isRemovedBy(draft, from)) ports.notify(DRAFT_SAID.renamed(noteName(from), noteName(to)));
+      if (sameReview && !isRenamedFrom(draft, from, to) && !isRemovedBy(draft, from)) ports.notify(await renamedWords(ports, this.knownRenames.get(from), from, to, draft));
       paths.add(from);
       return 1 + updatedCanvases;
     }

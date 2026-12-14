@@ -4,8 +4,10 @@ export const ACTION_MS = 15_000;
 
 const STACK_GAP_PX = 8;
 const stacked: HTMLElement[] = [];
+const fading = new WeakSet<HTMLElement>();
 const keyed = new Map<string, Notice>();
 let stackWatch: MutationObserver | null = null;
+let stackContainer: HTMLElement | null = null;
 
 function isLiveNotice(notice: Notice): boolean {
   return notice.containerEl.isConnected || notice.messageEl.isConnected;
@@ -15,13 +17,14 @@ function restack(): void {
   for (let i = stacked.length - 1; i >= 0; i--) if (!stacked[i]!.isConnected) stacked.splice(i, 1);
   for (const [k, notice] of keyed) if (!isLiveNotice(notice)) keyed.delete(k);
   let lift = 0;
-  for (let i = stacked.length - 1; i >= 0; i--) {
-    stacked[i]!.style.setProperty("--specgit-notice-lift", `${lift}px`);
-    lift += stacked[i]!.offsetHeight + STACK_GAP_PX;
+  for (const box of [...stacked].reverse().sort((a, b) => Number(fading.has(a)) - Number(fading.has(b)))) {
+    box.style.setProperty("--specgit-notice-lift", `${lift}px`);
+    lift += box.offsetHeight + STACK_GAP_PX;
   }
   if (stacked.length === 0) {
     stackWatch?.disconnect();
     stackWatch = null;
+    stackContainer = null;
   }
 }
 
@@ -43,12 +46,16 @@ function untrackKeyed(key: string | undefined, notice: Notice): void {
   if (key && keyed.get(key) === notice) keyed.delete(key);
 }
 
-function stack(notice: Notice): void {
+function stack(notice: Notice, lasting: boolean): void {
+  if (!lasting && activeDocument.body.classList.contains("is-mobile")) return;
   const box = notice.containerEl;
   box.classList.add("specgit-notice-lasting-host");
+  if (!lasting) fading.add(box);
   stacked.push(box);
   const container = box.parentElement;
-  if (container && !stackWatch) {
+  if (container && (stackWatch === null || stackContainer !== container)) {
+    stackWatch?.disconnect();
+    stackContainer = container;
     stackWatch = new MutationObserver(restack);
     stackWatch.observe(container, { childList: true });
   }
@@ -88,7 +95,7 @@ export function showNotice(message: string, lasting = false, key?: string, onDis
     });
   }
   trackKeyed(key, notice);
-  if (lasting) stack(notice);
+  stack(notice, lasting);
   const update = ((text: string): void => {
     if (words) words.textContent = text;
     else notice.setMessage(text);
@@ -181,7 +188,7 @@ export function showNoticeWithAction(message: string, label: string, run: () => 
       duration,
     );
     trackKeyed(key, notice);
-    if (lasting) stack(notice);
+    stack(notice, lasting);
     return notice;
   };
   current = create(message);
@@ -236,7 +243,7 @@ export function showNoticeWithActions(message: string, actions: ReadonlyArray<{ 
     lasting ? 0 : ACTION_MS,
   );
   trackKeyed(key, notice);
-  if (lasting) stack(notice);
+  stack(notice, lasting);
   return {
     shown: () => notice.messageEl.isConnected,
     hide: () => {

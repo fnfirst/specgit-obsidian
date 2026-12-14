@@ -9,6 +9,8 @@ import {
   type VaultFile,
   type VaultPackEntry,
   type VaultPackMeta,
+  pauseCauseOfReason,
+  type PauseCause,
   vaultWeight,
 } from "../shared/review-flow";
 import { type VaultPlan, packBinaryParts, packParts, planVault, sendAs } from "./plan";
@@ -16,7 +18,7 @@ import { type VaultPlan, packBinaryParts, packParts, planVault, sendAs } from ".
 export type UploadProgress =
   | { kind: "reading"; done: number; total: number }
   | { kind: "uploading"; done: number; total: number }
-  | { kind: "waiting"; why: "slow" | "offline" }
+  | { kind: "waiting"; why: "slow" | "offline"; by?: PauseCause }
   | { kind: "done"; repo: string; commit: string }
   | { kind: "stopped" }
   | { kind: "failed"; why: "changed" | "gone" | "not_empty" | "public" | "failed" };
@@ -176,7 +178,7 @@ export class VaultUpload {
       this.offlineCount = 0;
       if (answer.code !== "rate_limited") return { answer };
       const asked = answer.body?.retryAfterMs;
-      deps.progress({ kind: "waiting", why: "slow" });
+      deps.progress({ kind: "waiting", why: "slow", ...(pauseCauseOfReason(answer.body?.pauseReason) === "allowance" ? { by: "allowance" as const } : {}) });
       await deps.wait(Math.min(Math.max(typeof asked === "number" ? asked : 0, SLOW_MIN_MS), SLOW_MAX_MS));
     }
   }

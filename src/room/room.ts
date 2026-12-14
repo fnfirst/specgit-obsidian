@@ -8,7 +8,7 @@ import { AuthError, type AuthErrorCode } from "../auth/errors";
 import type { BridgeReason } from "../auth/token-source";
 import { type Here, type Identity, otherPeople, othersIn, ownPlacesIn, publishIdentity } from "../presence";
 import { obsidianAlsoIn, personClientId } from "../shared/review-flow";
-import { BRIDGE_FIELD, MARKDOWN_ROOT, sessionSeedClaim, TREE_ROOT } from "../protocol";
+import { AGENT_ROOT, type AgentSuggestion, BRIDGE_FIELD, MARKDOWN_ROOT, readPendingAgentSuggestions, sessionSeedClaim, TREE_ROOT } from "../protocol";
 import type { RoomSteps } from "../token-source";
 import { type BridgeHint, BridgeRequests, isTerminalBridgeError } from "./bridge-requests";
 import { isBridgeBehind, isFresh, refusedBy, showsBridge, watchFreshness } from "./freshness";
@@ -34,6 +34,9 @@ export const BRIDGE_GRACE_MS = 1_500;
 
 export const OFFLINE_GRACE_MS = 10_000;
 
+const suggestionSig = (list: readonly AgentSuggestion[]): string =>
+  list.map((one) => `${one.id}\0${one.agentName}\0${one.workstream ?? ""}\0${one.onBehalfOf}\0${one.before}\0${one.after}\0${one.summary ?? ""}`).join("\n");
+
 export class Room {
   readonly doc = Object.assign(new Y.Doc(), { clientID: personClientId() });
   readonly awareness = new Awareness(this.doc);
@@ -41,6 +44,10 @@ export class Room {
   readonly origin = {};
   readonly undo = new RoomUndo(this.text, this.origin);
   readonly tree = new TreeIndex(this.doc.getXmlFragment(TREE_ROOT));
+  private readonly agentMap = this.doc.getMap(AGENT_ROOT);
+  private readonly suggestionListeners = new Set<() => void>();
+  private suggestionsCache: AgentSuggestion[] = [];
+  private suggestionsSig = "";
   private transport: Transport | null = null;
   private stopWatchingTransport: (() => void) | null = null;
   private failure: string | null = null;
@@ -132,6 +139,9 @@ export class Room {
     this.bridgeRequests = new BridgeRequests(this.ask, undefined, () => this.refresh());
     publishIdentity(this.awareness, identity);
     this.stopWatchingFreshness = watchFreshness(this.doc, this.awareness, () => this.refresh());
+    this.suggestionsCache = readPendingAgentSuggestions(this.doc);
+    this.suggestionsSig = suggestionSig(this.suggestionsCache);
+    this.agentMap.observeDeep(this.onAgentChange);
     this.awareness.on("update", this.onAwareness);
     void this.connect();
   }
@@ -212,6 +222,27 @@ export class Room {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
+
+  pendingSuggestions(): readonly AgentSuggestion[] {
+    return this.suggestionsCache;
+  }
+
+  onSuggestions(listener: () => void): () => void {
+    this.suggestionListeners.add(listener);
+    return () => void this.suggestionListeners.delete(listener);
+  }
+
+  private readonly onAgentChange = (): void => {
+    if (this.destroyed) return;
+    const next = readPendingAgentSuggestions(this.doc);
+    const sig = suggestionSig(next);
+    if (sig === this.suggestionsSig) return;
+    this.suggestionsSig = sig;
+    this.suggestionsCache = next;
+    for (const listener of [...this.suggestionListeners]) {
+      if (this.suggestionListeners.has(listener)) listener();
+    }
+  };
 
   get retryAt(): number | null {
     return this.retryAtMs;
@@ -294,6 +325,8 @@ export class Room {
     this.stopRechecking();
     this.stopWaitingToRetry();
     this.listeners.clear();
+    this.suggestionListeners.clear();
+    this.agentMap.unobserveDeep(this.onAgentChange);
     this.stopWatchingFreshness();
     this.awareness.off("update", this.onAwareness);
     this.stopWaitingForBridge();

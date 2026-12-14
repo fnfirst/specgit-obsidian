@@ -1,36 +1,29 @@
-import { ACCESS_LOST_WORDS } from "../shared/review-flow";
+import { ACCESS_LOST_WORDS, CLOSE_DRAFT, STATUS_ROW_MENU } from "../shared/review-flow";
 
 export const noticeText = (title: string, description?: string | null): string => (description ? `${title.replace(/[.!?…]+$/, "")}. ${description}` : title);
 
 export const STOP_REVIEW = {
-  title: (name: string): string => `Stop the review of ${name}?`,
-  titleMany: (count: number): string => `Stop ${count} reviews?`,
-  points: [
-    { icon: "git-pull-request-closed", text: "The review on GitHub will be closed" },
-    { icon: "file-check", text: "Your note stays exactly as it is, so you can submit it again later" },
-  ],
-  pointsMany: [
-    { icon: "git-pull-request-closed", text: "The reviews on GitHub will be closed" },
-    { icon: "file-check", text: "Your notes stay exactly as they are, so you can submit them again later" },
-  ],
-  confirm: "Stop the review",
-  confirmMany: (count: number): string => `Stop ${count} reviews`,
-  done: { title: "Review stopped", description: "Your note is unchanged." },
-  failed: "Couldn't stop the review",
+  title: CLOSE_DRAFT.title,
+  description: CLOSE_DRAFT.body,
+  confirm: CLOSE_DRAFT.confirm,
+  done: CLOSE_DRAFT.done,
+  failed: CLOSE_DRAFT.failed,
   moved: {
-    title: "Nothing was stopped",
+    title: "Nothing was closed",
     one: (name: string): string => `The review of ${name} has changed since specgit last checked. Try again in a moment.`,
     many: "Some of these reviews have changed since specgit last checked. Try again in a moment.",
   },
   needsGitHub: "specgit couldn't load the version in GitHub, which it needs to keep your note unchanged. Try again in a moment.",
-  item: "Stop the review…",
-  busy: "Stopping…",
+  busy: CLOSE_DRAFT.busy,
 } as const;
 
 export const PUBLISHED_HERE = { title: "Published", description: "Your changes are in the version everyone sees." } as const;
 export const AUTO_PUBLISH_HERE = { title: "Automatic publish is on", description: "This note is published the moment it's approved. Nothing else to do." } as const;
 export const REVIEW_REQUESTED_HERE = (login: string): { title: string; description: string } => ({ title: "Review requested", description: `${login} was asked to review this note.` });
 export const ADD_REVIEWER_HERE = "They'll get a GitHub notification with a link that opens this note in specgit.";
+export const STAGE_REVIEWER_TITLE = STATUS_ROW_MENU["add-reviewer"].replace(/…$/, "");
+export const STAGE_REVIEWER_BUTTON = "Add";
+export const ADD_REVIEWER_BEFORE_SUBMIT = "They'll get a GitHub notification when you submit.";
 
 export function partialReview(asked: readonly string[], refused: readonly string[]): { title: string; description: string } {
   const who = refused.join(", ");

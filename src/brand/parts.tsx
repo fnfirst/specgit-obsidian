@@ -39,13 +39,15 @@ export function Spinner() {
   );
 }
 
-export function EmptyState({ icon, compact = false, role, children }: { icon: string; compact?: boolean; role?: "status"; children: ComponentChildren }) {
+export function EmptyState({ icon, compact = false, role, hint, action, children }: { icon: string; compact?: boolean; role?: "status"; hint?: string; action?: ComponentChildren; children: ComponentChildren }) {
   return (
     <div class={`specgit-empty${compact ? " is-compact" : ""}`} role={role}>
       <span class="specgit-empty-icon">
         <Icon name={icon} />
       </span>
       <p class="specgit-empty-text">{children}</p>
+      {hint && <p class="specgit-empty-text">{hint}</p>}
+      {action}
     </div>
   );
 }

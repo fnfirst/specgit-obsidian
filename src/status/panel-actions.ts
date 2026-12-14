@@ -318,8 +318,8 @@ async function catchUp(ports: StatusPorts, row: ChangeRow | undefined): Promise<
   await ports.flows.askAndCatchUp(row, async () => ports.confirmCatchUp(row, await ports.flows.preview(row.doc)));
 }
 
-async function approve(ports: StatusPorts, rows: readonly ChangeRow[]): Promise<void> {
-  const outcomes: ItemOutcome[] = await ports.flows.approve(rows);
+async function approve(ports: StatusPorts, rows: readonly ChangeRow[], options?: { document?: boolean }): Promise<void> {
+  const outcomes: ItemOutcome[] = await (options ? ports.flows.approve(rows, options) : ports.flows.approve(rows));
   if (rows.length < 2 || outcomes.length === 0) return;
   ports.setNotice(noticeOf("approved", rows.map((row, at) => ({ id: keyOf(row), ok: outcomes[at]?.status === "done" }))));
 }
@@ -426,7 +426,7 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
         case "add-reviewer":
           return row ? flows.addReviewer([row]) : undefined;
         case "ask-changes":
-          return row ? void (await flows.askForChanges([row])) : undefined;
+          return row ? void (await flows.askForChanges([row], { document: true })) : undefined;
         case "choose":
           return path === null ? undefined : chooseForNote(ports, path, note);
         case "catch-up":
@@ -481,8 +481,11 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
       ports.setReviewers(() => []);
       return;
     }
-    case "approve":
-      return approve(ports, actionRowsOf(ports, units, action.ids));
+    case "approve": {
+      const rows = actionRowsOf(ports, units, action.ids);
+      const own = rows.length === 1 && action.ids.length === 1 && typeof ports.active === "function" && action.ids[0] === ports.active();
+      return approve(ports, rows, own ? { document: true } : undefined);
+    }
     case "publish": {
       const rows = actionRowsOf(ports, units, action.ids);
       const own = rows.length === 1 && action.ids.length === 1 && action.ids[0] === ports.active();

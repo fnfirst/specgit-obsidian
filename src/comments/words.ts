@@ -1,6 +1,7 @@
 import type { FileKind } from "../mapping";
 
 export const MARK_TIP = "specgit comment. Click to read it in the panel.";
+export const AGENT_SUGGESTION_TIP = "Agent suggestion. Review in specgit.";
 
 export const TOOLBAR_OFFER = {
   offer: "Add Comment with specgit to your toolbar",
@@ -30,6 +31,10 @@ export function commentEmptyWords(mobile: boolean): string {
 export const PLUGIN_COMMENT_WORDS = {
   before: "Before",
   after: "After",
+  back: "Comments",
+  backLabel: "Back to comments",
+  showInNote: "Show in note",
+  replies: (count: number): string => (count === 1 ? "1 reply" : `${count} replies`),
   commandName: "Comment with specgit",
   menuItem: "Comment with specgit",
   menuWordsChanged: "Those words changed while the menu was open. Select them again to comment.",
@@ -42,5 +47,9 @@ export const PLUGIN_COMMENT_WORDS = {
     discard: "Discard it",
   },
   resolveAllInSpecgit: "Resolve all in specgit",
+  agentSuggestions: "Agent suggestions",
+  reviewInSpecgit: "Review in specgit",
+  agentTag: "agent",
+  onBehalfOf: (who: string): string => `for ${who}`,
   notReachable: "Can't reach the live note, so your change isn't saved yet. Try again when you're back online.",
 } as const;

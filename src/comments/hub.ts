@@ -1,4 +1,5 @@
 import { docKey, type DocumentRef } from "../mapping";
+import type { AgentSuggestion } from "../protocol";
 import { placeQuote, looseText, plainQuote } from "../shared/anchoring/anchor";
 import {
   COMMENT_SAVE_WAIT,
@@ -36,6 +37,7 @@ export interface Draft {
 
 export interface NoteUi {
   selectedId: string | null;
+  openId: string | null;
   draft: Draft | null;
   draftBody: string;
   posting: boolean;
@@ -64,6 +66,10 @@ export interface CommentsHost {
   wait(ms: number): Promise<void>;
   later(run: () => void, ms: number): void;
   now?(): number;
+  agentSuggestions?: {
+    list(doc: DocumentRef): readonly AgentSuggestion[];
+    subscribe(doc: DocumentRef, listener: () => void): () => void;
+  };
 }
 
 interface AppliedSuggestion {
@@ -83,12 +89,15 @@ function isAppliedPresent(entry: AppliedSuggestion, text: string | null): boolea
 
 export class NoteComments {
   readonly store: ThreadsStore;
-  private ui: NoteUi = { selectedId: null, draft: null, draftBody: "", posting: false, focusRequests: 0, waiting: false, applyingId: null };
+  private ui: NoteUi = { selectedId: null, openId: null, draft: null, draftBody: "", posting: false, focusRequests: 0, waiting: false, applyingId: null };
   private readonly listeners = new Set<() => void>();
   private readonly applied = new Map<string, AppliedSuggestion>();
+  private readonly replyDrafts = new Map<string, string>();
   private sending = false;
   private applying = false;
   private seq = 0;
+  private pendingSuggestions: readonly AgentSuggestion[] = [];
+  private readonly stopSuggestions: (() => void) | null;
 
   constructor(
     readonly path: string,
@@ -106,6 +115,32 @@ export class NoteComments {
       }
       this.show();
     });
+    this.pendingSuggestions = host.agentSuggestions?.list(doc) ?? [];
+    this.showSuggestions();
+    this.stopSuggestions = host.agentSuggestions ? host.agentSuggestions.subscribe(doc, () => this.syncSuggestions()) : null;
+  }
+
+  dispose(): void {
+    this.stopSuggestions?.();
+  }
+
+  suggestions = (): readonly AgentSuggestion[] => this.pendingSuggestions;
+
+  revealSuggestion(id: string): void {
+    if (this.host.marks.revealSuggestion(this.path, id)) this.host.afterJump();
+  }
+
+  private showSuggestions(): void {
+    this.host.marks.showSuggestions(
+      this.path,
+      this.pendingSuggestions.map((item) => ({ id: item.id, before: item.before })),
+    );
+  }
+
+  private syncSuggestions(): void {
+    this.pendingSuggestions = this.host.agentSuggestions?.list(this.doc) ?? [];
+    this.showSuggestions();
+    this.listeners.forEach((listener) => listener());
   }
 
   getUi = (): NoteUi => this.ui;
@@ -140,7 +175,7 @@ export class NoteComments {
         return same;
       }
     }
-    this.patch({ draft, draftBody: "", focusRequests: this.ui.focusRequests + 1 });
+    this.patch({ draft, draftBody: "", openId: null, focusRequests: this.ui.focusRequests + 1 });
     return true;
   }
 
@@ -164,8 +199,30 @@ export class NoteComments {
     this.patch({ draft: null, draftBody: "" });
   }
 
+  replyDraft(threadId: string): string {
+    return this.replyDrafts.get(threadId) ?? "";
+  }
+
+  setReplyDraft(threadId: string, text: string): void {
+    if (text === "") this.replyDrafts.delete(threadId);
+    else this.replyDrafts.set(threadId, text);
+  }
+
+  clearReplyDraft(threadId: string): void {
+    this.replyDrafts.delete(threadId);
+  }
+
+  open(id: string): void {
+    this.patch({ selectedId: id, openId: id });
+    this.host.marks.reveal(this.path, id);
+  }
+
+  close(): void {
+    if (this.ui.openId !== null) this.patch({ openId: null });
+  }
+
   select(id: string, from: "card" | "mark" | "field"): void {
-    this.patch({ selectedId: id });
+    this.patch({ selectedId: id, ...(from === "mark" ? { openId: id } : {}) });
     if (from === "mark") void this.host.showPanel();
     this.host.marks.reveal(this.path, id);
     if (from === "card") this.host.afterJump();
@@ -378,8 +435,12 @@ export class CommentsHub {
   }
 
   openCount(path: string | null): number {
-    const note = path === null ? undefined : this.notes.get(path);
-    return note ? openThreadCount(note.store.getState().threads) : 0;
+    if (path === null) return 0;
+    const note = this.notes.get(path);
+    const open = note ? openThreadCount(note.store.getState().threads) : 0;
+    if (note) return open + note.suggestions().length;
+    const doc = this.host.documentFor(path);
+    return open + (doc ? (this.host.agentSuggestions?.list(doc).length ?? 0) : 0);
   }
 
   setActive(path: string | null): void {
@@ -430,7 +491,10 @@ export class CommentsHub {
     const { active } = this;
     this.stopPolling?.();
     this.stopPolling = null;
-    for (const path of this.notes.keys()) this.host.marks.forget(path);
+    for (const [path, note] of this.notes) {
+      note.dispose();
+      this.host.marks.forget(path);
+    }
     this.notes.clear();
     this.unmasked.clear();
     this.intents.clear();
@@ -440,6 +504,7 @@ export class CommentsHub {
   }
 
   private drop(path: string): void {
+    this.notes.get(path)?.dispose();
     this.notes.delete(path);
     this.unmasked.delete(path);
     this.host.marks.forget(path);

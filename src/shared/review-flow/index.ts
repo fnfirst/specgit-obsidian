@@ -1,4 +1,5 @@
 export * from "./abandon-copy";
+export * from "./undo-copy";
 export * from "./ask-again";
 export * from "./catch-up-copy";
 export * from "./catch-up-protocol";
@@ -68,3 +69,6 @@ export * from "./first-run-copy";
 export * from "./github-status";
 export * from "./in-flight-merge";
 export * from "./operation-ledger";
+export * from "./pause-copy";
+export * from "./rename-words";
+export * from "./rename-links";

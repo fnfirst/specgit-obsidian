@@ -1,6 +1,7 @@
 import { MIN_RETRY_AFTER_MS } from "../api/retry-after";
 import type { LocalState } from "../disk/bases";
 import { hashText } from "../hash";
+import type { PauseCause } from "../shared/review-flow";
 
 export { MIN_RETRY_AFTER_MS };
 
@@ -103,6 +104,10 @@ export class WriteBudget {
       }
     }
     return wait;
+  }
+
+  blockedBy(): PauseCause {
+    return this.blockedUntil > this.now() ? "github" : "allowance";
   }
 
   hourUse(): { used: number; cap: number } {

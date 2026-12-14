@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { StatusPillState } from "../review-flow";
+import { STATUS_LABELS, type StatusPillState } from "../review-flow";
+import { CloseIcon } from "./icons";
 import { positionCard } from "./place-card";
 
 const HOVER_MS = 500;
-const OVERLAYS = '[role="menu"], [role="dialog"], [aria-modal="true"], .menu, .modal-container';
+const ARRIVE_HOLD_MS = 300;
+const MOVED_PX = 1;
+export const OVERLAYS = '[role="menu"], [role="dialog"]:not(.sp-tip), [role="alertdialog"], [aria-modal="true"], .menu, .modal-container, .prompt';
 const overlayOpen = (anchor: HTMLElement): boolean => anchor.ownerDocument.querySelector(OVERLAYS) !== null;
 const LEAVE_MS = 180;
 const CARD_WIDTH = 264;
@@ -29,10 +32,13 @@ interface OpenTip {
 interface PointerLike {
   currentTarget: HTMLElement;
   pointerType?: string;
+  clientX?: number;
+  clientY?: number;
 }
 
 export interface TipHandlers {
   onPointerEnter: (event: PointerLike) => void;
+  onPointerMove: (event: PointerLike) => void;
   onPointerLeave: (event: PointerLike) => void;
   onPointerDown: (event: PointerLike) => void;
   onPointerUp: (event: PointerLike) => void;
@@ -63,6 +69,41 @@ export function useTips(rootRef: { current: HTMLElement | null }): Tips {
   const leaveTimer = useRef(0);
   const restoring = useRef(false);
   const pending = useRef<{ anchor: HTMLElement; key: string } | null>(null);
+  const arrived = useRef(new WeakMap<Node, number>());
+  const held = useRef<{ anchor: HTMLElement; x: number; y: number } | null>(null);
+  const lastSeen = useRef<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    const doc = root.ownerDocument;
+    const win = doc.defaultView ?? window;
+    const watch = new win.MutationObserver((records) => {
+      const now = Date.now();
+      for (const record of records) for (const node of record.addedNodes) if (node.nodeType === 1) arrived.current.set(node, now);
+    });
+    watch.observe(root, { childList: true, subtree: true });
+    const note = (event: PointerEvent) => {
+      lastSeen.current = { x: event.clientX, y: event.clientY };
+    };
+    doc.addEventListener("pointermove", note, true);
+    return () => {
+      watch.disconnect();
+      doc.removeEventListener("pointermove", note, true);
+    };
+  }, [rootRef]);
+
+  const justArrived = useCallback(
+    (anchor: HTMLElement): boolean => {
+      const now = Date.now();
+      for (let node: Node | null = anchor; node && node !== rootRef.current?.parentNode; node = node.parentNode) {
+        const at = arrived.current.get(node);
+        if (at !== undefined && now - at < ARRIVE_HOLD_MS) return true;
+      }
+      return false;
+    },
+    [rootRef],
+  );
 
   const clearLeave = useCallback(() => {
     window.clearTimeout(leaveTimer.current);
@@ -138,28 +179,33 @@ export function useTips(rootRef: { current: HTMLElement | null }): Tips {
 
   useEffect(() => {
     if (!open) return;
+    const win = rootRef.current?.ownerDocument.defaultView ?? window;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") hide();
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        hide();
+      }
     };
     const onDown = (event: Event) => {
       const mark = (event.target as Element | null)?.closest?.("[data-sp-tip]")?.getAttribute("data-sp-tip") ?? null;
-      if (open.pinned && mark !== open.key) hide();
+      if (mark !== open.key) hide();
     };
-    window.addEventListener("keydown", onKey, true);
-    window.addEventListener("pointerdown", onDown, true);
+    win.addEventListener("keydown", onKey, true);
+    win.addEventListener("pointerdown", onDown, true);
     const onScroll = (event: Event) => {
       if (rootRef.current?.contains(event.target as Node | null)) hide();
     };
-    window.addEventListener("scroll", onScroll, true);
+    win.addEventListener("scroll", onScroll, true);
     const onClick = (event: Event) => {
       if (!open.pinned && open.anchor.contains(event.target as Node | null)) hide();
     };
-    window.addEventListener("click", onClick, true);
+    win.addEventListener("click", onClick, true);
     return () => {
-      window.removeEventListener("click", onClick, true);
-      window.removeEventListener("keydown", onKey, true);
-      window.removeEventListener("pointerdown", onDown, true);
-      window.removeEventListener("scroll", onScroll, true);
+      win.removeEventListener("click", onClick, true);
+      win.removeEventListener("keydown", onKey, true);
+      win.removeEventListener("pointerdown", onDown, true);
+      win.removeEventListener("scroll", onScroll, true);
     };
   }, [hide, open, rootRef]);
 
@@ -170,10 +216,28 @@ export function useTips(rootRef: { current: HTMLElement | null }): Tips {
         if (event.pointerType === "touch") return;
         clearLeave();
         const anchor = event.currentTarget;
+        const at = { x: event.clientX ?? 0, y: event.clientY ?? 0 };
+        const before = lastSeen.current;
+        const stayed = !before || (Math.abs(at.x - before.x) < MOVED_PX && Math.abs(at.y - before.y) < MOVED_PX);
+        if (stayed && justArrived(anchor)) {
+          window.clearTimeout(timer.current);
+          pending.current = null;
+          held.current = { anchor, ...at };
+          return;
+        }
+        later(HOVER_MS, anchor, key, () => setOpen(place(anchor, key, content, false)));
+      },
+      onPointerMove: (event) => {
+        const was = held.current;
+        const anchor = event.currentTarget;
+        if (event.pointerType === "touch" || !was || was.anchor !== anchor) return;
+        if (Math.abs((event.clientX ?? 0) - was.x) < MOVED_PX && Math.abs((event.clientY ?? 0) - was.y) < MOVED_PX) return;
+        held.current = null;
         later(HOVER_MS, anchor, key, () => setOpen(place(anchor, key, content, false)));
       },
       onPointerLeave: (event) => {
         if (event.pointerType === "touch") return;
+        held.current = null;
         window.clearTimeout(timer.current);
         pending.current = null;
         if (content.link) scheduleClose();
@@ -199,7 +263,7 @@ export function useTips(rootRef: { current: HTMLElement | null }): Tips {
         else setOpen((now) => (now?.pinned ? now : null));
       },
     }),
-    [clearLeave, dismiss, hide, later, place, scheduleClose],
+    [clearLeave, dismiss, hide, justArrived, later, place, scheduleClose],
   );
 
   const toggle = useCallback(
@@ -299,6 +363,7 @@ export function TipCard({
   id,
   root,
   onOpenUrl,
+  onClose,
   onPointerEnter,
   onPointerLeave,
 }: {
@@ -306,6 +371,7 @@ export function TipCard({
   id: string;
   root: { current: HTMLElement | null };
   onOpenUrl?: (url: string) => void;
+  onClose?: () => void;
   onPointerEnter?: () => void;
   onPointerLeave?: () => void;
 }) {
@@ -319,13 +385,19 @@ export function TipCard({
     <div
       ref={card}
       id={id}
-      role="tooltip"
+      role={interactive ? "dialog" : "tooltip"}
+      aria-label={interactive ? tip.content.name : undefined}
       className={interactive ? "sp-tip sp-tip-interactive" : "sp-tip"}
       data-sp-tip={tip.key}
       style={{ left: 0, top: 0, width: CARD_WIDTH }}
       onPointerEnter={interactive ? onPointerEnter : undefined}
       onPointerLeave={interactive ? onPointerLeave : undefined}
     >
+      {interactive && onClose ? (
+        <button type="button" className="sp-icon-button sp-tip-close" aria-label={STATUS_LABELS.close} onClick={onClose}>
+          <CloseIcon />
+        </button>
+      ) : null}
       {tip.content.picture ? <Picture content={tip.content} /> : null}
       <div className="sp-tip-name">{tip.content.name}</div>
       <p className="sp-tip-line">{tip.content.line}</p>

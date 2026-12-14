@@ -84,6 +84,10 @@ export function documentSummary(counts: { changed: number; added: number; remove
   return parts.length === 0 ? "The published version changed how this document is written, not what it says." : `The published version ${joinParts(parts)}.`;
 }
 
+export function otherFilesSummary(kind: "document" | "board"): string {
+  return `The published version changed other files. Nothing in this ${kind} is different.`;
+}
+
 export function boardSummary(counts: { added: number; removed: number; moved: number; resized: number; edited: number; arrows: number }): string {
   const parts = [
     counts.moved ? `moved ${plural(counts.moved, "card")}` : null,

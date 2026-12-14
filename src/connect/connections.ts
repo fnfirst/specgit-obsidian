@@ -1,4 +1,5 @@
 import { type DocumentRef, docKey as keyOf } from "../mapping";
+import { PressClaim } from "./press";
 
 export interface DisconnectedStore {
   load(): string[];
@@ -9,20 +10,22 @@ export class Connections {
   private readonly chosen = new Map<string, boolean>();
   private readonly off: Set<string>;
   private readonly resumed = new Set<string>();
+  private readonly settledChoice = new Map<string, { text: string; base: string | null }>();
   private readonly seamlessMoved = new Set<string>();
+  private readonly pressed = new Map<string, PressClaim>();
   private readonly listeners = new Set<() => void>();
   private readonly choiceListeners = new Set<() => void>();
 
   constructor(
-    private readonly byDefault: (doc: DocumentRef) => boolean = () => false,
+    private readonly byDefault: (doc: DocumentRef, parked: boolean) => boolean = () => false,
     private readonly store: DisconnectedStore | null = null,
   ) {
     this.off = new Set(store?.load() ?? []);
   }
 
-  wants(doc: DocumentRef): boolean {
+  wants(doc: DocumentRef, parked = false): boolean {
     const key = keyOf(doc);
-    return this.chosen.get(key) ?? (this.off.has(key) ? false : this.byDefault(doc));
+    return this.chosen.get(key) ?? (this.off.has(key) ? false : this.byDefault(doc, parked));
   }
 
   isDisconnected(doc: DocumentRef): boolean {
@@ -58,6 +61,25 @@ export class Connections {
     return this.resumed.delete(keyOf(doc));
   }
 
+  consumeSettledChoice(doc: DocumentRef): { text: string; base: string | null } | null {
+    const key = keyOf(doc);
+    const found = this.settledChoice.get(key) ?? null;
+    this.settledChoice.delete(key);
+    return found;
+  }
+
+  resumeFromChoice(doc: DocumentRef, resolved?: { text: string; base: string | null }): void {
+    const key = keyOf(doc);
+    this.release(key);
+    if (this.byDefault(doc, false)) this.chosen.delete(key);
+    else this.chosen.set(key, true);
+    this.resumed.delete(key);
+    if (resolved) this.settledChoice.set(key, resolved);
+    else this.settledChoice.delete(key);
+    if (this.off.delete(key)) this.keepOff();
+    this.notifyChoices();
+  }
+
   private keepOff(): void {
     this.store?.save([...this.off]);
   }
@@ -67,19 +89,37 @@ export class Connections {
     this.choiceListeners.forEach((listener) => listener());
   }
 
-  choose(doc: DocumentRef, on: boolean, lasting = true): void {
+  private release(key: string): void {
+    this.pressed.get(key)?.drop();
+    this.pressed.delete(key);
+  }
+
+  choose(doc: DocumentRef, on: boolean, lasting = true, pressed: PressClaim | null = null): void {
     const key = keyOf(doc);
+    this.release(key);
+    if (on && pressed !== null) this.pressed.set(key, pressed);
+    else pressed?.drop();
     const wasDisconnected = this.isDisconnected(doc);
-    if (on && this.byDefault(doc)) this.chosen.delete(key);
+    if (on && this.byDefault(doc, false)) this.chosen.delete(key);
     else this.chosen.set(key, on);
     if (on && wasDisconnected) this.resumed.add(key);
     else if (!on) {
       this.resumed.delete(key);
+      this.settledChoice.delete(key);
       this.seamlessMoved.delete(key);
     }
     const offChanged = on ? this.off.delete(key) : lasting && !this.off.has(key) && (this.off.add(key), true);
     if (offChanged) this.keepOff();
     this.notifyChoices();
+  }
+
+  pressedFrom(doc: DocumentRef): PressClaim | null {
+    const key = keyOf(doc);
+    const claim = this.pressed.get(key);
+    if (claim === undefined) return null;
+    if (claim.fresh) return claim;
+    this.release(key);
+    return null;
   }
 
   defaultsChanged(): void {
@@ -91,7 +131,9 @@ export class Connections {
     const choice = this.chosen.get(key);
     const wasOff = this.off.delete(key);
     this.resumed.delete(key);
+    this.settledChoice.delete(key);
     this.seamlessMoved.delete(key);
+    this.release(key);
     if (wasOff) {
       if (to) this.off.add(keyOf(to));
       this.keepOff();
@@ -116,7 +158,9 @@ export class Connections {
     const key = keyOf(doc);
     this.chosen.delete(key);
     this.resumed.delete(key);
+    this.settledChoice.delete(key);
     this.seamlessMoved.delete(key);
+    this.release(key);
     if (!this.off.delete(key)) return false;
     if (options?.deferSave !== true) this.keepOff();
     return true;
@@ -161,7 +205,10 @@ export class Connections {
   reset(): void {
     this.chosen.clear();
     this.resumed.clear();
+    this.settledChoice.clear();
     this.seamlessMoved.clear();
+    this.pressed.forEach((claim) => claim.drop());
+    this.pressed.clear();
     this.notifyChoices();
   }
 

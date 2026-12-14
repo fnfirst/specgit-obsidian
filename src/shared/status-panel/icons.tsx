@@ -25,3 +25,12 @@ export const ChevronIcon = () => (
     <path d="M6 3.5l4.5 4.5L6 12.5" />
   </svg>
 );
+
+export const RobotIcon = () => (
+  <svg {...base} width={12} height={12} viewBox="0 0 16 16" strokeWidth={1.6}>
+    <path d="M8 2.5v2" />
+    <rect x="3" y="4.5" width="10" height="8" rx="2" />
+    <circle cx="6.2" cy="8.5" r="0.9" fill="currentColor" stroke="none" />
+    <circle cx="9.8" cy="8.5" r="0.9" fill="currentColor" stroke="none" />
+  </svg>
+);

@@ -23,8 +23,11 @@ export const SAID = {
       ? `A change to ${name} couldn't be kept because specgit.com can't show it. It was put back.`
       : `A change to ${name} couldn't be kept because Obsidian can't show it. It was put back.`,
   mainMoved: "The published version has changed since you started. Open the Status tab to catch up.",
-  joining: "Connecting to specgit. Wait a moment before typing.",
+  joining: "Connecting to specgit. Keys you press now aren't kept, so wait a moment.",
+  joiningKept: "Connecting to specgit. Keep typing, and your changes are added when it's ready.",
+  liveNow: "Live. You can type now.",
   followerReplaced: "Another pane had different text while connecting, so it now matches the live note.",
+  followerKeptBoth: "Another pane and the live note changed the same sentence, so both are kept.",
   changedInBoth: changedInBothWords,
   updatedOnGithub: (name: string): string => `${name} was updated on GitHub.`,
   capEvicted: (name: string): string => `${name} paused live sync because 10 live notes are already open.`,

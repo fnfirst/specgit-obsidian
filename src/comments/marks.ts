@@ -1,15 +1,21 @@
 import { type ChangeDesc, type EditorState, type Extension, StateEffect, StateField, Transaction } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, type PluginValue, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 import { editorInfoField } from "obsidian";
-import { MARK_TIP } from "./words";
-import { type AnchorWords, isBlockAnchor, placeEdit, placeMark, type Span } from "./place";
+import { AGENT_SUGGESTION_TIP, MARK_TIP } from "./words";
+import { type AnchorWords, findWords, isBlockAnchor, placeEdit, placeMark, type Span } from "./place";
 
 export interface MarkThread {
   id: string;
   anchor: AnchorWords | null;
 }
 
+interface MarkSuggestion {
+  id: string;
+  before: string;
+}
+
 const setMarks = StateEffect.define<MarkThread[]>();
+const setSuggestions = StateEffect.define<MarkSuggestion[]>();
 const setActive = StateEffect.define<string | null>();
 const addMark = StateEffect.define<{ id: string; span: Span }>();
 const track = StateEffect.define<{ key: string; span: Span }>();
@@ -18,9 +24,26 @@ const OFFER = "menu-offer";
 
 interface MarkState {
   ranges: ReadonlyMap<string, Span>;
+  suggestions: ReadonlyMap<string, Span>;
+  suggestionItems: readonly MarkSuggestion[];
   tracked: ReadonlyMap<string, Span>;
   active: string | null;
   decorations: DecorationSet;
+}
+
+function placeSuggestions(docText: string, items: readonly MarkSuggestion[], existing?: ReadonlyMap<string, Span>): Map<string, Span> {
+  const next = new Map<string, Span>();
+  for (const item of items) {
+    const kept = existing?.get(item.id);
+    if (kept) {
+      next.set(item.id, kept);
+      continue;
+    }
+    if (item.before.trim() === "") continue;
+    const span = findWords(docText, item.before);
+    if (span) next.set(item.id, span);
+  }
+  return next;
 }
 
 function mapped(ranges: ReadonlyMap<string, Span>, changes: ChangeDesc): Map<string, Span> {
@@ -33,27 +56,46 @@ function mapped(ranges: ReadonlyMap<string, Span>, changes: ChangeDesc): Map<str
   return next;
 }
 
-function decorate(ranges: ReadonlyMap<string, Span>, active: string | null): DecorationSet {
+function decorate(ranges: ReadonlyMap<string, Span>, suggestions: ReadonlyMap<string, Span>, active: string | null): DecorationSet {
   return Decoration.set(
-    [...ranges].map(([id, span]) =>
-      Decoration.mark({
-        class: `${isBlockAnchor(span) ? "specgit-comment-block" : "specgit-comment"}${id === active ? " is-active" : ""}`,
-        attributes: { "data-comment-thread": id, title: MARK_TIP },
-      }).range(span.from, span.to),
-    ),
+    [
+      ...[...ranges].map(([id, span]) =>
+        Decoration.mark({
+          class: `${isBlockAnchor(span) ? "specgit-comment-block" : "specgit-comment"}${id === active ? " is-active" : ""}`,
+          attributes: { "data-comment-thread": id, title: MARK_TIP },
+        }).range(span.from, span.to),
+      ),
+      ...[...suggestions].map(([id, span]) =>
+        Decoration.mark({
+          class: "specgit-agent-suggestion",
+          attributes: { "data-agent-suggestion": id, title: AGENT_SUGGESTION_TIP },
+        }).range(span.from, span.to),
+      ),
+    ],
     true,
   );
 }
 
 const marks = StateField.define<MarkState>({
-  create: () => ({ ranges: new Map(), tracked: new Map(), active: null, decorations: Decoration.none }),
+  create: () => ({ ranges: new Map(), suggestions: new Map(), suggestionItems: [], tracked: new Map(), active: null, decorations: Decoration.none }),
   update(value, transaction) {
-    let { ranges, tracked, active } = value;
+    let { ranges, suggestions, suggestionItems, tracked, active } = value;
     let changed = false;
     if (transaction.docChanged) {
       if (ranges.size > 0) {
         ranges = mapped(ranges, transaction.changes);
         changed = true;
+      }
+      if (suggestions.size > 0) {
+        suggestions = mapped(suggestions, transaction.changes);
+        changed = true;
+      }
+      if (suggestionItems.length > 0 && suggestions.size < suggestionItems.length) {
+        const replaced = placeSuggestions(transaction.state.doc.toString(), suggestionItems, suggestions);
+        if (replaced.size !== suggestions.size) {
+          suggestions = replaced;
+          changed = true;
+        }
       }
       if (tracked.size > 0) tracked = mapped(tracked, transaction.changes);
     }
@@ -73,6 +115,11 @@ const marks = StateField.define<MarkState>({
         }
         ranges = next;
         changed = true;
+      } else if (effect.is(setSuggestions)) {
+        suggestionItems = effect.value;
+        if (effect.value.length === 0 && suggestions.size === 0) continue;
+        suggestions = placeSuggestions(transaction.state.doc.toString(), effect.value);
+        changed = true;
       } else if (effect.is(setActive)) {
         if (effect.value === active) continue;
         active = effect.value;
@@ -88,8 +135,8 @@ const marks = StateField.define<MarkState>({
         tracked = next;
       }
     }
-    if (!changed && active === value.active && tracked === value.tracked) return value;
-    return { ranges, tracked, active, decorations: changed ? decorate(ranges, active) : value.decorations };
+    if (!changed && active === value.active && tracked === value.tracked && suggestionItems === value.suggestionItems) return value;
+    return { ranges, suggestions, suggestionItems, tracked, active, decorations: changed ? decorate(ranges, suggestions, active) : value.decorations };
   },
   provide: (field) => EditorView.decorations.from(field, (value) => value.decorations),
 });
@@ -116,6 +163,7 @@ const pathOf = (view: EditorView): string | null => view.state.field(editorInfoF
 export class CommentMarks {
   private readonly views = new Set<EditorView>();
   private readonly lists = new Map<string, { threads: MarkThread[]; active: string | null }>();
+  private readonly suggestionLists = new Map<string, MarkSuggestion[]>();
 
   extension(events: MarkEvents): Extension {
     return [
@@ -146,13 +194,20 @@ export class CommentMarks {
 
   private catchUp(view: EditorView): void {
     const path = pathOf(view);
-    const list = path === null ? undefined : this.lists.get(path);
-    if (!list || !this.views.has(view)) return;
-    if (list.threads.length === 0 && list.active === null) {
-      const field = view.state.field(marks, false);
-      if (!field || (field.ranges.size === 0 && field.active === null)) return;
+    if (path === null || !this.views.has(view)) return;
+    const list = this.lists.get(path);
+    const suggestions = this.suggestionLists.get(path);
+    const effects = [];
+    if (list) {
+      if (list.threads.length > 0 || list.active !== null) {
+        effects.push(setMarks.of(list.threads), setActive.of(list.active));
+      } else {
+        const field = view.state.field(marks, false);
+        if (field && (field.ranges.size > 0 || field.active !== null)) effects.push(setMarks.of([]), setActive.of(null));
+      }
     }
-    view.dispatch({ effects: [setMarks.of(list.threads), setActive.of(list.active)] });
+    if (suggestions && suggestions.length > 0) effects.push(setSuggestions.of(suggestions));
+    if (effects.length > 0) view.dispatch({ effects });
   }
 
   private viewsOf(path: string): EditorView[] {
@@ -186,11 +241,33 @@ export class CommentMarks {
 
   forget(path: string): void {
     this.lists.delete(path);
+    this.suggestionLists.delete(path);
     for (const view of this.viewsOf(path)) {
       const field = view.state.field(marks, false);
-      if (field && field.ranges.size === 0 && field.active === null) continue;
-      view.dispatch({ effects: setMarks.of([]) });
+      if (field && field.ranges.size === 0 && field.suggestions.size === 0 && field.suggestionItems.length === 0 && field.active === null) continue;
+      view.dispatch({ effects: [setMarks.of([]), setSuggestions.of([])] });
     }
+  }
+
+  showSuggestions(path: string, suggestions: MarkSuggestion[]): void {
+    if (suggestions.length === 0) {
+      this.suggestionLists.delete(path);
+      for (const view of this.viewsOf(path)) {
+        const field = view.state.field(marks, false);
+        if (field && (field.suggestions.size > 0 || field.suggestionItems.length > 0)) view.dispatch({ effects: setSuggestions.of([]) });
+      }
+      return;
+    }
+    this.suggestionLists.set(path, suggestions);
+    for (const view of this.viewsOf(path)) view.dispatch({ effects: setSuggestions.of(suggestions) });
+  }
+
+  revealSuggestion(path: string, id: string): boolean {
+    const view = this.editorOf(path);
+    const span = view?.state.field(marks, false)?.suggestions.get(id);
+    if (!view || !span) return false;
+    view.dispatch({ effects: EditorView.scrollIntoView(span.from, { y: "center" }) });
+    return true;
   }
 
   setActive(path: string, id: string | null): void {

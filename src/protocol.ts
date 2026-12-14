@@ -1,6 +1,66 @@
+import * as Y from "yjs";
+
 export const MARKDOWN_ROOT = "markdown";
 
 export const MARKDOWN_META_ROOT = "markdown:meta";
+
+export const AGENT_ROOT = "agent";
+
+const AGENT_CHANGE_PREFIX = "change/";
+
+export interface AgentSuggestion {
+  id: string;
+  agentName: string;
+  workstream?: string;
+  onBehalfOf: string;
+  at: number;
+  before: string;
+  after: string;
+  summary?: string;
+}
+
+function parsePendingAgentSuggestion(raw: unknown): AgentSuggestion | null {
+  const value = raw instanceof Y.Map ? raw.toJSON() : raw;
+  if (typeof value !== "object" || value === null) return null;
+  const record = value as Record<string, unknown>;
+  if (record.v !== 1 || record.kind !== "suggest" || record.state !== "suggested") return null;
+  if (typeof record.id !== "string" || record.id.trim() === "") return null;
+  const target = record.target as Record<string, unknown> | null | undefined;
+  if (!target || target.type !== "text" || typeof target.before !== "string" || typeof target.after !== "string") return null;
+  const agent = record.agent as Record<string, unknown> | null | undefined;
+  const agentName = typeof agent?.clientName === "string" && agent.clientName.trim() !== "" ? agent.clientName.trim() : "Agent";
+  const workstream = typeof agent?.workstream === "string" && agent.workstream.trim() !== "" ? agent.workstream.trim() : undefined;
+  const actor = record.onBehalfOf as Record<string, unknown> | null | undefined;
+  const onBehalfOf =
+    typeof actor?.name === "string" && actor.name.trim() !== ""
+      ? actor.name.trim()
+      : typeof actor?.login === "string" && actor.login.trim() !== ""
+        ? actor.login.trim()
+        : "";
+  const at = typeof record.at === "number" && Number.isFinite(record.at) ? record.at : 0;
+  const summary = typeof record.summary === "string" && record.summary.trim() !== "" ? record.summary.trim() : undefined;
+  return {
+    id: record.id,
+    agentName,
+    ...(workstream ? { workstream } : {}),
+    onBehalfOf,
+    at,
+    before: target.before,
+    after: target.after,
+    ...(summary ? { summary } : {}),
+  };
+}
+
+export function readPendingAgentSuggestions(doc: Y.Doc): AgentSuggestion[] {
+  const agent = doc.getMap(AGENT_ROOT);
+  const out: AgentSuggestion[] = [];
+  for (const [key, value] of agent.entries()) {
+    if (!key.startsWith(AGENT_CHANGE_PREFIX)) continue;
+    const suggestion = parsePendingAgentSuggestion(value);
+    if (suggestion && `${AGENT_CHANGE_PREFIX}${suggestion.id}` === key) out.push(suggestion);
+  }
+  return out.sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : 1));
+}
 
 export const CAUGHT_UP_KEY = "caughtUp";
 

@@ -5,12 +5,25 @@
   border: 1px solid var(--sp-border);
   border-radius: var(--sp-radius);
   background: var(--sp-bg-raised);
-  box-shadow: 0 6px 20px rgb(0 0 0 / 0.22);
+  box-shadow: var(--sp-shadow, 0 8px 24px rgb(0 0 0 / 0.22));
+  transition: opacity 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)), scale 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
   pointer-events: none;
   overflow-y: auto;
 }
 .sp-tip.sp-tip-interactive {
   pointer-events: auto;
+  padding-inline-end: 34px;
+}
+.sp-tip-close {
+  position: absolute;
+  top: 4px;
+  inset-inline-end: 4px;
+  width: 26px;
+  height: 26px;
+}
+.sp-tip-close svg {
+  width: 14px;
+  height: 14px;
 }
 .sp-tip-art {
   display: block;
@@ -88,7 +101,8 @@
   border: 1px solid var(--sp-border);
   border-radius: var(--sp-radius);
   background: var(--sp-bg-raised);
-  box-shadow: 0 6px 20px rgb(0 0 0 / 0.22);
+  box-shadow: var(--sp-shadow, 0 8px 24px rgb(0 0 0 / 0.22));
+  transition: opacity 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)), scale 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 .sp-menu-item {
   display: block;
@@ -130,7 +144,23 @@
   border: 1px solid var(--sp-border);
   border-radius: var(--sp-radius);
   background: var(--sp-bg-raised);
-  box-shadow: 0 10px 30px rgb(0 0 0 / 0.3);
+  box-shadow: var(--sp-shadow, 0 8px 24px rgb(0 0 0 / 0.22));
+  transition: opacity 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)), scale 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+@starting-style {
+  .sp-tip,
+  .sp-menu,
+  .sp-dialog {
+    opacity: 0;
+    scale: 0.95;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sp-tip,
+  .sp-menu,
+  .sp-dialog {
+    transition: none;
+  }
 }
 .sp-dialog-title {
   margin: 0 0 12px;
@@ -186,4 +216,7 @@
 }
 .sp-when-slot > .sp-when {
   white-space: nowrap;
+}
+.sp-when {
+  transition: visibility 0s linear 150ms;
 }

@@ -1,6 +1,6 @@
 import type { BranchFile } from "../auth/git-copy";
 import { Budget, withoutFinalBreaks } from "../disk/diff";
-import { toLf } from "../disk/line-endings";
+import { stripBom, toLf } from "../disk/line-endings";
 import { mergeRegions, twoWayRegions } from "../disk/merge";
 import { conflictsIn, type Region, theirsStanding } from "../disk/regions";
 import { type DocumentRef, docKey } from "../mapping";
@@ -20,6 +20,7 @@ export interface RemoteBranchState {
   readonly saverBehind: boolean;
   readonly rewritten: boolean;
   readonly unreadable?: boolean;
+  readonly chose?: { readonly mine: string };
 }
 
 export interface RemoteBranchEvent {
@@ -58,8 +59,11 @@ export function reconcileRemoteBranch(input: {
 }): RemoteBranchOutcome {
   const { editor, roomText, base, remote, locallyEdited, readOnly, fromLive = false } = input;
   if (remote.unreadable) return remote.saverBehind ? { kind: "behind" } : { kind: "none" };
-  if (fromLive && !remote.rewritten && !remote.saverBehind) return { kind: "none" };
   const remoteText = remote.text === null ? null : toLf(remote.text);
+  if (remoteText !== null && remote.chose !== undefined && !readOnly && !sameText(remoteText, roomText) && sameText(editor, remote.chose.mine) && sameText(roomText, remote.chose.mine)) {
+    return { kind: "take-remote", text: remoteText, notifyUpdated: false };
+  }
+  if (fromLive && !remote.rewritten && !remote.saverBehind) return { kind: "none" };
   if (remoteText !== null) {
     const moved = !sameText(remoteText, roomText) || remote.rewritten || (remote.saverBehind && !sameText(editor, remoteText));
     if (moved) {
@@ -113,6 +117,7 @@ export class RemoteBranchTracker {
   private readonly known = new Map<string, { branch: string | null; sha: string | null }>();
   private readonly rewrittenKeys = new Set<string>();
   private readonly branchToKey = new Map<string, string>();
+  private readonly chosen = new Map<string, { mine: string; resolved: string }>();
   private readonly listeners = new Set<(event: RemoteBranchEvent) => void>();
 
   constructor(private readonly deps: RemoteBranchTrackerDeps) {}
@@ -136,6 +141,16 @@ export class RemoteBranchTracker {
 
   clearRewritten(doc: DocumentRef): void {
     this.rewrittenKeys.delete(docKey(doc));
+    this.chosen.delete(docKey(doc));
+  }
+
+  chose(doc: DocumentRef, mine: string, resolved: string): () => void {
+    const key = docKey(doc);
+    const entry = { mine: stripBom(toLf(mine)), resolved: stripBom(toLf(resolved)) };
+    this.chosen.set(key, entry);
+    return () => {
+      if (this.chosen.get(key) === entry) this.chosen.delete(key);
+    };
   }
 
   async inspect(doc: DocumentRef, signal?: AbortSignal): Promise<RemoteBranchState | null> {
@@ -158,6 +173,8 @@ export class RemoteBranchTracker {
     const fileSha = file.kind === "file" ? file.sha : null;
     const rewritten = saverBehind || this.rewrittenKeys.has(key);
     this.known.set(key, { branch, sha: fileSha });
-    return { branch, headSha: null, fileSha, text, saverBehind, rewritten };
+    const chose = this.chosen.get(key);
+    const choice = chose !== undefined && text !== null && sameText(stripBom(toLf(text)), chose.resolved) ? { chose: { mine: chose.mine } } : {};
+    return { branch, headSha: null, fileSha, text, saverBehind, rewritten, ...choice };
   }
 }

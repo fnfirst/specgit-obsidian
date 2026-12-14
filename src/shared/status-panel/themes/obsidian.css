@@ -30,11 +30,9 @@
   --sp-btn-border: transparent;
   --sp-btn-shadow: var(--input-shadow);
   --sp-btn-height: var(--input-height);
-  --sp-safe-bottom: var(--size-4-10);
 }
 .is-mobile .sp-theme-obsidian {
   --sp-row-gap: 8px;
-  --sp-safe-bottom: calc(var(--mobile-navbar-height, 3.5rem) + var(--size-2-2));
 }
 .sp-theme-obsidian .sp-btn:not(.sp-primary):hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--interactive-hover);
@@ -54,4 +52,29 @@
 }
 .sp-theme-obsidian .sp-github-status-info {
   background: color-mix(in srgb, var(--sp-muted) 10%, transparent);
+}
+.sp-theme-obsidian .sp-hint {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: var(--sp-radius);
+  background: color-mix(in srgb, var(--sp-muted) 10%, transparent);
+  color: var(--sp-muted);
+  font-size: 0.9em;
+  line-height: 1.35;
+  overflow-wrap: break-word;
+}
+.sp-theme-obsidian .sp-hint p {
+  margin: 0;
+}
+.sp-theme-obsidian .sp-hint-stay b {
+  display: block;
+  color: var(--sp-fg);
+  font-weight: 600;
+}
+.sp-theme-obsidian .sp-hint .sp-hint-close {
+  color: var(--sp-fg);
+  text-decoration: underline;
 }

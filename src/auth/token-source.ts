@@ -113,7 +113,9 @@ export class SpecgitTokenSource implements TokenSource {
   }
 
   unretire(doc: DocumentRef): void {
-    this.retiredPaths.delete(SpecgitTokenSource.keyOf(doc));
+    const key = SpecgitTokenSource.keyOf(doc);
+    this.retiredPaths.delete(key);
+    this.joinedAt.delete(key);
   }
 
   private isRetired(key: string): boolean {

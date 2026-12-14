@@ -1,3 +1,5 @@
+import { type PauseCause, slowedBy } from "../shared/review-flow";
+
 const fmt = (n: number): string => n.toLocaleString("en-US");
 
 export const size = (bytes: number): string => {
@@ -62,7 +64,7 @@ export const uploading = (done: number, total: number): string => `Uploading you
 export const underWay = (phase: "reading" | "uploading", done: number, total: number): string => (phase === "reading" ? reading(done, total) : uploading(done, total));
 export const progressLine = (done: number, total: number): string => `${fmt(done)} of ${fmt(total)} files`;
 export const KEEP_OPEN = "Keep Obsidian open until it's done. You can close this window.";
-export const SLOW_DOWN = "GitHub asked specgit to slow down. It goes on by itself.";
+export const slowDown = (by: PauseCause): string => `${slowedBy(by)}. It goes on by itself.`;
 export const OFFLINE = "specgit can't reach GitHub right now. It tries again by itself.";
 export const HIDE = "Hide";
 export const STOP = "Stop";

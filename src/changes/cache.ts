@@ -147,8 +147,9 @@ export class FileCache {
     private readonly now: () => number = Date.now,
     private readonly schedule: SaveScheduler = defaultSchedule,
     private readonly debounceMs: number = CACHE_SAVE_DEBOUNCE_MS,
+    repoIdentity?: string,
   ) {
-    this.key = `${KEY_PREFIX}-${hashText(place)}`;
+    this.key = repoIdentity ? `${KEY_PREFIX}-${hashText(`${repoIdentity}\0${place}`)}` : `${KEY_PREFIX}-${hashText(place)}`;
     this.lifecycle = new DraftLifecycleStore(this.now);
     this.load();
   }
@@ -494,6 +495,54 @@ export class FileCache {
 
   noteClosedDraft(path: string, branch: string | null, prNumber: number | null): void {
     if (this.lifecycle.noteClosed(path, branch, prNumber)) {
+      this.dirty = true;
+      this.save();
+    }
+  }
+
+  noteReopenedDraft(path: string, prNumber: number): void {
+    const forgotClosed = this.lifecycle.forgetClosed(path, prNumber);
+    const clearedTombstone = this.lifecycle.clearTombstone(path);
+    if (forgotClosed || clearedTombstone) {
+      this.dirty = true;
+      this.save();
+    }
+  }
+
+  pruneStaleSentTo(
+    activePrsByPath: ReadonlyMap<string, ReadonlySet<number>>,
+    activePrPaths: ReadonlyMap<number, ReadonlySet<string>>,
+    activePrRenamedFrom: ReadonlyMap<number, ReadonlySet<string>>,
+    activeGroupPaths?: ReadonlyMap<number, ReadonlySet<string>>,
+  ): void {
+    let changed = false;
+    for (const [path, entry] of this.entries) {
+      const sentTo = entry.sentTo ?? "";
+      if (sentTo.startsWith("group:")) {
+        if (activeGroupPaths === undefined) continue;
+        const groupPr = Number(sentTo.slice(6));
+        if (Number.isInteger(groupPr) && groupPr > 0 && activeGroupPaths.get(groupPr)?.has(path)) continue;
+        delete entry.sent;
+        delete entry.sentTo;
+        delete entry.agreed;
+        delete entry.sentAt;
+        changed = true;
+        continue;
+      }
+      const match = /^pr:(\d+)$/.exec(sentTo);
+      if (!match) continue;
+      const prNum = Number(match[1]);
+      const pathsForPr = activePrPaths.get(prNum);
+      if (!pathsForPr || pathsForPr.has(path)) continue;
+      const renamedForPr = activePrRenamedFrom.get(prNum);
+      if (renamedForPr?.has(path)) continue;
+      const onAnotherActivePr = activePrsByPath.has(path) && !activePrsByPath.get(path)!.has(prNum);
+      const renamedElsewhere = (renamedForPr?.size ?? 0) > 0;
+      if (!onAnotherActivePr && !renamedElsewhere) continue;
+      delete entry.sentTo;
+      changed = true;
+    }
+    if (changed) {
       this.dirty = true;
       this.save();
     }

@@ -1,5 +1,5 @@
 import { StateEffect, StateField } from "@codemirror/state";
-import { type EditorView, type Panel, showPanel } from "@codemirror/view";
+import { EditorView, type Panel, showPanel } from "@codemirror/view";
 import { ADD_TO_MY_NOTE, JOIN, noteBarDraft, noteBarLive } from "./aware-words";
 import type { AwareRow } from "./aware";
 
@@ -34,10 +34,11 @@ export function barLines(
   }
   const draft = row?.draft;
   const draftWho = !draft || draft.inNote !== false ? "" : !draft.mine ? draft.others : (draft.lastOther ?? "");
-  if (draftWho !== "" && !(panelShown && panelOffersAdd)) {
+  const draftMany = !draft ? false : draft.mine ? false : (draft.othersMany ?? (draftWho.includes(" and ") || draftWho.includes(", ")));
+  if (!choice && draftWho !== "" && !live && !(panelShown && panelOffersAdd)) {
     lines.push({
       kind: "draft",
-      words: noteBarDraft(draftWho, draftWho.includes(" and ") || draftWho.includes(", ")),
+      words: noteBarDraft(draftWho, draftMany),
       action: { label: doing.addLabel ?? ADD_TO_MY_NOTE, run: doing.add, ...(doing.addDisabled === true ? { disabled: true } : {}) },
     });
   }
@@ -70,7 +71,10 @@ export const noteBar = StateField.define<readonly BarLine[]>({
     for (const effect of transaction.effects) if (effect.is(setBar)) return effect.value;
     return value;
   },
-  provide: (field) => showPanel.from(field, (lines) => (lines.length === 0 ? null : (): Panel => drawBar(lines))),
+  provide: (field) => [
+    showPanel.from(field, (lines) => (lines.length === 0 ? null : (): Panel => drawBar(lines))),
+    EditorView.editorAttributes.from(field, (lines): Record<string, string> => (lines.length === 0 ? {} : { class: "specgit-has-note-bar" })),
+  ],
 });
 
 export const sameLines = (a: readonly BarLine[], b: readonly BarLine[]): boolean => a.length === b.length && a.every((line, at) => line.kind === b[at]!.kind && line.words === b[at]!.words && line.action.label === b[at]!.action.label && line.action.disabled === b[at]!.action.disabled);

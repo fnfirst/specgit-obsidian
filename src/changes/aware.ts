@@ -1,4 +1,4 @@
-import { draftStateWord, groupWriters, type GroupOverview, type InFlightBranch, isGroupBranch, isViewersBranch, liveLine, liveWho, openedBy, sameLogin, writersLine } from "../shared/review-flow";
+import { anonymousDisplayName, draftStateWord, groupWriters, type GroupOverview, type InFlightBranch, isGroupBranch, isViewersBranch, joinList, NAMES_SHOWN, openedBy, safeText, sameLogin } from "../shared/review-flow";
 import type { PresenceRead } from "../review/review-api";
 
 export interface AwareDraft {
@@ -7,6 +7,7 @@ export interface AwareDraft {
   names: string;
   at: string;
   others: string;
+  othersMany?: boolean;
   mine: boolean;
   lastOther?: string | null;
   inNote: boolean | null;
@@ -55,11 +56,71 @@ function pickDraft(entries: readonly InFlightBranch[], viewer: string | null): I
 
 export const writersOf = (entry: InFlightBranch): string[] => (entry.writers && entry.writers.length > 0 ? entry.writers : [openedBy(entry) ?? entry.authorLogin ?? ""].filter((login) => login !== ""));
 
-const namesOf = (entry: InFlightBranch, viewer: string | null): string => writersLine(writersOf(entry), viewer);
+function displayNamesOf(
+  paths: Readonly<Record<string, readonly InFlightBranch[]>>,
+  presence: PresenceRead | null,
+): Map<string, string> {
+  const names = new Map<string, string>();
+  const record = (login: string | null | undefined, name: string | null | undefined): void => {
+    if (!login || !name) return;
+    const shown = safeText(name, 40);
+    if (shown === "") return;
+    const key = login.toLowerCase();
+    const existing = names.get(key);
+    if (!existing || (existing.toLowerCase() === key && shown.toLowerCase() !== key)) names.set(key, shown);
+  };
+  for (const entries of Object.values(paths)) {
+    for (const entry of entries) record(entry.authorLogin, entry.authorName);
+  }
+  if (presence?.kind === "docs" && presence.names) {
+    for (const [login, name] of Object.entries(presence.names)) record(login, name);
+  }
+  return names;
+}
+
+const shownLogin = (login: string, displayNames: ReadonlyMap<string, string>): string => displayNames.get(login.toLowerCase()) ?? login;
+
+function listedNames(names: readonly string[]): string {
+  if (names.length <= NAMES_SHOWN) return joinList(names);
+  return `${names.slice(0, NAMES_SHOWN - 1).join(", ")} and ${names.length - (NAMES_SHOWN - 1)} more`;
+}
+
+function distinctLogins(logins: readonly string[]): string[] {
+  const seen = new Set<string>();
+  return logins.filter((login) => {
+    const key = login.toLowerCase();
+    if (!login || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function formatWriters(logins: readonly string[], viewer: string | null, displayNames: ReadonlyMap<string, string>): string {
+  const unique = distinctLogins(logins);
+  const mine = unique.some((login) => sameLogin(login, viewer));
+  const others = unique.filter((login) => !sameLogin(login, viewer)).map((login) => shownLogin(login, displayNames));
+  return listedNames([...(mine ? ["you"] : []), ...others]);
+}
+
+function formatLiveWho(
+  people: readonly string[],
+  agents: number,
+  viewer: string | null,
+  displayNames: ReadonlyMap<string, string>,
+): { names: string; many: boolean } | null {
+  const others = distinctLogins(people)
+    .filter((login) => !sameLogin(login, viewer))
+    .map((login) => anonymousDisplayName(shownLogin(login, displayNames)));
+  const agentWords = agents <= 0 ? [] : [agents === 1 ? "an agent" : `${agents} agents`];
+  const names = [...others, ...agentWords];
+  if (names.length === 0) return null;
+  return { names: listedNames(names), many: others.length + Math.max(agents, 0) !== 1 };
+}
 
 export function awareState(input: AwareInput): AwareState | null {
   if (!awarenessOn(input.paths, input.presence)) return null;
   const { viewer } = input;
+  const displayNames = displayNamesOf(input.paths, input.presence);
   const rows = new Map<string, AwareRow>();
   const groups = new Map<string, { names: string }>();
   const inGroups = new Set<string>();
@@ -78,19 +139,20 @@ export function awareState(input: AwareInput): AwareState | null {
       inGroups.add(path);
       inProgress.add(path);
       const overview = input.overviews.get(group.branch)!;
-      if (!groups.has(overview.id)) groups.set(overview.id, { names: writersLine(groupWriters(byBranch.get(group.branch) ?? []), viewer) });
+      if (!groups.has(overview.id)) groups.set(overview.id, { names: formatWriters(groupWriters(byBranch.get(group.branch) ?? []), viewer, displayNames) });
       continue;
     }
     const picked = pickDraft(entries, viewer);
     if (!picked) continue;
     inProgress.add(path);
     if (isViewersBranch(picked, viewer)) own.add(path);
-    const lastOther = picked.authorLogin && !sameLogin(picked.authorLogin, viewer) ? picked.authorLogin : null;
+    const lastOther = picked.authorLogin && !sameLogin(picked.authorLogin, viewer) ? shownLogin(picked.authorLogin, displayNames) : null;
+    const otherLogins = distinctLogins(writersOf(picked)).filter((login) => !sameLogin(login, viewer));
     rows.set(path, {
       path,
       live: null,
       who: null,
-      draft: { branch: picked.branch, state: draftStateWord(picked.prIsDraft !== false), names: namesOf(picked, viewer), others: writersLine(writersOf(picked).filter((login) => viewer === null || login.toLowerCase() !== viewer.toLowerCase()), null), at: picked.lastCommitAt, mine: isViewersBranch(picked, viewer), ...(lastOther !== null ? { lastOther } : {}), inNote: picked.docBlobSha === undefined ? null : file.holds(picked.docBlobSha) },
+      draft: { branch: picked.branch, state: draftStateWord(picked.prIsDraft !== false), names: formatWriters(writersOf(picked), viewer, displayNames), others: listedNames(otherLogins.map((login) => shownLogin(login, displayNames))), othersMany: otherLogins.length > 1, at: picked.lastCommitAt, mine: isViewersBranch(picked, viewer), ...(lastOther !== null ? { lastOther } : {}), inNote: picked.docBlobSha === undefined ? null : file.holds(picked.docBlobSha) },
     });
   }
   const live: AwareRow[] = [];
@@ -98,9 +160,9 @@ export function awareState(input: AwareInput): AwareState | null {
     for (const doc of input.presence.docs) {
       const path = input.vaultPath(doc.path);
       if (!input.fileAt(path)) continue;
-      const line = liveLine(doc.people, doc.agents, viewer);
-      const who = liveWho(doc.people, doc.agents, viewer);
-      if (line === null || who === null) continue;
+      const who = formatLiveWho(doc.people, doc.agents, viewer, displayNames);
+      if (who === null) continue;
+      const line = `${who.names} ${who.many ? "are" : "is"} in it now`;
       const row = rows.get(path) ?? { path, live: null, who: null, draft: null };
       rows.delete(path);
       live.push({ ...row, live: line, who });

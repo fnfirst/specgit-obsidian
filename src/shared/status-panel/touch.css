@@ -37,6 +37,9 @@
   min-height: 44px;
   min-width: 44px;
 }
+.sp-coarse .sp-row.sp-row-one > .sp-line > .sp-name-link {
+  min-width: 4rem;
+}
 .sp-coarse .sp-pinned-head {
   gap: 16px;
 }
@@ -55,6 +58,35 @@
 .sp-coarse .sp-github-status-link {
   display: inline-flex;
   align-items: center;
+  min-height: 44px;
+}
+.sp-coarse .sp-tip.sp-tip-interactive {
+  padding-inline-end: 46px;
+}
+.sp-coarse .sp-tip-close {
+  width: 44px;
+  height: 44px;
+  top: 2px;
+  inset-inline-end: 2px;
+}
+.sp-coarse .sp-quota-band-compact {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.sp-coarse .sp-band.sp-quota-band:not(.sp-quota-band-expanded) {
+  padding-block: 1px;
+  gap: 0;
+}
+.sp-coarse .sp-band.sp-quota-band.sp-band-last:not(.sp-quota-band-expanded) {
+  padding-bottom: max(1px, var(--sp-safe-bottom, 0px));
+}
+.sp-coarse .sp-band.sp-quota-band:not(.sp-quota-band-expanded) .sp-quota-band-details {
+  display: none;
+}
+.sp-coarse .sp-quota-band-toggle {
   min-height: 44px;
 }
 .sp-coarse .sp-quota-trigger,
@@ -95,14 +127,14 @@
   margin: -14px;
 }
 .sp-coarse .sp-chip-row {
-  padding-block: 4px;
+  padding-block: 6px;
 }
 .sp-coarse .sp-chip-btn {
   min-height: 36px;
   padding-inline: 14px;
 }
 .sp-coarse .sp-chip-btn::after {
-  inset: -4px -3px;
+  inset: -6px -3px;
 }
 .sp-coarse .sp-more::after {
   inset: -8px;
@@ -133,7 +165,7 @@
   transform: translateX(18px);
 }
 .sp-coarse .sp-edge {
-  width: 5rem;
+  width: calc(3.75rem + 30px);
   justify-content: flex-end;
   gap: 2px;
 }
@@ -162,6 +194,19 @@
   .sp-coarse .sp-row-one .sp-name-group > .sp-folder {
     display: none;
   }
+  .sp-coarse .sp-edge,
+  .sp-coarse .sp-row-one .sp-edge {
+    width: 32px;
+  }
+  .sp-coarse .sp-edge .sp-when,
+  .sp-coarse .sp-row-one .sp-edge .sp-when {
+    display: none;
+  }
+  .sp-coarse .sp-row-editing .sp-edge {
+    width: 32px;
+  }
+}
+@container sp (max-width: 319px) {
   .sp-coarse .sp-group-row > .sp-line.sp-group-has-pill:not(.sp-row-editing) {
     display: grid;
     grid-template-columns: auto auto minmax(0, auto) auto minmax(auto, 1fr);
@@ -199,6 +244,11 @@
     margin-inline-start: 0;
     padding-inline-start: 48px;
   }
+  .sp-coarse .sp-group-row > .sp-line.sp-group-has-pill:not(.sp-row-editing) > :is(.sp-live-who, .sp-who) {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-self: end;
+  }
   .sp-coarse .sp-group-row > .sp-line.sp-group-has-pill.sp-line-flush:not(.sp-row-editing) {
     grid-template-columns: auto minmax(0, auto) auto minmax(auto, 1fr);
   }
@@ -221,6 +271,17 @@
 @container sp (max-width: 299px) {
   .sp-coarse .sp-edge {
     width: 32px;
+  }
+}
+@container sp (max-width: 339px) {
+  .sp-coarse .sp-group-row .sp-pill-slot,
+  .sp-coarse .sp-row-one .sp-pill-slot {
+    min-width: 44px;
+    justify-content: center;
+  }
+  .sp-coarse .sp-group-row .sp-pill:not(.sp-doing)::after,
+  .sp-coarse .sp-row-one .sp-pill:not(.sp-doing)::after {
+    inset: -17px;
   }
 }
 @media (pointer: coarse) {
@@ -262,6 +323,9 @@
     min-height: 44px;
     min-width: 44px;
   }
+  .sp-root .sp-row.sp-row-one > .sp-line > .sp-name-link {
+    min-width: 4rem;
+  }
   .sp-root .sp-pinned-head {
     gap: 16px;
   }
@@ -279,6 +343,35 @@
     align-items: center;
     min-height: 44px;
   }
+  .sp-root .sp-tip.sp-tip-interactive {
+    padding-inline-end: 46px;
+  }
+  .sp-root .sp-tip-close {
+    width: 44px;
+    height: 44px;
+    top: 2px;
+    inset-inline-end: 2px;
+  }
+  .sp-root .sp-quota-band-compact {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    min-width: 0;
+  }
+  .sp-root .sp-band.sp-quota-band:not(.sp-quota-band-expanded) {
+    padding-block: 1px;
+    gap: 0;
+  }
+  .sp-root .sp-band.sp-quota-band.sp-band-last:not(.sp-quota-band-expanded) {
+    padding-bottom: max(1px, var(--sp-safe-bottom, 0px));
+  }
+  .sp-root .sp-band.sp-quota-band:not(.sp-quota-band-expanded) .sp-quota-band-details {
+    display: none;
+  }
+  .sp-root .sp-quota-band-toggle {
+    min-height: 44px;
+  }
   .sp-root .sp-quota-trigger,
   .sp-root .sp-quota-link {
     display: inline-flex;
@@ -288,6 +381,9 @@
   .sp-root .sp-more {
     opacity: 1;
     color: var(--sp-muted);
+  }
+  .sp-root .sp-more[aria-disabled="true"] {
+    opacity: 0.45;
   }
   .sp-root .sp-row-button::after,
   .sp-root .sp-more::after,
@@ -317,14 +413,14 @@
     margin: -14px;
   }
   .sp-root .sp-chip-row {
-    padding-block: 4px;
+    padding-block: 6px;
   }
   .sp-root .sp-chip-btn {
     min-height: 36px;
     padding-inline: 14px;
   }
   .sp-root .sp-chip-btn::after {
-    inset: -4px -3px;
+    inset: -6px -3px;
   }
   .sp-root .sp-more::after {
     inset: -8px;
@@ -355,7 +451,7 @@
     transform: translateX(18px);
   }
   .sp-root .sp-edge {
-    width: 5rem;
+    width: calc(3.75rem + 30px);
     justify-content: flex-end;
     gap: 2px;
   }
@@ -385,6 +481,16 @@
     .sp-root .sp-row-one .sp-name-group > .sp-folder {
       display: none;
     }
+    .sp-root .sp-edge,
+    .sp-root .sp-row-one .sp-edge {
+      width: 32px;
+    }
+    .sp-root .sp-edge .sp-when,
+    .sp-root .sp-row-one .sp-edge .sp-when {
+      display: none;
+    }
+  }
+  @container sp (max-width: 319px) {
     .sp-root .sp-group-row > .sp-line.sp-group-has-pill:not(.sp-row-editing) {
       display: grid;
       grid-template-columns: auto auto minmax(0, auto) auto minmax(auto, 1fr);
@@ -422,6 +528,11 @@
       margin-inline-start: 0;
       padding-inline-start: 48px;
     }
+    .sp-root .sp-group-row > .sp-line.sp-group-has-pill:not(.sp-row-editing) > :is(.sp-live-who, .sp-who) {
+      grid-column: 1 / -1;
+      grid-row: 2;
+      justify-self: end;
+    }
     .sp-root .sp-group-row > .sp-line.sp-group-has-pill.sp-line-flush:not(.sp-row-editing) {
       grid-template-columns: auto minmax(0, auto) auto minmax(auto, 1fr);
     }
@@ -444,6 +555,17 @@
   @container sp (max-width: 299px) {
     .sp-root .sp-edge {
       width: 32px;
+    }
+  }
+  @container sp (max-width: 339px) {
+    .sp-root .sp-group-row .sp-pill-slot,
+    .sp-root .sp-row-one .sp-pill-slot {
+      min-width: 44px;
+      justify-content: center;
+    }
+    .sp-root .sp-group-row .sp-pill:not(.sp-doing)::after,
+    .sp-root .sp-row-one .sp-pill:not(.sp-doing)::after {
+      inset: -17px;
     }
   }
 }

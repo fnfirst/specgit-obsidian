@@ -1,0 +1,132 @@
+import { isGroupBranch, isSomeoneElses, sameLogin, type ChangeSetEntry, type InFlightBranch, type PrInfo } from "../shared/review-flow";
+import type { DocExtra, ReviewFacts, StatusPerson } from "../shared/status-panel";
+import { writersOf } from "../changes/aware";
+import { draftEntry, type ChangeRow, type ChangesState } from "../changes/model";
+import { noteName, type DocumentRef } from "../mapping";
+import { shownIn } from "../presence";
+import type { NoteStatus } from "../status";
+
+export interface Drawn {
+  entry: ChangeSetEntry;
+  facts: ReviewFacts | null;
+  acts: ChangeRow;
+  url: string | null;
+  extra?: DocExtra;
+}
+
+export const peopleOf = (entries: readonly (string | StatusPerson)[] | undefined): StatusPerson[] =>
+  (entries ?? []).map((entry) => (typeof entry === "string" ? { login: entry } : entry));
+
+export function vaultFactsMap(
+  facts: ReadonlyMap<number, ReviewFacts>,
+  vaultPathOf?: (repoPath: string) => string,
+  linked = "",
+): ReadonlyMap<number, ReviewFacts> {
+  const prefix = linked.replace(/^\/+|\/+$/g, "");
+  const toVault =
+    vaultPathOf ??
+    (prefix !== ""
+      ? (repoPath: string) => (repoPath === prefix || repoPath.startsWith(`${prefix}/`) ? repoPath : `${prefix}/${repoPath}`)
+      : undefined);
+  if (!toVault) return facts;
+  let mapped: Map<number, ReviewFacts> | null = null;
+  for (const [number, one] of facts) {
+    if (!one.behindFiles || one.behindFiles.length === 0) continue;
+    const next = one.behindFiles.map((path) => toVault(path));
+    if (next.every((path, at) => path === one.behindFiles![at])) continue;
+    if (mapped === null) mapped = new Map(facts);
+    mapped.set(number, { ...one, behindFiles: next });
+  }
+  return mapped ?? facts;
+}
+
+export function hereOf(status: NoteStatus | null): StatusPerson[] {
+  return (status?.here ?? []).flatMap((one) =>
+    (one.login ?? one.name) === ""
+      ? []
+      : [
+          {
+            login: one.login ?? one.name,
+            name: shownIn(one),
+            ...(one.picture ? { avatarUrl: one.picture } : {}),
+            ...(one.agent ? { agent: true } : {}),
+            ...(one.onBehalfOfAvatar ? { onBehalfOfAvatar: one.onBehalfOfAvatar } : {}),
+          },
+        ],
+  );
+}
+
+export function reviewRowOf(entry: ChangeSetEntry, branch: InFlightBranch | null, doc: DocumentRef | null): ChangeRow | null {
+  if (!doc) return null;
+  const change = { kind: "edited" as const, path: entry.path, sha: "", repoSha: null, mainMoved: false, baseUnknown: true, base: null };
+  if (entry.prNumber <= 0) return branch ? { change, doc, review: { reviewBranch: branch.branch, pr: null }, entry: null, unit: entry, unchanged: true } : null;
+  const pr: PrInfo = { number: entry.prNumber, url: entry.prUrl, state: entry.isDraft ? "draft" : "open", isDraft: entry.isDraft, authorLogin: entry.authorLogin, requestedReviewers: entry.requestedReviewers };
+  return { change, doc, review: { reviewBranch: branch?.branch ?? null, pr }, entry, unit: entry, unchanged: true };
+}
+
+interface FromChangeContext {
+  state: ChangesState;
+  viewer: string;
+  ownListed: ReadonlyMap<string, ChangeSetEntry>;
+  firstListed: ReadonlyMap<string, ChangeSetEntry>;
+  branches: ReadonlyMap<string, InFlightBranch>;
+  factsMap: ReadonlyMap<number, ReviewFacts>;
+  factsOf: (number: number, pr?: PrInfo | null, path?: string, learnedPr?: PrInfo | null) => ReviewFacts | null;
+  factsFromPr: (pr: PrInfo | null | undefined) => ReviewFacts | null;
+  docFor: (path: string) => DocumentRef | null;
+  both: ReadonlySet<string>;
+  told: (path: string) => string | null;
+  mtimeOf?: (path: string) => number | undefined;
+}
+
+export function fromChangeOf(ctx: FromChangeContext, row: ChangeRow, fileBehind?: boolean): Drawn {
+  const { state, viewer, ownListed, firstListed, branches, factsMap, factsOf, factsFromPr, docFor, both, told: readTold, mtimeOf } = ctx;
+  const path = row.change.path;
+  const listedOwn = row.entry === null ? (ownListed.get(path) ?? null) : null;
+  const settled = state.aware?.settled.has(path) === true;
+  const localViewerEdit = row.hasLocalViewerEdit !== false;
+  const branch = branches.get(path) ?? null;
+  const wroteIn = state.aware?.own.has(path) === true || (branch !== null && writersOf(branch).some((login) => sameLogin(login, viewer)));
+  const rawCandidate =
+    listedOwn === null && (settled || !localViewerEdit) && (row.entry === null || isSomeoneElses(row.entry, viewer))
+      ? (firstListed.get(path) ?? null)
+      : null;
+  const candidate =
+    rawCandidate && isSomeoneElses(rawCandidate, viewer) && (branch === null || !isGroupBranch(branch.branch))
+      ? rawCandidate
+      : null;
+  const candidateFacts =
+    candidate && candidate.prNumber > 0
+      ? (factsMap.get(candidate.prNumber) ??
+        (row.entry?.prNumber === candidate.prNumber && !(row.light && !row.entry.isDraft) ? factsFromPr(row.review?.pr) : null))
+      : null;
+  const theirs = candidate && (!wroteIn || !(candidateFacts?.isDraft ?? candidate.isDraft)) ? candidate : null;
+  if (theirs) {
+    const reviewRow = theirs.prNumber > 0 ? reviewRowOf(theirs, branch, docFor(path)) : null;
+    return { entry: theirs, facts: candidateFacts, acts: reviewRow ?? row, url: theirs.prUrl || null };
+  }
+  const reviewed = row.entry ?? listedOwn ?? row.unit;
+  const facts = row.entry ? factsOf(row.entry.prNumber, row.light && !row.entry.isDraft ? null : row.review?.pr, path, row.review?.pr) : listedOwn ? factsOf(listedOwn.prNumber, null, path) : null;
+  const yours = localViewerEdit && listedOwn === null && isSomeoneElses(reviewed, viewer) && (!settled || (facts?.isDraft ?? reviewed.isDraft));
+  const unsent = listedOwn === null && !settled && (row.entry === null || yours);
+  const deleted = row.change.kind === "deleted";
+  const { from } = row.change;
+  const told = readTold(path);
+  const mtime = mtimeOf?.(path);
+  return {
+    entry: yours ? draftEntry(row.change) : reviewed,
+    facts: yours ? null : facts,
+    acts: row,
+    url: row.entry ? row.entry.prUrl : listedOwn?.prUrl || null,
+    extra: {
+      deleted,
+      edited: unsent && !deleted,
+      changedInBoth: state.choices.has(path) || both.has(path) || (unsent && row.change.mainMoved),
+      ...(told === null ? {} : { reason: told }),
+      ...(fileBehind === undefined ? {} : { fileBehind }),
+      ...(row.change.kind === "renamed" && from ? { renamedFrom: noteName(from) } : {}),
+      ...(row.unchanged ? {} : { hasChanges: true }),
+      ...(mtime !== undefined && mtime > 0 ? { changed: mtime } : {}),
+    },
+  };
+}

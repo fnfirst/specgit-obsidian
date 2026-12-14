@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { onUntitledQuietEnd, untitledCreateRemainingMs } from "../changes/local-new";
+import type { NoteHintState } from "../panel/note-hint";
+import { NEVER, useWatch } from "../panel/use-watch";
 import { StatusPanel, type StatusPanelModel } from "../shared/status-panel";
+import { LiveSaid, type LiveSeen } from "./live-said";
 import { type ChangesActions, NotInstalled } from "./not-installed";
 import type { StatusController, StatusView } from "./controller";
 
@@ -65,6 +68,9 @@ export function StatusPanelTab({ controller, view, actions }: { controller: Stat
   useEffect(() => {
     if (unread !== null) controller.readRow(unread);
   }, [controller, unread]);
+  const hint = view?.actions.noteHint;
+  const hintState = useWatch(hint?.subscribe ?? NEVER, () => (hint && view ? hint.view(view.state) : null));
+  const hinted = useRef<{ from: StatusPanelModel; state: NoteHintState; close: () => void; model: StatusPanelModel } | null>(null);
   if (phase === "not-installed") return <NotInstalled actions={actions} />;
   let model: StatusPanelModel;
   if (deferBuild) {
@@ -73,9 +79,24 @@ export function StatusPanelTab({ controller, view, actions }: { controller: Stat
     model = controller.build(view).model;
     lastBuilt.current = { controller, model };
   }
+  const quiet = phase === "rate-limited" || (view?.state.note != null && view.state.cameIn !== null);
+  const pinned = model.pinned ?? null;
+  if (hint && hintState !== null && !quiet && pinned?.plugin) {
+    const kept = hinted.current;
+    if (kept && kept.from === model && kept.state === hintState && kept.close === hint.close) {
+      model = kept.model;
+    } else {
+      const from = model;
+      model = { ...from, pinned: { ...pinned, plugin: { ...pinned.plugin, hint: { state: hintState, onClose: hint.close } } } };
+      hinted.current = { from, state: hintState, close: hint.close, model };
+    }
+  }
+  const plugin = pinned?.plugin ?? null;
+  const seen: LiveSeen | null = pinned !== null && plugin !== null ? { id: pinned.id, joining: plugin.joining === true, live: plugin.connected && plugin.joining !== true && model.readOnly !== true } : null;
   return (
     <div class="sp-theme-obsidian specgit-status-panel" data-testid="status-panel">
       <StatusPanel model={model} host={controller.host} />
+      <LiveSaid seen={seen} />
     </div>
   );
 }

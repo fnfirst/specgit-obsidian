@@ -1,6 +1,7 @@
 import {
   BUSY_WORDS,
   CATCH_UP,
+  CLOSE_DRAFT,
   controlStateOf,
   GROUP_BUSY_WORDS,
   isSettlementKind,
@@ -41,7 +42,7 @@ function kindFromDoing(doing: Doing, groupId?: string): OperationKind {
       return "catch-up";
     case STATUS_DOING.saving:
       return "save";
-    case "Closing…":
+    case CLOSE_DRAFT.busy:
       return "stop-review";
     case "Deleting…":
     case STATUS_DOING.discarding:
@@ -67,9 +68,6 @@ function kindFromDoing(doing: Doing, groupId?: string): OperationKind {
     case GROUP_BUSY_WORDS.resolve:
     case GROUP_BUSY_WORDS.check:
       return "group-settle";
-    case GROUP_BUSY_WORDS.abandon:
-    case BUSY_WORDS.abandon:
-      return "stop-review";
     case BUSY_WORDS["ask-review"]:
       return "add-reviewer";
     case BUSY_WORDS["ask-changes"]:

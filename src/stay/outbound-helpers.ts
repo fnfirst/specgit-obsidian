@@ -3,7 +3,7 @@ import { agreedOf } from "../changes/cache";
 import { missingNotes } from "../changes/missing-notes";
 import { type ChangeRow, draftEntry, type Looked } from "../changes/model";
 import type { NoticeHandle } from "../notices";
-import { GROUP_NOT_ON_WORDS, GROUP_PLAN_WORDS, STATUS_BAR } from "../shared/review-flow";
+import { GROUP_NOT_ON_WORDS, GROUP_PLAN_WORDS, slowedBy, STATUS_BAR } from "../shared/review-flow";
 import type { Activity } from "./activity";
 import { preserveCompactCanvasFormat } from "./canvas-rename";
 import { type Draft, follows, type StayDrafts } from "./draft-state";
@@ -163,7 +163,7 @@ export const groupBurstFiles = async (
   const cost = groupWrites(files.length, files.reduce((sum, row) => sum + (looked.files.get(row.change.path)?.size ?? 0), 0));
   const blocked = budget.waitFor(cost);
   if (blocked > 0) {
-    ports.notify(`GitHub asked specgit to slow down. Try again in ${Math.ceil(blocked / 60_000)} min.`);
+    ports.notify(`${slowedBy(budget.blockedBy())}. Try again in ${Math.ceil(blocked / 60_000)} min.`);
     return { grouped: 0, left: files.length };
   }
   const made = await ports.createGroup([...files]);

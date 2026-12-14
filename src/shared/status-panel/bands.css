@@ -1,0 +1,89 @@
+.sp-footer {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px max(10px, var(--sp-safe-bottom, 0px));
+  border-top: 1px solid var(--sp-border);
+  background: var(--sp-surface, var(--sp-bg));
+}
+.sp-footer-buttons {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 8px;
+}
+.sp-footer-buttons .sp-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 32px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sp-link.sp-discard {
+  align-self: flex-start;
+  color: var(--sp-danger);
+}
+.sp-link.sp-discard:hover:not([aria-disabled="true"]) {
+  color: var(--sp-danger);
+}
+.sp-band {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: none;
+  padding: 6px 12px;
+  border-top: 1px solid var(--sp-border);
+  font-size: 0.95em;
+}
+.sp-list.sp-list-before-band {
+  padding-bottom: 12px;
+}
+.sp-band.sp-band-last {
+  padding-bottom: max(8px, var(--sp-safe-bottom, 0px));
+}
+.sp-offline {
+  background: color-mix(in srgb, var(--sp-warning) 14%, var(--sp-surface, var(--sp-bg)));
+}
+.sp-github-status {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 0.9em;
+  line-height: 1.35;
+}
+.sp-github-status-info {
+  background: var(--sp-bg-raised);
+  color: var(--sp-muted);
+}
+.sp-github-status-warning {
+  background: color-mix(in srgb, var(--sp-warning) 14%, var(--sp-surface, var(--sp-bg)));
+  box-shadow: inset 2px 0 0 var(--sp-warning);
+  color: var(--sp-fg);
+}
+.sp-github-status-error {
+  background: color-mix(in srgb, var(--sp-danger) 14%, var(--sp-surface, var(--sp-bg)));
+  box-shadow: inset 2px 0 0 var(--sp-danger);
+  color: var(--sp-fg);
+}
+.sp-github-status-text {
+  flex: 1 1 160px;
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+.sp-github-status-link {
+  flex: none;
+  color: var(--sp-muted);
+  text-decoration: underline;
+  white-space: nowrap;
+}
+.sp-github-status-link:hover {
+  color: var(--sp-fg);
+}
+.sp-notice {
+  background: var(--sp-bg-raised);
+}
+.sp-hydrating {
+  background: var(--sp-bg-raised);
+  color: var(--sp-muted);
+}

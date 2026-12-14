@@ -1,10 +1,11 @@
 import type { EditorView, ViewUpdate } from "@codemirror/view";
 import { fileAttachmentLinks } from "../changes/attachment-links";
+import type { PressClaim } from "../connect/press";
 import { DELETED_WORDS } from "../deleted-words";
 import { Budget } from "../disk/diff";
 import { eolOf, toLf } from "../disk/line-endings";
 import { changesBetween, mergeRegions, unpublishedPlaces } from "../disk/merge";
-import { cameInNow, changesIn, conflictsIn, joinedWords, theirsStanding } from "../disk/regions";
+import { cameInNow, changesIn, conflictsIn, joinedWords, resolved, theirsStanding } from "../disk/regions";
 import { type DocumentRef, noteName } from "../mapping";
 import { within } from "../patience";
 import { lineageOf } from "../room/lineage";
@@ -15,7 +16,7 @@ import type { Outcome } from "./join";
 import type { NoteNotices } from "./note-notices";
 import { DRAFT_AUTHOR_PATIENCE_MS, SAID } from "./note-words";
 import type { OwnWrites } from "./own-write";
-import { joiningEditableField, type Phase, phaseField, setJoiningEditable, setPhase } from "./phase";
+import { joiningEditableField, pausedOfflineField, type Phase, phaseField, setJoiningEditable, setPausedOffline, setPhase } from "./phase";
 import { reconcileRemoteBranch, type RemoteBranchEvent } from "./resume-branch";
 import type { EditorServices } from "./services";
 import { BACKGROUND_RELEASE_MS, isDomVisible } from "./visibility";
@@ -44,6 +45,17 @@ export function notifyDeletedOnSpecgit(services: EditorServices, told: NoteNotic
     },
   };
   told.deletedRaised(path, services.notifyActions(words, typed ? [copy, close] : [close], path, typed));
+}
+
+export function typesWhileJoining(services: Pick<EditorServices, "canTypeWhileJoining" | "isLocalOnlyNew" | "bases">, path: string): boolean {
+  return (services.canTypeWhileJoining?.(path) ?? services.isLocalOnlyNew?.(path)) === true || services.bases.intact(path);
+}
+
+export function typingWords(input: { phase: Phase; deleted: boolean; editable: boolean; readerOnly: boolean; copyKept: () => boolean }): string | null {
+  if (input.deleted && input.phase === "locked") return DELETED_WORDS.typing;
+  if (input.phase !== "joining" || input.readerOnly) return null;
+  if (!input.editable) return SAID.joining;
+  return input.copyKept() ? SAID.joiningKept : null;
 }
 
 export function announceCameIn(
@@ -95,7 +107,7 @@ export function resolveFollowerBind(input: {
   session: BoundSession | null;
   locallyEdited: boolean;
   peerOwnWrites: readonly OwnWrites[];
-}): { kind: "follow"; replaced: boolean } | { kind: "merge"; kept: string; base: string } {
+}): { kind: "follow"; replaced: boolean } | { kind: "merge"; kept: string; base: string; both: number } {
   const { followerText, roomText, readOnly, session, locallyEdited, peerOwnWrites } = input;
   const knownSnapshot =
     followerText === roomText ||
@@ -108,9 +120,12 @@ export function resolveFollowerBind(input: {
   if (knownSnapshot) return { kind: "follow", replaced: false };
   const ancestor = session?.boundBase ?? null;
   const base = ancestor !== null && (ancestor !== roomText || locallyEdited) ? ancestor : null;
-  const merged = !readOnly && base !== null ? mergeRegions(base, followerText, roomText, new Budget(250)) : null;
-  if (base !== null && merged !== null && conflictsIn(merged) === 0) return { kind: "merge", kept: theirsStanding(merged), base };
-  return { kind: "follow", replaced: true };
+  if (readOnly || base === null) return { kind: "follow", replaced: true };
+  const merged = mergeRegions(base, followerText, roomText, new Budget(250));
+  if (conflictsIn(merged) === 0) return { kind: "merge", kept: theirsStanding(merged), base, both: 0 };
+  const wovenTogether = conflictsIn(mergeRegions(base, followerText, roomText, new Budget(250), "overlap")) === 0;
+  const kept = wovenTogether ? resolved(merged, Array.from({ length: conflictsIn(merged) }, () => "both")) : null;
+  return kept === null ? { kind: "follow", replaced: true } : { kind: "merge", kept, base, both: conflictsIn(merged) };
 }
 
 export interface LiveRemoteHost {
@@ -171,7 +186,7 @@ export class LiveRemoteController {
         fromLive: true,
       });
       if (outcome.kind === "take-remote") {
-        if (effectiveRemote.rewritten) this.services.clearRemoteRewritten?.(after.ref);
+        if (effectiveRemote.rewritten || effectiveRemote.chose !== undefined) this.services.clearRemoteRewritten?.(after.ref);
         this.host.takeRemote(after.room, outcome.text, null);
         if (outcome.notifyUpdated) this.services.notify(SAID.updatedOnGithub(noteName(after.path)), after.path);
       } else if (outcome.kind === "merged") {
@@ -318,11 +333,16 @@ export class PhaseFocusController {
   private restoreFocus = false;
   private dispatchPending = false;
   private pendingRefocus = false;
+  private claim: PressClaim | null = null;
 
-  constructor(private readonly view: EditorView) {}
+  constructor(
+    private readonly view: EditorView,
+    private readonly pressedBy: () => PressClaim | null = () => null,
+  ) {}
 
   clearFocus(): void {
     this.restoreFocus = false;
+    this.claim = null;
   }
 
   transition(input: {
@@ -348,6 +368,8 @@ export class PhaseFocusController {
         if (checkHold) this.restoreFocus = focused;
         if (checkLive && canFocusNow && (focused || (this.restoreFocus && (active === null || active === doc.body)))) this.pendingRefocus = true;
       }
+      if (nextPhase === "joining" && prevPhase !== "joining" && prevPhase !== "live") this.claim = this.pressedBy();
+      if (nextPhase !== "joining" && nextPhase !== "live") this.claim = null;
       if (nextPhase !== "joining") this.restoreFocus = false;
       commit(nextPhase, nextEditable);
       if (!this.dispatchPending) {
@@ -361,7 +383,11 @@ export class PhaseFocusController {
           if (this.view.state.field(phaseField, false) !== state.phase || this.view.state.field(joiningEditableField, false) !== state.editable) {
             this.view.dispatch({ effects: [setJoiningEditable.of(state.editable), setPhase.of(state.phase)] });
           }
-          if (refocus && (state.phase === "live" || state.phase === "offline") && canRefocusView(this.view)) {
+          const claim = state.phase === "live" ? this.claim : null;
+          if (claim !== null) this.claim = null;
+          const dom = this.view.dom;
+          if (claim?.spend(dom.ownerDocument) === true && dom.isConnected && dom.offsetParent !== null) this.view.focus();
+          else if (refocus && (state.phase === "live" || state.phase === "offline") && canRefocusView(this.view)) {
             const currentDoc = this.view.dom.ownerDocument;
             const activeEl = currentDoc.activeElement;
             if (activeEl === null || activeEl === currentDoc.body || this.view.contentDOM.contains(activeEl)) this.view.focus();
@@ -509,4 +535,25 @@ export function keepConnecting(room: Room | null, now: number, again: (ms: numbe
   if (until === null || until <= now) return false;
   again(until - now);
   return true;
+}
+
+const pendingPausedOffline = new WeakMap<EditorView, { paused: boolean; isDestroyed: () => boolean; pending: boolean }>();
+
+export function syncPausedOffline(view: EditorView, paused: boolean, isDestroyed: () => boolean): void {
+  let slot = pendingPausedOffline.get(view);
+  if (!slot) {
+    slot = { paused, isDestroyed, pending: false };
+    pendingPausedOffline.set(view, slot);
+  } else {
+    slot.paused = paused;
+    slot.isDestroyed = isDestroyed;
+  }
+  if (slot.pending || view.state.field(pausedOfflineField, false) === paused) return;
+  slot.pending = true;
+  void Promise.resolve().then(() => {
+    slot.pending = false;
+    if (!slot.isDestroyed() && view.state.field(pausedOfflineField, false) !== slot.paused) {
+      view.dispatch({ effects: setPausedOffline.of(slot.paused) });
+    }
+  });
 }

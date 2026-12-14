@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import {
+  STATUS_CARD,
   publishQuotaExhaustedCopy,
   publishQuotaStripCopy,
   publishQuotaTone,
@@ -7,6 +8,8 @@ import {
   type PublishQuotaStripCopy,
   type PublishQuotaTone,
 } from "../review-flow";
+import type { Band } from "./bands";
+import { ChevronIcon } from "./icons";
 import { cx } from "./shared";
 import { safeTipHref, type TipContent, type Tips } from "./tips";
 import type { PanelHost, StatusPublishQuota } from "./types";
@@ -63,18 +66,32 @@ function fullCopyHref(quota: StatusPublishQuota): string {
   return safe;
 }
 
+export const publishQuotaBandShows = (quota: StatusPublishQuota | null | undefined, waitingReviews: number, now: number): boolean =>
+  !!quota && publishQuotaTone(quota) === "exhausted" && publishQuotaExhaustedCopy(quota, waitingReviews, now) !== null;
+
+export const publishQuotaBand = (quota: StatusPublishQuota | null | undefined, waitingReviews: number, now: number, host: PanelHost): Band<"quota"> => ({
+  key: "quota",
+  shown: publishQuotaBandShows(quota, waitingReviews, now),
+  draw: (last) => <PublishQuotaBand quota={quota} waitingReviews={waitingReviews} now={now} host={host} last={last} />,
+});
+
+export const publishQuotaStripShows = (quota: StatusPublishQuota | null | undefined, now: number): boolean => !!quota && quota.limit !== null && publishQuotaStripCopy(quota, now) !== null;
+
 export function PublishQuotaBand({
   quota,
   waitingReviews,
   now,
   host,
+  last = false,
 }: {
   quota: StatusPublishQuota | null | undefined;
   waitingReviews: number;
   now: number;
   host: PanelHost;
+  last?: boolean;
 }) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const [expanded, setExpanded] = useState(false);
   const [failures, setFailures] = useState(0);
   const fieldRef = useRef<HTMLInputElement | null>(null);
   const timerRef = useRef<number | null>(null);
@@ -135,38 +152,51 @@ export function PublishQuotaBand({
     }
   };
 
+  const showFull = expanded || copyState === "failed";
+  const compactCount = `${quota.used}/${quota.limit} free publishes used`;
+  const renderCta = (collaboratorLabel: string, ownerLabel: string, className: string) =>
+    copy.collaborator ? (
+      <button type="button" className={cx("sp-btn", className)} onClick={() => void copyLink()}>
+        {copyState === "copied" ? copy.copiedLabel : collaboratorLabel}
+      </button>
+    ) : (
+      <QuotaLink
+        href={quota.upgradeHref}
+        label={ownerLabel}
+        className={cx("sp-btn sp-primary", className)}
+        host={host}
+        onClick={() => quota.onUpgradeClick?.("publish_limit_band", "subscribe")}
+      />
+    );
+
   return (
     <div
-      className="sp-band sp-quota-band"
+      className={cx("sp-band sp-quota-band", showFull && "sp-quota-band-expanded", last && "sp-band-last")}
       role="status"
       data-testid="sp-publish-quota-band"
       data-role={copy.collaborator ? "collaborator" : "owner"}
+      data-expanded={showFull ? "true" : "false"}
     >
-      <div className="sp-quota-band-title">{copy.title}</div>
-      <p className="sp-quota-band-body">{copy.body}</p>
-      <div className="sp-quota-band-actions">
-        {copy.collaborator ? (
-          <button type="button" className="sp-btn sp-quota-band-cta" onClick={() => void copyLink()}>
-            {copyState === "copied" ? copy.copiedLabel : copy.ctaLabel}
-          </button>
-        ) : (
-          <QuotaLink
-            href={quota.upgradeHref}
-            label={copy.ctaLabel}
-            className="sp-btn sp-primary sp-quota-band-cta"
-            host={host}
-            onClick={() => quota.onUpgradeClick?.("publish_limit_band", "subscribe")}
-          />
-        )}
+      <div className="sp-quota-band-compact">
+        <button type="button" className="sp-quota-band-toggle" aria-expanded={showFull} onClick={() => setExpanded((v) => !v)}>
+          <span className="sp-quota-band-compact-label">{compactCount}</span>
+          <ChevronIcon />
+        </button>
+        {renderCta(STATUS_CARD.copyLink, "Upgrade", "sp-quota-band-compact-cta")}
       </div>
-      {copy.collaborator && copyState === "failed" ? (
-        <>
-          <p id={failedId} role="status" className="sp-quota-copy-error">
-            {copy.copyFailedLabel}
-          </p>
-          <input ref={fieldRef} readOnly value={copyUrl} aria-labelledby={failedId} className="sp-quota-copy-input" />
-        </>
-      ) : null}
+      <div className="sp-quota-band-details">
+        <div className="sp-quota-band-title">{copy.title}</div>
+        <p className="sp-quota-band-body">{copy.body}</p>
+        <div className="sp-quota-band-actions">{renderCta(copy.ctaLabel, copy.ctaLabel, "sp-quota-band-cta")}</div>
+        {copy.collaborator && copyState === "failed" ? (
+          <>
+            <p id={failedId} role="status" className="sp-quota-copy-error">
+              {copy.copyFailedLabel}
+            </p>
+            <input ref={fieldRef} readOnly value={copyUrl} aria-labelledby={failedId} className="sp-quota-copy-input" />
+          </>
+        ) : null}
+      </div>
     </div>
   );
 }

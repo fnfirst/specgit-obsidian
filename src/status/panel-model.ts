@@ -1,16 +1,15 @@
-import { ACCESS_LOST_WORDS, draftWorkItems, GROUP_BRANCH_PREFIX, GROUP_PRO_ONLY, inFlightEntries, isGroupBranch, isIncompleteInFlight, isSomeoneElses, sameLogin, saverWaitingLine, sitePreviewSite, STATUS_FOLDS, STATUS_GROUP_MEMBER_DELETED, STATUS_HELD_REASONS, type ChangeSetEntry, type GithubStatusSnapshot, type InFlightBranch, type InFlightResponse, type PrInfo, type PublishQuota, type SaverStatus, type SitePreview } from "../shared/review-flow";
-import { asksYouOf, disambiguateDocTitles, docItemOf, groupItemOf, itemsFromInFlight, reviewerChips, type Acting, type ActionAnswer, type DocExtra, type PanelAction, type PinnedMenuItem, type PluginLiveAction, type ReviewFacts, type StatusDoc, type StatusFold, type StatusGroup, type StatusItem, type StatusNotice, type StatusPanelModel, type StatusPerson, type StatusPinned, type StatusPillState, type StatusReviewer } from "../shared/status-panel";
+import { ACCESS_LOST_WORDS, draftWorkItems, GROUP_BRANCH_PREFIX, GROUP_PRO_ONLY, inFlightEntries, isGroupBranch, isIncompleteInFlight, sameLogin, saverWaitingLine, sitePreviewSite, STATUS_FOLDS, STATUS_GROUP_MEMBER_DELETED, STATUS_HELD_REASONS, type ChangeSetEntry, type GithubStatusSnapshot, type InFlightBranch, type InFlightResponse, type PrInfo, type PublishQuota, type SaverStatus, type SitePreview } from "../shared/review-flow";
+import { asksYouOf, changesRequestedNotesOf, disambiguateDocTitles, docItemOf, groupItemOf, isApprovedFacts, itemsFromInFlight, reviewerChips, withRenameLinks, type Acting, type ActionAnswer, type PanelAction, type PinnedMenuItem, type PluginLiveAction, type ReviewFacts, type StatusDoc, type StatusFold, type StatusGroup, type StatusItem, type StatusNotice, type StatusPanelModel, type StatusPerson, type StatusPinned, type StatusPillState, type StatusReviewer } from "../shared/status-panel";
 import { statusPublishQuotaOf } from "./publish-quota";
-import { type ChangeRow, type ChangesState, draftEntry } from "../changes/model";
+import type { ChangeRow, ChangesState } from "../changes/model";
 import type { CopyProgress } from "../changes/copy-tally";
-import { writersOf } from "../changes/aware";
 import { withViewerSavePaths } from "../changes/batch-reviews";
 import { type DocumentRef, noteName, pathKind } from "../mapping";
 import { placeUnder } from "../changes/vault-state";
 import { doingOf } from "./doing-of";
 import { leftOutPinned } from "./left-out-card";
-import { shownIn } from "../presence";
 import { phaseOf, type NoteStatus } from "../status";
+import { type Drawn, fromChangeOf, hereOf, peopleOf, reviewRowOf, vaultFactsMap } from "./panel-model-helpers";
 import {
   classifyLocalHold,
   isOfflineHold,
@@ -33,7 +32,7 @@ export interface PanelInput {
   now: number;
   facts: ReadonlyMap<number, ReviewFacts>;
   flight: InFlightResponse | null;
-  rooms: ReadonlyMap<string, readonly string[]>;
+  rooms: ReadonlyMap<string, readonly (string | StatusPerson)[]>;
   unchanged?: (path: string) => ChangeRow | undefined;
   vaultHas: (path: string) => boolean;
   docFor: (path: string) => DocumentRef | null;
@@ -64,12 +63,13 @@ export interface PanelInput {
   isPaused?: (path: string) => boolean;
   openComments: (path: string) => number;
   mtimeOf?: (path: string) => number | undefined;
+  vaultPathOf?: (repoPath: string) => string;
   linked: string;
   plansUrl: string;
   serverUrl?: string;
   publishQuota?: PublishQuota | null;
   onUpgradeOpened?: () => void;
-  active?: { path: string; status: NoteStatus | null; behind: boolean; people?: number | null; saver?: SaverStatus | null; liveCapable?: boolean; outdated?: boolean; dirty?: boolean; leftOutFrom?: string } | null;
+  active?: { path: string; status: NoteStatus | null; behind?: boolean; people?: number | null; saver?: SaverStatus | null; liveCapable?: boolean; outdated?: boolean; dirty?: boolean; leftOutFrom?: string } | null;
   showChanges: boolean;
   checked: readonly string[];
   notice: StatusNotice | null;
@@ -97,14 +97,6 @@ export interface Built {
   units: Units;
 }
 
-interface Drawn {
-  entry: ChangeSetEntry;
-  facts: ReviewFacts | null;
-  acts: ChangeRow;
-  url: string | null;
-  extra?: DocExtra;
-}
-
 export function factsFromPr(pr: PrInfo | null | undefined): ReviewFacts | null {
   if (!pr) return null;
   const asked = pr.requestedReviewers ?? [];
@@ -120,8 +112,6 @@ export function factsFromPr(pr: PrInfo | null | undefined): ReviewFacts | null {
     reviewers: asked.map((login) => ({ login, state: "requested" as const })),
   };
 }
-
-const peopleOf = (logins: readonly string[] | undefined): StatusPerson[] => (logins ?? []).map((login) => ({ login }));
 
 function withViewerSaveFlight(flight: InFlightResponse | null, viewer: string): InFlightResponse | null {
   if (!flight) return null;
@@ -148,10 +138,6 @@ function ownListedOf(flight: InFlightResponse | null, viewer: string): Map<strin
   }
   for (const entry of inFlightEntries(flight, viewer, flight.base)) if (mine.has(entry.path)) own.set(entry.path, entry);
   return own;
-}
-
-function hereOf(status: NoteStatus | null): StatusPerson[] {
-  return (status?.here ?? []).flatMap((one) => ((one.login ?? one.name) === "" ? [] : [{ login: one.login ?? one.name, name: shownIn(one), ...(one.picture ? { avatarUrl: one.picture } : {}) }]));
 }
 
 export type VaultPanelInput = Pick<
@@ -186,6 +172,7 @@ export type VaultPanelInput = Pick<
   | "repoShaOf"
   | "openComments"
   | "mtimeOf"
+  | "vaultPathOf"
   | "linked"
   | "editingGroup"
 >;
@@ -250,8 +237,9 @@ export interface VaultPanelBase {
   readonly joinCandidates: ReadonlyArray<{ index: number; raw: StatusDoc }>;
   readonly factsOf: (number: number, pr?: PrInfo | null, path?: string, learnedPr?: PrInfo | null) => ReviewFacts | null;
   readonly drawDoc: (path: string, from: Drawn, holdOverride?: string | null) => StatusDoc;
-  readonly fromChange: (row: ChangeRow, behind?: boolean) => Drawn;
+  readonly fromChange: (row: ChangeRow, fileBehind?: boolean) => Drawn;
   readonly isPublishedChanged: (path: string) => boolean;
+  readonly linkRenames: (items: readonly StatusItem[]) => StatusItem[];
 }
 
 export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
@@ -290,8 +278,9 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
         : {}),
     };
   };
+  const factsByNumber = vaultFactsMap(input.facts, input.vaultPathOf, input.linked);
   const factsOf = (number: number, pr?: PrInfo | null, path?: string, learnedPr?: PrInfo | null): ReviewFacts | null =>
-    number > 0 ? protectLearnedFacts(input.facts.get(number), pr, path, learnedPr) : null;
+    number > 0 ? protectLearnedFacts(factsByNumber.get(number), pr, path, learnedPr) : null;
   const rows = new Map<string, ChangeRow>();
   const members = new Map<string, ChangeRow>();
   const urls = new Map<string, string>();
@@ -327,15 +316,15 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
     }
     const paused = input.isPaused?.(path) === true || isOfflineHold(rawHold);
     if (paused) pausedById.set(path, true);
+    if (state.choices.has(path) && item.state !== "deleted") {
+      const { check: _c, ...rest } = item;
+      return { ...rest, state: "changed-in-both", button: "choose" };
+    }
     if (paused) {
       const publishedChanged = isPublishedChanged(path);
       const isNewer = input.isDraftNewer?.(path) === true;
       const { check: _c, ...rest } = item;
       return { ...rest, state: "offline", reason: offlineReasonOf(rawHold, isNewer, publishedChanged), button: "resume-sync" };
-    }
-    if (state.choices.has(path) && item.state !== "deleted") {
-      const { check: _c, ...rest } = item;
-      return { ...rest, state: "changed-in-both", button: "choose" };
     }
     if (!inVault) {
       const deletedLocally = input.wasDeletedLocally?.(path) === true;
@@ -395,55 +384,12 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
     holdById.set(path, held);
     return drawDoc(path, from, held);
   };
-  const fromChange = (row: ChangeRow, behind?: boolean): Drawn => {
-    const path = row.change.path;
-    const listedOwn = row.entry === null ? (ownListed.get(path) ?? null) : null;
-    const settled = state.aware?.settled.has(path) === true;
-    const branch = branches.get(path) ?? null;
-    const wroteIn = state.aware?.own.has(path) === true || (branch !== null && writersOf(branch).some((login) => sameLogin(login, viewer)));
-    const rawCandidate =
-      listedOwn === null && settled && (row.entry === null || isSomeoneElses(row.entry, viewer))
-        ? (firstListed.get(path) ?? null)
-        : null;
-    const candidate =
-      rawCandidate && isSomeoneElses(rawCandidate, viewer) && (branch === null || !isGroupBranch(branch.branch))
-        ? rawCandidate
-        : null;
-    const candidateFacts =
-      candidate && candidate.prNumber > 0
-        ? (input.facts.get(candidate.prNumber) ??
-          (row.entry?.prNumber === candidate.prNumber && !(row.light && !row.entry.isDraft) ? factsFromPr(row.review?.pr) : null))
-        : null;
-    const theirs = candidate && (!wroteIn || !(candidateFacts?.isDraft ?? candidate.isDraft)) ? candidate : null;
-    if (theirs) {
-      const reviewRow = theirs.prNumber > 0 ? reviewRowOf(theirs, branch, input.docFor(path)) : null;
-      return { entry: theirs, facts: candidateFacts, acts: reviewRow ?? row, url: theirs.prUrl || null };
-    }
-    const reviewed = row.entry ?? listedOwn ?? row.unit;
-    const facts = row.entry ? factsOf(row.entry.prNumber, row.light && !row.entry.isDraft ? null : row.review?.pr, path, row.review?.pr) : listedOwn ? factsOf(listedOwn.prNumber, null, path) : null;
-    const yours = listedOwn === null && isSomeoneElses(reviewed, viewer) && (!settled || (facts?.isDraft ?? reviewed.isDraft));
-    const unsent = listedOwn === null && !settled && (row.entry === null || yours);
-    const deleted = row.change.kind === "deleted";
-    const { from } = row.change;
-    const told = input.told(path);
-    const mtime = input.mtimeOf?.(path);
-    return {
-      entry: yours ? draftEntry(row.change) : reviewed,
-      facts: yours ? null : facts,
-      acts: row,
-      url: row.entry ? row.entry.prUrl : listedOwn?.prUrl || null,
-      extra: {
-        deleted,
-        edited: unsent && !deleted,
-        changedInBoth: state.choices.has(path) || input.both.has(path) || (unsent && row.change.mainMoved),
-        ...(told === null ? {} : { reason: told }),
-        behind,
-        ...(row.change.kind === "renamed" && from ? { renamedFrom: noteName(from) } : {}),
-        ...(row.unchanged ? {} : { hasChanges: true }),
-        ...(mtime !== undefined && mtime > 0 ? { changed: mtime } : {}),
-      },
-    };
-  };
+  const fromChange = (row: ChangeRow, fileBehind?: boolean): Drawn =>
+    fromChangeOf(
+      { state, viewer, ownListed, firstListed, branches, factsMap: factsByNumber, factsOf, factsFromPr, docFor: input.docFor, both: input.both, told: input.told, ...(input.mtimeOf ? { mtimeOf: input.mtimeOf } : {}) },
+      row,
+      fileBehind,
+    );
   const docs: StatusDoc[] = state.loose.flatMap((row) => {
     if (input.isRetiredRenameSource?.(row.change.path) === true || input.isPendingInboundMove?.(row.change.path) === true) return [];
     loosePaths.add(row.change.path);
@@ -475,7 +421,7 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
     }
     const branch = branchOf(overview.id);
     const entries = overview.paths.flatMap((path) => (flight?.paths[path] ?? []).filter((one) => one.branch === branch).slice(0, 1));
-    const rawGroupFacts = overview.prNumber > 0 ? input.facts.get(overview.prNumber) : undefined;
+    const rawGroupFacts = overview.prNumber > 0 ? factsByNumber.get(overview.prNumber) : undefined;
     const learnedFiles = !overview.isDraft ? info.files.filter((file) => input.isLearned?.(file.path) === true) : [];
     const learnedMember =
       learnedFiles.find((file) => {
@@ -545,7 +491,7 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
   const listed: StatusItem[] = flight
     ? itemsFromInFlight({
         inFlight: flight,
-        facts: input.facts,
+        facts: factsByNumber,
         rooms,
         viewer,
         now,
@@ -634,7 +580,8 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
       button: "resume-sync",
     });
   }
-  const items: StatusItem[] = disambiguateDocTitles([...listed, ...docs, ...offlineNewer, ...groups]);
+  const linkRenames = (drawn: readonly StatusItem[]): StatusItem[] => (flight ? withRenameLinks(drawn, flight.paths, flight.base, input.vaultPathOf) : [...drawn]);
+  const items: StatusItem[] = linkRenames(disambiguateDocTitles([...listed, ...docs, ...offlineNewer, ...groups]));
   const docIndexById = new Map<string, number>();
   const joinCandidates: Array<{ index: number; raw: StatusDoc }> = [];
   for (let index = 0; index < items.length; index++) {
@@ -687,6 +634,7 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
     drawDoc,
     fromChange,
     isPublishedChanged,
+    linkRenames,
   };
 }
 
@@ -703,7 +651,7 @@ export function panelModelFromVault(base: VaultPanelBase, input: ActivePanelInpu
   const unchanged = openPath !== null && !base.loosePaths.has(openPath) ? input.unchanged?.(openPath) : undefined;
   if (openPath !== null && unchanged?.entry) {
     const { entry } = unchanged;
-    const doc = base.drawDoc(openPath, { entry, facts: base.factsOf(entry.prNumber, unchanged.light && !entry.isDraft ? null : unchanged.review?.pr, openPath, unchanged.review?.pr), acts: unchanged, url: entry.prUrl }, activeHold);
+    const doc = base.drawDoc(openPath, { entry, facts: base.factsOf(entry.prNumber, unchanged.light && !entry.isDraft ? null : unchanged.review?.pr, openPath, unchanged.review?.pr), acts: unchanged, url: entry.prUrl, ...(active?.behind === undefined ? {} : { extra: { fileBehind: active.behind } }) }, activeHold);
     const listedSlice = base.items.slice(0, base.listedCount).filter((one) => !(one.kind === "doc" && one.id === openPath));
     const docsSlice = base.items.slice(base.listedCount, base.listedCount + base.docsCount);
     const groupsSlice = base.items.slice(base.listedCount + base.docsCount);
@@ -719,10 +667,10 @@ export function panelModelFromVault(base: VaultPanelBase, input: ActivePanelInpu
   if (!shifted && openPath !== null) {
     const looseRow = base.looseByPath.get(openPath);
     const holdChanged = looseRow !== undefined && activeHold !== (base.holdById.get(openPath) ?? null);
-    if (looseRow && (active?.behind === true || holdChanged)) {
+    if (looseRow && (active?.behind !== undefined || holdChanged)) {
       const at = base.docIndexById.get(openPath);
       if (at !== undefined) {
-        const updated = base.drawDoc(openPath, base.fromChange(looseRow, active?.behind === true), activeHold);
+        const updated = base.drawDoc(openPath, base.fromChange(looseRow, active?.behind), activeHold);
         items = [...base.items];
         items[at] = updated;
         activeReplaced = true;
@@ -757,7 +705,7 @@ export function panelModelFromVault(base: VaultPanelBase, input: ActivePanelInpu
   }
 
   if (shifted || activeReplaced) {
-    items = disambiguateDocTitles(items);
+    items = base.linkRenames(disambiguateDocTitles(items));
   }
 
   let ownDoc: StatusDoc | undefined;
@@ -809,14 +757,6 @@ export function panelModelOf(input: PanelInput): Built {
   return panelModelFromVault(vaultPanelOf(input), fallbackRepo ? { ...input, repo: fallbackRepo } : input);
 }
 
-function reviewRowOf(entry: ChangeSetEntry, branch: InFlightBranch | null, doc: DocumentRef | null): ChangeRow | null {
-  if (!doc) return null;
-  const change = { kind: "edited" as const, path: entry.path, sha: "", repoSha: null, mainMoved: false, baseUnknown: true, base: null };
-  if (entry.prNumber <= 0) return branch ? { change, doc, review: { reviewBranch: branch.branch, pr: null }, entry: null, unit: entry, unchanged: true } : null;
-  const pr: PrInfo = { number: entry.prNumber, url: entry.prUrl, state: entry.isDraft ? "draft" : "open", isDraft: entry.isDraft, authorLogin: entry.authorLogin, requestedReviewers: entry.requestedReviewers };
-  return { change, doc, review: { reviewBranch: branch?.branch ?? null, pr }, entry, unit: entry, unchanged: true };
-}
-
 function pinnedOf(
   input: ActivePanelInput,
   active: NonNullable<ActivePanelInput["active"]>,
@@ -835,24 +775,63 @@ function pinnedOf(
   const card = groupByPath.get(path);
   const groupItem = groupItemByPath.get(path);
   const memberRow = card?.group?.files.find((file) => file.path === path)?.row ?? null;
+  const entry = row?.entry ?? null;
+  const groupPrNumber = card?.group?.overview.prNumber ?? 0;
+  const facts = entry
+    ? factsOf(entry.prNumber, row?.light && !entry.isDraft ? null : row?.review?.pr, path, row?.review?.pr)
+    : groupPrNumber > 0
+      ? factsOf(groupPrNumber)
+      : null;
+  const groupPrBehind =
+    card?.group !== undefined &&
+    !card.group.overview.ending &&
+    facts !== null &&
+    facts.behind === true &&
+    (facts.behindFiles === undefined || card.group.overview.paths.some((p) => facts.behindFiles!.includes(p)));
   const groupedBehind =
     card?.group !== undefined &&
-    memberRow !== null &&
     !card.group.overview.ending &&
-    (active.behind || (card.group.overview.hold === "behind" && card.group.overview.holdPaths.includes(path)));
-  const entry = row?.entry ?? null;
-  const facts = entry ? factsOf(entry.prNumber, row?.light && !entry.isDraft ? null : row?.review?.pr, path, row?.review?.pr) : null;
-  const submitted = entry !== null && facts !== null && !facts.isDraft;
+    (groupPrBehind ||
+      (memberRow !== null &&
+        (active.behind === true || (card.group.overview.hold === "behind" && card.group.overview.holdPaths.includes(path)))));
+  const submitted = (entry !== null || groupPrNumber > 0) && facts !== null && !facts.isDraft;
   const liveCapable = active.liveCapable !== false;
   const here = liveCapable ? hereOf(status) : [];
   const phase = liveCapable ? phaseOf(status) : "local";
   const remoteDeleted = (status as { phase?: string } | null)?.phase === "deleted" || status?.why === "deleted" || input.isRemoteDeleted?.(path) === true;
   const liveDel = input.liveDeleteState?.(path) ?? null;
   const closingDelete = liveDel === "armed" || liveDel === "closing";
-  const author = entry?.authorLogin ?? facts?.authorLogin ?? null;
+  const author = entry?.authorLogin ?? facts?.authorLogin ?? card?.group?.overview.authorLogin ?? null;
   const isMine = author === null || sameLogin(author, input.viewer);
-  const publishable = entry !== null && entry.prNumber > 0 && isMine && (own?.state === "in-review" || own?.state === "changes-requested");
-  const canApprove = submitted && entry !== null && facts?.state === "open" && !isMine && !asksYouOf(entry, facts, input.viewer);
+  const groupMemberState: StatusPillState | undefined = groupItem
+    ? groupItem.state === "out-of-date" && !groupedBehind
+      ? groupItem.draft
+        ? "draft"
+        : groupItem.approved
+          ? "ready"
+          : "in-review"
+      : groupItem.state
+    : undefined;
+  const prNumber = entry?.prNumber ?? groupPrNumber;
+  const effectiveState = own?.state ?? groupMemberState;
+  const publishable = prNumber > 0 && isMine && (effectiveState === "in-review" || effectiveState === "changes-requested");
+  const viewerRequestedChanges =
+    facts !== null &&
+    facts.state === "open" &&
+    !facts.isDraft &&
+    facts.reviewers.some((one) => one.state === "changes_requested" && sameLogin(one.login, input.viewer));
+  const requestedList = facts?.requestedReviewers ?? entry?.requestedReviewers ?? [];
+  const viewerInRequested = requestedList.some((login) => sameLogin(login, input.viewer));
+  const viewerBlockedByOthers =
+    (requestedList.length > 0 && !viewerInRequested) ||
+    (facts?.reviewDecision === "changes_requested" && !viewerInRequested && !viewerRequestedChanges);
+  const effectiveEntry = entry ?? (card?.group ? card.unit : null);
+  const asksYouActive = effectiveEntry !== null && asksYouOf(effectiveEntry, facts, input.viewer);
+  const canApprove =
+    submitted &&
+    facts?.state === "open" &&
+    !isMine &&
+    (viewerRequestedChanges || (!asksYouActive && !viewerBlockedByOthers));
   const comments = input.openComments(path);
   const saver = active.saver ?? row?.review?.saver ?? memberRow?.review?.saver ?? null;
   const paused = input.isPaused?.(path) === true || isOfflineHold(hold);
@@ -861,26 +840,15 @@ function pinnedOf(
   const publishedHeld = heldWithoutOwn && !groupItem;
   const cleanPaused = paused && own === undefined && row === undefined && memberRow === null && !groupItem && published;
   const noChangesToShow = remoteDeleted || closingDelete || cleanPaused || (publishedHeld && row === undefined && memberRow === null && published);
-  const groupMemberState: StatusPillState | undefined = groupItem
-    ? groupItem.state === "out-of-date"
-      ? groupItem.draft
-        ? "draft"
-        : groupItem.approved
-          ? "ready"
-          : "in-review"
-      : groupItem.state
-    : undefined;
   const choosing = status?.choosing === true;
   const resolvedState: StatusPillState = remoteDeleted || closingDelete
     ? "deleted"
-    : choosing
+    : choosing || state.choices.has(path)
       ? "changed-in-both"
       : paused
         ? "offline"
-        : state.choices.has(path)
-          ? "changed-in-both"
-          : own?.state
-            ? own.state
+        : own?.state
+          ? own.state
             : groupedBehind
               ? "out-of-date"
               : hold !== null
@@ -894,10 +862,10 @@ function pinnedOf(
                     : active.dirty === true
                       ? "edited"
                       : "published";
-  const rawWarning = saver?.state === "waiting" ? saverWaitingLine(saver.reason) : null;
+  const rawWarning = saver?.state === "waiting" ? saverWaitingLine(saver.reason, "note") : null;
   const suppressGenericWarning =
     rawWarning !== null &&
-    rawWarning === saverWaitingLine(null) &&
+    rawWarning === saverWaitingLine(null, "note") &&
     (paused || phase === "offline" || (phase === "live" && resolvedState === "draft") || input.isPendingInboundRenameTarget?.(path) === true);
   const suppressBehindWarning = resolvedState === "changed-in-both" && saver?.state === "waiting" && saver.reason === "behind";
   const warning = suppressGenericWarning || suppressBehindWarning ? null : rawWarning;
@@ -906,7 +874,7 @@ function pinnedOf(
     ? STATUS_HELD_REASONS.closingDraft
     : remoteDeleted
       ? undefined
-      : paused
+      : paused && !state.choices.has(path)
         ? offlineCardReasonOf(hold, input.isDraftNewer?.(path) === true, isPublishedChanged(path))
         : (own?.reason ?? (heldWithoutOwn ? (classifyLocalHold(hold)?.reason ?? hold) : undefined));
   const hasLocalChanges =
@@ -937,6 +905,8 @@ function pinnedOf(
           : paused
             ? "resume-sync"
             : "connect";
+  const changesRequestedNotes =
+    facts !== null && resolvedState === "changes-requested" ? changesRequestedNotesOf(facts, input.viewer) : [];
   return {
     id: path,
     name: own && own.name.includes(".") ? own.name : noteName(path),
@@ -945,23 +915,26 @@ function pinnedOf(
     ...(own?.changed === undefined ? {} : { changed: own.changed }),
     people: own?.people ?? groupItem?.people ?? [],
     ...(own?.asksYou || (!own && groupItem?.asksYou) ? { asksYou: true } : {}),
+    ...(own?.unassignedReview || (!own && groupItem?.unassignedReview) ? { unassignedReview: true } : {}),
     here,
     ...(pinnedCheckValue ? { check: pinnedCheckValue } : {}),
     ...(publishedHeld || cleanPaused ? { lane: "none" as const } : own?.lane ? { lane: own.lane } : {}),
     ...(hasLocalChanges ? { hasChanges: true } : {}),
     ...(noChangesToShow ? { hideChanges: true } : {}),
     showChanges: input.showChanges,
-    ...(submitted && facts ? { reviewers: reviewerChips(facts) } : {}),
-    ...(!remoteDeleted && !closingDelete && !paused && (state.choices.has(path) || own?.state === "changed-in-both") ? { step: "choose" as const } : {}),
+    ...(submitted && facts?.state === "open" ? { reviewers: reviewerChips(facts) } : {}),
+    ...(!remoteDeleted && !closingDelete && (state.choices.has(path) || (!paused && own?.state === "changed-in-both")) ? { step: "choose" as const } : {}),
     ...(own?.tipPeople ? { tipPeople: own.tipPeople } : groupItem?.tipPeople ? { tipPeople: groupItem.tipPeople } : {}),
-    ...(card?.group ? { groupId: groupId(card.group.id) } : {}),
+    ...(card?.group ? { groupId: groupId(card.group.id), group: { name: card.group.overview.name, files: card.group.overview.paths.length } } : {}),
     hasReview: own?.hasReview ?? groupItem?.hasReview ?? false,
     ...(own?.draft || (!own && groupItem?.draft) || (groupedBehind && card?.group?.overview.isDraft) ? { draft: true } : {}),
-    ...(own?.approved || (!own && groupItem?.approved) || facts?.reviewDecision === "approved" ? { approved: true } : {}),
+    ...(own?.approved || (!own && groupItem?.approved) || isApprovedFacts(facts) ? { approved: true } : {}),
     ...(isTeammate ? { teammate: true } : {}),
     ...(nothingToSend ? { nothingToSend: true } : {}),
     ...(!remoteDeleted && !closingDelete && publishable ? { publishable: true } : {}),
     ...(!remoteDeleted && !closingDelete && canApprove ? { canApprove: true } : {}),
+    ...(!remoteDeleted && !closingDelete && viewerRequestedChanges ? { viewerRequestedChanges: true } : {}),
+    ...(changesRequestedNotes.length > 0 ? { changesRequestedNotes } : {}),
     ...(comments > 0 ? { openComments: comments } : {}),
     ...(own?.autoPublish || (!own && groupItem?.autoPublish) ? { autoPublish: true } : {}),
     ...(reason ? { reason } : {}),

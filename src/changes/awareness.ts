@@ -1,4 +1,5 @@
-import type { GroupOverview, InFlightBranch, StatusUnits } from "../shared/review-flow";
+import { formatAgentLabel, type GroupOverview, type InFlightBranch, type StatusUnits } from "../shared/review-flow";
+import type { StatusPerson } from "../shared/status-panel";
 import type { ChangeRow } from "./model";
 import type { PresenceRead } from "../review/review-api";
 import { type AwareState, awareState } from "./aware";
@@ -62,10 +63,28 @@ export class Awareness {
     return this.files?.has(path) === true;
   }
 
-  rooms(vaultPath: (path: string) => string): ReadonlyMap<string, readonly string[]> {
-    const rooms = new Map<string, readonly string[]>();
+  rooms(vaultPath: (path: string) => string): ReadonlyMap<string, readonly (string | StatusPerson)[]> {
+    const rooms = new Map<string, readonly (string | StatusPerson)[]>();
     if (this.presence?.kind !== "docs") return rooms;
-    for (const doc of this.presence.docs) if (doc.people.length > 0) rooms.set(vaultPath(doc.path), doc.people);
+    for (const doc of this.presence.docs) {
+      const entries: Array<string | StatusPerson> = [...doc.people];
+      if (doc.agentList && doc.agentList.length > 0) {
+        const seen = new Set<string>();
+        for (const agent of doc.agentList) {
+          const label = formatAgentLabel(agent);
+          const login = `agent:${label.toLowerCase()}`;
+          if (seen.has(login)) continue;
+          seen.add(login);
+          entries.push({
+            login,
+            name: label,
+            agent: true,
+            ...(agent.onBehalfOfAvatar ? { onBehalfOfAvatar: agent.onBehalfOfAvatar } : {}),
+          });
+        }
+      }
+      if (entries.length > 0) rooms.set(vaultPath(doc.path), entries);
+    }
     return rooms;
   }
 

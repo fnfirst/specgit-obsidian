@@ -1,4 +1,4 @@
-import { ACCESS_LOST_CODE } from "../shared/review-flow";
+import { ACCESS_LOST_CODE, pauseCauseOfReason, type PauseCause } from "../shared/review-flow";
 import type { LocalState } from "../disk/bases";
 import { hashText } from "../hash";
 import { splitRepo, type SpecgitApi } from "../api";
@@ -56,11 +56,12 @@ const retryAfterOf = (answer: { retryAfterMs?: number; body: Record<string, unkn
   return null;
 };
 
-const pausedUntilOf = (body: Record<string, unknown>, now: number): number | null => {
+const pausedUntilOf = (body: Record<string, unknown>, now: number): { until: number; by: PauseCause; checkedAgoMs: number | null } | null => {
   const paused = body.paused;
   if (typeof paused !== "object" || paused === null || Array.isArray(paused)) return null;
-  const { until, reason } = paused as { until?: unknown; reason?: unknown };
-  return typeof until === "number" && Number.isFinite(until) && until > now && reason !== "failing" ? until : null;
+  const { until, reason, checkedAgoMs } = paused as { until?: unknown; reason?: unknown; checkedAgoMs?: unknown };
+  if (typeof until !== "number" || !Number.isFinite(until) || until <= now || reason === "failing") return null;
+  return { until, by: pauseCauseOfReason(reason), checkedAgoMs: typeof checkedAgoMs === "number" && Number.isFinite(checkedAgoMs) ? Math.max(0, checkedAgoMs) : null };
 };
 
 export type MirrorState =
@@ -70,11 +71,14 @@ export type MirrorState =
       files: Map<string, string>;
       headSha: string | null;
       added: Set<string>;
+      retryAfterMs?: number | null;
+      by?: PauseCause;
+      checkedAt?: number | null;
     }
   | { kind: "building" }
   | { kind: "not_installed" }
   | { kind: "access_lost" }
-  | { kind: "rate_limited"; retryAfterMs: number | null }
+  | { kind: "rate_limited"; retryAfterMs: number | null; by: PauseCause }
   | { kind: "unknown"; status: number | null };
 
 export class MirrorClient {
@@ -84,6 +88,9 @@ export class MirrorClient {
   private etag: string | null = null;
   private added = new Map<string, number>();
   private pausedUntil = 0;
+  private pausedWithFiles = false;
+  private pausedBy: PauseCause = "github";
+  private pausedCheckedAt: number | null = null;
   private pausedCount = 0;
   private snapshotDirty = false;
   private readonly snapshotKey: string;
@@ -169,7 +176,7 @@ export class MirrorClient {
   async moved(): Promise<boolean> {
     if (this.now() < this.pausedUntil) return false;
     const before = this.version;
-    const state = await this.read({ fresh: true });
+    const state = await this.read();
     return state.kind === "files" && state.version !== before;
   }
 
@@ -178,7 +185,8 @@ export class MirrorClient {
     if (!named) return { kind: "unknown", status: null };
     const started = this.now();
     if (started < this.pausedUntil) {
-      return { kind: "rate_limited", retryAfterMs: clampMirrorRetry(this.pausedUntil - started) };
+      const retryAfterMs = clampMirrorRetry(this.pausedUntil - started);
+      return this.pausedWithFiles && this.version !== null ? this.answered(this.version, retryAfterMs) : { kind: "rate_limited", retryAfterMs, by: this.pausedBy };
     }
     const query: Record<string, string> = { branch: NOTE_BRANCH, folder: "", ...(options.fresh === true ? { fresh: "1" } : {}) };
     if (this.version !== null) query.since = String(this.version);
@@ -194,7 +202,10 @@ export class MirrorClient {
       if (retryAfterMs !== undefined) {
         this.pausedCount += 1;
         this.pausedUntil = this.now() + retryAfterMs;
-        return { kind: "rate_limited", retryAfterMs };
+        this.pausedWithFiles = false;
+        this.pausedBy = "github";
+        this.pausedCheckedAt = null;
+        return { kind: "rate_limited", retryAfterMs, by: "github" };
       }
       return { kind: "unknown", status: null };
     }
@@ -206,7 +217,10 @@ export class MirrorClient {
       const pauseMs = retryAfterMs ?? Math.min(DEFAULT_MIRROR_PAUSE_MS * 2 ** Math.min(this.pausedCount, 4), MAX_MIRROR_RETRY_AFTER_MS);
       this.pausedCount += 1;
       this.pausedUntil = this.now() + pauseMs;
-      return { kind: "rate_limited", retryAfterMs };
+      this.pausedWithFiles = false;
+      this.pausedBy = pauseCauseOfReason(answer.body?.pauseReason);
+      this.pausedCheckedAt = null;
+      return { kind: "rate_limited", retryAfterMs, by: this.pausedBy };
     }
     if ((answer.notModified === true || answer.status === 304) && this.version !== null) {
       this.pausedUntil = 0;
@@ -216,19 +230,18 @@ export class MirrorClient {
         this.snapshotDirty = true;
         this.saveSnapshot();
       }
-      return { kind: "files", version: this.version, files: new Map(this.files), headSha: this.headSha, added: new Set(this.added.keys()) };
+      return this.answered(this.version);
     }
     const body = answer.body;
     if (answer.status !== 200 || !body || typeof body.version !== "number") return { kind: "unknown", status: answer.status };
     const now = this.now();
-    const pausedUntil = pausedUntilOf(body, now);
-    if (pausedUntil !== null) {
-      this.pausedCount += 1;
-      this.pausedUntil = pausedUntil;
-      return { kind: "rate_limited", retryAfterMs: clampMirrorRetry(pausedUntil - now) };
-    }
-    this.pausedUntil = 0;
-    this.pausedCount = 0;
+    const paused = pausedUntilOf(body, now);
+    const pausedUntil = paused?.until ?? null;
+    this.pausedCount = paused === null ? 0 : this.pausedCount + 1;
+    this.pausedUntil = pausedUntil ?? 0;
+    this.pausedWithFiles = paused !== null;
+    this.pausedBy = paused?.by ?? "github";
+    this.pausedCheckedAt = paused === null || paused.checkedAgoMs === null ? null : now - paused.checkedAgoMs;
     let filesChanged = false;
     if (Array.isArray(body.files)) {
       if (!body.files.every(isFile)) return { kind: "unknown", status: answer.status };
@@ -249,7 +262,7 @@ export class MirrorClient {
       }
     }
     const nextHeadSha = typeof body.headSha === "string" ? body.headSha : null;
-    const nextEtag = typeof answer.etag === "string" && answer.etag !== "" ? answer.etag : null;
+    const nextEtag = pausedUntil === null && typeof answer.etag === "string" && answer.etag !== "" ? answer.etag : null;
     if (filesChanged || this.version !== body.version || this.headSha !== nextHeadSha || this.etag !== nextEtag) {
       this.snapshotDirty = true;
     }
@@ -258,7 +271,11 @@ export class MirrorClient {
     this.remember();
     this.headSha = nextHeadSha;
     this.saveSnapshot();
-    return { kind: "files", version: body.version, files: new Map(this.files), headSha: this.headSha, added: new Set(this.added.keys()) };
+    return this.answered(body.version, pausedUntil === null ? undefined : clampMirrorRetry(pausedUntil - now));
+  }
+
+  private answered(version: number, retryAfterMs?: number | null): MirrorState {
+    return { kind: "files", version, files: new Map(this.files), headSha: this.headSha, added: new Set(this.added.keys()), ...(retryAfterMs === undefined ? {} : { retryAfterMs, by: this.pausedBy, checkedAt: this.pausedCheckedAt }) };
   }
 
   private changed = false;

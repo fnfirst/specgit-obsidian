@@ -11,10 +11,17 @@ export interface DraftCloseHooks {
   onAbandonStart?(path: string, expectPr: number | null, done: Promise<boolean>): void;
 }
 
+export interface ClosedReviewRef {
+  prNumber: number;
+  reviewBranch: string;
+  tipSha: string;
+}
+
 export interface CloseDoomedResult {
   outcome: "done" | "retry";
   closed: boolean;
   keptOpen?: { renamedTo: string | null };
+  closedReview?: ClosedReviewRef;
 }
 
 export interface LateRetiredClose {
@@ -447,7 +454,8 @@ export async function closeOneDoomedDraft(
   let closed: Awaited<ReturnType<FlowDeps["review"]["abandon"]>>;
   let abandonedOk = false;
   try {
-    closed = await deps.review.abandon(doc, undefined, expectPr, activeInfo.kind === "live-delete" ? { onlyIfLastCommitMine: true } : undefined);
+    const renamedTo = activeInfo.kind === "superseded" && activeInfo.target ? deps.documentFor(activeInfo.target)?.path : undefined;
+    closed = await deps.review.abandon(doc, undefined, expectPr, activeInfo.kind === "live-delete" ? { onlyIfLastCommitMine: true } : renamedTo !== undefined ? { renamedTo } : undefined);
     abandonedOk = Boolean(closed.ok || closed.status === 404);
   } finally {
     resolveAbandon(abandonedOk);
@@ -483,5 +491,7 @@ export async function closeOneDoomedDraft(
     deps.model.finishDoomedDraft(path);
     if (!existsNow) deps.model.settledDelete(path);
   }
-  return { outcome: "done", closed: closed.ok };
+  const tipSha = closed.ok ? closed.body.closedHeadSha : undefined;
+  const closedReview = expectPr !== undefined && typeof tipSha === "string" && /^[0-9a-f]{40}$/.test(tipSha) ? { prNumber: expectPr, reviewBranch: status.reviewBranch, tipSha } : null;
+  return { outcome: "done", closed: closed.ok, ...(closedReview ? { closedReview } : {}) };
 }

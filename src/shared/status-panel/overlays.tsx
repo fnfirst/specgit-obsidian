@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { STATUS_RESOLVE } from "../review-flow";
 import type { ConfirmQuestion, PanelMenuItem } from "./types";
 
@@ -8,6 +8,7 @@ export interface OpenMenu {
   right: number;
   top?: number;
   bottom?: number;
+  flush?: boolean;
 }
 
 const ITEM_HEIGHT = 36;
@@ -22,16 +23,65 @@ export function placeMenu(root: HTMLElement | null, anchor: HTMLElement, count: 
   return { right, top: below };
 }
 
-export function MenuPopover({ menu, onClose, restoreFocus }: { menu: OpenMenu; onClose: () => void; restoreFocus?: (el: HTMLElement) => void }) {
+export function MenuPopover({
+  menu,
+  rootRef,
+  onClose,
+  restoreFocus,
+}: {
+  menu: OpenMenu;
+  rootRef?: RefObject<HTMLElement | null>;
+  onClose: () => void;
+  restoreFocus?: (el: HTMLElement) => void;
+}) {
   const list = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const [pos, setPos] = useState<Pick<OpenMenu, "right" | "top" | "bottom">>(() => ({ right: menu.right, top: menu.top, bottom: menu.bottom }));
+  useLayoutEffect(() => {
+    const win = menu.anchor.ownerDocument.defaultView ?? window;
+    const reposition = () => {
+      if (!menu.anchor.isConnected) {
+        onCloseRef.current();
+        return;
+      }
+      const next = placeMenu(rootRef?.current ?? null, menu.anchor, menu.items.length, menu.flush);
+      setPos((prev) => (prev.right === next.right && prev.top === next.top && prev.bottom === next.bottom ? prev : next));
+    };
+    reposition();
+    const frame = win.requestAnimationFrame(reposition);
+    win.addEventListener("resize", reposition, { passive: true });
+    win.addEventListener("scroll", reposition, { capture: true, passive: true });
+    let observer: ResizeObserver | null = null;
+    if (typeof win.ResizeObserver === "function") {
+      observer = new win.ResizeObserver(reposition);
+      const targets = new Set<Element>();
+      const root = rootRef?.current;
+      if (root) {
+        targets.add(root);
+        for (const el of root.querySelectorAll(".sp-pinned, .sp-list, .sp-rows")) targets.add(el);
+      }
+      targets.add(menu.anchor);
+      const row = menu.anchor.closest("li, .sp-row");
+      if (row) targets.add(row);
+      for (const target of targets) observer.observe(target);
+    }
+    return () => {
+      win.cancelAnimationFrame(frame);
+      win.removeEventListener("resize", reposition);
+      win.removeEventListener("scroll", reposition, { capture: true });
+      observer?.disconnect();
+    };
+  }, [menu.anchor, menu.flush, menu.items.length, rootRef]);
   useEffect(() => {
+    const win = menu.anchor.ownerDocument.defaultView ?? window;
     (list.current?.querySelector<HTMLElement>("[role=menuitem]:not(:disabled)") ?? list.current?.querySelector<HTMLElement>("[role=menuitem]"))?.focus();
     const onDown = (event: Event) => {
-      if (!list.current?.contains(event.target as Node | null)) onClose();
+      if (!list.current?.contains(event.target as Node | null)) onCloseRef.current();
     };
-    window.addEventListener("pointerdown", onDown, true);
-    return () => window.removeEventListener("pointerdown", onDown, true);
-  }, [onClose]);
+    win.addEventListener("pointerdown", onDown, true);
+    return () => win.removeEventListener("pointerdown", onDown, true);
+  }, [menu.anchor]);
   const move = (by: number) => {
     const enabled = Array.from(list.current?.querySelectorAll<HTMLElement>("[role=menuitem]:not(:disabled)") ?? []);
     const all = enabled.length > 0 ? enabled : Array.from(list.current?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? []);
@@ -43,7 +93,7 @@ export function MenuPopover({ menu, onClose, restoreFocus }: { menu: OpenMenu; o
       ref={list}
       role="menu"
       className="sp-menu"
-      style={{ right: menu.right, ...(menu.bottom === undefined ? { top: menu.top } : { bottom: menu.bottom }) }}
+      style={{ right: pos.right, ...(pos.bottom === undefined ? { top: pos.top } : { bottom: pos.bottom }) }}
       onKeyDown={(event) => {
         if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home") {
           event.preventDefault();

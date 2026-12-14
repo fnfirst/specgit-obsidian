@@ -3,12 +3,13 @@ import { AuthError } from "../auth/errors";
 import { isRepoName } from "../mapping";
 import { FAILED_LIST, LOADING_REPOSITORIES, NO_MATCH, NO_REPOSITORIES, OFFLINE_LIST, SIGNED_OUT_LIST, SLOW_LIST } from "./words";
 
-export type RepoAccess = "writable" | "read_only" | "not_installed";
+export type RepoAccess = "writable" | "read_only" | "not_installed" | "plan_locked";
 
 export interface RepoChoice {
   fullName: string;
   private: boolean;
   access: RepoAccess;
+  activeRepo?: string | null;
   ownerInstallationId: number | null;
   pushedAt: string | null;
 }
@@ -26,10 +27,14 @@ function choiceOf(value: unknown): RepoChoice | null {
   const pushes = asRecord(row.permissions)?.push === true;
   const app = asRecord(row.app);
   const installed = app?.installed === true;
+  const planLocked = pushes && installed && row.planLocked === true;
+  const access: RepoAccess = !pushes ? "read_only" : !installed ? "not_installed" : planLocked ? "plan_locked" : "writable";
+  const activeRepo = planLocked && typeof row.activeRepo === "string" && row.activeRepo.trim() !== "" ? row.activeRepo : null;
   return {
     fullName: row.fullName,
     private: row.private === true,
-    access: !pushes ? "read_only" : installed ? "writable" : "not_installed",
+    access,
+    ...(activeRepo !== null ? { activeRepo } : {}),
     ownerInstallationId: typeof app?.ownerInstallationId === "number" ? app.ownerInstallationId : null,
     pushedAt: typeof row.pushedAt === "string" ? row.pushedAt : null,
   };

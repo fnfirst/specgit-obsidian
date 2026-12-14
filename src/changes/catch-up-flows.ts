@@ -5,6 +5,7 @@ import { noteName } from "../mapping";
 import { CATCH_UP, type CatchUpPreview, type OperationHandle, type OperationSource } from "../shared/review-flow";
 import { withHandleModalConfirm } from "../status/op-wiring";
 import { CATCH_UP_HERE } from "../review/words";
+import { chooseBlockedWords } from "../stay/settle-choice";
 import type { Dialogs, FlowDeps } from "./flow-deps";
 import { failure, UNREADABLE, type Sent } from "./flow-helpers";
 import { matchedBase } from "./merge-base";
@@ -24,6 +25,7 @@ export interface CatchUpHost {
   alert(options: Parameters<Dialogs["alert"]>[0]): Promise<void>;
   send(row: ChangeRow, options: { toReview?: boolean; afresh?: boolean }): Promise<Sent>;
   syncMember(row: ChangeRow): Promise<Sent | SyncedAll>;
+  stayOn?(): boolean;
 }
 
 export interface CatchUpAsked {
@@ -69,8 +71,11 @@ export class CatchUpFlows {
     const handle = options.handle ?? ownedHandle!;
     const nextOptions: CatchUpAsked = { ...options, handle };
     try {
+      if (this.deps.phaseOf(row.change.path) === "live" && this.deps.settleText) {
+        await this.deps.settleText(row.change.path);
+      }
       if (await this.unsavedText(row.change.path)) {
-        this.deps.dialogs.toast(SAVE_FIRST);
+        this.deps.dialogs.toast(chooseBlockedWords(this.host.stayOn?.() === true));
         return false;
       }
       const preview = await this.preview(row.doc);
@@ -272,7 +277,13 @@ export class CatchUpFlows {
     picked?.();
     const styled = inRepoEndings(chosen, body.theirsSource);
     const resolvedSource = styled !== "" && hasBom(mine) && !hasBom(styled) ? `\uFEFF${styled}` : styled;
-    const resolved = await this.deps.review.resolveMerge(row.doc, { ours, theirs: preview.base, oursTipSha: body.oursTipSha, theirsTipSha: body.theirsTipSha, resolvedSource });
+    const forget = this.deps.chose?.(row.doc, mine, resolvedSource);
+    let resolved: Awaited<ReturnType<FlowDeps["review"]["resolveMerge"]>> | undefined;
+    try {
+      resolved = await this.deps.review.resolveMerge(row.doc, { ours, theirs: preview.base, oursTipSha: body.oursTipSha, theirsTipSha: body.theirsTipSha, resolvedSource });
+    } finally {
+      if (!resolved?.ok) forget?.();
+    }
     if (!resolved.ok) {
       await this.host.alert({ title: CATCH_UP_HERE.failed, description: failure(resolved, CATCH_UP.failedBody) });
       return null;

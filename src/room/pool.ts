@@ -31,6 +31,7 @@ export class RoomPool {
   private readonly retired = new Set<Entry>();
   private readonly retiredPaths = new Map<string, number>();
   private readonly keptPaths = new Map<string, number>();
+  private readonly roomListeners = new Set<() => void>();
 
   constructor(
     private readonly open: OpenTransport,
@@ -60,6 +61,21 @@ export class RoomPool {
 
   hasRoom(ref: DocumentRef): boolean {
     return this.entries.has(keyOf(ref));
+  }
+
+  roomFor(ref: DocumentRef): Room | null {
+    return this.entries.get(keyOf(ref))?.room ?? null;
+  }
+
+  onRoomsChanged(listener: () => void): () => void {
+    this.roomListeners.add(listener);
+    return () => void this.roomListeners.delete(listener);
+  }
+
+  private notifyRooms(): void {
+    for (const listener of [...this.roomListeners]) {
+      if (this.roomListeners.has(listener)) listener();
+    }
   }
 
   hasActive(ref: DocumentRef): boolean {
@@ -92,6 +108,16 @@ export class RoomPool {
     return active;
   }
 
+  liveRefs(): DocumentRef[] {
+    const live: DocumentRef[] = [];
+    for (const entry of this.entries.values()) {
+      if (entry.holders > 0 && entry.room.state !== "failed" && entry.room.bridgeReason !== "full" && entry.room.stopped === null) {
+        live.push(entry.room.ref);
+      }
+    }
+    return live;
+  }
+
   private rememberRetired(key: string): void {
     this.retiredPaths.delete(key);
     this.retiredPaths.set(key, this.now());
@@ -116,6 +142,17 @@ export class RoomPool {
     const key = keyOf(ref);
     this.retiredPaths.delete(key);
     this.keptPaths.set(key, this.now());
+    for (const old of [...this.retired]) {
+      if (keyOf(old.room.ref) !== key || old.holders > 0) continue;
+      this.retired.delete(old);
+      old.room.destroy();
+    }
+    const entry = this.entries.get(key);
+    if (entry && entry.holders <= 0 && (entry.noLinger === true || entry.room.state === "failed" || entry.room.bridgeBehind || entry.room.startOver)) {
+      if (entry.closing !== null) window.clearTimeout(entry.closing);
+      this.entries.delete(key);
+      entry.room.destroy();
+    }
     this.tokens.unretire?.(ref);
   }
 
@@ -134,6 +171,7 @@ export class RoomPool {
     if (entry.holders <= 0) entry.room.destroy();
     else this.retired.add(entry);
     this.closed(entry.room.ref);
+    this.notifyRooms();
   }
 
   rejoin(ref: DocumentRef): void {
@@ -156,6 +194,7 @@ export class RoomPool {
       entry = { room: this.newRoom(ref), holders: 0, closing: null, lastTried: this.now() };
       this.entries.set(key, entry);
       this.watch(key, entry);
+      this.notifyRooms();
     }
     if (entry.closing !== null) {
       window.clearTimeout(entry.closing);
@@ -177,6 +216,7 @@ export class RoomPool {
         current.destroy();
         if (this.entries.get(key) === entry) this.entries.delete(key);
         this.closed(room.ref);
+        this.notifyRooms();
       };
       if (now || entry.noLinger === true) close();
       else entry.closing = window.setTimeout(close, LINGER_MS);
@@ -247,6 +287,7 @@ export class RoomPool {
     this.entries.clear();
     this.retired.clear();
     this.retiredPaths.clear();
+    this.roomListeners.clear();
   }
 
   private watch(key: string, entry: Entry): void {
@@ -277,5 +318,6 @@ export class RoomPool {
       old.supersede(entry.room);
     }
     old.destroy();
+    this.notifyRooms();
   }
 }

@@ -73,6 +73,8 @@ export function buildPlanInput(env: PlanEnv, looked: Looked, use: PlanUse): Outb
         allowsOutbound(ports, row.change.path) &&
         !env.isLiveDeleted(row.change.path) &&
         !ports.disconnected(row.doc) &&
+        ports.isMoving?.(row.change.path) !== true &&
+        (row.change.from === undefined || ports.isMoving?.(row.change.from) !== true) &&
         !isBlankLocalNew(row.change.path, entry) &&
         !(isFreshLocalUntitled(row.change.path, entry) && looked.drafts?.byPath.has(row.change.path) === true) &&
         !(row.change.kind === "new" && !looked.repo.has(row.change.path) && data.seen?.[row.change.path] !== undefined && entry?.sha === data.seen[row.change.path]) &&

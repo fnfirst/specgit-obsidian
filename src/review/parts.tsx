@@ -1,6 +1,6 @@
 import type { ComponentChildren } from "preact";
-import type { Shown } from "../disk/regions";
-import type { WordPart } from "../disk/word-diff";
+import type { Change, Shown } from "../disk/regions";
+import { type WordPart, wordDiff } from "../disk/word-diff";
 import { MERGE } from "../shared/review-flow/merge-copy";
 
 export interface ReviewShellProps {
@@ -117,7 +117,7 @@ export interface ShownWords {
   afterEmpty: string;
 }
 
-export function ShownList({ shown, words }: { shown: readonly Shown[]; words: ShownWords }) {
+export function ShownList({ shown, words, marked = false }: { shown: readonly Shown[]; words: ShownWords; marked?: boolean }) {
   return (
     <>
       {shown.map((part, at) =>
@@ -128,14 +128,21 @@ export function ShownList({ shown, words }: { shown: readonly Shown[]; words: Sh
         ) : part.kind === "same" ? (
           <Unchanged key={at} text={part.text} />
         ) : (
-          <section key={at} class="specgit-card">
-            <div class="specgit-card-sides">
-              <Side label={words.before} text={part.before} empty={words.beforeEmpty} tone="removed" />
-              <Side label={words.after} text={part.after} empty={words.afterEmpty} tone="added" />
-            </div>
-          </section>
+          <ShownChange key={at} part={part} words={words} marked={marked} />
         ),
       )}
     </>
+  );
+}
+
+function ShownChange({ part, words, marked }: { part: Change; words: ShownWords; marked: boolean }) {
+  const marks = marked ? wordDiff(part.before, part.after) : null;
+  return (
+    <section class="specgit-card">
+      <div class="specgit-card-sides">
+        <Side label={words.before} text={part.before} empty={words.beforeEmpty} tone="removed" words={marks?.mine} />
+        <Side label={words.after} text={part.after} empty={words.afterEmpty} tone="added" words={marks?.theirs} />
+      </div>
+    </section>
   );
 }

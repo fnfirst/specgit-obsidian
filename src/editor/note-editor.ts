@@ -11,15 +11,15 @@ import type { Room } from "../room/room";
 import type { RoomSteps } from "../token-source";
 import type { Stop } from "../room/transport";
 import { Binding, ROOM_CHANGE } from "./binding";
-import { DELETED_WORDS } from "../deleted-words";
 import { Join, type Outcome, TOO_LARGE_MESSAGE, tooLargeDoc } from "./join";
 import { isNoteEditor } from "./kind";
-import { announceCameIn, BackgroundParkController, type BoundSession, buildNoteStatus, classifyDocUpdate, createLinkSink, detachLiveUi, keepConnecting, LiveRemoteController, LocalHoldTimer, notifyDeletedOnSpecgit, notifyGiveUp, PhaseFocusController, recordEditorBase, resolveFollowerBind, seedAuthoredLinks, storedEditorBase } from "./note-editor-helpers";
+import { announceCameIn, BackgroundParkController, type BoundSession, buildNoteStatus, classifyDocUpdate, createLinkSink, detachLiveUi, keepConnecting, LiveRemoteController, LocalHoldTimer, notifyDeletedOnSpecgit, notifyGiveUp, PhaseFocusController, recordEditorBase, resolveFollowerBind, seedAuthoredLinks, storedEditorBase, syncPausedOffline, typesWhileJoining, typingWords } from "./note-editor-helpers";
 import { JOIN_PATIENCE_MS, LOCAL_FALLBACK_MS, MAX_REBINDS, SAID } from "./note-words";
 import { OwnWrites } from "./own-write";
 import { NoteNotices } from "./note-notices";
 import { type Phase, setDeleted, setReader } from "./phase";
 import { NoteRegistry } from "./registry";
+import { RenameBases } from "./rename-hold";
 import { Review } from "./review";
 import type { EditorServices } from "./services";
 import type { RoomUndo } from "./undo";
@@ -74,7 +74,7 @@ export class NoteEditor implements PluginValue {
   private readonly phaseFocus: PhaseFocusController;
   private readonly background: BackgroundParkController;
   private readonly liveRemote: LiveRemoteController;
-  private readonly renameBases = new Map<string, { text: string; at: number }>();
+  private readonly renames = new RenameBases();
 
   get notePath(): string { return this.path; }
   get hasRoom(): boolean { return this.room !== null; }
@@ -90,7 +90,7 @@ export class NoteEditor implements PluginValue {
     private readonly told: NoteNotices = new NoteNotices(),
   ) {
     this.ownWrites = new OwnWrites(view);
-    this.phaseFocus = new PhaseFocusController(view);
+    this.phaseFocus = new PhaseFocusController(view, () => (this.leads() && this.ref !== null ? services.connections.pressedFrom(this.ref) : null));
     this.join = new Join(services, {
       path: () => this.path,
       ref: () => this.ref,
@@ -192,7 +192,7 @@ export class NoteEditor implements PluginValue {
   }
 
   private switchLeafFile(nextFile: { path: string } | null, doc: EditorView["state"]["doc"]): void {
-    this.renameBases.clear();
+    this.renames.clear();
     this.leave();
     this.resetDocument();
     this.ownWrites = new OwnWrites(this.view);
@@ -265,7 +265,8 @@ export class NoteEditor implements PluginValue {
     if (ref) this.enter(ref);
   }
 
-  private enter(ref: DocumentRef, seamless = false): void {
+  private enter(ref: DocumentRef, seamless = false, base: string | null = null): void {
+    if (base !== null) { this.join.cutOff(base, false); RoomPool.keepFor(ref); }
     this.ref = ref;
     this.baseOpened = false;
     this.registry.add(this.path, this);
@@ -303,7 +304,7 @@ export class NoteEditor implements PluginValue {
       return;
     }
     this.openGitBase(ref);
-    const wanted = this.services.connections.wants(ref);
+    const wanted = this.services.connections.wants(ref, wokeFromPark || this.background.parked);
     if (wanted && (this.phase === "local" || (wokeFromPark && this.phase === "offline"))) {
       let wakingFromPark = wokeFromPark;
       if (this.background.parked) {
@@ -340,9 +341,9 @@ export class NoteEditor implements PluginValue {
     this.patienceTimedOut = false;
     this.behind = false;
     this.announce = true;
-    if (this.services.connections.consumeResuming(ref)) this.join.expectResume();
+    this.join.prepareResume(this.services.connections, ref);
     if (!this.services.rooms.hasActive(ref) && this.services.rooms.activeCount >= PRESSURE_ROOM_THRESHOLD) evictForNewRoom(this.registry.allEditors(), this.path, () => this.services.rooms.activeCount);
-    const editable = this.leads() && !this.mayOnlyRead && (options.reconnecting === true || (this.services.canTypeWhileJoining?.(this.path) ?? this.services.isLocalOnlyNew?.(this.path)) === true);
+    const editable = this.leads() && !this.mayOnlyRead && (options.reconnecting === true || typesWhileJoining(this.services, this.path));
     this.join.enterJoining(editable ? this.view.state.doc.toString() : null);
     this.joinRoom(this.services.rooms.acquire(ref));
     this.waitForRoom();
@@ -498,8 +499,9 @@ export class NoteEditor implements PluginValue {
     later(() => { if (!this.destroyed) this.view.dispatch({ effects: setDeleted.of(true) }); });
   }
   tryTyping(): void {
-    if (this.documentDeleted && this.phase === "locked") { if (this.told.typingDue(this.path, Date.now())) this.services.notify(DELETED_WORDS.typing); return; }
-    if (this.phase === "joining" && !this.joiningEditable && !this.mayOnlyRead && this.told.typingDue(this.path, Date.now())) this.services.notify(SAID.joining);
+    const now = Date.now();
+    const words = this.told.typingWaits(this.path, now) ? null : typingWords({ phase: this.phase, deleted: this.documentDeleted, editable: this.joiningEditable, readerOnly: this.mayOnlyRead, copyKept: () => this.services.bases.intact(this.path) });
+    if (words !== null && this.told.typingDue(this.path, now)) this.services.notify(words);
   }
   private meet(): void {
     if (this.destroyed || !this.room || !this.showsItsNote()) return;
@@ -514,7 +516,7 @@ export class NoteEditor implements PluginValue {
     this.resetRuntime();
     const key = this.ref ? docKey(this.ref) : null;
     const agreed = this.binding && this.room ? (this.room.vouched ?? "") : null;
-    const keepEditable = this.leads() && !this.mayOnlyRead && !next.readOnly && (wasLive || (this.phase === "joining" && this.joiningEditable && agreed === null && (this.services.canTypeWhileJoining?.(this.path) ?? this.services.isLocalOnlyNew?.(this.path)) === true));
+    const keepEditable = this.leads() && !this.mayOnlyRead && !next.readOnly && (wasLive || (this.phase === "joining" && this.joiningEditable && agreed === null && typesWhileJoining(this.services, this.path)));
     if (agreed !== null && agreed !== "" && this.path !== "") this.services.roomAcked?.(this.path, agreed, true);
     this.takenText = this.room ? (this.room.vouched ?? this.room.text.toJSON()) : null;
     const leaving = this.room?.steps ?? null;
@@ -677,8 +679,7 @@ export class NoteEditor implements PluginValue {
     if (room.localEdited) this.services.roomWrote?.(this.path, null);
     else if (toLf(before) !== written) this.services.roomWrote?.(this.path, written);
     this.join.bound();
-    if (this.ref) this.renameBases.delete(docKey(this.ref));
-    for (const [key, entry] of this.renameBases) if (Date.now() - entry.at > 60_000) this.renameBases.delete(key);
+    this.renames.bound(this.ref);
     if (this.answered !== null) this.services.ownRestarts.settle(this.answered.key, this.answered.steps, true);
     this.answered = null;
     this.moveTo("live");
@@ -820,6 +821,7 @@ export class NoteEditor implements PluginValue {
       seedAuthoredLinks(this.services, this.path, followerText, roomText, plan.base, undefined, plan.kept);
       const binding = Binding.bind(this.view, room, () => later(() => this.lost(binding)), plan.kept, createLinkSink(this.services, () => this.path), this.filePath || this.path, this.preferredEol());
       this.binding = binding;
+      if (plan.both > 0) this.services.notify(SAID.followerKeptBoth, this.path);
     } else {
       if (plan.replaced) this.services.notify(SAID.followerReplaced, this.path);
       const binding = Binding.follow(this.view, room, () => later(() => this.lost(binding)), createLinkSink(this.services, () => this.path), this.filePath || this.path, this.preferredEol());
@@ -911,8 +913,8 @@ export class NoteEditor implements PluginValue {
 
   private placeAt(to: string): void {
     const from = this.path;
-    const next = this.services.documentFor(to);
-    if (this.ref && next && next.repo === this.ref.repo && next.path === this.ref.path) {
+    const next = this.services.documentFor(to), current = this.ref ?? (from === to ? this.renames.heldAt(from) : null);
+    if (current && next && next.repo === current.repo && next.path === current.path) {
       if (from === to) {
         if (this.phase === "local" && this.isPausedOffline() !== this.lastReportedPaused) this.report();
         return;
@@ -927,16 +929,15 @@ export class NoteEditor implements PluginValue {
       this.report();
       return;
     }
-    const old = this.ref;
-    const wasLive = this.phase === "live" || this.phase === "joining";
-    const priorBase = this.binding !== null && this.phase === "live" && this.room ? this.room.text.toJSON() : (this.session?.recorded ?? this.room?.vouched ?? this.session?.boundBase ?? this.takenText);
-    const now = Date.now();
-    if (old && priorBase !== null) { this.renameBases.set(docKey(old), { text: toLf(priorBase), at: now }); if (this.renameBases.size > 8) this.renameBases.delete(this.renameBases.keys().next().value!); }
+    const held = this.renames.take(from), old = this.ref ?? held?.ref ?? null;
+    const wasLive = held !== null || this.phase === "live" || this.phase === "joining";
+    const priorBase = held ? held.base : this.binding !== null && this.phase === "live" && this.room ? this.room.text.toJSON() : (this.session?.recorded ?? this.room?.vouched ?? this.session?.boundBase ?? this.takenText);
+    if (old && priorBase !== null) this.renames.remember(old, toLf(priorBase));
     this.leave(true);
     if (old) RoomPool.dropFor(old);
     this.resetDocument();
-    const remembered = next ? this.renameBases.get(docKey(next)) : undefined;
-    if (next && remembered !== undefined) { this.renameBases.delete(docKey(next)); if (now - remembered.at <= 60_000) { this.join.cutOff(remembered.text, false); RoomPool.keepFor(next); } }
+    const remembered = next ? this.renames.recall(next) : null;
+    if (next && remembered !== null) { this.join.cutOff(remembered, false); RoomPool.keepFor(next); }
     if (old) this.services.connections.move(old, next, { preserveLive: wasLive });
     if (from !== to && next !== null) this.services.bases.move(from, to);
     if (from !== to) this.services.ownLinks?.moved(from, to);
@@ -944,7 +945,8 @@ export class NoteEditor implements PluginValue {
     this.syncFilePath();
     this.moveTo("off");
     const seamless = wasLive && next !== null && old !== null && next.repo === old.repo && this.services.stayOn?.() === true && !this.services.connections.isDisconnected(next);
-    if (next) this.enter(next, seamless);
+    if (next && wasLive && old?.repo === next.repo && this.services.renameOutcome) { this.services.report(from, null); this.moveTo("joining", true); this.renames.hold(from, { path: to, ref: next, base: priorBase === null ? null : toLf(priorBase), waiting: held?.waiting ?? null }, (at) => this.services.renameOutcome?.(at) ?? null, (base) => !this.destroyed && this.ref === null && this.path === to && this.phase !== "off" && this.enter(next, seamless, base)); }
+    else if (next) this.enter(next, seamless);
   }
   private resetDocument(): void {
     this.resetRuntime();
@@ -959,7 +961,7 @@ export class NoteEditor implements PluginValue {
   }
   private deleted(path: string): void {
     if (path !== this.path) return;
-    this.renameBases.clear();
+    this.renames.clear();
     const old = this.ref;
     this.leave(true);
     if (old) { RoomPool.dropFor(old); this.services.connections.forget(old); }
@@ -988,11 +990,11 @@ export class NoteEditor implements PluginValue {
   }
 
   private report(): void {
-    if (this.phase === "off") return;
+    if (this.phase === "off") return syncPausedOffline(this.view, false, () => this.destroyed);
     const paused = this.isPausedOffline();
     const conflictChoice = this.services.hasConflictChoice?.(this.path) === true;
-    this.lastReportedPaused = paused;
-    this.lastReportedConflictChoice = conflictChoice;
+    this.lastReportedPaused = paused; this.lastReportedConflictChoice = conflictChoice;
+    syncPausedOffline(this.view, paused, () => this.destroyed);
     this.services.report(this.path, buildNoteStatus({ phase: this.phase, room: this.localFallback ? null : this.room, paused, choosing: this.choosing !== "none", choosingBehind: this.choosing === "github", documentDeleted: this.documentDeleted, behind: this.behind, suppressBehind: conflictChoice, patienceTimedOut: this.patienceTimedOut, blockedForSize: this.phase === "blocked" && tooLargeDoc(this.view.state.doc), capParked: this.background.parked && this.phase === "offline", stayOn: this.services.stayOn?.() === true }));
   }
 }

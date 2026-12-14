@@ -343,9 +343,13 @@ export function isNullableKnownKey(key: string): boolean {
   return NULLABLE_KEYS.has(key);
 }
 
+function normalizedKnownValue(key: string, value: unknown): unknown {
+  return value === null || isDefaultEnd(key, value) ? undefined : value;
+}
+
 export function keyValueEqual(key: string, a: unknown, b: unknown): boolean {
   if (isNullableKnownKey(key)) {
-    return deepEqual(a === null ? undefined : a, b === null ? undefined : b);
+    return deepEqual(normalizedKnownValue(key, a), normalizedKnownValue(key, b));
   }
   return deepEqual(a, b);
 }

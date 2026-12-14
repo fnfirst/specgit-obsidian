@@ -254,7 +254,7 @@ export function publishLimitModalCopy(
       title: partial
         ? `Publishing ${needed} ${nounPlural} needs ${needed} publishes (${ownerMid} has ${remaining} left)`
         : `${ownerStart} used all ${detail.limit} free publishes this week`,
-      lead: `Publishing counts toward ${ownerMid}'s plan. Your edits and reviews are safe in GitHub. Free publishes reset ${resetWords}, or ${ownerMid} can upgrade to Pro ($8 per editor a month) to publish now.`,
+      lead: `Your edits are safe in GitHub. Free publishes reset ${resetWords}, or ${ownerMid} can upgrade to Pro to publish now.`,
       bullets: [],
       partialNote: null,
       primaryLabel: detail.ownerLogin ? `Copy upgrade link for @${detail.ownerLogin}` : "Copy upgrade link",

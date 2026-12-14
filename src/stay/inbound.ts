@@ -24,6 +24,7 @@ import type { StayNoticeDedupe } from "./notice-dedupe";
 import { yieldQuiet } from "./outbound-pass";
 import type { NewFilePermit } from "./rename-verdicts";
 import { pairTrailingNewlineMoves, type PairedMove, trailingNewlineMatch } from "./text-match";
+import { CHOOSE_UNREADABLE, runMainSettleNow } from "./settle-choice";
 import { CHOICE_WORDS, changedInBothWords, DRAFT_SAID } from "./words";
 import type { StayState } from "./state";
 import type { StayPorts } from "./types";
@@ -35,10 +36,6 @@ export const FIRST_WAIT_MS = 20_000;
 export const MAX_WAIT_MS = 5 * 60_000;
 export const STUCK_MS = 60_000;
 export const EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
-
-const CHOOSE_MATCHED = "This note already matches GitHub. Nothing to resolve.";
-const CHOOSE_BLOCKED = "Save or disconnect this note first, then try Choose what to keep again.";
-const CHOOSE_UNREADABLE = "specgit couldn't read GitHub's version just now. Try again in a moment.";
 
 const topSegmentKey = (path: string): string => {
   const slash = path.indexOf("/");
@@ -478,29 +475,35 @@ export class Inbound {
     this.announced.delete(path);
     this.settleReason.delete(path);
     this.opening.add(path);
-    return (async () => {
-      const said: Said = { updated: [], merged: [], created: [], moved: [], trashed: [], trashedSpecgit: [], came: [] };
-      this.reads = 0;
-      await this.guarded(path, sha, () => this.add(looked, path, sha, said));
-      this.tell(said);
-      this.ctx.state.save();
-      this.ctx.ports.lookAgain();
-      const why = this.settleReason.get(path);
-      this.settleReason.delete(path);
-      const didWrite = said.updated.length + said.merged.length + said.created.length + said.moved.length + said.trashed.length + said.trashedSpecgit.length > 0;
-      if (why === "blocked") {
-        this.announced.set(path, sha);
-        this.ctx.ports.notify(CHOOSE_BLOCKED);
-      } else if (why === "matched") this.ctx.ports.notify(CHOOSE_MATCHED);
-      else if (why !== "review") {
-        if (this.ctx.state.data.seen?.[path] !== sha && !this.deciding.has(path) && !this.declined.has(path)) {
-          this.ctx.ports.notify(`specgit couldn't merge ${noteName(path)} with the changes on GitHub just now. It stays in the Status tab, where you can catch it up.`);
-        } else if (!didWrite && !this.deciding.has(path) && !this.declined.has(path)) {
-          this.ctx.ports.notify(CHOOSE_MATCHED);
-        }
-      }
-      this.opening.delete(path);
-    })();
+    const settleDoc = this.ctx.ports.documentFor(path);
+    return runMainSettleNow({
+      path,
+      sha,
+      ports: this.ctx.ports,
+      canDelegateReview: async () =>
+        settleDoc !== null &&
+        this.ctx.ports.phaseOf(path) === "live" &&
+        !(await this.ctx.ports.vault.hasUnsavedText(path)) &&
+        (await this.openReview(path, settleDoc)) === "open",
+      runAdd: async () => {
+        const said: Said = { updated: [], merged: [], created: [], moved: [], trashed: [], trashedSpecgit: [], came: [] };
+        this.reads = 0;
+        await this.guarded(path, sha, () => this.add(looked, path, sha, said, true));
+        this.tell(said);
+        this.ctx.state.save();
+        this.ctx.ports.lookAgain();
+        const why = this.settleReason.get(path);
+        this.settleReason.delete(path);
+        const didWrite = said.updated.length + said.merged.length + said.created.length + said.moved.length + said.trashed.length + said.trashedSpecgit.length > 0;
+        return { didWrite, why };
+      },
+      isSettled: () => this.ctx.state.data.seen?.[path] === sha,
+      isDeciding: () => this.deciding.has(path),
+      isDeclined: () => this.declined.has(path),
+      queue: () => this.queue,
+      markAnnounced: () => void this.announced.set(path, sha),
+      clearOpening: () => void this.opening.delete(path),
+    });
   }
 
   private notePendingRenames(looked: Looked, added: Array<[string, string]>, removed: Array<[string, string]>, inMove: ReadonlySet<string>): void {

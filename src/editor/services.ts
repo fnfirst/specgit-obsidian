@@ -99,4 +99,6 @@ export interface EditorServices {
   isRemoteDeleted?(path: string, text: string): boolean;
   isRetiredPublished?(path: string): boolean;
   isKnownPublished?(path: string): boolean;
+  renameOutcome?(from: string): Promise<boolean> | null;
+  openStatus?(): void;
 }

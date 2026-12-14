@@ -6,6 +6,9 @@ export const notInstalledWords = (owner: string): string => `specgit doesn't hav
 
 export const DELETE_CLOSE_DELAY_MS = 5_000;
 export const UNDO_LABEL = "Undo";
+export const RESTORE_LABEL = "Restore";
+export const restoringDraftWords = (name: string): string => `Restoring ${name}…`;
+export const deletedGroupMemberWords = (name: string, groupName: string): string => `Deleted ${name} from this vault. It's still in ${groupName}.`;
 export const closingDraftReviewWords = (name: string): string => `Closing the draft review of ${name}.`;
 export const closedDraftReviewWords = (name: string): string => `Closed the draft review of ${name}. Click Undo to bring it back, or restore it on GitHub.`;
 export const closedHeldDraftReviewWords = (name: string): string => `Closed the draft review of ${name}. You can still restore it from the closed review on GitHub.`;
@@ -16,3 +19,6 @@ export const deletedDraftRenamedOnGithubWords = (name: string, toName: string): 
 export const staleClosedReviewWords = (name: string): string => `The review of ${name} was already closed on GitHub.`;
 export const couldntSaveHeldWords = (name: string): string => `${STATUS_HELD_REASONS.couldntSave} ${name} just now. Your note is still in your vault.`;
 export const heldSaveNeedsChoiceWords = (name: string): string => `${name} needs a choice before it can be saved. Open Status to resolve it.`;
+export const RENAMING_WORDS = "Renaming…";
+export const renamedWithDraftWords = "Renamed, and your draft moved with it.";
+export const renamedWithPeopleWords = "Renamed, and the people in this note moved with it.";

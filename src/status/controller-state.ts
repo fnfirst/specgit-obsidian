@@ -293,7 +293,7 @@ export function statusSignature(status: NoteStatus | null): string {
   const why = status?.why ?? "";
   const here = status?.here;
   if (!here || here.length === 0) return why ? `${phase}\0${why}` : phase;
-  return `${phase}\0${why}\0${here.map((one) => `${one.login ?? one.name}\u0001${one.name}\u0001${one.picture ?? ""}`).join("\0")}`;
+  return `${phase}\0${why}\0${here.map((one) => `${one.login ?? one.name}\u0001${one.name}\u0001${one.picture ?? ""}\u0001${one.agent ? "1" : ""}\u0001${one.onBehalfOfAvatar ?? ""}`).join("\0")}`;
 }
 
 export function unchangedSignature(row: ChangeRow | undefined): string {

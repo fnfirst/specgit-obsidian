@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { Checkable } from "./logic";
-import type { PanelAction, StatusChipKey, StatusDoing, StatusPinned } from "./types";
+import { pinnedCheck, type Checkable } from "./logic";
+import type { PanelAction, StatusChipKey, StatusPinned } from "./types";
 
 export const OPENING_TIMEOUT_MS = 10_000;
 const NAV_ROW_ACTIONS = new Set<string>(["open", "review", "show-changes", "catch-up", "choose"]);
@@ -66,23 +66,37 @@ export function useRowOpening(activeId: string | undefined): {
   return { openingId, run };
 }
 
-export function useSubmitHold(doing: StatusDoing | undefined, close: () => void): () => void {
+export function useSubmitHold(running: boolean, close: () => void): () => void {
   const [held, setHeld] = useState(false);
   const closeRef = useRef(close);
   closeRef.current = close;
   useLayoutEffect(() => {
-    if (!held || doing) return;
+    if (!held || running) return;
     setHeld(false);
     closeRef.current();
-  }, [held, doing]);
+  }, [held, running]);
   return () => setHeld(true);
 }
 
 export interface SubmitStepState {
   ids: readonly string[];
   documents: number;
+  groupName?: string;
   pendingGroup?: true;
   fromPinned?: true;
+  beforeLook?: true;
+}
+
+export function pinnedSubmitStep(pinned: StatusPinned | null, button: "submit" | "add"): SubmitStepState {
+  const id = pinned?.id ?? "";
+  const group = pinned?.group;
+  return {
+    ids: [id],
+    documents: group ? group.files : 1,
+    ...(group ? { groupName: group.name } : {}),
+    fromPinned: true,
+    ...(button === "add" || pinned?.state === "edited" ? { beforeLook: true } : {}),
+  };
 }
 
 export function useControlledChipAndStep(input: {
@@ -90,12 +104,13 @@ export function useControlledChipAndStep(input: {
   checkedRaw: ReadonlySet<string>;
   checkables: ReadonlyMap<string, Checkable>;
   step: SubmitStepState | null;
-  pinned: Pick<StatusPinned, "id" | "groupId" | "leftOut"> | null;
+  pinned: StatusPinned | null;
   settling: boolean;
+  readOnly?: boolean;
   setChecked: (next: Set<string>) => void;
   setStep: (next: SubmitStepState | null) => void;
 }): void {
-  const { controlledChip, checkedRaw, checkables, step, pinned, settling, setChecked, setStep } = input;
+  const { controlledChip, checkedRaw, checkables, step, pinned, settling, readOnly = false, setChecked, setStep } = input;
   const prevControlledChipRef = useRef<StatusChipKey | undefined>(controlledChip);
   useEffect(() => {
     if (prevControlledChipRef.current === controlledChip) return;
@@ -107,13 +122,23 @@ export function useControlledChipAndStep(input: {
   }, [controlledChip, checkedRaw, checkables, step, setChecked, setStep]);
   useEffect(() => {
     if (!step || settling) return;
-    const allVisible = step.ids.every(
-      (id) => checkables.has(id) || (Boolean(step.fromPinned) && pinned !== null && (id === pinned.id || id === pinned.groupId)),
-    );
+    if (readOnly) {
+      setStep(null);
+      return;
+    }
+    const allVisible = step.ids.every((id) => {
+      const item = checkables.get(id);
+      if (item) return item.kind === "submit";
+      if (pinned === null) return false;
+      const matchesPinned = id === pinned.id || (Boolean(step.fromPinned) && id === pinned.groupId);
+      if (!matchesPinned) return false;
+      if (pinnedCheck(pinned) === "submit") return true;
+      return Boolean(step.beforeLook) && (Boolean(pinned.leftOut) || pinned.state === "published");
+    });
     if (step.pendingGroup) {
-      if (allVisible) setStep({ ids: step.ids, documents: step.documents });
+      if (allVisible) setStep({ ids: step.ids, documents: step.documents, ...(step.groupName ? { groupName: step.groupName } : {}) });
       return;
     }
     if (!allVisible) setStep(null);
-  }, [step, checkables, pinned, settling, setStep]);
+  }, [step, checkables, pinned, settling, readOnly, setStep]);
 }

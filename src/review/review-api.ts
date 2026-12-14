@@ -4,7 +4,7 @@ import { type ApiAnswer, docParams, splitRepo, type SpecgitApi } from "../api";
 import type { SpecgitBinaryFetch } from "../auth/binary-fetch";
 import { GIT_PROVIDER, NOTE_BRANCH } from "../auth/config";
 import { NETWORK_MESSAGE } from "../auth/errors";
-import { GITHUB_UNAVAILABLE_CODE, sitePreviewUrl, TRY_AGAIN } from "../shared/review-flow";
+import { drawableAvatar, GITHUB_UNAVAILABLE_CODE, pauseCauseOfReason, type PauseCause, safeText, sitePreviewUrl, TRY_AGAIN } from "../shared/review-flow";
 import { DOCUMENT_DELETED_CODE } from "../deleted-words";
 import type { LocalState } from "../disk/bases";
 import { hashText } from "../hash";
@@ -20,8 +20,10 @@ export type DetailsResult =
   | Map<number, PrDetail>
   | null
   | "failed"
-  | { limited: true; retryAfterMs?: number }
+  | { limited: true; retryAfterMs?: number; by?: PauseCause }
   | { unavailable: true; retryAfterMs?: number; fastFail?: boolean };
+
+const pausedBy = (body: Record<string, unknown> | null): { by?: PauseCause } => (body?.pauseReason === undefined ? {} : { by: pauseCauseOfReason(body.pauseReason) });
 
 export interface ReviewStatus {
   reviewBranch: string | null;
@@ -36,9 +38,10 @@ export interface DetailReviewer {
   login: string;
   avatarUrl: string | null;
   state: "requested" | "approved" | "changes_requested";
+  body?: string;
 }
 
-export type PrDetail = PrInfo & { reviewers: DetailReviewer[]; behind: boolean };
+export type PrDetail = PrInfo & { reviewers: DetailReviewer[]; behind: boolean; behindFiles?: readonly string[] };
 
 const DECISIONS: readonly string[] = ["approved", "changes_requested", "review_required"];
 const REVIEWER_STATES: readonly string[] = ["requested", "approved", "changes_requested"];
@@ -50,20 +53,22 @@ function parseChecks(raw: unknown): { failed: string[]; running: boolean } | nul
   return { failed: failed.filter((name): name is string => typeof name === "string"), running: running === true };
 }
 
-function parseDetail(one: PrInfo & { reviewers?: unknown; behind?: unknown }): PrDetail {
-  const { reviewers, behind, reviewPolicy, ...rest } = one;
+function parseDetail(one: PrInfo & { reviewers?: unknown; behind?: unknown; behindFiles?: unknown }): PrDetail {
+  const { reviewers, behind, behindFiles, reviewPolicy, ...rest } = one;
   const people: DetailReviewer[] = Array.isArray(reviewers)
     ? reviewers.flatMap((person: unknown) => {
-        const { login, avatarUrl, state } = (person ?? {}) as { login?: unknown; avatarUrl?: unknown; state?: unknown };
+        const { login, avatarUrl, state, body } = (person ?? {}) as { login?: unknown; avatarUrl?: unknown; state?: unknown; body?: unknown };
+        const note = typeof body === "string" ? body.trim() : "";
         return typeof login === "string" && login !== "" && typeof state === "string" && REVIEWER_STATES.includes(state)
-          ? [{ login, avatarUrl: typeof avatarUrl === "string" && avatarUrl !== "" ? avatarUrl : null, state: state as DetailReviewer["state"] }]
+          ? [{ login, avatarUrl: typeof avatarUrl === "string" && avatarUrl !== "" ? avatarUrl : null, state: state as DetailReviewer["state"], ...(note !== "" ? { body: note } : {}) }]
           : [];
       })
     : [];
   const policy = reviewPolicy as Partial<NonNullable<PrInfo["reviewPolicy"]>> | null | undefined;
   const checks = parseChecks(policy?.checks);
   const kept = typeof policy === "object" && policy !== null && typeof policy.approvals === "number" ? { reviewPolicy: { reviewDecision: typeof policy.reviewDecision === "string" && DECISIONS.includes(policy.reviewDecision) ? policy.reviewDecision : null, approvals: policy.approvals, requiredApprovals: typeof policy.requiredApprovals === "number" ? policy.requiredApprovals : null, requiresCodeOwnerReview: policy.requiresCodeOwnerReview === true, ...(checks ? { checks } : {}) } } : {};
-  return { ...rest, ...kept, reviewers: people, behind: behind === true };
+  const parsedBehindFiles = strings(behindFiles) ? behindFiles : undefined;
+  return { ...rest, ...kept, reviewers: people, behind: behind === true, ...(parsedBehindFiles !== undefined ? { behindFiles: parsedBehindFiles } : {}) };
 }
 
 function parseSaverStatus(raw: unknown): SaverStatus | undefined {
@@ -105,7 +110,7 @@ function parsePublishQuota(raw: unknown): PublishQuota | undefined {
   };
 }
 
-export const factsOf = (detail: PrDetail): ReviewFacts => factsFromDetail(detail);
+export const factsOf = (detail: PrDetail): ReviewFacts => factsFromDetail({ ...detail, behindFiles: detail.behindFiles ?? null, emptyDiff: false });
 
 export const reviewIsOpen = (status: ReviewStatus): boolean => {
   if (status.ended === "discarded" || status.ended === "merged" || status.prClosed === true) return false;
@@ -117,7 +122,7 @@ export type GroupsRead = (
   | { kind: "groups"; overviews: Record<string, GroupOverview>; base: string; locked: boolean }
   | { kind: "off" }
   | { kind: "unknown" }
-  | { kind: "rate_limited"; retryAfterMs?: number }
+  | { kind: "rate_limited"; retryAfterMs?: number; by?: PauseCause }
 ) & {
   paths?: InFlightMap;
   stale?: true;
@@ -130,7 +135,16 @@ export type GroupsRead = (
 
 type GroupsSnapshot = Extract<GroupsRead, { kind: "groups" | "off" }>;
 
-export type PresenceRead = { kind: "docs"; docs: ReadonlyArray<{ path: string; people: readonly string[]; agents: number }> } | { kind: "off" } | { kind: "unknown" };
+export interface PresenceAgent {
+  agentName: string | null;
+  workstream?: string;
+  onBehalfOf: string | null;
+  onBehalfOfName?: string;
+  onBehalfOfAvatar?: string;
+  surface: string | null;
+}
+
+export type PresenceRead = { kind: "docs"; docs: ReadonlyArray<{ path: string; people: readonly string[]; agents: number; agentList?: readonly PresenceAgent[] }>; names?: Readonly<Record<string, string>> } | { kind: "off" } | { kind: "unknown" };
 
 const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every((one) => typeof one === "string");
 const isOverview = (value: unknown): value is GroupOverview => {
@@ -164,6 +178,7 @@ const failed = (answer: ApiAnswer, fallback: string): StepResult<never> => ({
 export interface Reviewer {
   login: string;
   avatarUrl: string | null;
+  name?: string | null;
 }
 
 const isPathsMap = (value: unknown): boolean =>
@@ -273,7 +288,7 @@ export class ReviewApi {
     try {
       const answer = await this.api.call("POST", "/api/docs/pr/details", { body: { provider: GIT_PROVIDER, owner, repo, numbers } });
       if (answer.status === 404 || answer.status === 405 || answer.status === 501) return null;
-      if (answer.status === 429 || answer.code === "rate_limited") return { limited: true, ...(answer.retryAfterMs === undefined ? {} : { retryAfterMs: answer.retryAfterMs }) };
+      if (answer.status === 429 || answer.code === "rate_limited") return { limited: true, ...(answer.retryAfterMs === undefined ? {} : { retryAfterMs: answer.retryAfterMs }), ...pausedBy(answer.body) };
       if (answer.status === 503 || answer.code === GITHUB_UNAVAILABLE_CODE || answer.fastFail) {
         return {
           unavailable: true,
@@ -414,7 +429,7 @@ export class ReviewApi {
         ...(cached ? { etag: cached.etag } : {}),
       });
       if (answer.status === 429 || answer.code === "rate_limited") {
-        return { kind: "rate_limited", ...(answer.retryAfterMs === undefined ? {} : { retryAfterMs: answer.retryAfterMs }) };
+        return { kind: "rate_limited", ...(answer.retryAfterMs === undefined ? {} : { retryAfterMs: answer.retryAfterMs }), ...pausedBy(answer.body) };
       }
       if ((answer.notModified === true || answer.status === 304) && cached) {
         if (answer.etag && answer.etag !== cached.etag) {
@@ -501,14 +516,40 @@ export class ReviewApi {
       if (answer.status === 404) return { kind: "off" };
       const found = answer.status === 200 ? answer.body?.docs : undefined;
       if (!Array.isArray(found)) return { kind: "unknown" };
+      const names = new Map<string, string>();
       const docs = found.flatMap((one: unknown) => {
-        const doc = one as { path?: unknown; people?: unknown; agents?: unknown } | null;
+        const doc = one as { path?: unknown; people?: unknown; agents?: unknown; agentList?: unknown } | null;
         if (typeof doc !== "object" || doc === null || typeof doc.path !== "string") return [];
-        const people = Array.isArray(doc.people) ? doc.people.flatMap((person: unknown) => (typeof person === "object" && person !== null && typeof (person as { login?: unknown }).login === "string" ? [(person as { login: string }).login] : [])) : [];
+        const people = Array.isArray(doc.people)
+          ? doc.people.flatMap((person: unknown) => {
+              if (typeof person !== "object" || person === null || typeof (person as { login?: unknown }).login !== "string") return [];
+              const { login, name } = person as { login: string; name?: unknown };
+              const shown = safeText(name, 40);
+              if (shown !== "") {
+                const key = login.toLowerCase();
+                const existing = names.get(key);
+                if (!existing || (existing.toLowerCase() === key && shown.toLowerCase() !== key)) names.set(key, shown);
+              }
+              return [login];
+            })
+          : [];
         const agents = typeof doc.agents === "number" && Number.isFinite(doc.agents) && doc.agents > 0 ? Math.floor(doc.agents) : 0;
-        return [{ path: doc.path, people, agents }];
+        const agentList: PresenceAgent[] = Array.isArray(doc.agentList)
+          ? doc.agentList.flatMap((raw: unknown) => {
+              if (typeof raw !== "object" || raw === null) return [];
+              const item = raw as { agentName?: unknown; workstream?: unknown; onBehalfOf?: unknown; onBehalfOfName?: unknown; onBehalfOfAvatar?: unknown; surface?: unknown };
+              const agentName = safeText(item.agentName, 40) || null;
+              const workstream = safeText(item.workstream, 40);
+              const onBehalfOf = safeText(item.onBehalfOf, 40) || null;
+              const onBehalfOfName = safeText(item.onBehalfOfName, 40);
+              const onBehalfOfAvatar = drawableAvatar(item.onBehalfOfAvatar);
+              const surface = typeof item.surface === "string" && item.surface !== "" && item.surface.length <= 20 ? item.surface : null;
+              return [{ agentName, ...(workstream ? { workstream } : {}), onBehalfOf, ...(onBehalfOfName ? { onBehalfOfName } : {}), ...(onBehalfOfAvatar ? { onBehalfOfAvatar } : {}), surface }];
+            })
+          : [];
+        return [{ path: doc.path, people, agents, ...(agentList.length > 0 ? { agentList } : {}) }];
       });
-      return { kind: "docs", docs };
+      return { kind: "docs", docs, ...(names.size > 0 ? { names: Object.fromEntries(names) } : {}) };
     } catch {
       return { kind: "unknown" };
     }
@@ -544,8 +585,12 @@ export class ReviewApi {
     return this.mutate(doc.repo, () => this.send("/api/docs/review", doc, { verdict, ...(note === undefined ? {} : { note }) }, GITHUB_DID_NOT_ACCEPT_REVIEW));
   }
 
-  abandon(doc: DocumentRef, step?: string, expectPr?: number, options: { onlyIfLastCommitMine?: boolean } = {}): Promise<StepResult> {
-    return this.mutate(doc.repo, () => this.send("/api/docs/abandon", doc, { ...(step === undefined ? {} : { step }), ...(expectPr === undefined ? {} : { expectPr }), ...(options.onlyIfLastCommitMine ? { onlyIfLastCommitMine: true } : {}) }));
+  abandon(doc: DocumentRef, step?: string, expectPr?: number, options: { onlyIfLastCommitMine?: boolean; renamedTo?: string } = {}): Promise<StepResult> {
+    return this.mutate(doc.repo, () => this.send("/api/docs/abandon", doc, { ...(step === undefined ? {} : { step }), ...(expectPr === undefined ? {} : { expectPr }), ...(options.onlyIfLastCommitMine ? { onlyIfLastCommitMine: true } : {}), ...(options.renamedTo === undefined ? {} : { renamedTo: options.renamedTo }) }));
+  }
+
+  reopen(doc: DocumentRef, closed: { prNumber: number; reviewBranch: string; tipSha: string }): Promise<StepResult> {
+    return this.mutate(doc.repo, () => this.send("/api/docs/reopen", doc, { prNumber: closed.prNumber, reviewBranch: closed.reviewBranch, tipSha: closed.tipSha }));
   }
 
   rename(doc: DocumentRef, to: string, expectMain?: string | null): Promise<StepResult> {
@@ -586,8 +631,9 @@ export class ReviewApi {
       const list = answer.status === 200 ? answer.body?.reviewers : undefined;
       return Array.isArray(list)
         ? list.flatMap((one: unknown) => {
-            const { login, avatarUrl } = (one ?? {}) as { login?: unknown; avatarUrl?: unknown };
-            return typeof login === "string" ? [{ login, avatarUrl: typeof avatarUrl === "string" && avatarUrl !== "" ? avatarUrl : null }] : [];
+            const { login, avatarUrl, name } = (one ?? {}) as { login?: unknown; avatarUrl?: unknown; name?: unknown };
+            const cleanName = typeof name === "string" && name.trim() !== "" ? name.trim() : null;
+            return typeof login === "string" ? [{ login, avatarUrl: typeof avatarUrl === "string" && avatarUrl !== "" ? avatarUrl : null, ...(cleanName ? { name: cleanName } : {}) }] : [];
           })
         : [];
     } catch {

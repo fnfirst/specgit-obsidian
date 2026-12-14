@@ -1,14 +1,15 @@
 import { uniqueNoteName } from "../mapping";
-import { ACTION_MS, type NoticeHandle } from "../notices";
-import { keptOpenChangedOnGithubWords } from "../shared/review-flow";
+import { ACTION_MS, type NoticeHandle, showProgress } from "../notices";
+import { RoomPool } from "../room/pool";
+import { keptOpenChangedOnGithubWords, undoFailedWords, undoNewReviewWords, undoReopenedFailedWords, undoReopenedWords } from "../shared/review-flow";
 import { gitBlobShaOfText } from "./blob-sha";
 import type { CacheEntry } from "./cache";
-import { closeOneDoomedDraft, closeOneRetiredDraft, type CloseDoomedResult, type DraftCloseHooks, type LateRetiredClose } from "./draft-lifecycle";
+import { closeOneDoomedDraft, closeOneRetiredDraft, type CloseDoomedResult, type ClosedReviewRef, type DraftCloseHooks, type LateRetiredClose } from "./draft-lifecycle";
 import type { DoomedDraftRef } from "./draft-lifecycle-store";
 import type { FlowDeps } from "./flow-deps";
 import { draftEntry, type ChangeRow } from "./model";
 import type { SentRecord } from "./sent-memory";
-import { closedDraftReviewWords, closingDraftReviewWords, couldntRestoreDraftWords, DELETE_CLOSE_DELAY_MS, deletedDraftRenamedOnGithubWords, UNDO_LABEL } from "./words";
+import { closedDraftReviewWords, closingDraftReviewWords, couldntRestoreDraftWords, DELETE_CLOSE_DELAY_MS, deletedDraftRenamedOnGithubWords, deletedGroupMemberWords, RESTORE_LABEL, restoringDraftWords, UNDO_LABEL } from "./words";
 
 function mergeDoomedRef(prev: DoomedDraftRef | null, next: DoomedDraftRef | null): DoomedDraftRef | null {
   const prNumber = next?.prNumber != null && next.prNumber > 0 ? next.prNumber : (prev?.prNumber ?? null);
@@ -28,8 +29,12 @@ export interface UndoDeleteRecord {
   doomed: DoomedDraftRef | null;
   notice: NoticeHandle | null;
   cancelTimer: (() => void) | null;
-  phase: "armed" | "closing" | "retry" | "closed";
+  phase: "armed" | "closing" | "retry" | "closed" | "reopened";
+  closedReview: ClosedReviewRef | null;
 }
+
+const failedWordsFor = (record: UndoDeleteRecord): ((name: string) => string) =>
+  record.phase === "reopened" ? undoReopenedFailedWords : record.phase === "closed" ? undoFailedWords : couldntRestoreDraftWords;
 
 export interface DraftDeleteHost {
   deps(): FlowDeps;
@@ -45,6 +50,7 @@ export interface DraftDeleteHost {
 
 const OWN_DELETE_SUPPRESS_MS = 5_000;
 const LATE_RENAME_WATCH_MS = 2 * 60_000;
+const LATE_RENAME_LOOKS_MS: readonly number[] = [3_000, 6_000, 12_000, 24_000, 48_000];
 const DELETE_RETRY_WAITS_MS: readonly number[] = [5_000, 15_000, 60_000, 120_000, 300_000];
 
 const defaultSchedule = (fn: () => void, ms: number): (() => void) => {
@@ -60,7 +66,8 @@ export class DraftDeleteController {
   private readonly pendingSupersededRetries = new Set<string>();
   private readonly undos = new Map<string, UndoDeleteRecord>();
   private readonly restoring = new Set<string>();
-  private readonly keptWatch = new Map<string, { doomed: DoomedDraftRef; until: number }>();
+  private readonly keptWatch = new Map<string, { doomed: DoomedDraftRef; until: number; renamedOnly: boolean }>();
+  private readonly lateLooks = new Map<string, () => void>();
   private readonly suppressedDeletes = new Map<string, { depth: number; until: number }>();
   private supersededRetryAttempt = 0;
   private cancelSupersededRetry: (() => void) | null = null;
@@ -221,12 +228,16 @@ export class DraftDeleteController {
     const text = snapshot ?? this.host.snapshotText(path) ?? sentRecord?.text ?? deps.liveText?.(path) ?? null;
     this.host.forgetMemory(path);
     if (!this.host.stayOn() || this.host.isPausedOffline?.(path) === true) {
-      deps.model.noteOfflineOrStayOffDelete(path);
+      const offline = deps.model.noteOfflineOrStayOffDelete(path);
+      if (offline.group !== null) this.notifyGroupDelete(path, text, cacheEntry, sentRecord, offline.group, deps);
       return;
     }
     const delayMs = deps.deleteCloseDelayMs ?? DELETE_CLOSE_DELAY_MS;
     const doomed = deps.model.noteLiveLocalDelete(path, delayMs > 0);
-    if (!doomed.queued) return;
+    if (!doomed.queued) {
+      if (doomed.group !== null) this.notifyGroupDelete(path, text, cacheEntry, sentRecord, doomed.group, deps);
+      return;
+    }
 
     const record: UndoDeleteRecord = {
       path,
@@ -237,6 +248,7 @@ export class DraftDeleteController {
       notice: null,
       cancelTimer: null,
       phase: delayMs > 0 ? "armed" : "closing",
+      closedReview: null,
     };
     this.undos.set(path, record);
 
@@ -326,9 +338,12 @@ export class DraftDeleteController {
     return false;
   }
 
-  private renamedTargetIn(paths: NonNullable<ReturnType<FlowDeps["model"]["flightAnswer"]>>["paths"], skip: string, docPath: string, doomed: DoomedDraftRef | null, toVault: (repoPath: string) => string): string | null {
+  private renamedTargetIn(paths: NonNullable<ReturnType<FlowDeps["model"]["flightAnswer"]>>["paths"], skip: string, docPath: string, doomed: DoomedDraftRef | null, toVault: (repoPath: string) => string, renamedOnly = false): string | null {
     const knownPr = doomed?.prNumber ?? null;
     const knownBranch = doomed?.branch ?? null;
+    const ofReview = (one: NonNullable<typeof paths[string]>[number]): boolean =>
+      one.isReviewBranch && one.changedStatus !== "removed" && ((knownPr !== null && one.prNumber === knownPr) || (knownBranch !== null && one.branch === knownBranch));
+    if (renamedOnly && (paths[docPath] ?? []).some(ofReview)) return null;
     for (const [repoPath, entries] of Object.entries(paths)) {
       if (repoPath === skip) continue;
       const matched = entries.some((one) => {
@@ -346,14 +361,13 @@ export class DraftDeleteController {
     return null;
   }
 
-  private async findRenamedDraftTarget(path: string, record: UndoDeleteRecord | undefined, deps: FlowDeps): Promise<string | null> {
+  private async findRenamedDraftTarget(path: string, doomed: DoomedDraftRef | null, deps: FlowDeps, renamedOnly = false): Promise<string | null> {
     const doc = deps.documentFor(path);
     if (!doc) return null;
-    const doomed = record?.doomed ?? deps.model.doomedDraftFor(path)?.doomed ?? null;
     const groups = await deps.review.groups(doc.repo).catch(() => null);
     const paths = groups && groups.kind !== "unknown" && groups.kind !== "rate_limited" ? groups.paths : deps.model.flightAnswer()?.paths;
     if (paths) {
-      const found = this.renamedTargetIn(paths, doc.path, doc.path, doomed, (repoPath) => deps.model.vaultPathFor(repoPath));
+      const found = this.renamedTargetIn(paths, doc.path, doc.path, doomed, (repoPath) => deps.model.vaultPathFor(repoPath), renamedOnly);
       if (found !== null) return found;
     }
     const moved = deps.renamedTo ? await deps.renamedTo(doc).catch(() => null) : null;
@@ -363,9 +377,31 @@ export class DraftDeleteController {
     return null;
   }
 
-  watchForLateRename(path: string, doomed: DoomedDraftRef | null, deps: FlowDeps): void {
+  watchForLateRename(path: string, doomed: DoomedDraftRef | null, deps: FlowDeps, renamedOnly = false): void {
     if (doomed === null || (doomed.prNumber === null && doomed.branch === null) || deps.vault.exists(path)) return;
-    this.keptWatch.set(path, { doomed, until: this.now() + LATE_RENAME_WATCH_MS });
+    this.keptWatch.set(path, { doomed, until: this.now() + LATE_RENAME_WATCH_MS, renamedOnly });
+    this.lookForLateRename(path, deps);
+  }
+
+  private lookForLateRename(path: string, deps: FlowDeps, attempt = 0): void {
+    const wait = LATE_RENAME_LOOKS_MS[attempt];
+    if (wait === undefined) return;
+    const schedule = deps.scheduleTimer ?? defaultSchedule;
+    this.lateLooks.get(path)?.();
+    this.lateLooks.set(path, schedule(() => {
+      this.lateLooks.delete(path);
+      const watch = this.keptWatch.get(path);
+      if (!watch || this.now() >= watch.until || deps.vault.exists(path)) return;
+      void this.findRenamedDraftTarget(path, watch.doomed, deps, watch.renamedOnly).then((target) => {
+        if (this.keptWatch.get(path) !== watch) return;
+        if (target === null) {
+          this.lookForLateRename(path, deps, attempt + 1);
+          return;
+        }
+        this.keptWatch.delete(path);
+        deps.dialogs.toast(deletedDraftRenamedOnGithubWords(uniqueNoteName(path), uniqueNoteName(target)));
+      });
+    }, wait));
   }
 
   checkLateRenames(): void {
@@ -379,9 +415,11 @@ export class DraftDeleteController {
       }
       const doc = deps.documentFor(path);
       if (!doc || !paths) continue;
-      const target = this.renamedTargetIn(paths, path, doc.path, watch.doomed, (vaultPath) => vaultPath);
+      const target = this.renamedTargetIn(paths, path, doc.path, watch.doomed, (vaultPath) => vaultPath, watch.renamedOnly);
       if (target === null) continue;
       this.keptWatch.delete(path);
+      this.lateLooks.get(path)?.();
+      this.lateLooks.delete(path);
       deps.dialogs.toast(deletedDraftRenamedOnGithubWords(uniqueNoteName(path), uniqueNoteName(target)));
     }
   }
@@ -423,7 +461,7 @@ export class DraftDeleteController {
         if (isCancelled()) return { outcome: "retry", closed: false };
       }
     }
-    const renamedTarget = await this.findRenamedDraftTarget(path, record, deps);
+    const renamedTarget = await this.findRenamedDraftTarget(path, record?.doomed ?? deps.model.doomedDraftFor(path)?.doomed ?? null, deps);
     if (isCancelled()) return { outcome: "retry", closed: false };
     if (renamedTarget !== null) {
       this.clearLiveDeleteRetry(path);
@@ -461,6 +499,7 @@ export class DraftDeleteController {
       const name = uniqueNoteName(path);
       const target = result.keptOpen.renamedTo;
       deps.dialogs.toast(target !== null ? deletedDraftRenamedOnGithubWords(name, uniqueNoteName(target)) : keptOpenChangedOnGithubWords(name));
+      if (target === null) this.watchForLateRename(path, record?.doomed ?? null, deps, true);
       return result;
     }
     let closedLinked = false;
@@ -485,6 +524,7 @@ export class DraftDeleteController {
       if (latestDoomed) record.doomed = mergeDoomedRef(record.doomed, latestDoomed);
       if (result.closed || closedLinked) {
         record.phase = "closed";
+        record.closedReview = result.closedReview ?? null;
         const closedWords = closedDraftReviewWords(uniqueNoteName(path));
         if (record.notice?.reset) {
           record.notice.reset(closedWords);
@@ -545,10 +585,11 @@ export class DraftDeleteController {
     const text = await this.resolveRestoreText(path, record, deps);
     if (text === null) {
       deps.model.cancelLiveDelete(path);
-      deps.dialogs.toast(couldntRestoreDraftWords(name));
+      deps.dialogs.toast(failedWordsFor(record)(name));
       return false;
     }
-    this.restoring.add(path);
+    const holds = !this.restoring.has(path);
+    if (holds) this.restoring.add(path);
     let made: "created" | "exists" | "failed";
     try {
       made = await deps.vault.create(path, text);
@@ -560,15 +601,15 @@ export class DraftDeleteController {
       }
     } catch {
       deps.model.cancelLiveDelete(path);
-      deps.dialogs.toast(couldntRestoreDraftWords(name));
+      deps.dialogs.toast(failedWordsFor(record)(name));
       return false;
     } finally {
-      this.restoring.delete(path);
+      if (holds) this.restoring.delete(path);
     }
     if (made === "exists") return false;
     if (made !== "created") {
       deps.model.cancelLiveDelete(path);
-      deps.dialogs.toast(couldntRestoreDraftWords(name));
+      deps.dialogs.toast(failedWordsFor(record)(name));
       return false;
     }
     await deps.model.refresh({ fresh: true });
@@ -578,6 +619,73 @@ export class DraftDeleteController {
         ...(record.cacheEntry.sentCommit !== undefined ? { commit: record.cacheEntry.sentCommit } : {}),
       });
     }
+    deps.openNote?.(path);
+    return true;
+  }
+
+  private notifyGroupDelete(
+    path: string,
+    text: string | null,
+    cacheEntry: CacheEntry | null | undefined,
+    sentRecord: SentRecord | null,
+    group: { prNumber: number | null; name: string; branch: string | null },
+    deps: FlowDeps,
+  ): void {
+    if (!deps.notifyDeleteWithUndo) return;
+    const name = uniqueNoteName(path);
+    const savedCache = cacheEntry ? { ...cacheEntry } : null;
+    const savedSent = sentRecord ? { ...sentRecord } : null;
+    let notice: NoticeHandle | null = null;
+    notice = deps.notifyDeleteWithUndo(deletedGroupMemberWords(name, group.name), RESTORE_LABEL, () => {
+      notice?.hide();
+      void this.restoreGroupMember(path, text, savedCache, savedSent, group.branch, deps);
+    });
+  }
+
+  private async restoreGroupMember(
+    path: string,
+    text: string | null,
+    cacheEntry: CacheEntry | null,
+    sentRecord: SentRecord | null,
+    groupBranch: string | null,
+    deps: FlowDeps,
+  ): Promise<boolean> {
+    if (deps.vault.exists(path)) return false;
+    const name = uniqueNoteName(path);
+    let resolved = text ?? this.host.snapshotText(path) ?? sentRecord?.text ?? null;
+    if (resolved === null && groupBranch !== null) {
+      const doc = deps.documentFor(path);
+      if (doc) {
+        const read = await deps.branchFile(doc, groupBranch).catch(() => null);
+        if (read?.kind === "file") resolved = read.text;
+      }
+    }
+    if (resolved === null) {
+      deps.dialogs.toast(couldntRestoreDraftWords(name));
+      return false;
+    }
+    this.restoring.add(path);
+    let made: "created" | "exists" | "failed";
+    try {
+      made = await deps.vault.create(path, resolved);
+      if (made === "created") {
+        if (cacheEntry) deps.model.restoreCacheEntry(path, cacheEntry);
+        if (sentRecord) this.host.restoreSentRecord(path, sentRecord);
+        deps.model.noteRestoredFromUndo(path);
+      }
+    } catch {
+      deps.dialogs.toast(couldntRestoreDraftWords(name));
+      return false;
+    } finally {
+      this.restoring.delete(path);
+    }
+    if (made !== "created") {
+      if (made === "failed") deps.dialogs.toast(couldntRestoreDraftWords(name));
+      return false;
+    }
+    const restoreDoc = deps.documentFor(path);
+    if (restoreDoc) (deps.keepRoom ?? ((one) => RoomPool.keepFor(one)))(restoreDoc);
+    await deps.model.refresh({ fresh: true });
     deps.openNote?.(path);
     return true;
   }
@@ -594,11 +702,26 @@ export class DraftDeleteController {
     record.notice = null;
     this.undos.delete(path);
 
-    try {
-      if (record.phase === "armed" || record.phase === "retry") {
+    if (record.phase === "armed" || record.phase === "retry") {
+      try {
         return await this.restoreWithoutResave(path, record, deps);
+      } catch {
+        deps.dialogs.toast(failedWordsFor(record)(name));
+        return false;
       }
+    }
 
+    const label = restoringDraftWords(name);
+    const progress = (deps.showProgress ?? showProgress)(label);
+    const op = deps.model.operations.tryStart({
+      kind: "bring-in",
+      scope: "note",
+      entities: [path],
+      label,
+      source: "user",
+      phase: "executing",
+    });
+    try {
       if (record.phase === "closing") {
         const flight = this.liveCloses.get(path);
         if (flight) flight.cancelled = true;
@@ -609,53 +732,94 @@ export class DraftDeleteController {
         if ((outcome.outcome === "retry" || outcome.keptOpen !== undefined) && !outcome.closed) {
           return await this.restoreWithoutResave(path, record, deps);
         }
+        if (outcome.closedReview) record.closedReview = outcome.closedReview;
+        if (outcome.closed) record.phase = "closed";
       }
 
-      const text = await this.resolveRestoreText(path, record, deps);
-      if (text === null) {
-        deps.dialogs.toast(couldntRestoreDraftWords(name));
-        return false;
-      }
+      return await this.undoAfterClose(path, record, deps);
+    } catch {
+      deps.dialogs.toast(failedWordsFor(record)(name));
+      return false;
+    } finally {
+      progress.hide();
+      op?.finish();
+    }
+  }
+
+  private async undoAfterClose(path: string, record: UndoDeleteRecord, deps: FlowDeps): Promise<boolean> {
+    const name = uniqueNoteName(path);
+    const text = await this.resolveRestoreText(path, record, deps);
+    if (text === null) {
+      deps.dialogs.toast(failedWordsFor(record)(name));
+      return false;
+    }
+    record.text = text;
+    if (deps.vault.exists(path)) return false;
+    const closed = record.closedReview;
+    const doc = deps.documentFor(path);
+    if (closed && doc) {
       this.restoring.add(path);
-      let made: "created" | "exists" | "failed";
       try {
-        made = await deps.vault.create(path, text);
-        if (made === "created") {
-          deps.model.finishDoomedDraft(path);
-          deps.model.noteRestoredFromUndo(path);
+        const answer = await deps.review.reopen(doc, closed);
+        if (answer.ok) {
+          record.phase = "reopened";
+          (deps.keepRoom ?? ((one) => RoomPool.keepFor(one)))(doc);
+          deps.model.noteReopened(path, closed.prNumber);
+          const restored = await this.restoreWithoutResave(path, record, deps);
+          if (restored) deps.dialogs.toast(undoReopenedWords(name));
+          return restored;
         }
       } finally {
         this.restoring.delete(path);
       }
-      if (made === "exists") return false;
-      if (made !== "created") {
-        deps.dialogs.toast(couldntRestoreDraftWords(name));
-        return false;
+    }
+    return this.restoreInNewReview(path, record, text, deps);
+  }
+
+  private async restoreInNewReview(path: string, record: UndoDeleteRecord, text: string, deps: FlowDeps): Promise<boolean> {
+    const name = uniqueNoteName(path);
+    this.restoring.add(path);
+    let made: "created" | "exists" | "failed";
+    try {
+      made = await deps.vault.create(path, text);
+      if (made === "created") {
+        deps.model.finishDoomedDraft(path);
+        deps.model.noteRestoredFromUndo(path);
       }
-      await deps.model.refresh({ fresh: true });
-      let row = deps.model.row(path);
-      if (!row) {
-        const doc = deps.documentFor(path);
-        if (doc) {
-          const change = {
-            kind: "new" as const,
-            path,
-            sha: gitBlobShaOfText(text),
-            repoSha: null,
-            mainMoved: false,
-            base: null,
-            baseUnknown: false,
-          };
-          row = { change, doc, review: null, entry: null, unit: draftEntry(change) };
-        }
-      }
-      if (row) await this.host.resaveAfterUndo(row);
-      deps.openNote?.(path);
-      return true;
-    } catch {
-      deps.dialogs.toast(couldntRestoreDraftWords(name));
+    } finally {
+      this.restoring.delete(path);
+    }
+    if (made === "exists") return false;
+    if (made !== "created") {
+      deps.dialogs.toast(failedWordsFor(record)(name));
       return false;
     }
+    await deps.model.refresh({ fresh: true });
+    let row = deps.model.row(path);
+    if (!row) {
+      const doc = deps.documentFor(path);
+      if (doc) {
+        const change = {
+          kind: "new" as const,
+          path,
+          sha: gitBlobShaOfText(text),
+          repoSha: null,
+          mainMoved: false,
+          base: null,
+          baseUnknown: false,
+        };
+        row = { change, doc, review: null, entry: null, unit: draftEntry(change) };
+      }
+    }
+    if (row) await this.host.resaveAfterUndo(row);
+    const savedTo = /^pr:(\d+)$/.exec(deps.model.sentTo(path) ?? "")?.[1];
+    if (record.closedReview) deps.model.noteReopened(path, record.closedReview.prNumber);
+    if (savedTo !== undefined) deps.model.noteReopened(path, Number(savedTo));
+    const restoreDoc = deps.documentFor(path);
+    if (restoreDoc) (deps.keepRoom ?? ((one) => RoomPool.keepFor(one)))(restoreDoc);
+    if (savedTo !== undefined && Number(savedTo) !== record.closedReview?.prNumber) deps.dialogs.toast(undoNewReviewWords(name));
+    deps.openNote?.(path);
+    return true;
   }
 
   closeDoomed(
@@ -755,6 +919,8 @@ export class DraftDeleteController {
       record.notice?.hide();
     }
     this.undos.clear();
+    for (const cancel of this.lateLooks.values()) cancel();
+    this.lateLooks.clear();
     this.keptWatch.clear();
     this.suppressedDeletes.clear();
   }

@@ -477,6 +477,15 @@ export class DraftLifecycleStore {
     }
   }
 
+  forgetClosed(path: string, prNumber: number): boolean {
+    const record = this.records.get(path);
+    if (record?.closed?.prNumber !== prNumber) return false;
+    delete record.closed;
+    delete record.tombstoneAt;
+    this.pruneEmpty(path);
+    return true;
+  }
+
   clearTombstone(path: string): boolean {
     const record = this.records.get(path);
     if (!record || record.tombstoneAt === undefined) return false;

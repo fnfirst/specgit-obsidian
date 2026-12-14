@@ -49,6 +49,7 @@ import { StayConnected } from "./engine";
 import { type Draft, follows, type StayDrafts } from "./draft-state";
 import { WriteBudget } from "./limits";
 import { StayState } from "./state";
+import { pauseLiveInApp } from "./settle-choice";
 import type { AutoCommitOutcome, DraftBase, StayPorts } from "./types";
 import { OFFER } from "./words";
 import { appHidden, watchWindows } from "../windows";
@@ -101,6 +102,7 @@ export interface StayHandle {
   hydratingDraftsCount(): number;
   copyProgress(): CopyProgress | null;
   isRetiredRenameSource(path: string): boolean;
+  renameOutcome(from: string): Promise<boolean> | null;
   isPendingInboundRenameTarget(path: string): boolean;
   isPendingInboundMove(path: string): boolean;
   isInboundMovePair(from: string, to: string): boolean;
@@ -296,6 +298,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
           notWritten: (path) => activity.notWritten(path),
           during: (paths, run, left) => activity.during(paths, run, left),
           blockedFor: () => WriteBudget.open(localState, deps.login()).waitFor(0),
+          blockedBy: () => WriteBudget.open(localState, deps.login()).blockedBy(),
           quietWaitMs,
           pause: (ms) => new Promise((resume) => window.setTimeout(resume, ms)),
           clock: () => performance.now(),
@@ -442,6 +445,8 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     disconnected: (doc) => deps.connections.isDisconnected(doc),
     ...(typeof deps.model.wasDeletedLocally === "function" ? { wasDeletedLocally: (path: string) => deps.model.wasDeletedLocally(path) } : {}),
     ...(typeof deps.model.hasDoomedDraft === "function" ? { isDoomedDraft: (path: string) => deps.model.hasDoomedDraft(path) } : {}),
+    ...(typeof deps.flows.isMovingRename === "function" ? { isMoving: (path: string) => deps.flows.isMovingRename(path) } : {}),
+    ...(typeof deps.flows.isMovedAway === "function" ? { movedAway: (path: string) => deps.flows.isMovedAway(path) } : {}),
     ...(typeof deps.model.wasKeptOpen === "function" ? { keptOpenAfterDelete: (path: string, prNumber: number | null) => deps.model.wasKeptOpen(path, prNumber) } : {}),
     deletesForGood: () => deletesForGood(app),
     yieldChunk: () => new Promise<void>((resolve) => window.setTimeout(resolve, 16)),
@@ -534,6 +539,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     },
     seeChanges: (shown) => showChanges(app, shown, { kind: "from-github" }),
     openStatus: () => void deps.openStatus?.(),
+    pauseLiveForChoice: (path, doc) => pauseLiveInApp(app, deps.connections, () => deps.settings().stayConnected, path, doc),
     settleReview: (path) => {
       const row = deps.model.row(path) ?? deps.model.unchangedRow(path);
       const handle = activeChoiceHandles.get(path);
@@ -825,6 +831,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
       return now;
     },
     isRetiredRenameSource: (path) => engine?.isRetiredRenameSource(path) === true,
+    renameOutcome: (from) => (typeof deps.flows.renameOutcome === "function" ? deps.flows.renameOutcome(from) : null),
     isPendingInboundRenameTarget: (path) => engine?.isPendingInboundRenameTarget(path) === true,
     isPendingInboundMove: (path) => engine?.pendingMoves?.isPendingMovePath(path) === true,
     isInboundMovePair: (from, to) => engine?.pendingMoves?.isPendingMovePair(from, to) === true,

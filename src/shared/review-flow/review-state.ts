@@ -1,5 +1,6 @@
-import { changeSetCounts, changeSetScope, reviewStage, waitsOnViewer, type ChangeSet, type ChangeSetEntry, type ReviewStage } from "./change-set";
+import { changeSetCounts, changeSetScope, reviewStage, viewerRequestedOn, waitsOnViewer, type ChangeSet, type ChangeSetEntry, type ReviewStage } from "./change-set";
 import type { PrInfo } from "./pr-info";
+import { CONFLICTS_NAME } from "./merge-copy";
 import { describePublishBlock, type PublishBlock } from "./publish-policy";
 
 export type ReviewTone = "muted" | "info" | "danger";
@@ -23,19 +24,28 @@ const BLOCK_ICON: Record<PublishBlock["kind"], ReviewIcon> = {
   unknown: "hourglass",
 };
 
-const notLiveDraft = (pr: number): string => `Draft, not sent for review yet (pull request #${pr}). Your edits are added to it when you submit or publish, or as you type once you connect live.`;
+const notLiveDraft = (pr: number): string => `Draft, not sent for review yet (review #${pr}). Your edits are added to it when you submit or publish, or as you type once you connect live.`;
 
 function stageState(
   stage: ReviewStage,
-  { block, yourReview, requested, pr, savesAsYouType = true, approved = false }: { block: PublishBlock | null; yourReview: boolean; requested: readonly string[]; pr: number; savesAsYouType?: boolean; approved?: boolean },
+  {
+    block,
+    yourReview,
+    needsReview = false,
+    requested,
+    pr,
+    savesAsYouType = true,
+    approved = false,
+  }: { block: PublishBlock | null; yourReview: boolean; needsReview?: boolean; requested: readonly string[]; pr: number; savesAsYouType?: boolean; approved?: boolean },
 ): ReviewState {
-  const said = (text: string) => `${text.replace(/\.$/, "")} (pull request #${pr}).`;
+  const said = (text: string) => `${text.replace(/\.$/, "")} (review #${pr}).`;
   if (yourReview) return { kind: stage, label: "Your review", short: "Your review", icon: "user-check", tone: "info", title: said("Waiting on your review") };
+  if (needsReview) return { kind: stage, label: "Needs review", short: "Needs review", icon: "user-check", tone: "info", title: said("Needs an approval") };
   switch (stage) {
     case "conflicts":
-      return { kind: stage, label: "Conflicts", short: "Conflicts", icon: "alert-triangle", tone: "danger", title: said("This review conflicts with the published file. Resolve the conflicts to publish") };
+      return { kind: stage, label: CONFLICTS_NAME, short: CONFLICTS_NAME, icon: "alert-triangle", tone: "danger", title: said("This review conflicts with the published file. Resolve the conflicts to publish") };
     case "in_progress":
-      return { kind: stage, label: "In progress", short: "In progress", icon: "git-pull-request", tone: "muted", title: savesAsYouType ? `Draft, not sent for review yet. Your edits are saved to it as you type (pull request #${pr}).` : notLiveDraft(pr) };
+      return { kind: stage, label: "Draft", short: "Draft", icon: "git-pull-request", tone: "muted", title: savesAsYouType ? `Draft, not sent for review yet. Your edits are saved to it as you type (review #${pr}).` : notLiveDraft(pr) };
     case "waiting":
       return {
         kind: stage,
@@ -70,11 +80,16 @@ export function publishedState(branch: string | null): ReviewState {
 }
 
 export const PENDING_REVIEW_LABEL = "Saved, not in review yet";
+export type NewFileNoun = "document" | "board" | "base";
+export const newFileUnsavedDetail = (noun: NewFileNoun = "document"): string => `New ${noun}, not saved yet.`;
 export const EMPTY_REVIEW_LABEL = "No changes to publish";
 export const EMPTY_REVIEW_DETAIL = "This review matches the published file, so there is nothing to publish.";
 export const CLOSE_REVIEW_LABEL = "Close review";
 
 const NONE: ReviewState = { kind: "none", label: "Up to date", short: "Up to date", icon: "circle-dashed", tone: "muted", title: "No open review" };
+function newFileState(noun: NewFileNoun = "document"): ReviewState {
+  return { kind: "in_progress", label: "Draft", short: "Draft", icon: "git-pull-request", tone: "muted", title: newFileUnsavedDetail(noun) };
+}
 const PENDING: ReviewState = {
   kind: "in_progress",
   label: PENDING_REVIEW_LABEL,
@@ -89,6 +104,7 @@ function docStage(pr: PrInfo) {
     stage: reviewStage({ ...pr, isDraft: pr.isDraft || pr.state === "draft" }),
     block: pr.state === "open" ? describePublishBlock(pr.mergeableState, pr.reviewPolicy, pr.autoMergeEnabled) : null,
     authorLogin: pr.authorLogin ?? null,
+    requestedReviewers: pr.requestedReviewers ?? [],
   };
 }
 
@@ -104,10 +120,10 @@ export function fileReviewState(
   pr: PrInfo | null,
   liveBranch: string | null,
   viewerLogin: string,
-  options: { savesAsYouType?: boolean; pending?: boolean } = {},
+  { noun, ...options }: { savesAsYouType?: boolean; pending?: boolean; isNew?: boolean; noun?: NewFileNoun } = {},
 ): ReviewState {
   if (liveBranch || pr?.state === "merged") return publishedState(liveBranch ?? pr?.baseRef ?? null);
-  if (!pr || pr.state === "closed") return options.pending ? PENDING : NONE;
+  if (!pr || pr.state === "closed") return options.pending ? PENDING : options.isNew ? newFileState(noun) : NONE;
   const doc = docStage(pr);
   if (isEmptyOpenPr(pr)) {
     return {
@@ -119,9 +135,12 @@ export function fileReviewState(
       title: EMPTY_REVIEW_DETAIL,
     };
   }
+  const canApprove = viewerCanApprove(pr, viewerLogin);
+  const asked = canApprove && viewerRequestedOn(pr.requestedReviewers, viewerLogin);
   return stageState(doc.stage, {
     block: doc.block,
-    yourReview: viewerCanApprove(pr, viewerLogin),
+    yourReview: asked,
+    needsReview: canApprove && !asked,
     requested: pr.requestedReviewers ?? [],
     pr: pr.number,
     approved: pr.reviewPolicy?.reviewDecision === "approved",
@@ -130,7 +149,9 @@ export function fileReviewState(
 }
 
 export function entryReviewState(entry: ChangeSetEntry, viewerLogin: string): ReviewState {
-  return stageState(entry.stage, { block: entry.block, yourReview: waitsOnViewer(entry, viewerLogin), requested: entry.requestedReviewers, pr: entry.prNumber });
+  const canApprove = waitsOnViewer(entry, viewerLogin);
+  const asked = canApprove && viewerRequestedOn(entry.requestedReviewers, viewerLogin);
+  return stageState(entry.stage, { block: entry.block, yourReview: asked, needsReview: canApprove && !asked, requested: entry.requestedReviewers, pr: entry.prNumber });
 }
 
 export function changeSetReviewState(set: ChangeSet, viewerLogin: string): ReviewState | null {
@@ -170,8 +191,8 @@ export function statusBadge(state: ReviewState | null, opts: { publishedHere: bo
   return badgeOf(!state || (state.kind === "published" && !opts.publishedHere) ? NONE : state, opts.count);
 }
 
-export function changeSetBadge(set: ChangeSet, viewerLogin: string, publishedCount: number, publishedBranch: string): StatusBadge {
-  const state = changeSetReviewState(set, viewerLogin) ?? (publishedCount ? publishedState(publishedBranch) : null);
+export function changeSetBadge(set: ChangeSet, viewerLogin: string, publishedCount: number, publishedBranch: string, notOnGithub?: NewFileNoun): StatusBadge {
+  const state = changeSetReviewState(set, viewerLogin) ?? (publishedCount ? publishedState(publishedBranch) : notOnGithub ? newFileState(notOnGithub) : null);
   return statusBadge(state, { publishedHere: true, count: set.entries.length });
 }
 

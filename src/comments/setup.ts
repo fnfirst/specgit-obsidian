@@ -6,6 +6,7 @@ import type { Dialogs } from "../changes/flow-deps";
 import { coalesceDuringUntitled, deferDuringUntitled, isPluginLocalOnlyNew, onLocalNewUpdate, trackFreshLocalNotes, untitledCreateRemainingMs } from "../changes/local-new";
 import { openExternalUrl } from "../links";
 import type { DocumentRef } from "../mapping";
+import type { RoomPool } from "../room/pool";
 import { ACCESS_LOST_WORDS, type PollSignals, type ThreadsStoreDeps } from "../shared/review-flow";
 import type { StatusBoard } from "../status";
 import { CommentsApi } from "./api";
@@ -32,6 +33,7 @@ export interface CommentsSetup {
   dialogs: Pick<Dialogs, "alert" | "confirm">;
   live?: () => boolean;
   signals?: PollSignals;
+  rooms?: Pick<RoomPool, "roomFor" | "onRoomsChanged">;
 }
 
 export interface CommentsParts {
@@ -150,6 +152,29 @@ export function setUpComments(plugin: Plugin, deps: CommentsSetup): CommentsPart
     },
     wait: (ms) => new Promise((resolve) => window.setTimeout(resolve, ms)),
     later: (run, ms) => void window.setTimeout(run, ms),
+    ...(deps.rooms
+      ? {
+          agentSuggestions: {
+            list: (doc) => deps.rooms!.roomFor(doc)?.pendingSuggestions() ?? [],
+            subscribe: (doc, listener) => {
+              let currentRoom = deps.rooms!.roomFor(doc);
+              let stopRoom: (() => void) | null = currentRoom?.onSuggestions(listener) ?? null;
+              const stopPool = deps.rooms!.onRoomsChanged(() => {
+                const nextRoom = deps.rooms!.roomFor(doc);
+                if (nextRoom === currentRoom) return;
+                stopRoom?.();
+                currentRoom = nextRoom;
+                stopRoom = currentRoom?.onSuggestions(listener) ?? null;
+                listener();
+              });
+              return () => {
+                stopRoom?.();
+                stopPool();
+              };
+            },
+          },
+        }
+      : {}),
   });
 
   const selectionListeners = new Set<() => void>();
@@ -240,6 +265,9 @@ export function setUpComments(plugin: Plugin, deps: CommentsSetup): CommentsPart
       return !!view && !view.state.readOnly;
     },
     mobile: Platform.isMobile,
+    get phone(): boolean {
+      return activeDocument.body.classList.contains("is-phone");
+    },
     toolbar,
     told: (message) => void new Notice(message),
     canComment: (path) => commentableIn(marks.editorOf(path), path, deps),
