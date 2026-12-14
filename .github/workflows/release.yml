@@ -63,12 +63,75 @@ jobs:
               return e.isDirectory() ? walk(next) : e.name.endsWith(".css") ? [next] : [];
             }) : [];
             const files = ["styles.css", ...walk("src")];
+            const findDuplicateProps = (masked) => {
+              const stack = [];
+              const dupes = [];
+              let line = 1;
+              let buf = "";
+              let bufLine = 1;
+              let hasToken = false;
+              let inStr = null;
+              let parenDepth = 0;
+              let bracketDepth = 0;
+              const flushDecl = () => {
+                const trimmed = buf.trim();
+                if (trimmed && stack.length > 0) {
+                  const colonIdx = trimmed.indexOf(":");
+                  if (colonIdx > 0) {
+                    const rawProp = trimmed.slice(0, colonIdx).trim();
+                    if (/^(?!--)[a-zA-Z-][a-zA-Z0-9-]*$/.test(rawProp)) {
+                      const prop = rawProp.toLowerCase();
+                      const cur = stack[stack.length - 1];
+                      if (cur.has(prop)) dupes.push({ line: bufLine, prop });
+                      else cur.add(prop);
+                    }
+                  }
+                }
+                buf = "";
+                hasToken = false;
+              };
+              for (let i = 0; i < masked.length; i++) {
+                const ch = masked[i];
+                if (ch === "\n") line++;
+                if (inStr !== null) {
+                  buf += ch;
+                  if (ch === "\\" && i + 1 < masked.length) {
+                    i++;
+                    if (masked[i] === "\n") line++;
+                    buf += masked[i];
+                    continue;
+                  }
+                  if (ch === inStr) inStr = null;
+                  continue;
+                }
+                if (ch === "\"" || ch === "\x27") {
+                  if (!hasToken) { hasToken = true; bufLine = line; }
+                  inStr = ch;
+                  buf += ch;
+                  continue;
+                }
+                if (ch === "(") { if (!hasToken) { hasToken = true; bufLine = line; } parenDepth++; buf += ch; continue; }
+                if (ch === ")") { if (parenDepth > 0) parenDepth--; buf += ch; continue; }
+                if (ch === "[") { if (!hasToken) { hasToken = true; bufLine = line; } bracketDepth++; buf += ch; continue; }
+                if (ch === "]") { if (bracketDepth > 0) bracketDepth--; buf += ch; continue; }
+                if (parenDepth > 0 || bracketDepth > 0) { buf += ch; continue; }
+                if (ch === "{") { buf = ""; hasToken = false; stack.push(new Set()); continue; }
+                if (ch === "}") { flushDecl(); if (stack.length > 0) stack.pop(); continue; }
+                if (ch === ";") { flushDecl(); continue; }
+                if (!hasToken && !/\s/.test(ch)) { hasToken = true; bufLine = line; }
+                buf += ch;
+              }
+              return dupes;
+            };
             const hits = [];
             for (const file of files) {
               const masked = fs.readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, " "));
               masked.split("\n").forEach((line, i) => {
                 for (const [label, re] of checks) if (re.test(line)) hits.push(`${file}:${i + 1} ${label}`);
               });
+              for (const dupe of findDuplicateProps(masked)) {
+                hits.push(`${file}:${dupe.line} duplicate "${dupe.prop}" property`);
+              }
             }
             if (hits.length > 0) {
               console.error("Disallowed CSS for Obsidian directory scanner:\n" + hits.join("\n"));

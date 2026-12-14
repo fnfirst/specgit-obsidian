@@ -151,7 +151,7 @@ export class CoverMarker implements LayerMarker {
     if (this.cover.kind === "block") {
       const out = this.box.left - GAP - this.step * STEP;
       const bar = out >= EDGE ? out : EDGE + this.step * STEP;
-      caret.setCssProps({ left: px(bar - this.box.left) });
+      caret.style.left = px(bar - this.box.left);
     } else {
       caret.style.removeProperty("left");
       caret.toggleClass("is-flipped", this.box.left > this.width - FLIP);

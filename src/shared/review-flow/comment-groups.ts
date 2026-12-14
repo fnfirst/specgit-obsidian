@@ -1,3 +1,4 @@
+import { isGitOid } from "./git-oid";
 import type { AnchoredThreadView, RevisionView, ThreadComment } from "./threads";
 
 export interface ThreadGroup {
@@ -54,8 +55,6 @@ export function revisionDivider(comments: readonly ThreadComment[], index: numbe
   return prev !== undefined && cur !== undefined && cur !== prev ? cur : null;
 }
 
-const COMMIT_SHA = /^[0-9a-f]{40}$/;
-
 export interface ThreadVersion {
   key: "commented" | "published";
   label: string;
@@ -68,9 +67,9 @@ export function threadVersions(thread: AnchoredThreadView, revisions: readonly R
   const sha = thread.origin?.commitSha ?? thread.anchor?.commitSha;
   if (!path) return [];
   const out: ThreadVersion[] = [];
-  if (sha && COMMIT_SHA.test(sha)) out.push({ key: "commented", label: "When commented", sha, path });
+  if (sha && isGitOid(sha)) out.push({ key: "commented", label: "When commented", sha, path });
   const pr = thread.origin?.prNumber ?? thread.segments?.[0]?.prNumber;
   const merged = revisions.find((r) => r.prNumber === pr)?.mergeCommitSha;
-  if (pr && merged && COMMIT_SHA.test(merged)) out.push({ key: "published", label: `As published in #${pr}`, sha: merged, path });
+  if (pr && merged && isGitOid(merged)) out.push({ key: "published", label: `As published in #${pr}`, sha: merged, path });
   return out;
 }

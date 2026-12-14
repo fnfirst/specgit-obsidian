@@ -1,3 +1,4 @@
+import { isGitOid } from "./git-oid";
 import { timeout } from "./timer";
 
 export const LIVE_EVENT_KINDS = ["threads", "review", "main", "access", "presence"] as const;
@@ -33,7 +34,7 @@ export function readLiveEvent(value: unknown): LiveEvent | null {
     ...(typeof event.pr === "number" && Number.isInteger(event.pr) && event.pr > 0 ? { pr: event.pr } : {}),
     ...(event.push === true ? { push: true as const } : {}),
     ...(event.rewritten === true ? { rewritten: true as const } : {}),
-    ...(typeof event.sha === "string" && /^[0-9a-f]{40}$/.test(event.sha) ? { sha: event.sha } : {}),
+    ...(typeof event.sha === "string" && isGitOid(event.sha) ? { sha: event.sha } : {}),
   };
 }
 

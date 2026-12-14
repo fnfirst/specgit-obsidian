@@ -139,8 +139,8 @@ export function keepAboveKeyboard(field: HTMLElement, options: KeepOptions = {})
     sawKeyboard = true;
     const keyboardTop = win.innerHeight - height;
     const covered = coveredBy(scroller.getBoundingClientRect().bottom, keyboardTop);
-    scroller.setCssProps({ "padding-bottom": `${hold.own + covered}px` });
-    dock?.setCssProps({ bottom: `${covered}px` });
+    scroller.style.paddingBottom = `${hold.own + covered}px`;
+    if (dock) dock.style.bottom = `${covered}px`;
     const coveredFrom = dock ? Math.min(keyboardTop, dock.getBoundingClientRect().top) : keyboardTop;
     const delta = scrollDeltaFor(spanOf(reach), spanOf(scroller), coveredFrom);
     if (delta !== 0) scroller.scrollTop += delta;

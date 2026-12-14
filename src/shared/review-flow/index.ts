@@ -66,6 +66,7 @@ export * from "./confirm-phrase";
 export * from "./vault-upload";
 export * from "./dog-names";
 export * from "./first-run-copy";
+export * from "./git-oid";
 export * from "./github-status";
 export * from "./in-flight-merge";
 export * from "./operation-ledger";

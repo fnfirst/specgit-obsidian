@@ -154,7 +154,8 @@ export class ReadingBars implements PeerBoard {
         section.bars.set(peer.id, bar);
       }
       bar.dom.setCssProps({ "--specgit-step": String(step) });
-      bar.dom.querySelector<HTMLElement>(".specgit-caret")?.setCssProps({ left: `-${GAP + step * STEP}px` });
+      const caret = bar.dom.querySelector<HTMLElement>(".specgit-caret");
+      if (caret) caret.style.left = `-${GAP + step * STEP}px`;
     });
     el.toggleClass("specgit-reading-section", section.bars.size > 0);
     if (section.bars.size > 0) this.watch(el);
