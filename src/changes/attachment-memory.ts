@@ -1,6 +1,9 @@
 import type { LocalState } from "../disk/bases";
 import { hashText } from "../hash";
 import { ATTACHMENT_WORDS } from "../shared/review-flow";
+import { type HashAlgorithm, hashAlgorithmOfOid, isGitOid, isOidForAlgorithm } from "./blob-sha";
+
+const isMismatchedOid = (sha: string, algo: HashAlgorithm): boolean => isGitOid(sha) && !isOidForAlgorithm(sha, algo);
 
 export type Attachment =
   | {
@@ -27,20 +30,73 @@ export class AttachmentMemory {
   private base: Record<string, string>;
   private sources: Record<string, string>;
   private readonly hashes = new Map<string, { mtime: number; size: number; sha: string }>();
+  private algo: HashAlgorithm;
 
   constructor(
     place: string,
     private readonly state: LocalState,
+    hashAlgorithm?: HashAlgorithm,
   ) {
     const id = hashText(place);
     this.key = `specgit-attachments-${id}`;
     this.sourceKey = `specgit-attachment-sources-${id}`;
     const stored = this.loadRecord(this.key);
-    this.base = stored;
+    let resolvedAlgo: HashAlgorithm = hashAlgorithm ?? "sha1";
+    if (hashAlgorithm === undefined) {
+      for (const sha of Object.values(stored)) {
+        if (isGitOid(sha)) {
+          resolvedAlgo = hashAlgorithmOfOid(sha);
+          break;
+        }
+      }
+    }
+    this.algo = resolvedAlgo;
+    this.base = {};
+    for (const [path, sha] of Object.entries(stored)) {
+      if (!isMismatchedOid(sha, this.algo)) this.base[path] = sha;
+    }
     const storedSources = this.loadRecord(this.sourceKey);
     this.sources = {};
     for (const [path, branch] of Object.entries(storedSources)) {
       if (path in this.base) this.sources[path] = branch;
+    }
+  }
+
+  hashAlgorithm(): HashAlgorithm {
+    return this.algo;
+  }
+
+  setHashAlgorithm(next: HashAlgorithm): void {
+    if (this.algo === next) return;
+    this.algo = next;
+    let baseChanged = false;
+    let sourcesChanged = false;
+    for (const [path, sha] of Object.entries(this.base)) {
+      if (!isOidForAlgorithm(sha, next)) {
+        delete this.base[path];
+        baseChanged = true;
+        if (path in this.sources) {
+          delete this.sources[path];
+          sourcesChanged = true;
+        }
+      }
+    }
+    for (const [path, entry] of [...this.hashes]) {
+      if (!isOidForAlgorithm(entry.sha, next)) this.hashes.delete(path);
+    }
+    if (baseChanged) {
+      try {
+        this.state.save(this.key, this.base);
+      } catch {
+        void 0;
+      }
+    }
+    if (sourcesChanged) {
+      try {
+        this.state.save(this.sourceKey, this.sources);
+      } catch {
+        void 0;
+      }
     }
   }
 
@@ -58,6 +114,7 @@ export class AttachmentMemory {
   agreedOf(repoPath: string): string | undefined {
     const sha = this.base[repoPath];
     if (sha !== undefined) {
+      if (isMismatchedOid(sha, this.algo)) return undefined;
       delete this.base[repoPath];
       this.base[repoPath] = sha;
     }
@@ -110,7 +167,7 @@ export class AttachmentMemory {
 
   async hash(path: string, stat: { mtime: number; size: number }, read: () => Promise<string>): Promise<string> {
     const known = this.hashes.get(path);
-    if (known && known.mtime === stat.mtime && known.size === stat.size) return known.sha;
+    if (known && known.mtime === stat.mtime && known.size === stat.size && !isMismatchedOid(known.sha, this.algo)) return known.sha;
     const sha = await read();
     this.hashes.set(path, { ...stat, sha });
     return sha;

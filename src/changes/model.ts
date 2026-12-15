@@ -3,7 +3,8 @@ import { ALL_SELECTED, applyPending, AskAgain, CHANGE_GRACE_MS, type ChangeSetEn
 import { isHiddenPath, LISTED_FILE } from "../mapping";
 import type { GroupsRead, PresenceRead, ReviewStatus } from "../review/review-api";
 import { Awareness, awareLayout, type AwareLine, type HeldDeletes, type NoteChoice, withChoice } from "./awareness";
-import { agreedOf, RETIRED_DRAFT_TTL_MS, type CacheEntry, type FileCache } from "./cache";
+import { type HashAlgorithm, hashAlgorithmOfOid, isGitOid } from "./blob-sha";
+import { agreedOf, type CacheEntry, type FileCache } from "./cache";
 import { matchesClosedDraftGuard, type DoomedDraftInfo, type DoomedDraftRef } from "./draft-lifecycle-store";
 
 export type { AwareLine, NoteChoice };
@@ -234,9 +235,26 @@ export class ChangesModel {
   readonly operations = new OperationLedger();
   private legacyBusyHandle: OperationHandle | null = null;
   private readonly stopOps: () => void;
+  private algo: HashAlgorithm;
 
   constructor(private readonly deps: ChangesDeps) {
+    this.algo = deps.mirror.knownHashAlgorithm?.() ?? deps.cache.hashAlgorithm?.() ?? deps.mirror.hashAlgorithm?.() ?? "sha1";
     this.stopOps = this.operations.subscribe(() => this.syncOperations());
+  }
+
+  hashAlgorithm(): HashAlgorithm {
+    if (this.place !== null && (this.deps.place?.() ?? "") !== this.place) {
+      return this.deps.mirror.knownHashAlgorithm?.() ?? this.deps.cache.hashAlgorithm?.() ?? this.deps.mirror.hashAlgorithm?.() ?? "sha1";
+    }
+    return this.algo;
+  }
+
+  private syncHashAlgorithm(next: HashAlgorithm): boolean {
+    const prev = this.algo;
+    this.algo = next;
+    const cacheChanged = this.deps.cache.setHashAlgorithm?.(next) ?? false;
+    if (prev !== next || cacheChanged) this.deps.onHashAlgorithm?.(next);
+    return cacheChanged || prev !== next;
   }
 
   dispose(): void {
@@ -473,6 +491,7 @@ export class ChangesModel {
   private readFlight(groups: GroupsRead): Flight | null {
     const raw = flightOf(groups);
     this.rawFlight = raw;
+    this.deps.cache.lifecycle.noteListAsOf(raw?.asOf);
     const closedGuards = this.deps.cache.lifecycle.closedGuards();
     if (!raw || closedGuards.size === 0) return raw;
     let nextPaths: NonNullable<GroupsRead["paths"]> | null = null;
@@ -858,6 +877,7 @@ export class ChangesModel {
       }
       this.watched = null;
       this.commit = null;
+      this.algo = this.deps.mirror.knownHashAlgorithm?.() ?? this.deps.cache.hashAlgorithm?.() ?? this.deps.mirror.hashAlgorithm?.() ?? "sha1";
       this.otherFiles = [];
       this.otherAttachments = new Map();
       this.rateLimitedLooks = 0;
@@ -899,13 +919,33 @@ export class ChangesModel {
     const listed = everyFile.filter((file) => this.deps.documentFor(file.path) !== null);
     if (this.current.phase !== "ready" && this.current.phase !== "offline" && this.current.phase !== "rate-limited") this.set({ phase: "loading" });
     this.kickPresence(place);
-    const [scanned, repo, groups] = await Promise.all([
+    const scanAlgo = this.deps.cache.hashAlgorithm?.() ?? this.algo;
+    const [initialScanned, repo, groups] = await Promise.all([
       this.deps.cache.scan(listed, (path) => this.deps.readBytes(path), undefined, this.deps.sliceClock),
       this.deps.mirror.read(fresh ? { fresh: true } : undefined),
       this.readGroups(fresh),
       this.deps.refreshIgnore?.(),
     ]);
     if (this.movedFrom(place)) return;
+    let scanned = initialScanned;
+    if (repo.kind === "files") {
+      let repoAlgo: HashAlgorithm | undefined = repo.hashAlgorithm;
+      if (repoAlgo === undefined && repo.headSha !== null && isGitOid(repo.headSha)) repoAlgo = hashAlgorithmOfOid(repo.headSha);
+      if (repoAlgo === undefined) {
+        for (const sha of repo.files.values()) {
+          if (isGitOid(sha)) {
+            repoAlgo = hashAlgorithmOfOid(sha);
+            break;
+          }
+        }
+      }
+      const nextAlgo = repoAlgo ?? this.algo;
+      const algoChanged = this.syncHashAlgorithm(nextAlgo);
+      if (algoChanged || scanAlgo !== nextAlgo) {
+        scanned = await this.deps.cache.scan(listed, (path) => this.deps.readBytes(path), undefined, this.deps.sliceClock);
+        if (this.movedFrom(place)) return;
+      }
+    }
     this.lost = repo.kind === "access_lost";
     this.awareness.scanned(scanned.files);
     if (groups.kind !== "unknown" && groups.kind !== "rate_limited") {
@@ -1208,7 +1248,7 @@ export class ChangesModel {
       }
       return true;
     });
-    const looked: Looked = { files: scanned.files, repo: repoFiles, deleted: lookedDeleted, rows, ...(drafts ? { drafts } : {}) };
+    const looked: Looked = { files: scanned.files, repo: repoFiles, deleted: lookedDeleted, rows, hashAlgorithm: this.algo, ...(drafts ? { drafts } : {}) };
     bindLookedInboundRename(looked, (from, to) => this.noteInboundDraftRename(from, to));
     this.lookListeners.forEach((listener) => listener(looked));
     void this.readWatched();
@@ -1949,7 +1989,6 @@ export class ChangesModel {
     const stay = this.stayOnCheck?.() === true ? "1" : "0";
     const entries = this.deps.cache.lifecycle.entries();
     if (entries.size === 0) return stay;
-    const now = this.now();
     const parts = [stay];
     for (const [path, rec] of entries) {
       const active = rec.active;
@@ -1957,7 +1996,7 @@ export class ChangesModel {
       if (active.kind === "superseded") {
         parts.push(`s:${path}:${active.target}:${active.recreated ? 1 : 0}:${active.doomed?.prNumber ?? ""}:${active.doomed?.sha ?? ""}:${this.presentFiles.has(path) ? 1 : 0}:${this.deps.cache.get(path)?.sent ?? ""}:${this.isNonSupersedableSource(path) ? 1 : 0}`);
       } else if (active.kind === "retired") {
-        const on = !this.presentFiles.has(path) && now - active.at < RETIRED_DRAFT_TTL_MS && (active.inbound === true || !this.isNonSupersedableSource(path)) ? 1 : 0;
+        const on = !this.presentFiles.has(path) && this.deps.cache.lifecycle.retireHolds(active.at) && (active.inbound === true || !this.isNonSupersedableSource(path)) ? 1 : 0;
         parts.push(`r:${path}:${on}:${active.inbound ? 1 : 0}:${active.doomed?.prNumber ?? ""}:${active.doomed?.branch ?? ""}:${active.doomed?.sha ?? ""}`);
       } else {
         parts.push(`d:${path}:${active.waitingLiveFlush ? 1 : 0}:${active.armed ? 1 : 0}:${active.recreated ? 1 : 0}:${this.presentFiles.has(path) ? 1 : 0}:${this.hasRepoFile(path) ? 1 : 0}:${this.deps.cache.get(path)?.sent ?? ""}:${active.doomed?.prNumber ?? ""}:${active.doomed?.sha ?? ""}`);

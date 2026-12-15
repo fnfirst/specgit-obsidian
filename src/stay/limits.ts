@@ -7,17 +7,17 @@ export { MIN_RETRY_AFTER_MS };
 
 export interface BudgetRecord {
   spent: Array<[number, number]>;
-  backoff: { until: number; strikes: number } | null;
+  backoff: { until: number; strikes: number; by?: PauseCause } | null;
 }
 
 const BUDGET_KEY = "specgit-stay-budget";
 
 function readRecord(storage: LocalState, key: string): BudgetRecord {
   try {
-    const record = storage.load(key) as { spent?: unknown; backoff?: { until?: unknown; strikes?: unknown } | null } | null;
+    const record = storage.load(key) as { spent?: unknown; backoff?: { until?: unknown; strikes?: unknown; by?: unknown } | null } | null;
     const spent = Array.isArray(record?.spent) ? (record.spent as unknown[]).filter((pair): pair is [number, number] => Array.isArray(pair) && typeof pair[0] === "number" && typeof pair[1] === "number") : [];
     const wait = record?.backoff;
-    const backoff = typeof wait === "object" && wait !== null && typeof wait.until === "number" && typeof wait.strikes === "number" ? { until: wait.until, strikes: wait.strikes } : null;
+    const backoff = typeof wait === "object" && wait !== null && typeof wait.until === "number" && typeof wait.strikes === "number" ? { until: wait.until, strikes: wait.strikes, ...(wait.by === "allowance" ? { by: "allowance" as const } : {}) } : null;
     return { spent, backoff };
   } catch {
     return { spent: [], backoff: null };
@@ -37,18 +37,20 @@ const HOUR = 60 * MINUTE;
 
 export class WriteBudget {
   private blockedUntil: number;
+  private blockedCause: PauseCause;
   private strikes: number;
   private spent: Array<[at: number, cost: number]>;
 
   constructor(
     spent: Array<[at: number, cost: number]> = [],
     private readonly now: () => number = Date.now,
-    backoff: { until: number; strikes: number } | null = null,
+    backoff: { until: number; strikes: number; by?: PauseCause } | null = null,
     private readonly serverTakes: () => number = () => 0,
     private readonly keep: (record: BudgetRecord) => void = () => undefined,
   ) {
     this.spent = spent;
     this.blockedUntil = backoff?.until ?? 0;
+    this.blockedCause = backoff?.by ?? "github";
     this.strikes = backoff?.strikes ?? 0;
   }
 
@@ -65,7 +67,7 @@ export class WriteBudget {
   }
 
   private persist(): void {
-    this.keep({ spent: this.history(), backoff: this.backoff() });
+    this.keep({ spent: this.history(), backoff: { ...this.backoff(), ...(this.blockedCause === "allowance" ? { by: this.blockedCause } : {}) } });
   }
 
   backoff(): { until: number; strikes: number } {
@@ -107,7 +109,7 @@ export class WriteBudget {
   }
 
   blockedBy(): PauseCause {
-    return this.blockedUntil > this.now() ? "github" : "allowance";
+    return this.blockedUntil > this.now() ? this.blockedCause : "allowance";
   }
 
   hourUse(): { used: number; cap: number } {
@@ -122,11 +124,14 @@ export class WriteBudget {
 
   succeeded(): void {
     this.strikes = 0;
-    if (this.blockedUntil <= this.now()) this.blockedUntil = 0;
+    if (this.blockedUntil <= this.now()) {
+      this.blockedUntil = 0;
+      this.blockedCause = "github";
+    }
     this.persist();
   }
 
-  limited(retryAfterMs?: number): void {
+  limited(retryAfterMs?: number, by: PauseCause = "github"): void {
     const now = this.now();
     if (this.strikes > 0 && this.blockedUntil > 0 && now >= this.blockedUntil + MAX_BACKOFF_MS) this.strikes = 0;
     const fallback = Math.min(MAX_BACKOFF_MS, FIRST_BACKOFF_MS * 2 ** this.strikes);
@@ -134,6 +139,7 @@ export class WriteBudget {
       typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs > 0
         ? Math.min(MAX_BACKOFF_MS, Math.max(MIN_RETRY_AFTER_MS, Math.ceil(retryAfterMs)))
         : fallback;
+    if (now + wait >= this.blockedUntil) this.blockedCause = by;
     this.blockedUntil = Math.max(this.blockedUntil, now + wait);
     this.strikes++;
     this.persist();

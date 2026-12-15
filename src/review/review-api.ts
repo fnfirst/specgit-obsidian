@@ -23,7 +23,7 @@ export type DetailsResult =
   | { limited: true; retryAfterMs?: number; by?: PauseCause }
   | { unavailable: true; retryAfterMs?: number; fastFail?: boolean };
 
-const pausedBy = (body: Record<string, unknown> | null): { by?: PauseCause } => (body?.pauseReason === undefined ? {} : { by: pauseCauseOfReason(body.pauseReason) });
+export const pausedBy = (body: Record<string, unknown> | null): { by?: PauseCause } => (body?.pauseReason === undefined ? {} : { by: pauseCauseOfReason(body.pauseReason) });
 
 export interface ReviewStatus {
   reviewBranch: string | null;

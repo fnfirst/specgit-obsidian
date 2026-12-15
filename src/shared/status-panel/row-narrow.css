@@ -1,3 +1,8 @@
+.sp-root .sp-line-doing > :is(.sp-who, .sp-live-who, .sp-group-count) {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
 @container sp (max-width: 380px) {
   .sp-root .sp-line {
     gap: 6px;
@@ -5,7 +10,7 @@
   .sp-root .sp-edge {
     width: 28px;
   }
-  .sp-root .sp-edge .sp-when {
+  .sp-root .sp-edge:not(.sp-edge-no-more) .sp-when {
     display: none;
   }
 }
@@ -44,14 +49,33 @@
     flex-basis: 100%;
     width: 100%;
   }
+  .sp-line-doing .sp-who,
+  .sp-line-doing .sp-live-names,
+  .sp-line-doing .sp-group-count {
+    display: none;
+  }
 }
 @container sp (max-width: 299px) {
   .sp-row .sp-pill-doing {
     padding-inline: 5px;
   }
-  .sp-line-doing .sp-who,
-  .sp-line-doing .sp-live-names,
-  .sp-line-doing .sp-group-count {
+}
+@container sp (max-width: 279px) {
+  .sp-root .sp-line.sp-line-doing {
+    gap: 4px;
+  }
+  .sp-row .sp-pill-doing {
+    padding-inline: 4px;
+  }
+  .sp-row .sp-pill-doing::before {
+    margin-inline-end: 4px;
+  }
+}
+@container sp (max-width: 259px) {
+  .sp-root .sp-line.sp-line-doing {
+    gap: 3px;
+  }
+  .sp-row .sp-pill-doing::before {
     display: none;
   }
 }

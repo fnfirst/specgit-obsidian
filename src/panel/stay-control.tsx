@@ -44,7 +44,7 @@ export function StayControl({ on, set, disabled = false }: { on: boolean; set: (
     }
   };
   return (
-    <div class="specgit-stay" data-testid="stay-connected" onPointerLeave={(event) => event.pointerType !== "touch" && setOpen(false)}>
+    <div class="specgit-stay" data-testid="stay-connected">
       <button
         ref={button}
         type="button"
@@ -56,6 +56,7 @@ export function StayControl({ on, set, disabled = false }: { on: boolean; set: (
         class="specgit-stay-switch"
         data-testid="stay-switch"
         onPointerEnter={(event) => event.pointerType !== "touch" && setOpen(true)}
+        onPointerLeave={(event) => event.pointerType !== "touch" && setOpen(false)}
         onFocus={(event) => event.currentTarget.matches(":focus-visible") && setOpen(true)}
         onBlur={() => setOpen(false)}
         onClick={touch.guardClick(toggle)}

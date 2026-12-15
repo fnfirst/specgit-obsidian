@@ -1,7 +1,7 @@
 import { withEol } from "../disk/line-endings";
 import { type DocumentRef, pathKind } from "../mapping";
 import { opensUnclosedFence, sameCanvasText, sameDocumentText } from "../shared/review-flow";
-import { gitBlobSha, gitBlobShaOfText } from "./blob-sha";
+import { gitBlobSha, gitBlobShaOfText, type HashAlgorithm, hashAlgorithmOfOid } from "./blob-sha";
 import { sameBaseText } from "./same-base";
 import { unchangedHere } from "./unchanged-here";
 import type { CacheEntry, FileCache } from "./cache";
@@ -33,8 +33,12 @@ export function* layoutTexts(text: string): Generator<string> {
 }
 
 export function layoutShas(text: string): Set<string> {
+  return layoutShasFor(text, "sha1");
+}
+
+function layoutShasFor(text: string, algo: HashAlgorithm): Set<string> {
   const shas = new Set<string>();
-  for (const layout of layoutTexts(text)) shas.add(gitBlobShaOfText(layout));
+  for (const layout of layoutTexts(text)) shas.add(gitBlobShaOfText(layout, algo));
   return shas;
 }
 
@@ -75,9 +79,9 @@ export async function sameAsRepo(deps: SameTextDeps, path: string, doc: Document
   const structured = kind === "board" || kind === "base";
   if (!structured && kind !== "note") return "differs";
   const bytes = await deps.readBytes(path);
-  if (bytes === null || (await gitBlobSha(bytes)) !== sha) return "unknown";
+  if (bytes === null || (await gitBlobSha(bytes, hashAlgorithmOfOid(sha))) !== sha) return "unknown";
   const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
-  if (layoutShas(text).has(repoSha) && (kind !== "board" || isValidCanvasJson(text))) return "same";
+  if (layoutShasFor(text, hashAlgorithmOfOid(repoSha)).has(repoSha) && (kind !== "board" || isValidCanvasJson(text))) return "same";
   if (!structured && !hasFrontMatter(text)) return "differs";
   if (!mayRead) return "needs-read";
   const theirs = await deps.readBlob(doc, repoSha);

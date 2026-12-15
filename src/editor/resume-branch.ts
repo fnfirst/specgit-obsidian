@@ -108,6 +108,12 @@ export function reconcileRemoteBranch(input: {
   return remote.saverBehind ? { kind: "behind" } : { kind: "none" };
 }
 
+export function choiceUsedUp(remote: RemoteBranchState, roomText: string, outcome: RemoteBranchOutcome): boolean {
+  if (remote.chose === undefined) return false;
+  if (outcome.kind === "merged" || outcome.kind === "review") return true;
+  return remote.text !== null && sameText(toLf(remote.text), roomText);
+}
+
 export interface RemoteBranchTrackerDeps {
   reviewStatus(doc: DocumentRef, signal?: AbortSignal): Promise<RemoteReviewStatus | null>;
   readBranchFile(doc: DocumentRef, branch: string, signal?: AbortSignal): Promise<BranchFile>;
@@ -141,6 +147,10 @@ export class RemoteBranchTracker {
 
   clearRewritten(doc: DocumentRef): void {
     this.rewrittenKeys.delete(docKey(doc));
+    this.forgetChoice(doc);
+  }
+
+  forgetChoice(doc: DocumentRef): void {
     this.chosen.delete(docKey(doc));
   }
 

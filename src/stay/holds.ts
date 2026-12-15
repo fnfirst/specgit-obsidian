@@ -1,4 +1,4 @@
-import { gitBlobShaOfText } from "../changes/blob-sha";
+import { gitBlobShaOfText, type HashAlgorithm } from "../changes/blob-sha";
 import { agreedOf, type CacheEntry } from "../changes/cache";
 import type { ChangeRow, Looked } from "../changes/model";
 import type { GuardedVault } from "../disk/guarded-vault";
@@ -30,6 +30,7 @@ export interface HoldPorts {
   documentFor(path: string): DocumentRef | null;
   disconnected(doc: DocumentRef): boolean;
   holdsChanged?(): void;
+  hashAlgorithm?(): HashAlgorithm;
 }
 
 const heldKeyForPath = (key: string, path: string): boolean => key.startsWith(`new|${path}|`) || key.startsWith(`renamed|${path}|`);
@@ -147,7 +148,7 @@ export class StayHolds {
   }
 
   holdStopped(path: string, text: string): void {
-    (this.state.data.editsHeld ??= {})[path] = gitBlobShaOfText(text);
+    (this.state.data.editsHeld ??= {})[path] = gitBlobShaOfText(text, this.ports.hashAlgorithm?.() ?? this.state.data.hashAlgorithm ?? "sha1");
     (this.state.data.heldWhy ??= {})[path] = "stopped";
     this.setFlurryUntil(path, null);
     this.state.save();

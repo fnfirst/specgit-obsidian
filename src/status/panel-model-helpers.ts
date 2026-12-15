@@ -68,6 +68,7 @@ interface FromChangeContext {
   state: ChangesState;
   viewer: string;
   ownListed: ReadonlyMap<string, ChangeSetEntry>;
+  movedAhead: ReadonlyMap<string, ChangeSetEntry>;
   firstListed: ReadonlyMap<string, ChangeSetEntry>;
   branches: ReadonlyMap<string, InFlightBranch>;
   factsMap: ReadonlyMap<number, ReviewFacts>;
@@ -80,9 +81,9 @@ interface FromChangeContext {
 }
 
 export function fromChangeOf(ctx: FromChangeContext, row: ChangeRow, fileBehind?: boolean): Drawn {
-  const { state, viewer, ownListed, firstListed, branches, factsMap, factsOf, factsFromPr, docFor, both, told: readTold, mtimeOf } = ctx;
+  const { state, viewer, ownListed, movedAhead, firstListed, branches, factsMap, factsOf, factsFromPr, docFor, both, told: readTold, mtimeOf } = ctx;
   const path = row.change.path;
-  const listedOwn = row.entry === null ? (ownListed.get(path) ?? null) : null;
+  const listedOwn = row.entry === null ? (ownListed.get(path) ?? movedAhead.get(path) ?? null) : null;
   const settled = state.aware?.settled.has(path) === true;
   const localViewerEdit = row.hasLocalViewerEdit !== false;
   const branch = branches.get(path) ?? null;

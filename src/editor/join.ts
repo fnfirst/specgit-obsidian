@@ -1,4 +1,4 @@
-import { gitBlobShaOfText } from "../changes/blob-sha";
+import { gitBlobShaOfText, hashAlgorithmOfOid } from "../changes/blob-sha";
 import { Budget, diffTokens, withoutFinalBreaks } from "../disk/diff";
 import { toLf } from "../disk/line-endings";
 import { reconcile, roomIsUnwritten } from "../disk/reconcile";
@@ -26,11 +26,12 @@ const SAID = {
 const encoder = new TextEncoder();
 
 function roomMatchesBaseSha(raw: string, lf: string, baseSha: string): boolean {
-  if (gitBlobShaOfText(raw) === baseSha || gitBlobShaOfText(lf) === baseSha) return true;
+  const algo = hashAlgorithmOfOid(baseSha);
+  if (gitBlobShaOfText(raw, algo) === baseSha || gitBlobShaOfText(lf, algo) === baseSha) return true;
   const toggled = lf.endsWith("\n") ? lf.slice(0, -1) : `${lf}\n`;
-  if (gitBlobShaOfText(toggled) === baseSha) return true;
+  if (gitBlobShaOfText(toggled, algo) === baseSha) return true;
   const crlf = lf.replace(/\n/g, "\r\n");
-  if (crlf !== lf && (gitBlobShaOfText(crlf) === baseSha || gitBlobShaOfText(toggled.replace(/\n/g, "\r\n")) === baseSha)) return true;
+  if (crlf !== lf && (gitBlobShaOfText(crlf, algo) === baseSha || gitBlobShaOfText(toggled.replace(/\n/g, "\r\n"), algo) === baseSha)) return true;
   return false;
 }
 

@@ -4,6 +4,7 @@ import type { GroupsRead, PresenceRead, ReviewApi, ReviewStatus } from "../revie
 import type { AwareState } from "./aware";
 import type { AwareLine, HeldDeletes, NoteChoice } from "./awareness";
 import type { Draft } from "../stay/draft-state";
+import type { HashAlgorithm } from "./blob-sha";
 import type { CacheEntry, FileCache, Gone, Listed } from "./cache";
 import type { MirrorClient } from "./mirror";
 import type { LocalChange } from "./plan";
@@ -40,6 +41,7 @@ export interface Looked {
   repo: ReadonlyMap<string, string>;
   deleted: readonly Gone[];
   rows: readonly ChangeRow[];
+  hashAlgorithm?: HashAlgorithm;
   drafts?: { byPath: ReadonlyMap<string, Draft>; level: boolean; asOf?: number };
 }
 
@@ -122,4 +124,5 @@ export interface ChangesDeps {
   refreshIgnore?: () => Promise<void>;
   isIgnored?: (path: string) => boolean;
   isOwnWrite?: (path: string) => boolean;
+  onHashAlgorithm?: (algo: HashAlgorithm) => void;
 }

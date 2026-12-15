@@ -1,7 +1,7 @@
 import type { DocumentRef } from "../mapping";
 import type { ReviewApi, StepResult } from "../review/review-api";
 import { ATTACHMENT_WORDS, JSON_ATTACHMENT_MAX_BYTES, MAX_ATTACHMENT_BYTES, TRY_AGAIN } from "../shared/review-flow";
-import { gitBlobSha, gitBlobShaOfStream } from "./blob-sha";
+import { gitBlobSha, gitBlobShaOfStream, type HashAlgorithm, hashAlgorithmOfOid } from "./blob-sha";
 
 export const ATTACHMENT_REQUEST_BYTES = 4 * 1024 * 1024;
 
@@ -31,11 +31,11 @@ async function blobBytes(blob: Blob): Promise<Uint8Array> {
   return new Uint8Array(buf);
 }
 
-export async function nameAttachments(attachments: readonly { repoPath: string; base64: string }[]): Promise<NamedAttachment[]> {
+export async function nameAttachments(attachments: readonly { repoPath: string; base64: string }[], algo: HashAlgorithm = "sha1"): Promise<NamedAttachment[]> {
   return Promise.all(
     attachments.map(async (attachment) => {
       const bytes = bytesOf(attachment.base64);
-      return { ...attachment, sha: await gitBlobSha(bytes), size: bytes.length };
+      return { ...attachment, sha: await gitBlobSha(bytes, algo), size: bytes.length };
     }),
   );
 }
@@ -68,6 +68,7 @@ export async function uploadOneAttachment(
   review: AttachmentUploader,
   doc: DocumentRef,
   attachment: NamedAttachment,
+  algo: HashAlgorithm = hashAlgorithmOfOid(attachment.sha),
 ): Promise<{ result: StepResult; sha: string }> {
   const tooLarge = (): { result: StepResult; sha: string } => ({
     result: { ok: false, status: 413, code: "too_large", message: ATTACHMENT_WORDS.tooLarge, body: null },
@@ -90,9 +91,9 @@ export async function uploadOneAttachment(
         bodySize !== attachment.size
           ? body instanceof Blob
             ? typeof body.stream === "function"
-              ? await gitBlobShaOfStream(body.size, body.stream())
-              : await gitBlobSha(await blobBytes(body))
-            : await gitBlobSha(body)
+              ? await gitBlobShaOfStream(body.size, body.stream(), algo)
+              : await gitBlobSha(await blobBytes(body), algo)
+            : await gitBlobSha(body, algo)
           : attachment.sha;
     } catch {
       return unreadable();
@@ -131,7 +132,7 @@ export async function uploadOneAttachment(
       const bodySize = body instanceof Blob ? body.size : body.byteLength;
       if (bodySize > JSON_ATTACHMENT_MAX_BYTES) return tooLarge();
       const raw = body instanceof Blob ? await blobBytes(body) : body;
-      if (bodySize !== attachment.size) sha = await gitBlobSha(raw);
+      if (bodySize !== attachment.size) sha = await gitBlobSha(raw, algo);
       base64 = bytesToBase64(raw);
     } catch {
       return unreadable();

@@ -1,5 +1,5 @@
 import { type Bearer, withBearer } from "./auth/bearer";
-import { GIT_PROVIDER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, VERSION_HEADER } from "./auth/config";
+import { GIT_PROVIDER, HASH_ALGORITHMS_HEADER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, SUPPORTED_HASH_ALGORITHMS, VERSION_HEADER } from "./auth/config";
 import { headerOf, parseApiAnswer, type Transport } from "./auth/transport";
 import { isFastFailResponse, retryAfterFromResponse } from "./api/retry-after";
 import type { DocumentRef } from "./mapping";
@@ -66,6 +66,7 @@ export class SpecgitApi {
           headers: {
             Authorization: `Bearer ${token}`,
             [VERSION_HEADER]: this.options.version,
+            [HASH_ALGORITHMS_HEADER]: SUPPORTED_HASH_ALGORITHMS,
             ...(input.etag !== undefined && input.etag !== "" ? { "If-None-Match": input.etag } : {}),
           },
           ...(input.body === undefined ? {} : { contentType: "application/json", body: JSON.stringify(input.body) }),

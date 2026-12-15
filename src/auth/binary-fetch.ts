@@ -1,8 +1,9 @@
 import { type ApiAnswer, splitRepo } from "../api";
+import { GIT_OID_RE } from "../changes/blob-sha";
 import type { DocumentRef } from "../mapping";
 import { MAX_ATTACHMENT_BYTES, TRY_AGAIN, type VaultPackMeta } from "../shared/review-flow";
 import { type Bearer, withBearer } from "./bearer";
-import { GIT_PROVIDER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, VERSION_HEADER } from "./config";
+import { GIT_PROVIDER, HASH_ALGORITHMS_HEADER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, SUPPORTED_HASH_ALGORITHMS, VERSION_HEADER } from "./config";
 import { NETWORK_MESSAGE } from "./errors";
 import type { AttachmentFile } from "./git-copy";
 import { base64Url } from "./pkce";
@@ -65,8 +66,8 @@ export function formatIfNoneMatch(value: string | undefined): string | undefined
 
 export function parseEtagSha(raw: string | null | undefined): string | undefined {
   if (!raw) return undefined;
-  const stripped = raw.trim().replace(/^W\//i, "").replace(/^"+|"+$/g, "");
-  return /^[0-9a-f]{40}$/i.test(stripped) ? stripped.toLowerCase() : undefined;
+  const stripped = raw.trim().replace(/^W\//i, "").replace(/^"+|"+$/g, "").toLowerCase();
+  return GIT_OID_RE.test(stripped) ? stripped : undefined;
 }
 
 const isAbortError = (err: unknown): boolean => {
@@ -168,6 +169,7 @@ export class SpecgitBinaryFetch {
           headers: {
             Authorization: `Bearer ${token}`,
             [VERSION_HEADER]: this.options.version,
+            [HASH_ALGORITHMS_HEADER]: SUPPORTED_HASH_ALGORITHMS,
             "Content-Type": "application/octet-stream",
             ...headers,
           },
@@ -251,6 +253,7 @@ export class SpecgitBinaryFetch {
           headers: {
             Authorization: `Bearer ${token}`,
             [VERSION_HEADER]: this.options.version,
+            [HASH_ALGORITHMS_HEADER]: SUPPORTED_HASH_ALGORITHMS,
             ...(ifNoneMatch === undefined ? {} : { "If-None-Match": ifNoneMatch }),
           },
           signal: controller.signal,

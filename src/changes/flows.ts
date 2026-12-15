@@ -54,6 +54,7 @@ import {
   ATTACHMENT_WORDS,
   type OperationHandle,
   type OperationSource,
+  type PauseCause,
 } from "../shared/review-flow";
 import { watchActiveNote } from "./active-abort";
 import { ATTACHMENT_LATER, ATTACHMENT_NOT_SENT, ATTACHMENTS_SAID, attachmentName, toldOf } from "./attachment-memory";
@@ -547,7 +548,7 @@ export class ChangesFlows {
     for (const attachment of used) {
       if ("skipped" in attachment) continue;
       const base64Of = async (): Promise<string> => (typeof attachment.base64 === "string" ? attachment.base64 : attachment.base64());
-      const sha = attachment.sha ?? (await nameAttachments([{ repoPath: attachment.repoPath, base64: await base64Of() }]))[0]!.sha;
+      const sha = attachment.sha ?? (await nameAttachments([{ repoPath: attachment.repoPath, base64: await base64Of() }], this.model.hashAlgorithm?.() ?? "sha1"))[0]!.sha;
       const key = `${doc.repo}\n${doc.path}\n${attachment.repoPath}\n${sha}`;
       if (this.uploaded.get(key) === (row.review?.reviewBranch ?? null)) continue;
       if (attachment.sha !== undefined && attachment.size !== undefined && attachment.size > INLINE_ATTACHMENT_MAX_RAW) {
@@ -566,7 +567,7 @@ export class ChangesFlows {
     const { problems } = picked;
     const named = onlyDue ? picked.named.filter((attachment) => deps.attachmentHeld?.(attachment.repoPath, attachment.sha) !== true) : picked.named;
     for (const attachment of named) {
-      const { result: uploaded, sha } = await uploadOneAttachment(deps.review, row.doc, attachment);
+      const { result: uploaded, sha } = await uploadOneAttachment(deps.review, row.doc, attachment, this.model.hashAlgorithm?.() ?? "sha1");
       if (!uploaded.ok) {
         const deleted = deletedAtOf(uploaded);
         if (deleted !== null) return this.gone(row.change.path, deleted);
@@ -692,7 +693,7 @@ export class ChangesFlows {
         const savedPrObj = saved.body.pr as { number?: unknown; isDraft?: unknown; group?: unknown; authorLogin?: unknown } | null | undefined;
         const savedPrNum = typeof savedPrObj?.number === "number" && savedPrObj.number > 0 ? savedPrObj.number : null;
         const savedBranchName = typeof saved.body.reviewBranch === "string" && saved.body.reviewBranch !== "" ? saved.body.reviewBranch : null;
-        const savedSha = typeof saved.body.contentSha === "string" && saved.body.contentSha !== "" ? saved.body.contentSha : gitBlobShaOfText(outgoing);
+        const savedSha = typeof saved.body.contentSha === "string" && saved.body.contentSha !== "" ? saved.body.contentSha : gitBlobShaOfText(outgoing, deps.model.hashAlgorithm?.() ?? "sha1");
         const savedAuthor = typeof savedPrObj?.authorLogin === "string" ? savedPrObj.authorLogin : null;
         const viewer = deps.viewerLogin();
         const savedForbidden =
@@ -720,7 +721,7 @@ export class ChangesFlows {
         const savedPrObj = saved.body.pr as { number?: unknown } | null | undefined;
         const savedPrNum = typeof savedPrObj?.number === "number" && savedPrObj.number > 0 ? savedPrObj.number : null;
         const savedBranchName = typeof saved.body.reviewBranch === "string" && saved.body.reviewBranch !== "" ? saved.body.reviewBranch : null;
-        const savedSha = typeof saved.body.contentSha === "string" && saved.body.contentSha !== "" ? saved.body.contentSha : gitBlobShaOfText(outgoing);
+        const savedSha = typeof saved.body.contentSha === "string" && saved.body.contentSha !== "" ? saved.body.contentSha : gitBlobShaOfText(outgoing, deps.model.hashAlgorithm?.() ?? "sha1");
         const sentTo = savedPrNum !== null ? (`pr:${savedPrNum}` as const) : null;
         const heldHere = deps.model.wasDeletedLocally(change.path) && deps.model.doomedDraftFor(change.path) === null;
         if (heldHere) {
@@ -749,7 +750,7 @@ export class ChangesFlows {
         const savedPrObj = saved.body.pr as { number?: unknown } | null | undefined;
         const savedPrNum = typeof savedPrObj?.number === "number" && savedPrObj.number > 0 ? savedPrObj.number : null;
         const savedBranchName = typeof saved.body.reviewBranch === "string" ? saved.body.reviewBranch : null;
-        const savedSha = typeof saved.body.contentSha === "string" && saved.body.contentSha !== "" ? saved.body.contentSha : gitBlobShaOfText(outgoing);
+        const savedSha = typeof saved.body.contentSha === "string" && saved.body.contentSha !== "" ? saved.body.contentSha : gitBlobShaOfText(outgoing, deps.model.hashAlgorithm?.() ?? "sha1");
         deps.model.updateDoomedDraft(change.path, { prNumber: savedPrNum, branch: savedBranchName, sha: savedSha });
         await this.deletes.closeDoomed(change.path, deps, { allowArmed: true });
         return automatic ? { ok: false, unreadable: true, message: GONE_FROM_VAULT } : { ok: false, message: GONE_FROM_VAULT };
@@ -907,7 +908,7 @@ export class ChangesFlows {
     return this.auto.autoCommit(row, isCurrent, hooks);
   }
 
-  autoAttachments(row: ChangeRow, isCurrent: () => boolean, hooks: SendHooks): Promise<{ result: "done" | "later" | "limited"; writes: number; retryAfterMs?: number }> {
+  autoAttachments(row: ChangeRow, isCurrent: () => boolean, hooks: SendHooks): Promise<{ result: "done" | "later" | "limited"; writes: number; retryAfterMs?: number; by?: PauseCause }> {
     return this.auto.autoAttachments(row, isCurrent, hooks);
   }
 
@@ -1861,7 +1862,7 @@ export class ChangesFlows {
     const change = {
       kind: repoSha !== null ? ("edited" as const) : ("new" as const),
       path,
-      sha: gitBlobShaOfText(text),
+      sha: gitBlobShaOfText(text, this.model.hashAlgorithm?.() ?? "sha1"),
       repoSha,
       mainMoved: false,
       base,

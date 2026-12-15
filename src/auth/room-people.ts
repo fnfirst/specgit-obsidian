@@ -1,6 +1,6 @@
 import type { DocumentRef } from "../mapping";
 import { type Bearer, withBearer } from "./bearer";
-import { GIT_PROVIDER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, VERSION_HEADER } from "./config";
+import { GIT_PROVIDER, HASH_ALGORITHMS_HEADER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, SUPPORTED_HASH_ALGORITHMS, VERSION_HEADER } from "./config";
 import { jsonObject, parseApiAnswer, type Transport } from "./transport";
 import { PLUGIN_OUTDATED_BANNER } from "../room/outdated";
 
@@ -28,7 +28,11 @@ export class SpecgitRoomPeople {
         this.options.transport({
           url: `${this.server}/api/realtime/people?${query.toString()}`,
           method: "GET",
-          headers: { Authorization: `Bearer ${token}`, [VERSION_HEADER]: this.options.version },
+          headers: {
+            Authorization: `Bearer ${token}`,
+            [VERSION_HEADER]: this.options.version,
+            [HASH_ALGORITHMS_HEADER]: SUPPORTED_HASH_ALGORITHMS,
+          },
         }),
       );
       if (response.status !== 200) {

@@ -53,6 +53,7 @@ export interface CommentsHost {
   signedIn(): boolean;
   me: ThreadsStoreDeps["me"];
   isLive(path: string): boolean;
+  phone?(): boolean;
   isLocalOnlyNew?(path: string): boolean;
   saveNote(path: string): Promise<void>;
   discardUnsent(quote: string): Promise<boolean>;
@@ -213,16 +214,16 @@ export class NoteComments {
   }
 
   open(id: string): void {
-    this.patch({ selectedId: id, openId: id });
+    this.patch({ selectedId: id, ...(this.host.phone?.() === true ? { openId: id } : {}) });
     this.host.marks.reveal(this.path, id);
   }
 
-  close(): void {
-    if (this.ui.openId !== null) this.patch({ openId: null });
+  close(id?: string): void {
+    if (this.ui.openId !== null && (id === undefined || this.ui.openId === id)) this.patch({ openId: null });
   }
 
   select(id: string, from: "card" | "mark" | "field"): void {
-    this.patch({ selectedId: id, ...(from === "mark" ? { openId: id } : {}) });
+    this.patch({ selectedId: id, ...(from === "mark" && this.host.phone?.() === true ? { openId: id } : {}) });
     if (from === "mark") void this.host.showPanel();
     this.host.marks.reveal(this.path, id);
     if (from === "card") this.host.afterJump();
@@ -261,35 +262,41 @@ export class NoteComments {
     if (this.sending || !draft || body === "") return;
     this.sending = true;
     this.patch({ posting: true });
-    let found = this.host.isLive(this.path) ? await this.locate(draft).catch(() => null) : null;
-    if (this.host.isLive(this.path) && found === null) {
-      this.patch({ waiting: true });
-      const outcome = await this.waitForSave(draft);
-      this.patch({ waiting: false });
-      if (outcome === "timed_out" || outcome === "cancelled") {
-        if (outcome === "timed_out") this.host.stay(COMMENT_WORDS.saveTimedOut.title, COMMENT_WORDS.saveTimedOut.description);
-        this.sending = false;
-        this.patch({ posting: false });
-        return;
-      }
-      found = outcome;
-    }
-    const place = found;
-    const key = `post:${++this.seq}`;
-    this.host.marks.follow(this.path, key, { from: draft.from, to: draft.to });
+    let followed: string | null = null;
+    let cleared = false;
     try {
+      let found = this.host.isLive(this.path) ? await this.locate(draft).catch(() => null) : null;
+      if (this.host.isLive(this.path) && found === null) {
+        this.patch({ waiting: true });
+        const outcome = await this.waitForSave(draft);
+        this.patch({ waiting: false });
+        if (outcome === "timed_out" || outcome === "cancelled") {
+          if (outcome === "timed_out") this.host.stay(COMMENT_WORDS.saveTimedOut.title, COMMENT_WORDS.saveTimedOut.description);
+          return;
+        }
+        found = outcome;
+      }
+      const place = found;
+      const key = `post:${++this.seq}`;
+      this.host.marks.follow(this.path, key, { from: draft.from, to: draft.to });
+      followed = key;
+      cleared = true;
       this.patch({ draft: null, draftBody: "" });
-      const thread = await this.store.createThread({ lineStart: draft.lineStart, lineEnd: draft.lineEnd, body, quotedText: plainQuote(draft.quote) }, () => (place ? Promise.resolve(place) : this.placeInSavedFile(draft)));
+      const known = new Set(this.store.getState().threads.map((one) => one.id));
+      const creating = this.store.createThread({ lineStart: draft.lineStart, lineEnd: draft.lineEnd, body, quotedText: plainQuote(draft.quote) }, () => (place ? Promise.resolve(place) : this.placeInSavedFile(draft)));
+      const sending = this.store.getState().threads.find((one) => one.pending && !known.has(one.id))?.id;
+      const thread = await creating;
       const range = this.host.marks.release(this.path, key);
+      followed = null;
       if (range) this.host.marks.place(this.path, thread.id, range);
-      this.patch({ selectedId: thread.id });
+      this.patch({ selectedId: thread.id, ...(sending !== undefined && this.ui.openId === sending ? { openId: thread.id } : {}) });
     } catch (error) {
-      this.host.marks.release(this.path, key);
-      this.patch({ draft, draftBody: body });
+      if (cleared) this.patch({ draft, draftBody: body });
       this.host.error(COMMENT_WORDS.postFailedTitle, failureWords(error));
+      if (followed !== null) this.host.marks.release(this.path, followed);
     } finally {
       this.sending = false;
-      this.patch({ posting: false });
+      this.patch({ posting: false, waiting: false });
     }
   }
 

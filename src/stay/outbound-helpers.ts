@@ -168,7 +168,7 @@ export const groupBurstFiles = async (
   }
   const made = await ports.createGroup([...files]);
   if (made.writes > 0) budget.spend(made.writes);
-  if (made.outcome === "limited") budget.limited(made.retryAfterMs);
+  if (made.outcome === "limited") budget.limited(made.retryAfterMs, made.by);
   state.save();
   if (made.outcome !== "made" || !isOn()) return { grouped: 0, left: files.length };
   ports.lookAgain();

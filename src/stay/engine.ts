@@ -131,8 +131,9 @@ export class StayConnected {
   ) {
     this.pace = new Pace(budget, () => ports.now());
     this.holds = new StayHolds(state, activity, ports);
-    this.roomWrites = new RoomWrites(state, () => this.saveSoon());
-    this.ownBlobs = new OwnBlobs(state, () => this.saveSoon());
+    const algo = () => ports.hashAlgorithm?.() ?? state.data.hashAlgorithm ?? "sha1";
+    this.roomWrites = new RoomWrites(state, () => this.saveSoon(), algo);
+    this.ownBlobs = new OwnBlobs(state, () => this.saveSoon(), algo);
     this.attachments = new StayAttachments({
       ports,
       state,
@@ -298,6 +299,7 @@ export class StayConnected {
   lookedAt(looked: Looked | null): void {
     const prev = this.looked;
     this.looked = looked;
+    if (looked?.hashAlgorithm !== undefined) this.state.reconcileHashAlgorithm(looked.hashAlgorithm);
     if (!this.on || looked === null) return;
     const now = this.ports.now();
     pruneSentRecently(this.sentRecently, looked, now);

@@ -1,4 +1,4 @@
-import { gitBlobShaOfText } from "../changes/blob-sha";
+import { gitBlobShaOfText, hashAlgorithmOfOid } from "../changes/blob-sha";
 import { agreedOf, type CacheEntry } from "../changes/cache";
 import type { ChangeRow, Looked } from "../changes/model";
 import { unchangedHere } from "../changes/unchanged-here";
@@ -518,8 +518,9 @@ export const backfillAgreed = async (
   for (const [path, entry] of looked.files) {
     if (entry.sent === undefined || agreedOf(entry) !== undefined || !isCurrent()) continue;
     const text = await ports.vault.read(path);
-    if (text === null || gitBlobShaOfText(text) !== entry.sha) continue;
-    if (gitBlobShaOfText(toLf(text)) === entry.sent || (hasBom(text) && gitBlobShaOfText(stripBom(toLf(text))) === entry.sent)) ports.agreedAs(path, entry.sha);
+    if (text === null || gitBlobShaOfText(text, hashAlgorithmOfOid(entry.sha)) !== entry.sha) continue;
+    const sentAlgo = hashAlgorithmOfOid(entry.sent);
+    if (gitBlobShaOfText(toLf(text), sentAlgo) === entry.sent || (hasBom(text) && gitBlobShaOfText(stripBom(toLf(text)), sentAlgo) === entry.sent)) ports.agreedAs(path, entry.sha);
   }
 };
 
@@ -537,9 +538,10 @@ export const matchesDraftBlobOnDisk = async (
   const pair = `${same.sha}|${draftBlob}`;
   if (crlfMiss.get(path) === pair) return false;
   const text = await readVault(path);
-  if (!isCurrent() || text === null || gitBlobShaOfText(text) !== same.sha) return false;
+  if (!isCurrent() || text === null || gitBlobShaOfText(text, hashAlgorithmOfOid(same.sha)) !== same.sha) return false;
   onRead?.(text);
-  if (gitBlobShaOfText(toLf(text)) === draftBlob || (hasBom(text) && gitBlobShaOfText(stripBom(toLf(text))) === draftBlob)) return true;
+  const draftAlgo = hashAlgorithmOfOid(draftBlob);
+  if (gitBlobShaOfText(toLf(text), draftAlgo) === draftBlob || (hasBom(text) && gitBlobShaOfText(stripBom(toLf(text)), draftAlgo) === draftBlob)) return true;
   crlfMiss.set(path, pair);
   return false;
 };
@@ -574,8 +576,9 @@ export const resolveDraftMergeBase = async (
   onCountRead?.();
   const fork = await ports.draftBase(doc, draft.branch);
   if (fork === null) return { kind: "transient" };
-  const matchesBase = gitBlobShaOfText(fork.base) === entry.base;
-  const matchesMain = fork.main !== "" && gitBlobShaOfText(fork.main) === entry.base;
+  const baseAlgo = hashAlgorithmOfOid(entry.base);
+  const matchesBase = gitBlobShaOfText(fork.base, baseAlgo) === entry.base;
+  const matchesMain = fork.main !== "" && gitBlobShaOfText(fork.main, baseAlgo) === entry.base;
   if (matchesBase || matchesMain) return { kind: "base", text: fork.base };
   if (!allowLevel || fork.main === "") return { kind: "unavailable" };
   const cachedBase = ports.baseText(path, entry.base);
@@ -673,7 +676,7 @@ export const buildEditRules = (env: EditRulesEnv): NonNullable<OutboundInput["ed
 };
 
 export const writeDraftText = async (
-  ports: Pick<StayPorts, "vault" | "notify">,
+  ports: Pick<StayPorts, "vault" | "notify" | "hashAlgorithm">,
   activity: Activity,
   path: string,
   mine: string,
@@ -687,7 +690,7 @@ export const writeDraftText = async (
   const written = await activity.during(
     [path],
     () => ports.vault.process(path, (current) => (current === mine ? text : null), options.confirmed ? { confirmed: true } : undefined),
-    (outcome) => (outcome === "written" ? { [path]: gitBlobShaOfText(text) } : null),
+    (outcome) => (outcome === "written" ? { [path]: gitBlobShaOfText(text, ports.hashAlgorithm?.() ?? "sha1") } : null),
   );
   if (written !== "written") {
     activity.notWritten(path);
@@ -733,7 +736,7 @@ export interface TypedTouchEnv {
   deferRead: boolean;
   from?: string;
   state: StayState;
-  ports: Pick<StayPorts, "now" | "later" | "vault">;
+  ports: Pick<StayPorts, "now" | "later" | "vault" | "hashAlgorithm">;
   typedReads: Map<string, () => void>;
   isCurrent: () => boolean;
   isSuspect: (path: string) => boolean;
@@ -756,7 +759,7 @@ export const recordTypedTouch = (env: TypedTouchEnv): void => {
   const readSha = (): void => {
     void ports.vault.read(path).then((text) => {
       if (text === null || !env.isCurrent() || env.isSuspect(path)) return;
-      const sha = gitBlobShaOfText(text);
+      const sha = gitBlobShaOfText(text, ports.hashAlgorithm?.() ?? state.data.hashAlgorithm ?? "sha1");
       if (env.isRemoteRoom(path, sha)) {
         if (state.data.typed?.[path]?.at === at) {
           delete state.data.typed[path];
@@ -853,7 +856,7 @@ export const sendPlannedOutbound = async (env: SendPlannedEnv): Promise<{ sent: 
       if (canvasPrep === "skip-unchanged") continue;
     }
     const memberBranch = env.memberBranchOf(row.change.path);
-    const { result, writes, deletedAt, retryAfterMs, inVault } = await ports.commit(row, env.isCurrent, {
+    const { result, writes, deletedAt, retryAfterMs, by, inVault } = await ports.commit(row, env.isCurrent, {
       ...(edit
         ? {
             edit: true as const,
@@ -894,7 +897,7 @@ export const sendPlannedOutbound = async (env: SendPlannedEnv): Promise<{ sent: 
       env.conflicts.set(row.change.path, env.conflictKey(looked, row.change.path));
       env.tellDraftConflict(row.change.path, looked.drafts?.byPath.get(row.change.path)?.blob ?? null);
     } else if (result === "limited") {
-      budget.limited(retryAfterMs);
+      budget.limited(retryAfterMs, by);
       env.scheduleOutbound(Math.max(0, budget.backoff().until - ports.now()));
       state.save();
       break;

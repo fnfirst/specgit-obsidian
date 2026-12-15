@@ -2814,6 +2814,12 @@ button.specgit-button.is-warning:hover:not(:disabled) {
 .sp-theme-obsidian .sp-when {
   transition: visibility 0s linear 150ms;
 }
+.sp-theme-obsidian .sp-row:hover .sp-edge.sp-edge-no-more .sp-when,
+.sp-theme-obsidian .sp-row:focus-within .sp-edge.sp-edge-no-more .sp-when,
+.sp-theme-obsidian .sp-group:hover .sp-edge.sp-edge-no-more .sp-when,
+.sp-theme-obsidian .sp-group:focus-within .sp-edge.sp-edge-no-more .sp-when {
+  visibility: visible;
+}
 .sp-theme-obsidian .sp-band.sp-quota-band {
   flex-direction: column;
   align-items: stretch;
@@ -3097,6 +3103,11 @@ button.specgit-button.is-warning:hover:not(:disabled) {
   background: var(--sp-bg-raised);
   color: var(--sp-muted);
 }
+.sp-theme-obsidian .sp-root .sp-line-doing > :is(.sp-who, .sp-live-who, .sp-group-count) {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
 @container sp (max-width: 380px) {
   .sp-theme-obsidian .sp-root .sp-line {
     gap: 6px;
@@ -3104,7 +3115,7 @@ button.specgit-button.is-warning:hover:not(:disabled) {
   .sp-theme-obsidian .sp-root .sp-edge {
     width: 28px;
   }
-  .sp-theme-obsidian .sp-root .sp-edge .sp-when {
+  .sp-theme-obsidian .sp-root .sp-edge:not(.sp-edge-no-more) .sp-when {
     display: none;
   }
 }
@@ -3143,14 +3154,33 @@ button.specgit-button.is-warning:hover:not(:disabled) {
     flex-basis: 100%;
     width: 100%;
   }
+  .sp-theme-obsidian .sp-line-doing .sp-who,
+  .sp-theme-obsidian .sp-line-doing .sp-live-names,
+  .sp-theme-obsidian .sp-line-doing .sp-group-count {
+    display: none;
+  }
 }
 @container sp (max-width: 299px) {
   .sp-theme-obsidian .sp-row .sp-pill-doing {
     padding-inline: 5px;
   }
-  .sp-theme-obsidian .sp-line-doing .sp-who,
-  .sp-theme-obsidian .sp-line-doing .sp-live-names,
-  .sp-theme-obsidian .sp-line-doing .sp-group-count {
+}
+@container sp (max-width: 279px) {
+  .sp-theme-obsidian .sp-root .sp-line.sp-line-doing {
+    gap: 4px;
+  }
+  .sp-theme-obsidian .sp-row .sp-pill-doing {
+    padding-inline: 4px;
+  }
+  .sp-theme-obsidian .sp-row .sp-pill-doing::before {
+    margin-inline-end: 4px;
+  }
+}
+@container sp (max-width: 259px) {
+  .sp-theme-obsidian .sp-root .sp-line.sp-line-doing {
+    gap: 3px;
+  }
+  .sp-theme-obsidian .sp-row .sp-pill-doing::before {
     display: none;
   }
 }
@@ -4351,9 +4381,12 @@ button.specgit-button.is-warning:hover:not(:disabled) {
   .sp-theme-obsidian .sp-coarse .sp-row-one .sp-edge {
     width: 32px;
   }
-  .sp-theme-obsidian .sp-coarse .sp-edge .sp-when,
-  .sp-theme-obsidian .sp-coarse .sp-row-one .sp-edge .sp-when {
+  .sp-theme-obsidian .sp-coarse .sp-edge:not(.sp-edge-no-more) .sp-when,
+  .sp-theme-obsidian .sp-coarse .sp-row-one .sp-edge:not(.sp-edge-no-more) .sp-when {
     display: none;
+  }
+  .sp-theme-obsidian .sp-coarse .sp-edge.sp-edge-no-more {
+    padding-inline-end: 0;
   }
   .sp-theme-obsidian .sp-coarse .sp-row-editing .sp-edge {
     width: 32px;
@@ -4638,9 +4671,12 @@ button.specgit-button.is-warning:hover:not(:disabled) {
     .sp-theme-obsidian .sp-root .sp-row-one .sp-edge {
       width: 32px;
     }
-    .sp-theme-obsidian .sp-root .sp-edge .sp-when,
-    .sp-theme-obsidian .sp-root .sp-row-one .sp-edge .sp-when {
+    .sp-theme-obsidian .sp-root .sp-edge:not(.sp-edge-no-more) .sp-when,
+    .sp-theme-obsidian .sp-root .sp-row-one .sp-edge:not(.sp-edge-no-more) .sp-when {
       display: none;
+    }
+    .sp-theme-obsidian .sp-root .sp-edge.sp-edge-no-more {
+      padding-inline-end: 0;
     }
   }
   @container sp (max-width: 319px) {

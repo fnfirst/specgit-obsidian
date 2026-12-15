@@ -91,7 +91,7 @@ function NoteThreads({ env, note }: { env: CommentsTabEnv; note: NoteComments })
   useEffect(() => () => note.deselect(), [note]);
 
   useEffect(() => {
-    if (env.phone && ui.openId !== null && !loading && !opened) note.close();
+    if (env.phone && ui.openId !== null && !loading && !opened) note.close(ui.openId);
   }, [env.phone, ui.openId, loading, opened, note]);
 
   useEffect(() => {

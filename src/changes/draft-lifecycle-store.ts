@@ -1,4 +1,5 @@
 export const RETIRED_DRAFT_TTL_MS = 5 * 60_000;
+const RETIRED_DRAFT_ASOF_SKEW_MS = 5_000;
 export const REVIEW_TOMBSTONE_TTL_MS = 15 * 60_000;
 export const RETIRED_DRAFT_SETTLE_MS = 60_000;
 export const CLOSED_DRAFT_GRACE_MS = 45_000;
@@ -113,7 +114,17 @@ export function matchesClosedDraftGuard(
 export class DraftLifecycleStore {
   private readonly records = new Map<string, PathDraftLifecycle>();
 
+  private listAsOf: number | undefined;
+
   constructor(private readonly now: () => number = Date.now) {}
+
+  noteListAsOf(asOf: number | undefined): void {
+    if (asOf !== undefined) this.listAsOf = Math.max(this.listAsOf ?? asOf, asOf);
+  }
+
+  retireHolds(at: number): boolean {
+    return this.now() - at < RETIRED_DRAFT_TTL_MS || (this.listAsOf !== undefined && this.listAsOf <= at + RETIRED_DRAFT_ASOF_SKEW_MS);
+  }
 
   private ensure(path: string): PathDraftLifecycle {
     let record = this.records.get(path);
@@ -223,7 +234,7 @@ export class DraftLifecycleStore {
           ...(record.active.recreated ? { recreated: true } : {}),
         };
         hasSuperseded = true;
-      } else if (record.active?.kind === "retired" && !record.active.inbound && now - record.active.at < RETIRED_DRAFT_TTL_MS) {
+      } else if (record.active?.kind === "retired" && !record.active.inbound && this.retireHolds(record.active.at)) {
         retired[path] = record.active.doomed || record.active.target ? { at: record.active.at, ...(record.active.doomed ? { doomed: record.active.doomed } : {}), ...(record.active.target ? { target: record.active.target } : {}) } : record.active.at;
         hasRetired = true;
       }
@@ -524,7 +535,7 @@ export class DraftLifecycleStore {
           }
         }
       } else if (active?.kind === "retired") {
-        if (present.has(path) || now - active.at >= RETIRED_DRAFT_TTL_MS) {
+        if (present.has(path) || !this.retireHolds(active.at)) {
           delete record.active;
           changed = true;
         }
@@ -565,7 +576,7 @@ export class DraftLifecycleStore {
           changed = true;
         }
       } else if (active?.kind === "retired") {
-        if (onRepo || present.has(path) || now - active.at >= RETIRED_DRAFT_TTL_MS || (draftsKnown && !rawInFlight.has(path) && now - active.at >= RETIRED_DRAFT_SETTLE_MS)) {
+        if (onRepo || present.has(path) || !this.retireHolds(active.at) || (draftsKnown && !rawInFlight.has(path) && now - active.at >= RETIRED_DRAFT_SETTLE_MS)) {
           delete record.active;
           changed = true;
         }
@@ -598,7 +609,7 @@ export class DraftLifecycleStore {
     if (active.kind === "superseded") return !active.recreated;
     if (active.kind === "retired") {
       if (active.inbound) return false;
-      if (!isPresent && this.now() - active.at < RETIRED_DRAFT_TTL_MS) return true;
+      if (!isPresent && this.retireHolds(active.at)) return true;
       delete this.records.get(path)!.active;
       this.pruneEmpty(path);
     }

@@ -8,6 +8,7 @@ import { changesBetween, mergeRegions, unpublishedPlaces } from "../disk/merge";
 import { cameInNow, changesIn, conflictsIn, joinedWords, resolved, theirsStanding } from "../disk/regions";
 import { type DocumentRef, noteName } from "../mapping";
 import { within } from "../patience";
+import { anotherMayLeadSaves } from "../presence";
 import { lineageOf } from "../room/lineage";
 import type { Room } from "../room/room";
 import { joinFailedWords, type NoteStatus } from "../status";
@@ -17,7 +18,7 @@ import type { NoteNotices } from "./note-notices";
 import { DRAFT_AUTHOR_PATIENCE_MS, SAID } from "./note-words";
 import type { OwnWrites } from "./own-write";
 import { joiningEditableField, pausedOfflineField, type Phase, phaseField, setJoiningEditable, setPausedOffline, setPhase } from "./phase";
-import { reconcileRemoteBranch, type RemoteBranchEvent } from "./resume-branch";
+import { choiceUsedUp, reconcileRemoteBranch, type RemoteBranchEvent, type RemoteBranchState } from "./resume-branch";
 import type { EditorServices } from "./services";
 import { BACKGROUND_RELEASE_MS, isDomVisible } from "./visibility";
 
@@ -137,9 +138,12 @@ export interface LiveRemoteHost {
   stayReadOnly(): void;
 }
 
+const TAB_TURN_MS = 15_000;
+
 export class LiveRemoteController {
   private abort: AbortController | null = null;
   private checking = false;
+  private turn: { key: string; since: number; timer: number | null } | null = null;
 
   constructor(
     private readonly services: EditorServices,
@@ -150,6 +154,30 @@ export class LiveRemoteController {
     this.abort?.abort();
     this.abort = null;
     this.checking = false;
+    this.endTurn();
+  }
+
+  private endTurn(): void {
+    if (this.turn?.timer != null) window.clearTimeout(this.turn.timer);
+    this.turn = null;
+  }
+
+  private leavesItToATab(room: Room, remote: RemoteBranchState): boolean {
+    if (!anotherMayLeadSaves(room.awareness)) return false;
+    const key = remote.fileSha ?? "";
+    if (this.turn?.key !== key) {
+      this.endTurn();
+      this.turn = { key, since: Date.now(), timer: null };
+    }
+    const left = TAB_TURN_MS - (Date.now() - this.turn.since);
+    if (left <= 0) return false;
+    this.turn.timer ??= window.setTimeout(() => void this.recheck(), left);
+    return true;
+  }
+
+  private recheck(): Promise<void> {
+    if (this.turn) this.turn.timer = null;
+    return this.check();
   }
 
   notified(event: RemoteBranchEvent): void {
@@ -185,6 +213,10 @@ export class LiveRemoteController {
         readOnly: after.room.readOnly,
         fromLive: true,
       });
+      const writesRoom = outcome.kind === "take-remote" || outcome.kind === "merged";
+      if (writesRoom && this.leavesItToATab(after.room, effectiveRemote)) return;
+      this.endTurn();
+      if (choiceUsedUp(effectiveRemote, roomText, outcome)) this.services.forgetRemoteChoice?.(after.ref);
       if (outcome.kind === "take-remote") {
         if (effectiveRemote.rewritten || effectiveRemote.chose !== undefined) this.services.clearRemoteRewritten?.(after.ref);
         this.host.takeRemote(after.room, outcome.text, null);

@@ -1,4 +1,4 @@
-import { gitBlobShaOfText } from "../changes/blob-sha";
+import { gitBlobShaOfText, type HashAlgorithm, hashAlgorithmOfOid } from "../changes/blob-sha";
 import { agreedOf } from "../changes/cache";
 import type { Looked } from "../changes/model";
 import { unchangedHere } from "../changes/unchanged-here";
@@ -6,7 +6,7 @@ import { toLf } from "../disk/line-endings";
 import type { NotePhase } from "../status";
 import type { StayState } from "./state";
 
-export const roomShas = (text: string): string[] => {
+export const roomShas = (text: string, algo: HashAlgorithm = "sha1"): string[] => {
   const lf = toLf(text);
   const trimmed = lf.replace(/\n+$/, "");
   const variants = new Set<string>([lf, lf.replace(/\n/g, "\r\n")]);
@@ -17,7 +17,7 @@ export const roomShas = (text: string): string[] => {
     }
   }
   const shas = new Set<string>();
-  for (const variant of variants) shas.add(gitBlobShaOfText(variant));
+  for (const variant of variants) shas.add(gitBlobShaOfText(variant, algo));
   return [...shas];
 };
 
@@ -25,6 +25,7 @@ export class RoomWrites {
   constructor(
     private readonly state: StayState,
     private readonly onChange: () => void,
+    private readonly hashAlgorithm: () => HashAlgorithm = () => state.data.hashAlgorithm ?? "sha1",
   ) {}
 
   record(path: string, text: string | null): void {
@@ -35,7 +36,7 @@ export class RoomWrites {
       }
       return;
     }
-    (this.state.data.roomWrote ??= {})[path] = roomShas(text);
+    (this.state.data.roomWrote ??= {})[path] = roomShas(text, this.hashAlgorithm());
     delete this.state.data.typed?.[path];
     this.onChange();
   }
@@ -56,7 +57,7 @@ export class RoomWrites {
   hasLocalEdit(looked: Looked | null, path: string, text: string): boolean {
     const entry = looked?.files.get(path);
     if (!entry || entry.base === null) return false;
-    const shas = roomShas(text);
+    const shas = roomShas(text, hashAlgorithmOfOid(entry.base));
     if (shas.includes(entry.base)) return false;
     if (unchangedHere(entry) && shas.includes(entry.sha)) return false;
     const agreed = agreedOf(entry);

@@ -1,6 +1,6 @@
 import { FILES_PER_BATCH } from "./copy-in";
 import { isOwnDraft, teammateReview } from "./batch-reviews";
-import { gitBlobShaOfText } from "./blob-sha";
+import { gitBlobShaOfText, hashAlgorithmOfOid } from "./blob-sha";
 import { stripBom, toLf } from "../disk/line-endings";
 import { CasePathIndex, type DocumentRef, noteName } from "../mapping";
 import { isLostAnswerResult, reviewIsOpen, type StepResult } from "../review/review-api";
@@ -243,7 +243,7 @@ export class Discard {
     try {
       if (task.kind === "restore") {
         const current = await deps.readText(path);
-        if (current === null || (task.expectedSha !== null && gitBlobShaOfText(current) !== task.expectedSha)) return;
+        if (current === null || (task.expectedSha !== null && gitBlobShaOfText(current, hashAlgorithmOfOid(task.expectedSha)) !== task.expectedSha)) return;
       } else if (task.kind === "trash" || task.kind === "rename") {
         if (deps.vault.exists(path)) return;
       }
@@ -344,7 +344,7 @@ export class Discard {
         const changed = failed.result.code === "review_changed";
         if (plan.kind === "restore") {
           const diskSha = done.diskSha ?? github!.sha;
-          const draftSha = preDraft?.blob ?? preCache?.sent ?? gitBlobShaOfText(toLf(plan.mine));
+          const draftSha = preDraft?.blob ?? preCache?.sent ?? gitBlobShaOfText(toLf(plan.mine), this.host.model.hashAlgorithm?.() ?? "sha1");
           const sentTo = (preCache?.sentTo ?? (own > 0 ? (grouped ? `group:${own}` : `pr:${own}`) : null)) as ReviewKey | null;
           this.host.model.learnSent(change.path, draftSha, sentTo, { agreed: diskSha });
           this.host.deps.restored?.(change.path);
@@ -420,7 +420,7 @@ export class Discard {
         return { skip: null, diskSha: rewritten.diskSha };
       }
       case "trash": {
-        const trash = (): Promise<boolean> => deps.vault.trash(change.path, gitBlobShaOfText(plan.mine));
+        const trash = (): Promise<boolean> => deps.vault.trash(change.path, gitBlobShaOfText(plan.mine, this.host.model.hashAlgorithm?.() ?? "sha1"));
         const ok = this.host.suppressLocalDelete
           ? await this.host.suppressLocalDelete(change.path, trash, (done) => done)
           : await trash();
@@ -457,13 +457,14 @@ export class Discard {
   }
 
   private async rewrite(path: string, mine: string, text: string): Promise<{ skip: SkipReason | null; diskSha: string }> {
+    const algo = this.host.model.hashAlgorithm?.() ?? "sha1";
     let differs = false;
     let already = false;
-    let diskSha = gitBlobShaOfText(text);
+    let diskSha = gitBlobShaOfText(text, algo);
     const wrote = await this.host.deps.vault.process(path, (current) => {
       already = toLf(current) === toLf(text);
       differs = stripBom(toLf(current)) !== stripBom(toLf(mine));
-      if (already) diskSha = gitBlobShaOfText(current);
+      if (already) diskSha = gitBlobShaOfText(current, algo);
       return already || differs ? null : text;
     });
     if (wrote === "gone") return { skip: "gone", diskSha };

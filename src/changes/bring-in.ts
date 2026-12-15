@@ -1,6 +1,6 @@
 import type { BlobsAnswer, BranchFile } from "../auth/git-copy";
 import { type DocumentRef, isHiddenPath } from "../mapping";
-import { gitBlobShaOfText } from "./blob-sha";
+import { gitBlobShaOfText, hashAlgorithmOfOid } from "./blob-sha";
 import { comparedOf, type VaultFile } from "./vault-state";
 
 export interface BroughtNewer {
@@ -24,7 +24,7 @@ export async function bringInNewer(ports: BringInNewerPorts): Promise<BroughtNew
     const state = comparedOf(file.state);
     if (!state || state.kind !== "github" || state.change !== "updated" || file.sha === null) continue;
     const text = await ports.read(file.path);
-    if (text === null || gitBlobShaOfText(text) !== file.sha || !(await ports.bringIn(file.path))) result.skipped++;
+    if (text === null || gitBlobShaOfText(text, hashAlgorithmOfOid(file.sha)) !== file.sha || !(await ports.bringIn(file.path))) result.skipped++;
     else result.brought++;
   }
   return result;

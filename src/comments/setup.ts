@@ -109,6 +109,8 @@ export function setUpComments(plugin: Plugin, deps: CommentsSetup): CommentsPart
     );
   };
 
+  const onPhone = (): boolean => activeDocument.body.classList.contains("is-phone");
+
   const hub = new CommentsHub({
     marks,
     api,
@@ -116,6 +118,7 @@ export function setUpComments(plugin: Plugin, deps: CommentsSetup): CommentsPart
     signedIn: deps.signedIn,
     me: deps.me,
     isLive: (path) => deps.status.phaseOf(path) === "live",
+    phone: onPhone,
     isLocalOnlyNew: (path) => isPluginLocalOnlyNew(plugin, path),
     saveNote: async (path) => {
       await markdownViewOf(path)?.save();
@@ -266,7 +269,7 @@ export function setUpComments(plugin: Plugin, deps: CommentsSetup): CommentsPart
     },
     mobile: Platform.isMobile,
     get phone(): boolean {
-      return activeDocument.body.classList.contains("is-phone");
+      return onPhone();
     },
     toolbar,
     told: (message) => void new Notice(message),

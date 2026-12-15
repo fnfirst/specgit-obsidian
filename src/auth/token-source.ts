@@ -4,7 +4,7 @@ import { positiveSeconds } from "../room/bridge-requests";
 import type { DocumentRef } from "../mapping";
 import type { AskedStep, RoomSteps, RoomToken, TokenSource } from "../token-source";
 import { type Bearer, withBearer } from "./bearer";
-import { GIT_PROVIDER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, VERSION_HEADER } from "./config";
+import { GIT_PROVIDER, HASH_ALGORITHMS_HEADER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, SUPPORTED_HASH_ALGORITHMS, VERSION_HEADER } from "./config";
 import { DELETED_WORDS, DOCUMENT_DELETED_CODE } from "../deleted-words";
 import { AuthError, GITHUB_RECONNECT_CODE, GITHUB_RECONNECT_MESSAGE, NETWORK_MESSAGE, ROOM_ENDED_MESSAGE, SIGNED_OUT_MESSAGE } from "./errors";
 import { jsonObject, type Transport } from "./transport";
@@ -182,7 +182,11 @@ export class SpecgitTokenSource implements TokenSource {
         url: `${this.server}/api/realtime/token`,
         method: "POST",
         contentType: "application/json",
-        headers: { Authorization: `Bearer ${token}`, [VERSION_HEADER]: this.options.version },
+        headers: {
+          Authorization: `Bearer ${token}`,
+          [VERSION_HEADER]: this.options.version,
+          [HASH_ALGORITHMS_HEADER]: SUPPORTED_HASH_ALGORITHMS,
+        },
         body: JSON.stringify(body),
       });
     } catch {

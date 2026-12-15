@@ -1,3 +1,4 @@
+import { isEmptyBlob } from "../changes/blob-sha";
 import { type CacheEntry } from "../changes/cache";
 import { unchangedHere } from "../changes/unchanged-here";
 import type { Looked } from "../changes/model";
@@ -35,7 +36,7 @@ export async function runTellSiblingRename(env: SiblingRenameEnv, looked: Looked
     if (!positiveEvidence) continue;
     const token = looked.repo.get(from) ?? state.data.seen?.[from] ?? draft.branch;
     let { clean } = env.isCleanRenameSource(looked, byPath, from, to, entry, draft);
-    if (!clean && draft.blob !== null && draft.blob !== env.emptyBlob && !env.hasConcurrentDraft(looked, byPath, from, draft)) {
+    if (!clean && draft.blob !== null && draft.blob !== env.emptyBlob && !isEmptyBlob(draft.blob) && !env.hasConcurrentDraft(looked, byPath, from, draft)) {
       const localText = await ports.vault.read(from);
       clean = localText !== null && env.trailingNewlineMatch(localText, draft.blob) !== null;
     }

@@ -2,7 +2,7 @@ import { stripBom, toLf, withBomAndEol } from "../disk/line-endings";
 import { docKey, type DocumentRef } from "../mapping";
 import { reviewIsOpen, type ReviewApi } from "../review/review-api";
 import type { PrInfo } from "../shared/review-flow";
-import { gitBlobShaOfText } from "./blob-sha";
+import { gitBlobShaOfText, hashAlgorithmOfOid } from "./blob-sha";
 import { blobShasOf } from "./flow-helpers";
 import type { FlowDeps } from "./flow-deps";
 import type { ChangeRow, ChangesModel } from "./model";
@@ -105,7 +105,7 @@ export function sentBaseFor(deps: SentBaseDeps, path: string, doc: DocumentRef, 
 function verifiedSource(answer: Record<string, unknown> | null | undefined): { source: string | null; sha: string | null } {
   const sha = typeof answer?.contentSha === "string" && answer.contentSha !== "" ? answer.contentSha : null;
   const raw = typeof answer?.source === "string" ? answer.source : null;
-  const source = raw !== null && (sha === null || gitBlobShaOfText(raw) === sha) ? raw : null;
+  const source = raw !== null && (sha === null || gitBlobShaOfText(raw, hashAlgorithmOfOid(sha)) === sha) ? raw : null;
   return { source, sha };
 }
 
@@ -158,14 +158,15 @@ export class SentMemory {
       const doc = mapped ? docKey(mapped) : "";
       this.sentText.set(path, { text, to: review(path), doc, at, ...(commit === undefined ? {} : { commit }) });
     }
+    const algo = this.host.model.hashAlgorithm?.() ?? "sha1";
     const texts = new Map(sent);
     const agreements = new Map<string, { agreed?: string; commit?: string }>();
     for (const [path, one] of held ?? []) {
       const text = texts.get(path);
       const holdsIt = text !== undefined && (one.same === true || stripBom(toLf(one.held)) === stripBom(toLf(text)));
-      agreements.set(path, { ...(holdsIt ? { agreed: gitBlobShaOfText(one.held) } : {}), ...(one.commit === undefined ? {} : { commit: one.commit }) });
+      agreements.set(path, { ...(holdsIt ? { agreed: gitBlobShaOfText(one.held, algo) } : {}), ...(one.commit === undefined ? {} : { commit: one.commit }) });
     }
-    this.host.model.learnSentMany((await blobShasOf(sent)).map(([path, sha]) => [path, sha, review(path), agreements.get(path)] as const));
+    this.host.model.learnSentMany((await blobShasOf(sent, algo)).map(([path, sha]) => [path, sha, review(path), agreements.get(path)] as const));
   }
 
   async lastSent(row: ChangeRow, there: { text: string; sha: string }, branch?: string): Promise<{ text: string } | "never" | "unreadable"> {
@@ -290,7 +291,7 @@ export class SentMemory {
     this.rememberLocally(path, text, to, commit);
     const rowKind = this.host.model.row(path)?.change.kind;
     if (this.host.model.sentSha(path) === null && (rowKind === "new" || rowKind === "renamed")) {
-      const uploadedSha = (typeof answer?.contentSha === "string" && answer.contentSha !== "" ? answer.contentSha : null) ?? (remembered !== null ? gitBlobShaOfText(toLf(remembered)) : null);
+      const uploadedSha = (typeof answer?.contentSha === "string" && answer.contentSha !== "" ? answer.contentSha : null) ?? (remembered !== null ? gitBlobShaOfText(toLf(remembered), this.host.model.hashAlgorithm?.() ?? "sha1") : null);
       if (uploadedSha !== null) this.host.model.learnSent(path, uploadedSha, to);
     }
     this.learnFromAnswer(path, answer);

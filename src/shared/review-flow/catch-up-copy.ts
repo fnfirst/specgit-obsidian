@@ -38,6 +38,7 @@ export const CATCH_UP = {
       "The published changes are added to your review. Your local edits stay. Reviewers may be asked to look again.",
     confirmLabel: "Catch up",
   },
+  notShown: { title: "Caught up, but this page didn't update", description: "Reload this page to see the published changes." },
   failed: "Couldn't catch up with the published version",
   failedBody: "Please try again in a moment.",
 } as const;

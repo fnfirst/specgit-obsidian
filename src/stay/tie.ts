@@ -1,10 +1,11 @@
 import type { DocumentRef } from "../mapping";
-import { gitBlobShaOfText } from "../changes/blob-sha";
+import { gitBlobShaOfText, type HashAlgorithm } from "../changes/blob-sha";
 import type { Activity } from "./activity";
 import type { StayPorts, StayVault } from "./types";
 
 export function tiedTo(ports: StayPorts, identity: string, now: () => string, documentFor: (path: string) => DocumentRef | null, activity: Activity): StayPorts {
   const live = (): boolean => ports.enabled() && now() === identity;
+  const algo = (): HashAlgorithm => ports.hashAlgorithm?.() ?? "sha1";
   const own = <T>(paths: string[], run: () => Promise<T>, left?: (result: T) => Readonly<Record<string, string>> | null): Promise<T> => activity.during(paths, run, left);
   const vault: StayVault = {
     ...ports.vault,
@@ -13,14 +14,14 @@ export function tiedTo(ports: StayPorts, identity: string, now: () => string, do
       return own(
         [path],
         () => ports.vault.process(path, (current) => (text = live() ? edit(current) : null), options),
-        (result) => (result === "written" && text !== null ? { [path]: gitBlobShaOfText(text) } : null),
+        (result) => (result === "written" && text !== null ? { [path]: gitBlobShaOfText(text, algo()) } : null),
       );
     },
     create: (path, text, permit) =>
       own(
         [path],
         async () => (live() && permit.path === path ? ports.vault.create(path, text, permit) : "failed"),
-        (result) => (result === "created" ? { [path]: gitBlobShaOfText(text) } : null),
+        (result) => (result === "created" ? { [path]: gitBlobShaOfText(text, algo()) } : null),
       ),
     rename: (from, to) => {
       let text: string | null = null;
@@ -31,7 +32,7 @@ export function tiedTo(ports: StayPorts, identity: string, now: () => string, do
           if (moved === "renamed") text = await ports.vault.read(to);
           return moved;
         },
-        (result) => (result === "renamed" ? (text === null ? {} : { [to]: gitBlobShaOfText(text) }) : null),
+        (result) => (result === "renamed" ? (text === null ? {} : { [to]: gitBlobShaOfText(text, algo()) }) : null),
       );
     },
     trash: (path, expectedSha) => own([path], async () => live() && (await ports.vault.trash(path, expectedSha))),

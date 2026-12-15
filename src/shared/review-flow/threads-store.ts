@@ -47,6 +47,7 @@ export interface NewThread {
   lineEnd: number | null;
   body: string;
   quotedText: string;
+  block?: string;
 }
 
 export interface ThreadsIo {
@@ -394,8 +395,14 @@ export class ThreadsStore {
     return this.deps.me();
   }
 
-  createThread = async (input: NewThread, ensureSaved?: () => Promise<void | ThreadAnchorLines>): Promise<AnchoredThreadView> => {
+  createThread = async (
+    asked: NewThread,
+    ensureSaved?: () => Promise<void | ThreadAnchorLines>,
+    placed?: (tempId: string) => void,
+  ): Promise<AnchoredThreadView> => {
+    const { block, ...input } = asked;
     const tempId = `temp:${this.now()}`;
+    placed?.(tempId);
     const hasLines = input.lineStart != null && input.lineEnd != null;
     const optimistic: AnchoredThreadView = {
       id: tempId,
@@ -403,7 +410,7 @@ export class ThreadsStore {
       subjectType: hasLines ? "line" : "file",
       reanchorStatus: hasLines ? "exact" : "outdated",
       anchor: hasLines
-        ? { lineStart: input.lineStart!, lineEnd: input.lineEnd!, quotedText: input.quotedText, exactText: input.quotedText }
+        ? { lineStart: input.lineStart!, lineEnd: input.lineEnd!, quotedText: block || input.quotedText, exactText: input.quotedText }
         : null,
       displayComments: [
         {
@@ -434,7 +441,7 @@ export class ThreadsStore {
                     reanchorStatus: "exact",
                     anchor: thread.anchor
                       ? { ...thread.anchor, lineStart: revised.lineStart, lineEnd: revised.lineEnd }
-                      : { lineStart: revised.lineStart, lineEnd: revised.lineEnd, quotedText: input.quotedText, exactText: input.quotedText },
+                      : { lineStart: revised.lineStart, lineEnd: revised.lineEnd, quotedText: block || input.quotedText, exactText: input.quotedText },
                   }
                 : thread,
             ),

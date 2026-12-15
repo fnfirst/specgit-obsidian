@@ -118,7 +118,7 @@ export const BLANK_CANVAS_SHAS: ReadonlySet<string> = new Set(
     '{\n\t"nodes": [],\n\t"edges": []\n}',
     '{\n\t"nodes": [],\n\t"edges": []\n}\n',
     '{\n\t"nodes": [],\n\t"edges": []\n}\r\n',
-  ].map(gitBlobShaOfText),
+  ].flatMap((text) => [gitBlobShaOfText(text, "sha1"), gitBlobShaOfText(text, "sha256")]),
 );
 
 export const isFreshLocalUntitled = (path: string, entry: Pick<CacheEntry, "base" | "sent"> | undefined): boolean =>

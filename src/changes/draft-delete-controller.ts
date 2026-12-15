@@ -802,7 +802,7 @@ export class DraftDeleteController {
         const change = {
           kind: "new" as const,
           path,
-          sha: gitBlobShaOfText(text),
+          sha: gitBlobShaOfText(text, deps.model.hashAlgorithm?.() ?? "sha1"),
           repoSha: null,
           mainMoved: false,
           base: null,

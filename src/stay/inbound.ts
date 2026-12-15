@@ -1,4 +1,4 @@
-import { gitBlobShaOfText } from "../changes/blob-sha";
+import { EMPTY_BLOB_SHA1, gitBlobShaOfText, hashAlgorithmOfOid, isEmptyBlob } from "../changes/blob-sha";
 import { agreedOf, clearSent, type CacheEntry } from "../changes/cache";
 import { matchedBase } from "../changes/merge-base";
 import { lineMergeConflicts } from "../changes/note-merge";
@@ -35,7 +35,7 @@ export const TEXTS_PER_PASS = 200;
 export const FIRST_WAIT_MS = 20_000;
 export const MAX_WAIT_MS = 5 * 60_000;
 export const STUCK_MS = 60_000;
-export const EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+export const EMPTY_BLOB = EMPTY_BLOB_SHA1;
 
 const topSegmentKey = (path: string): string => {
   const slash = path.indexOf("/");
@@ -511,14 +511,14 @@ export class Inbound {
     for (const path of [...this.pendingRenames.keys()]) if (looked.repo.has(path)) this.pendingRenames.delete(path);
     const removedBySha = new Map<string, string[]>();
     for (const [from, sha] of removed) {
-      if (inMove.has(from) || sha === "" || sha === EMPTY_BLOB) continue;
+      if (inMove.has(from) || sha === "" || isEmptyBlob(sha)) continue;
       const entry = looked.files.get(from);
       if (!entry || entry.sha === sha || this.isUnchanged(from, entry)) continue;
       removedBySha.set(sha, [...(removedBySha.get(sha) ?? []), from]);
     }
     const addedBySha = new Map<string, string[]>();
     for (const [path, sha] of added) {
-      if (inMove.has(path) || seen[path] !== undefined || sha === "" || sha === EMPTY_BLOB) continue;
+      if (inMove.has(path) || seen[path] !== undefined || sha === "" || isEmptyBlob(sha)) continue;
       addedBySha.set(sha, [...(addedBySha.get(sha) ?? []), path]);
     }
     for (const [sha, froms] of removedBySha) {
@@ -800,7 +800,7 @@ export class Inbound {
     let after = main.text;
     const written = await ports.vault.process(path, (current) => {
       before = current;
-      if (gitBlobShaOfText(current) !== expected) return null;
+      if (gitBlobShaOfText(current, hashAlgorithmOfOid(expected)) !== expected) return null;
       after = withBomAndEol(toLf(main.text), current);
       return after;
     });
@@ -906,7 +906,7 @@ export class Inbound {
     const mirror = this.looked?.repo;
     if (!mirror || mirror.has(move.from) || mirror.get(move.to) !== move.sha || !this.ctx.current()) return this.wait(move.from, move.sha);
     const current = await ports.vault.read(move.from);
-    if (current === null || gitBlobShaOfText(current) !== move.held || ports.vault.exists(move.to)) return this.wait(move.from, move.sha);
+    if (current === null || gitBlobShaOfText(current, hashAlgorithmOfOid(move.held)) !== move.held || ports.vault.exists(move.to)) return this.wait(move.from, move.sha);
     activity.ownWrite(move.from, move.to);
     const moved = await ports.vault.rename(move.from, move.to);
     if (moved === "exists" && !ports.vault.exists(move.to)) {
@@ -937,7 +937,7 @@ export class Inbound {
       if (!pending || pending.blob === null) return false;
       const cur = this.looked?.files.get(canvasPath);
       return cur === undefined || (cur.sha !== pending.blob && cur.same !== pending.blob);
-    });
+    }, hashAlgorithmOfOid(move.sha));
     this.caseIndex.removeFile(move.from, (dir) => ports.vault.exists(dir));
     this.caseIndex.add(move.to);
     if (move.from !== move.to) ports.forgetDelete(move.from);

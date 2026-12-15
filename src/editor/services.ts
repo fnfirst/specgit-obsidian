@@ -90,6 +90,7 @@ export interface EditorServices {
   onBackgroundPark?(doc: DocumentRef): void;
   remoteBranchState?(path: string, doc: DocumentRef, signal?: AbortSignal): Promise<RemoteBranchState | null>;
   clearRemoteRewritten?(doc: DocumentRef): void;
+  forgetRemoteChoice?(doc: DocumentRef): void;
   onRemoteBranchEvent?(listener: (event: RemoteBranchEvent) => void): () => void;
   saveResolved?(path: string, doc: DocumentRef, text: string): Promise<void> | void;
   writeResolved?(path: string, text: string): Promise<void> | void;

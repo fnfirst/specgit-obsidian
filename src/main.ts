@@ -206,6 +206,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
     this.register(() => this.teardownTransport?.());
 
     let repoShaOf = (_path: string): string | null => null;
+    let hashAlgorithmOf = (): "sha1" | "sha256" => "sha1";
     let isLocalOnlyNew = (_path: string): boolean => false;
     let isRetiredPublished = (_path: string): boolean => false;
     let isKnownPublished = (_path: string): boolean => false;
@@ -284,6 +285,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
         onBackgroundPark: (doc) => void backgroundParked.add(docKey(doc)),
         remoteBranchState: (_path, doc, signal) => remoteBranch.inspect(doc, signal),
         clearRemoteRewritten: (doc) => remoteBranch.clearRewritten(doc),
+        forgetRemoteChoice: (doc) => remoteBranch.forgetChoice(doc),
         onRemoteBranchEvent: (listener) => remoteBranch.subscribe(listener),
         saveResolved: (path, doc, text) => saveResolvedNote(path, doc, text),
         writeResolved: async (path, text) => {
@@ -298,8 +300,8 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
           conflictChoiceListeners.add(listener);
           return () => void conflictChoiceListeners.delete(listener);
         },
-        onDeleted: (path, text) => remoteDeleted.mark(currentPlace(), path, gitBlobShaOfText(stripBom(toLf(text)))),
-        isRemoteDeleted: (path, text) => remoteDeleted.has(currentPlace(), path, gitBlobShaOfText(stripBom(toLf(text)))),
+        onDeleted: (path, text) => remoteDeleted.mark(currentPlace(), path, gitBlobShaOfText(stripBom(toLf(text)), hashAlgorithmOf())),
+        isRemoteDeleted: (path, text) => remoteDeleted.has(currentPlace(), path, gitBlobShaOfText(stripBom(toLf(text)), hashAlgorithmOf())),
         isRetiredPublished: (path) => isRetiredPublished(path),
         isKnownPublished: (path) => isKnownPublished(path),
         renameOutcome: (from) => this.stay?.renameOutcome(from) ?? null,
@@ -529,6 +531,7 @@ export default class SpecgitPlugin extends Plugin implements SettingsHost {
     hasOpenDraftFor = (doc) => changes.model.hasOpenDraft(changesPathFor(doc));
     clearRecentlyClosedDraft = (doc) => changes.model.clearRecentlyClosedDraft(changesPathFor(doc));
     repoShaOf = (path) => changes.model.vault()?.files.get(path)?.repoSha ?? null;
+    hashAlgorithmOf = () => changes.model.hashAlgorithm();
     clearFreshSent = (path) => changes.model.learnSent(path, null);
     isLocalOnlyNew = (path) => {
       if (disk.bases.read(path).status !== "none") {

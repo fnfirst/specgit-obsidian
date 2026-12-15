@@ -1,8 +1,9 @@
 import type { DocumentRef } from "../mapping";
 import { BLOB_CACHE_MAX, BlobCache } from "../changes/blob-cache";
+import { type HashAlgorithm, parseHashAlgorithm } from "../changes/blob-sha";
 import { type Bearer, withBearer } from "./bearer";
 import { formatIfNoneMatch, parseEtagSha, type SpecgitBinaryFetch } from "./binary-fetch";
-import { GIT_PROVIDER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, VERSION_HEADER } from "./config";
+import { GIT_PROVIDER, HASH_ALGORITHMS_HEADER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, SUPPORTED_HASH_ALGORITHMS, VERSION_HEADER } from "./config";
 import { decodeHeaderPath, headerOf, jsonObject, parseApiAnswer, type Transport } from "./transport";
 import { PLUGIN_OUTDATED_BANNER } from "../room/outdated";
 
@@ -17,7 +18,7 @@ export interface GitCopyOptions {
 
 export type MainFile =
   | { kind: "absent" }
-  | { kind: "file"; text: string; sha: string }
+  | { kind: "file"; text: string; sha: string; hashAlgorithm?: HashAlgorithm }
   | { kind: "unreadable"; outage?: true };
 
 export type BranchFile = MainFile;
@@ -72,7 +73,7 @@ export class SpecgitGitCopy {
           this.options.transport({
             url: `${this.server}/api/docs/content?${query.toString()}`,
             method: "GET",
-            headers: { Authorization: `Bearer ${token}`, [VERSION_HEADER]: this.options.version },
+            headers: { Authorization: `Bearer ${token}`, [VERSION_HEADER]: this.options.version, [HASH_ALGORITHMS_HEADER]: SUPPORTED_HASH_ALGORITHMS },
             ...(signal === undefined ? {} : { signal }),
           }),
         signal,
@@ -89,7 +90,11 @@ export class SpecgitGitCopy {
     const { body, outage } = await this.contentOrOutage(doc, at === undefined ? { base: "1" } : { at }, signal);
     if (!body) return outage ? { kind: "unreadable", outage: true } : { kind: "unreadable" };
     if (body.exists === false) return { kind: "absent" };
-    return body.exists === true && typeof body.source === "string" && typeof body.sha === "string" ? { kind: "file", text: body.source, sha: body.sha } : { kind: "unreadable" };
+    if (body.exists === true && typeof body.source === "string" && typeof body.sha === "string") {
+      const hashAlgorithm = parseHashAlgorithm(body.hashAlgorithm);
+      return { kind: "file", text: body.source, sha: body.sha, ...(hashAlgorithm === undefined ? {} : { hashAlgorithm }) };
+    }
+    return { kind: "unreadable" };
   }
 
   async wasDeleted(doc: DocumentRef): Promise<{ deletedAt: number } | null | "unknown"> {
@@ -115,7 +120,11 @@ export class SpecgitGitCopy {
     const body = await this.content(doc, { branch }, signal);
     if (!body) return { kind: "unreadable" };
     if (body.exists === false || (typeof body.gitBranch === "string" && body.gitBranch !== branch)) return { kind: "absent" };
-    return body.exists === true && typeof body.source === "string" && typeof body.sha === "string" ? { kind: "file", text: body.source, sha: body.sha } : { kind: "unreadable" };
+    if (body.exists === true && typeof body.source === "string" && typeof body.sha === "string") {
+      const hashAlgorithm = parseHashAlgorithm(body.hashAlgorithm);
+      return { kind: "file", text: body.source, sha: body.sha, ...(hashAlgorithm === undefined ? {} : { hashAlgorithm }) };
+    }
+    return { kind: "unreadable" };
   }
 
   async readBlob(doc: DocumentRef, sha: string, signal?: AbortSignal): Promise<string | null> {
@@ -140,7 +149,7 @@ export class SpecgitGitCopy {
           url: `${this.server}/api/docs/content/batch`,
           method: "POST",
           contentType: "application/json",
-          headers: { Authorization: `Bearer ${token}`, [VERSION_HEADER]: this.options.version },
+          headers: { Authorization: `Bearer ${token}`, [VERSION_HEADER]: this.options.version, [HASH_ALGORITHMS_HEADER]: SUPPORTED_HASH_ALGORITHMS },
           body: JSON.stringify({ provider: GIT_PROVIDER, owner, repo: name, ...(oidMode ? { byBlob: true } : { commit }), files }),
         }),
       );
@@ -172,7 +181,7 @@ export class SpecgitGitCopy {
           url: `${this.server}/api/docs/content/batch`,
           method: "POST",
           contentType: "application/json",
-          headers: { Authorization: `Bearer ${token}`, [VERSION_HEADER]: this.options.version },
+          headers: { Authorization: `Bearer ${token}`, [VERSION_HEADER]: this.options.version, [HASH_ALGORITHMS_HEADER]: SUPPORTED_HASH_ALGORITHMS },
           body: JSON.stringify({ provider: GIT_PROVIDER, owner, repo: name, exist: paths, branch: NOTE_BRANCH }),
         }),
       );
@@ -210,7 +219,7 @@ export class SpecgitGitCopy {
         this.options.transport({
           url: `${this.server}/api/docs/asset?${query.toString()}`,
           method: "GET",
-          headers: { Authorization: `Bearer ${token}`, [VERSION_HEADER]: this.options.version, ...(ifNoneMatch === undefined ? {} : { "If-None-Match": ifNoneMatch }) },
+          headers: { Authorization: `Bearer ${token}`, [VERSION_HEADER]: this.options.version, [HASH_ALGORITHMS_HEADER]: SUPPORTED_HASH_ALGORITHMS, ...(ifNoneMatch === undefined ? {} : { "If-None-Match": ifNoneMatch }) },
           binary: true,
         }),
       );

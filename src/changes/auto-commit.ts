@@ -1,12 +1,12 @@
 import type { BranchFile } from "../auth/git-copy";
 import { stripBom, toLf, withBomAndEol } from "../disk/line-endings";
 import { reviewIsOpen, type ReviewStatus } from "../review/review-api";
-import { isGroupBranch } from "../shared/review-flow";
+import { isGroupBranch, type PauseCause } from "../shared/review-flow";
 import { draftWriter, follows } from "../stay/draft-state";
 import type { SendHooks } from "../stay/types";
 import { gitBlobShaOfText } from "./blob-sha";
 import type { FlowDeps } from "./flow-deps";
-import { type AutoCommitOutcome, autoOutcome, type AutoStepOutcome, type Carried, MOVED_ATTEMPTS, type Sent } from "./flow-helpers";
+import { type AutoCommitOutcome, autoOutcome, type AutoStepOutcome, type Carried, limitOf, MOVED_ATTEMPTS, type Sent } from "./flow-helpers";
 import { MemberSync } from "./member-sync";
 import type { ChangeRow, ChangesModel } from "./model";
 import type { ReadBacks } from "./read-back";
@@ -54,25 +54,25 @@ export class AutoCommitFlows {
       writes: this.host.meter.writes - before,
       ...(outcome.inVault === false ? { inVault: false as const } : {}),
       ...(outcome.result === "deleted" && this.host.goneAt.has(row.change.path) ? { deletedAt: this.host.goneAt.get(row.change.path)! } : {}),
-      ...(outcome.retryAfterMs === undefined ? {} : { retryAfterMs: outcome.retryAfterMs }),
+      ...limitOf(outcome),
     };
   }
 
-  async autoAttachments(row: ChangeRow, isCurrent: () => boolean, hooks: SendHooks): Promise<{ result: "done" | "later" | "limited"; writes: number; retryAfterMs?: number }> {
+  async autoAttachments(row: ChangeRow, isCurrent: () => boolean, hooks: SendHooks): Promise<{ result: "done" | "later" | "limited"; writes: number; retryAfterMs?: number; by?: PauseCause }> {
     const { deps } = this.quiet(hooks);
     const before = this.host.meter.writes;
     const outcome = await this.sendLeftBehind(row, isCurrent, deps);
-    return { result: outcome.result, writes: this.host.meter.writes - before, ...(outcome.retryAfterMs === undefined ? {} : { retryAfterMs: outcome.retryAfterMs }) };
+    return { result: outcome.result, writes: this.host.meter.writes - before, ...limitOf(outcome) };
   }
 
-  private async sendLeftBehind(row: ChangeRow, isCurrent: () => boolean, deps: FlowDeps): Promise<{ result: "done" | "later" | "limited"; retryAfterMs?: number }> {
+  private async sendLeftBehind(row: ChangeRow, isCurrent: () => boolean, deps: FlowDeps): Promise<{ result: "done" | "later" | "limited"; retryAfterMs?: number; by?: PauseCause }> {
     if (!isCurrent()) return { result: "later" };
     const status = await this.host.deps.review.status(row.doc);
     if (status === null) return { result: "later" };
     if (!reviewIsOpen(status)) return { result: "done" };
     const sent = await this.host.sendAttachmentsAlone({ ...row, review: status }, deps);
     if (sent === null) return { result: "done" };
-    return "limited" in sent && sent.limited ? { result: "limited", ...(sent.retryAfterMs === undefined ? {} : { retryAfterMs: sent.retryAfterMs }) } : { result: "later" };
+    return "limited" in sent && sent.limited ? { result: "limited", ...limitOf(sent) } : { result: "later" };
   }
 
   private async autoCommitted(row: ChangeRow, isCurrent: () => boolean): Promise<AutoStepOutcome> {
@@ -104,7 +104,7 @@ export class AutoCommitFlows {
               finalText = withBomAndEol(toLf(text), current);
               return finalText;
             }),
-          (result) => (result === "written" ? { [path]: gitBlobShaOfText(finalText) } : null),
+          (result) => (result === "written" ? { [path]: gitBlobShaOfText(finalText, this.host.model.hashAlgorithm?.() ?? "sha1") } : null),
         )) === "written";
       if (!written) hooks.notWritten(path);
       return written ? finalText : false;

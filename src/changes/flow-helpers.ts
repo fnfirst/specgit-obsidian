@@ -1,14 +1,15 @@
 import { noteName } from "../mapping";
-import { isLostAnswerResult, type StepResult } from "../review/review-api";
-import { ACCESS_LOST_CODE, ACCESS_LOST_WORDS, isBurstUnavailable, type PlanLimitDetail } from "../shared/review-flow";
+import { isLostAnswerResult, pausedBy, type StepResult } from "../review/review-api";
+import { ACCESS_LOST_CODE, ACCESS_LOST_WORDS, isBurstUnavailable, type PauseCause, type PlanLimitDetail } from "../shared/review-flow";
 import type { ChangeRow } from "./model";
-import { gitBlobSha } from "./blob-sha";
+import { gitBlobSha, type HashAlgorithm } from "./blob-sha";
 
 export type AutoCommit = "committed" | "held" | "limited" | "retry" | "unsure" | "later" | "conflict" | "deleted";
 
 export interface AutoStepOutcome {
   result: AutoCommit;
   retryAfterMs?: number;
+  by?: PauseCause;
   inVault?: false;
 }
 
@@ -26,8 +27,13 @@ export interface Carried {
 
 export type Sent =
   | { ok: true; expectMain: string | null; inVault?: false; unchanged?: true; attachments?: string; commit?: string }
-  | { ok: false; message: string; moved?: true; carried?: Carried; decide?: true; limited?: true; retryAfterMs?: number; unsure?: true; unreadable?: true; deleted?: number; planLimit?: PlanLimitDetail }
+  | { ok: false; message: string; moved?: true; carried?: Carried; decide?: true; limited?: true; retryAfterMs?: number; by?: PauseCause; unsure?: true; unreadable?: true; deleted?: number; planLimit?: PlanLimitDetail }
   | { ok: false; held: true };
+
+export const limitOf = (from: { retryAfterMs?: number | undefined; by?: PauseCause | undefined }): { retryAfterMs?: number; by?: PauseCause } => ({
+  ...(from.retryAfterMs === undefined ? {} : { retryAfterMs: from.retryAfterMs }),
+  ...(from.by === undefined ? {} : { by: from.by }),
+});
 
 export const MOVED_ATTEMPTS = 3;
 export const MOVED_AGAIN = (name: string): string => `${name} kept changing on GitHub. Nothing was lost. Try again in a moment.`;
@@ -36,7 +42,7 @@ export const isDenied = (result: Extract<StepResult, { ok: false }>): boolean =>
 
 export function transientFailure(result: Extract<StepResult, { ok: false }>, fallback: string): Sent | null {
   if (isLostAnswerResult(result)) return { ok: false, unsure: true, message: failure(result, fallback) };
-  if (isLimited(result)) return { ok: false, limited: true, message: failure(result, fallback), ...(result.retryAfterMs === undefined ? {} : { retryAfterMs: result.retryAfterMs }) };
+  if (isLimited(result)) return { ok: false, limited: true, message: failure(result, fallback), ...limitOf({ retryAfterMs: result.retryAfterMs, ...pausedBy(result.body) }) };
   if (isBurstUnavailable(result)) return { ok: false, unreadable: true, message: failure(result, fallback) };
   return null;
 }
@@ -45,7 +51,7 @@ export function autoOutcome(sent: Sent, options: { conflicted?: boolean; retryMo
   if (sent.ok) return sent.inVault === false ? { result: "committed", inVault: false } : { result: "committed" };
   if ("held" in sent) return { result: options.conflicted ? "conflict" : "held" };
   if (sent.deleted !== undefined) return { result: "deleted" };
-  if (sent.limited) return { result: "limited", ...(sent.retryAfterMs === undefined ? {} : { retryAfterMs: sent.retryAfterMs }) };
+  if (sent.limited) return { result: "limited", ...limitOf(sent) };
   if (sent.unsure) return { result: "unsure" };
   if (sent.unreadable) return { result: "later" };
   if (sent.decide) return { result: "held" };
@@ -81,9 +87,9 @@ export async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (it
 export const names = (rows: readonly ChangeRow[]) => rows.map((row) => noteName(row.change.path)).join(", ");
 export const failure = (result: Extract<StepResult, { ok: false }>, fallback: string): string => (result.code === ACCESS_LOST_CODE ? ACCESS_LOST_WORDS : result.message || fallback);
 
-export async function blobShasOf(texts: ReadonlyArray<readonly [string, string]>): Promise<Array<readonly [string, string]>> {
+export async function blobShasOf(texts: ReadonlyArray<readonly [string, string]>, algo: HashAlgorithm = "sha1"): Promise<Array<readonly [string, string]>> {
   const out: Array<readonly [string, string]> = [];
   const encoder = new TextEncoder();
-  for (let at = 0; at < texts.length; at += 200) out.push(...(await Promise.all(texts.slice(at, at + 200).map(async ([path, text]) => [path, await gitBlobSha(encoder.encode(text))] as const))));
+  for (let at = 0; at < texts.length; at += 200) out.push(...(await Promise.all(texts.slice(at, at + 200).map(async ([path, text]) => [path, await gitBlobSha(encoder.encode(text), algo)] as const))));
   return out;
 }

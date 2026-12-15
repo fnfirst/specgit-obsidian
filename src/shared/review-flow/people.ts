@@ -207,6 +207,10 @@ export function actorInObsidian(actor: unknown): boolean {
   return read(actor, "kind") === OBSIDIAN_ACTOR.kind && read(actor, "surface") === OBSIDIAN_ACTOR.surface;
 }
 
+export function actorMayLeadSaves(actor: unknown): boolean {
+  return actor === undefined || actor === null || (read(actor, "kind") === "person" && !actorInObsidian(actor));
+}
+
 export interface RoomPerson {
   name: string;
   label: string;

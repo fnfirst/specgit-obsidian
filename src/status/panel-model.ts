@@ -140,6 +140,24 @@ function ownListedOf(flight: InFlightResponse | null, viewer: string): Map<strin
   return own;
 }
 
+function movedAheadOf(flight: InFlightResponse | null, rows: readonly ChangeRow[], ownListed: ReadonlyMap<string, ChangeSetEntry>, branches: ReadonlyMap<string, InFlightBranch>, vaultHas: (path: string) => boolean): Map<string, ChangeSetEntry> {
+  const moved = new Map<string, ChangeSetEntry>();
+  if (!flight) return moved;
+  const unlisted = new Map<string, string[]>();
+  for (const row of rows) {
+    const { path, sha, kind } = row.change;
+    if (row.entry !== null || kind === "deleted" || sha === "" || (flight.paths[path]?.length ?? 0) > 0) continue;
+    unlisted.set(sha, [...(unlisted.get(sha) ?? []), path]);
+  }
+  for (const [to, entry] of ownListed) {
+    const blob = branches.get(to)?.docBlobSha;
+    if (blob == null || vaultHas(to)) continue;
+    const from = unlisted.get(blob);
+    if (from?.length === 1) moved.set(from[0]!, entry);
+  }
+  return moved;
+}
+
 export type VaultPanelInput = Pick<
   PanelInput,
   | "state"
@@ -226,6 +244,7 @@ export interface VaultPanelBase {
   readonly loosePaths: ReadonlySet<string>;
   readonly looseByPath: ReadonlyMap<string, ChangeRow>;
   readonly rowByPath: ReadonlyMap<string, ChangeRow>;
+  readonly movedAhead: ReadonlyMap<string, ChangeSetEntry>;
   readonly groupByPath: ReadonlyMap<string, ChangeRow>;
   readonly groupItemByPath: ReadonlyMap<string, StatusGroup>;
   readonly docIndexById: ReadonlyMap<string, number>;
@@ -247,6 +266,8 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
   const flight = withViewerSaveFlight(input.flight, viewer);
   const branches = branchesOf(flight, viewer);
   const ownListed = ownListedOf(flight, viewer);
+  const movedAhead = movedAheadOf(flight, state.rows, ownListed, branches, input.vaultHas);
+  const movedTargets = new Set([...movedAhead.values()].map((entry) => entry.path));
   const firstListed = new Map(flight ? inFlightEntries(flight, viewer, flight.base).map((entry) => [entry.path, entry] as const) : []);
   const rooms = new Map(Array.from(input.rooms, ([path, logins]) => [path, peopleOf(logins)] as const));
   const learnedProtected = new Set<string>();
@@ -329,7 +350,7 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
     if (!inVault) {
       const deletedLocally = input.wasDeletedLocally?.(path) === true;
       const everInVault = input.wasEverInVault ? input.wasEverInVault(path) : true;
-      const pendingInboundRename = input.isPendingInboundRenameTarget?.(path) === true;
+      const pendingInboundRename = input.isPendingInboundRenameTarget?.(path) === true || movedTargets.has(path);
       const isMissingOwnReview =
         !item.teammate &&
         !item.asksYou &&
@@ -386,7 +407,7 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
   };
   const fromChange = (row: ChangeRow, fileBehind?: boolean): Drawn =>
     fromChangeOf(
-      { state, viewer, ownListed, firstListed, branches, factsMap: factsByNumber, factsOf, factsFromPr, docFor: input.docFor, both: input.both, told: input.told, ...(input.mtimeOf ? { mtimeOf: input.mtimeOf } : {}) },
+      { state, viewer, ownListed, movedAhead, firstListed, branches, factsMap: factsByNumber, factsOf, factsFromPr, docFor: input.docFor, both: input.both, told: input.told, ...(input.mtimeOf ? { mtimeOf: input.mtimeOf } : {}) },
       row,
       fileBehind,
     );
@@ -621,6 +642,7 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
     loosePaths,
     looseByPath,
     rowByPath,
+    movedAhead,
     groupByPath,
     groupItemByPath,
     docIndexById,
@@ -712,6 +734,8 @@ export function panelModelFromVault(base: VaultPanelBase, input: ActivePanelInpu
   if (openPath !== null) {
     const at = shifted ? items.findIndex((one) => one.kind === "doc" && one.id === openPath) : base.docIndexById.get(openPath);
     ownDoc = at !== undefined && at >= 0 ? (items[at] as StatusDoc) : undefined;
+    const waiting = ownDoc === undefined && base.movedAhead.has(openPath) ? base.rowByPath.get(openPath) : undefined;
+    if (waiting) ownDoc = base.drawDoc(openPath, base.fromChange(waiting, active?.behind), activeHold);
   }
 
   const accessLost = state.phase === "offline" && input.accessLost === true;

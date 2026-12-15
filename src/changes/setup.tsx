@@ -30,7 +30,7 @@ import type { BroughtDraft } from "./bring-in";
 import { chooseWhatToKeep, showChanges } from "../review/modals";
 import { ReviewApi } from "../review/review-api";
 import type { BranchFile, MainFile } from "../auth/git-copy";
-import { gitBlobShaOfText } from "./blob-sha";
+import { gitBlobShaOfText, hashAlgorithmOfOid } from "./blob-sha";
 import { DirtyCheck } from "./clean-check";
 import { FileCache } from "./cache";
 import type { CopyInFile } from "./copy-in";
@@ -132,8 +132,9 @@ const UPGRADE_REFRESH_WINDOW_MS = 15 * 60_000;
 const UPGRADE_REFRESH_COOLDOWN_MS = 3_000;
 
 function matchesCleanFile(text: string, repoSha: string, diskSha: string | null): boolean {
+  const algo = hashAlgorithmOfOid(repoSha);
   const same = (sha: string): boolean => sha === repoSha || (diskSha !== null && sha === diskSha);
-  for (const candidate of cleanFileTexts(text)) if (same(gitBlobShaOfText(candidate))) return true;
+  for (const candidate of cleanFileTexts(text)) if (same(gitBlobShaOfText(candidate, algo))) return true;
   return false;
 }
 
@@ -182,13 +183,16 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
       if (left) for (const path of dirtyPaths) forgottenOnSwitch.add(path);
       dirtyPaths.clear();
       heldCommits.clear();
-      const cache = new FileCache(key, localState, undefined, undefined, undefined, repoIdentity);
+      const mirror = new MirrorClient(deps.api, repo(), folder(), localState, undefined, localState);
+      const knownAlgo = mirror.knownHashAlgorithm();
+      const cache = new FileCache(key, localState, undefined, undefined, undefined, repoIdentity, knownAlgo);
+      const algo = knownAlgo ?? cache.hashAlgorithm();
       if (left) {
         const leftRepo = left.key.split("\n")[0] ?? "";
         cache.inherit(left.cache.foreignFiles(), (path) => left.cache.foreignOrigin(path) ?? "");
         cache.inherit(left.cache.matchedFiles(), () => leftRepo);
       }
-      current = { key, cacheKey, cache, mirror: new MirrorClient(deps.api, repo(), folder(), localState, undefined, localState), attachments: new AttachmentMemory(key, localState) };
+      current = { key, cacheKey, cache, mirror, attachments: new AttachmentMemory(key, localState, algo) };
     }
     return current;
   };
@@ -270,6 +274,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     refreshIgnore: () => vaultIgnore.refresh(),
     isIgnored: (path) => vaultIgnore.isIgnored(path),
     isOwnWrite: (path) => isOwnWrite(path),
+    onHashAlgorithm: (algo) => placed().attachments.setHashAlgorithm(algo),
   });
   const repoPathOf = (path: string): string | null => underFolder(folder(), path);
   const ownOnly = (path: string): ((link: string) => boolean) => (link) => deps.ownLinks?.has(path, link) === true;
@@ -342,7 +347,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
           return { path: target.path, mtime: target.stat.mtime, size: target.stat.size };
         },
         repoPathOf,
-        sha: (one) => memory.hash(one.path, { mtime: one.mtime, size: one.size }, () => hashVaultBinary(app, one.path, one.size)),
+        sha: (one) => memory.hash(one.path, { mtime: one.mtime, size: one.size }, () => hashVaultBinary(app, one.path, one.size, undefined, model.hashAlgorithm())),
         binary: (one) => readVaultBinaryBlob(app, one.path),
         base64: async (one) => base64Of(await bytesOf(one)),
         agreedOf: (repoPath) => memory.agreedOf(repoPath),

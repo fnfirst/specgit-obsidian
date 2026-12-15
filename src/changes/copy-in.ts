@@ -2,7 +2,7 @@ import type { BlobsAnswer, AttachmentFile, MainFile } from "../auth/git-copy";
 import type { CommitScope, StreamCreateResult } from "../disk/vault-binary";
 import { type DocumentRef, isHiddenPath, noteName } from "../mapping";
 import { MAX_ATTACHMENT_BYTES, type PauseCause, slowedBy } from "../shared/review-flow";
-import { gitBlobSha, gitBlobShaOfText, readStreamBounded } from "./blob-sha";
+import { gitBlobSha, gitBlobShaOfText, type HashAlgorithm, hashAlgorithmOfOid, readStreamBounded } from "./blob-sha";
 import { attachmentTarget, fileAttachmentLinks } from "./attachment-links";
 import { type LeftOut, leftOutKinds, leftOutTotal } from "./left-out";
 import { leftOutWords } from "../pick/words";
@@ -15,6 +15,7 @@ export interface CopyInFile {
 
 export interface CopyInOptions {
   commit?: string | null;
+  hashAlgorithm?: HashAlgorithm;
   others?: readonly string[];
   attachments?: ReadonlyMap<string, string>;
   top?: string;
@@ -130,7 +131,7 @@ export async function copyIn(ports: CopyInPorts, files: readonly CopyInFile[], s
       result.stopped = "unloaded";
       return "unloaded";
     }
-    const made = await ports.during([file.path], () => ports.create(file.path, main.text), (result) => (result === "created" ? { [file.path]: gitBlobShaOfText(main.text) } : null));
+    const made = await ports.during([file.path], () => ports.create(file.path, main.text), (result) => (result === "created" ? { [file.path]: gitBlobShaOfText(main.text, hashAlgorithmOfOid(main.sha)) } : null));
     if (made === "created") {
       result.created++;
       ports.recordBase?.(file, main.text, main.sha);
@@ -269,7 +270,8 @@ export async function copyIn(ports: CopyInPorts, files: readonly CopyInFile[], s
         if (there.has(key)) continue;
         there.add(key);
         const read = await ports.gitAttachment!(files[0]?.doc.repo ?? "", commit, repoPath);
-        const landed = await landCopiedAttachment(ports, path, read);
+        const algo = read.kind === "bytes" || read.kind === "stream" ? (read.sha ? hashAlgorithmOfOid(read.sha) : options.hashAlgorithm ?? (commit ? hashAlgorithmOfOid(commit) : "sha1")) : (options.hashAlgorithm ?? "sha1");
+        const landed = await landCopiedAttachment(ports, path, read, algo);
         if (landed.status === "created") {
           ports.agreed?.(repoPath, landed.sha);
           result.attachments++;
@@ -290,7 +292,7 @@ export async function copyIn(ports: CopyInPorts, files: readonly CopyInFile[], s
   return result;
 }
 
-async function landCopiedAttachment(ports: CopyInPorts, path: string, read: AttachmentFile): Promise<StreamCreateResult> {
+async function landCopiedAttachment(ports: CopyInPorts, path: string, read: AttachmentFile, algo: HashAlgorithm = "sha1"): Promise<StreamCreateResult> {
   if (read.kind === "unreadable") return { status: read.outage ? "outage" : "failed" };
   if (read.kind !== "stream" && read.kind !== "bytes") return { status: "failed" };
   if (read.kind === "stream" && read.size !== undefined && read.size > MAX_ATTACHMENT_BYTES) {
@@ -322,7 +324,7 @@ async function landCopiedAttachment(ports: CopyInPorts, path: string, read: Atta
   }
   if (ports.createBinary) {
     const made = await commit(() => ports.createBinary!(path, bytes));
-    return finish(made === "created" ? { status: "created", sha: await gitBlobSha(bytes) } : { status: made });
+    return finish(made === "created" ? { status: "created", sha: await gitBlobSha(bytes, algo) } : { status: made });
   }
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {

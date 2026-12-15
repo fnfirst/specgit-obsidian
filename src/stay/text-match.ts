@@ -1,4 +1,4 @@
-import { gitBlobShaOfText } from "../changes/blob-sha";
+import { gitBlobShaOfText, type HashAlgorithm, hashAlgorithmOfOid, isEmptyBlob } from "../changes/blob-sha";
 import type { CacheEntry } from "../changes/cache";
 import type { Looked } from "../changes/model";
 import { hasBom, stripBom, toLf } from "../disk/line-endings";
@@ -11,10 +11,10 @@ export function sameIgnoringTrailingNewlines(a: string, b: string): boolean {
   return left === trimTrailingNewlines(b);
 }
 
-export function trailingNewlineVariants(text: string): Map<string, string> {
+export function trailingNewlineVariants(text: string, algo: HashAlgorithm = "sha1"): Map<string, string> {
   const map = new Map<string, string>();
   const add = (candidate: string): void => {
-    const sha = gitBlobShaOfText(candidate);
+    const sha = gitBlobShaOfText(candidate, algo);
     if (!map.has(sha)) map.set(sha, candidate);
   };
   add(text);
@@ -48,8 +48,9 @@ export function trailingNewlineVariants(text: string): Map<string, string> {
 
 export function trailingNewlineMatch(text: string, targetSha: string): string | null {
   if (targetSha === "") return null;
-  if (gitBlobShaOfText(text) === targetSha) return text;
-  return trailingNewlineVariants(text).get(targetSha) ?? null;
+  const algo = hashAlgorithmOfOid(targetSha);
+  if (gitBlobShaOfText(text, algo) === targetSha) return text;
+  return trailingNewlineVariants(text, algo).get(targetSha) ?? null;
 }
 
 export interface PairedMove {
@@ -73,11 +74,11 @@ export async function pairTrailingNewlineMoves(input: {
   isCurrent: () => boolean;
 }): Promise<PairedMove[]> {
   const unmatchedAdded = input.added.filter(
-    ([path, sha]) => !input.inMove.has(path) && sha !== "" && sha !== input.emptyBlob && input.seen[path] === undefined && !input.looked.files.has(path),
+    ([path, sha]) => !input.inMove.has(path) && sha !== "" && sha !== input.emptyBlob && !isEmptyBlob(sha) && input.seen[path] === undefined && !input.looked.files.has(path),
   );
   if (unmatchedAdded.length === 0) return [];
   const unmatchedRemoved = input.removed.filter(([from, sha]) => {
-    if (input.inMove.has(from) || sha === "" || sha === input.emptyBlob) return false;
+    if (input.inMove.has(from) || sha === "" || sha === input.emptyBlob || isEmptyBlob(sha)) return false;
     const entry = input.looked.files.get(from);
     return entry !== undefined && (entry.sha === sha || input.isUnchanged(from, entry));
   });
@@ -90,7 +91,8 @@ export async function pairTrailingNewlineMoves(input: {
     if (!entry) continue;
     const localText = await input.readVault(from);
     if (localText === null || !input.isCurrent()) continue;
-    const variants = trailingNewlineVariants(localText);
+    const algo = input.looked.hashAlgorithm ?? hashAlgorithmOfOid(entry.sha);
+    const variants = trailingNewlineVariants(localText, algo);
     const hits: Array<{ path: string; sha: string; text: string }> = [];
     for (const [path, otherSha] of unmatchedAdded) {
       if (taken.has(path)) continue;

@@ -4,6 +4,7 @@ import { hashText } from "../hash";
 import { splitRepo, type SpecgitApi } from "../api";
 import { retryAfterFromError } from "../api/retry-after";
 import { GIT_PROVIDER, NOTE_BRANCH } from "../auth/config";
+import { type HashAlgorithm, hashAlgorithmOfOid, isGitOid, parseHashAlgorithm } from "./blob-sha";
 
 export const ADDED_KEPT = 2_000;
 export const MAX_SNAPSHOT_FILES = 5_000;
@@ -14,6 +15,7 @@ interface PersistedMirrorSnapshot {
   version: number;
   headSha: string | null;
   etag: string | null;
+  hashAlgorithm?: HashAlgorithm;
   files: Array<[string, string]>;
 }
 
@@ -64,12 +66,27 @@ const pausedUntilOf = (body: Record<string, unknown>, now: number): { until: num
   return { until, by: pauseCauseOfReason(reason), checkedAgoMs: typeof checkedAgoMs === "number" && Number.isFinite(checkedAgoMs) ? Math.max(0, checkedAgoMs) : null };
 };
 
+const detectMirrorHashAlgorithm = (
+  explicit: unknown,
+  headSha: string | null,
+  files: ReadonlyMap<string, string>,
+): HashAlgorithm | undefined => {
+  const parsed = parseHashAlgorithm(explicit);
+  if (parsed !== undefined) return parsed;
+  if (headSha !== null && isGitOid(headSha)) return hashAlgorithmOfOid(headSha);
+  for (const sha of files.values()) {
+    if (isGitOid(sha)) return hashAlgorithmOfOid(sha);
+  }
+  return undefined;
+};
+
 export type MirrorState =
   | {
       kind: "files";
       version: number;
       files: Map<string, string>;
       headSha: string | null;
+      hashAlgorithm?: HashAlgorithm;
       added: Set<string>;
       retryAfterMs?: number | null;
       by?: PauseCause;
@@ -85,6 +102,8 @@ export class MirrorClient {
   private version: number | null = null;
   private files = new Map<string, string>();
   private headSha: string | null = null;
+  private algo: HashAlgorithm = "sha1";
+  private knownAlgo: HashAlgorithm | null = null;
   private etag: string | null = null;
   private added = new Map<string, number>();
   private pausedUntil = 0;
@@ -94,6 +113,7 @@ export class MirrorClient {
   private pausedCount = 0;
   private snapshotDirty = false;
   private readonly snapshotKey: string;
+  private readonly algoKey: string;
 
   constructor(
     private readonly api: SpecgitApi,
@@ -106,6 +126,7 @@ export class MirrorClient {
     const placeHash = hashText(`${repo}\n${folder}`);
     this.key = `specgit-mirror-added-${placeHash}`;
     this.snapshotKey = `specgit-mirror-snapshot-${placeHash}`;
+    this.algoKey = `specgit-mirror-algo-${placeHash}`;
     try {
       const stored = state?.load(this.key);
       if (Array.isArray(stored)) {
@@ -114,7 +135,32 @@ export class MirrorClient {
     } catch {
       void 0;
     }
+    this.loadAlgo();
     this.loadSnapshot();
+  }
+
+  private loadAlgo(): void {
+    const store = this.snapshotState ?? this.state;
+    if (!store) return;
+    try {
+      const parsed = parseHashAlgorithm(store.load(this.algoKey));
+      if (parsed !== undefined) {
+        this.knownAlgo = parsed;
+        this.algo = parsed;
+      }
+    } catch {
+      void 0;
+    }
+  }
+
+  private saveAlgo(): void {
+    const store = this.snapshotState ?? this.state;
+    if (!store || this.knownAlgo === null) return;
+    try {
+      store.save(this.algoKey, this.knownAlgo);
+    } catch {
+      void 0;
+    }
   }
 
   private loadSnapshot(): void {
@@ -134,6 +180,11 @@ export class MirrorClient {
       }
       this.version = snap.version;
       this.headSha = snap.headSha;
+      const detected = detectMirrorHashAlgorithm(snap.hashAlgorithm, snap.headSha, files);
+      if (detected !== undefined) {
+        this.knownAlgo = detected;
+        this.algo = detected;
+      }
       this.etag = typeof snap.etag === "string" && snap.etag !== "" ? snap.etag : null;
       this.files = files;
       if (this.kept.size > 0) {
@@ -154,6 +205,7 @@ export class MirrorClient {
         version: this.version,
         headSha: this.headSha,
         etag: this.etag,
+        hashAlgorithm: this.algo,
         files: [...this.files.entries()],
       };
       this.snapshotState.save(this.snapshotKey, payload);
@@ -171,6 +223,14 @@ export class MirrorClient {
 
   vaultPath(path: string): string {
     return this.folder === "" ? path : `${this.folder}/${path}`;
+  }
+
+  hashAlgorithm(): HashAlgorithm {
+    return this.algo;
+  }
+
+  knownHashAlgorithm(): HashAlgorithm | undefined {
+    return this.knownAlgo ?? undefined;
   }
 
   async moved(): Promise<boolean> {
@@ -262,11 +322,18 @@ export class MirrorClient {
       }
     }
     const nextHeadSha = typeof body.headSha === "string" ? body.headSha : null;
+    const detected = detectMirrorHashAlgorithm(body.hashAlgorithm, nextHeadSha, this.files);
+    const nextAlgo = detected ?? this.algo;
+    if (detected !== undefined && this.knownAlgo !== detected) {
+      this.knownAlgo = detected;
+      this.saveAlgo();
+    }
     const nextEtag = pausedUntil === null && typeof answer.etag === "string" && answer.etag !== "" ? answer.etag : null;
-    if (filesChanged || this.version !== body.version || this.headSha !== nextHeadSha || this.etag !== nextEtag) {
+    if (filesChanged || this.version !== body.version || this.headSha !== nextHeadSha || this.algo !== nextAlgo || this.etag !== nextEtag) {
       this.snapshotDirty = true;
     }
     this.version = body.version;
+    this.algo = nextAlgo;
     this.etag = nextEtag;
     this.remember();
     this.headSha = nextHeadSha;
@@ -275,7 +342,15 @@ export class MirrorClient {
   }
 
   private answered(version: number, retryAfterMs?: number | null): MirrorState {
-    return { kind: "files", version, files: new Map(this.files), headSha: this.headSha, added: new Set(this.added.keys()), ...(retryAfterMs === undefined ? {} : { retryAfterMs, by: this.pausedBy, checkedAt: this.pausedCheckedAt }) };
+    return {
+      kind: "files",
+      version,
+      files: new Map(this.files),
+      headSha: this.headSha,
+      hashAlgorithm: this.algo,
+      added: new Set(this.added.keys()),
+      ...(retryAfterMs === undefined ? {} : { retryAfterMs, by: this.pausedBy, checkedAt: this.pausedCheckedAt }),
+    };
   }
 
   private changed = false;

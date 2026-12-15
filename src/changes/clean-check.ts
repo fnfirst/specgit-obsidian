@@ -1,4 +1,4 @@
-import { gitBlobShaOfTextAsync } from "./blob-sha";
+import { gitBlobShaOfTextAsync, hashAlgorithmOfOid } from "./blob-sha";
 import { cleanFileTexts } from "./same-text";
 
 export const SYNC_CHECK_MAX_CHARS = 16 * 1024;
@@ -8,8 +8,9 @@ export const QUIET_MS = 250;
 const nextTask = (): Promise<void> => new Promise((resolve) => window.setTimeout(resolve, 0));
 
 export async function matchesCleanFileAsync(text: string, repoSha: string, diskSha: string | null): Promise<boolean> {
+  const algo = hashAlgorithmOfOid(repoSha);
   for (const candidate of cleanFileTexts(text)) {
-    const sha = await gitBlobShaOfTextAsync(candidate);
+    const sha = await gitBlobShaOfTextAsync(candidate, algo);
     if (sha === repoSha || (diskSha !== null && sha === diskSha)) return true;
     await nextTask();
   }

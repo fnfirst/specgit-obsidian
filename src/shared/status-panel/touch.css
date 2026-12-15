@@ -198,9 +198,12 @@
   .sp-coarse .sp-row-one .sp-edge {
     width: 32px;
   }
-  .sp-coarse .sp-edge .sp-when,
-  .sp-coarse .sp-row-one .sp-edge .sp-when {
+  .sp-coarse .sp-edge:not(.sp-edge-no-more) .sp-when,
+  .sp-coarse .sp-row-one .sp-edge:not(.sp-edge-no-more) .sp-when {
     display: none;
+  }
+  .sp-coarse .sp-edge.sp-edge-no-more {
+    padding-inline-end: 0;
   }
   .sp-coarse .sp-row-editing .sp-edge {
     width: 32px;
@@ -485,9 +488,12 @@
     .sp-root .sp-row-one .sp-edge {
       width: 32px;
     }
-    .sp-root .sp-edge .sp-when,
-    .sp-root .sp-row-one .sp-edge .sp-when {
+    .sp-root .sp-edge:not(.sp-edge-no-more) .sp-when,
+    .sp-root .sp-row-one .sp-edge:not(.sp-edge-no-more) .sp-when {
       display: none;
+    }
+    .sp-root .sp-edge.sp-edge-no-more {
+      padding-inline-end: 0;
     }
   }
   @container sp (max-width: 319px) {

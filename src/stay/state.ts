@@ -1,4 +1,5 @@
 import type { LocalState } from "../disk/bases";
+import { type HashAlgorithm, isGitOid, isOidForAlgorithm, parseHashAlgorithm } from "../changes/blob-sha";
 import type { Looked } from "../changes/model-types";
 import { hashText } from "../hash";
 
@@ -15,6 +16,7 @@ export interface StayGitMark {
 
 export interface StayData {
   v: 1;
+  hashAlgorithm?: HashAlgorithm;
   baseline: string[] | null;
   baselinePending?: true;
   seen: Record<string, string> | null;
@@ -159,8 +161,10 @@ function read(stored: unknown): StayData {
   const told = record.conflictTold;
   const conflictTold = typeof told === "object" && told !== null && !Array.isArray(told) && Object.values(told).every((pair) => typeof pair === "string") ? { conflictTold: told as Record<string, string> } : {};
   const baselinePending = record.baselinePending === true ? { baselinePending: true as const } : {};
+  const parsedAlgo = parseHashAlgorithm(record.hashAlgorithm);
+  const hashAlgorithm = parsedAlgo !== undefined ? { hashAlgorithm: parsedAlgo } : {};
   const out: StayData = { v: 1, baseline: isStrings(record.baseline) ? record.baseline : null, seen, guessed: isStrings(record.guessed) ? record.guessed : [], committed: isStrings(record.committed) ? record.committed : [], held: isStrings(record.held) ? record.held : [], kept: isStrings(record.kept) ? record.kept : [], burst: isStrings(record.burst) ? record.burst : [] };
-  Object.assign(out, baselinePending, heldShas, editsHeld, endedOwn, typed, roomWrote, ownBlobs, heldWhy, flurryUntil, deletedAt, deletedLocally, offerTold, offerDismissed, closedElsewhereMeta, caseHeld, attachments, gitMark, renameTold, conflictTold);
+  Object.assign(out, hashAlgorithm, baselinePending, heldShas, editsHeld, endedOwn, typed, roomWrote, ownBlobs, heldWhy, flurryUntil, deletedAt, deletedLocally, offerTold, offerDismissed, closedElsewhereMeta, caseHeld, attachments, gitMark, renameTold, conflictTold);
   return out;
 }
 
@@ -192,6 +196,70 @@ export class StayState {
 
   isDirty(): boolean {
     return this.dirty;
+  }
+
+  reconcileHashAlgorithm(algo: HashAlgorithm): boolean {
+    if (this.data.hashAlgorithm === algo) return false;
+    const mismatch = (value: string): boolean => isGitOid(value) && !isOidForAlgorithm(value, algo);
+    const pruneMap = (record: Record<string, string> | undefined | null): void => {
+      if (!record) return;
+      for (const [path, sha] of Object.entries(record)) {
+        if (mismatch(sha)) delete record[path];
+      }
+    };
+    const pruneLists = (record: Record<string, string[]> | undefined): void => {
+      if (!record) return;
+      for (const [path, shas] of Object.entries(record)) {
+        const kept = shas.filter((sha) => !mismatch(sha));
+        if (kept.length === 0) delete record[path];
+        else if (kept.length !== shas.length) record[path] = kept;
+      }
+    };
+    pruneMap(this.data.seen);
+    pruneMap(this.data.heldShas);
+    pruneMap(this.data.editsHeld);
+    pruneMap(this.data.caseHeld);
+    if (this.data.endedOwn) {
+      for (const [path, one] of Object.entries(this.data.endedOwn)) {
+        if (mismatch(one.sent) || (typeof one.base === "string" && mismatch(one.base))) delete this.data.endedOwn[path];
+      }
+    }
+    if (this.data.typed) {
+      for (const [path, one] of Object.entries(this.data.typed)) {
+        if (mismatch(one.sha)) delete this.data.typed[path];
+      }
+    }
+    pruneLists(this.data.roomWrote);
+    if (this.data.ownBlobs) {
+      for (const [path, list] of Object.entries(this.data.ownBlobs)) {
+        const kept = list.filter((item) => {
+          const bare = item.startsWith("!") ? item.slice(1) : item;
+          return !bare.split("|").some(mismatch);
+        });
+        if (kept.length === 0) delete this.data.ownBlobs[path];
+        else if (kept.length !== list.length) this.data.ownBlobs[path] = kept;
+      }
+    }
+    if (this.data.closedElsewhereMeta) {
+      for (const one of Object.values(this.data.closedElsewhereMeta)) {
+        if (one.blob !== undefined && mismatch(one.blob)) delete one.blob;
+      }
+    }
+    if (this.data.conflictTold) {
+      for (const [path, pair] of Object.entries(this.data.conflictTold)) {
+        const cut = pair.indexOf("|");
+        const local = cut === -1 ? pair : pair.slice(0, cut);
+        const other = cut === -1 ? "" : pair.slice(cut + 1);
+        const endedSha = other.startsWith("ended|") ? other.slice(6) : "";
+        if (mismatch(local) || mismatch(other) || (endedSha !== "" && mismatch(endedSha))) delete this.data.conflictTold[path];
+      }
+    }
+    if (this.data.gitMark?.head && mismatch(this.data.gitMark.head)) {
+      this.data.gitMark = { ...this.data.gitMark, head: null };
+    }
+    this.data.hashAlgorithm = algo;
+    this.save();
+    return true;
   }
 
   noteRenameTold(from: string, to: string, token: string, at: number): boolean {

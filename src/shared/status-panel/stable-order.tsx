@@ -33,6 +33,21 @@ export function stabilizeEntries<T extends { item: Listed }>(entries: readonly T
   return out;
 }
 
+function departedMembers(previous: ReadonlyMap<string, readonly string[]>, visible: readonly { item: Listed }[]): { groups: Map<string, readonly string[]>; gone: string[] } {
+  const groups = new Map<string, readonly string[]>();
+  const shown = new Set<string>();
+  for (const { item } of visible) {
+    shown.add(item.id);
+    if (item.kind === "group" && item.members) {
+      groups.set(item.id, item.members.map((member) => member.id));
+      for (const member of item.members) shown.add(member.id);
+    }
+  }
+  const gone: string[] = [];
+  for (const [id, members] of previous) if (!groups.has(id)) for (const member of members) if (!shown.has(member)) gone.push(member);
+  return { groups, gone };
+}
+
 export function newSinceLock<T extends { item: Listed }>(entries: readonly T[], order: readonly string[] | null, known: ReadonlySet<string> | null = null): number {
   if (!order || order.length === 0) return 0;
   const locked = new Set(order);
@@ -46,6 +61,8 @@ export function useStableListOrder(scopeKey: string, root?: { current: HTMLEleme
   const holdRef = useRef(holdLocked);
   holdRef.current = holdLocked;
   const lastVisibleRef = useRef<{ ids: readonly string[]; known: ReadonlySet<string> } | null>(null);
+  const groupsRef = useRef<ReadonlyMap<string, readonly string[]>>(new Map());
+  const departedRef = useRef<Set<string>>(new Set());
   const [lockedKnown, setLockedKnown] = useState<ReadonlySet<string> | null>(null);
   const lockedRef = useRef<readonly string[] | null>(null);
   const knownRef = useRef<ReadonlySet<string> | null>(null);
@@ -97,6 +114,8 @@ export function useStableListOrder(scopeKey: string, root?: { current: HTMLEleme
   useEffect(() => {
     hoveringRef.current = false;
     pressingRef.current = false;
+    groupsRef.current = new Map();
+    departedRef.current = new Set();
     detachWindowRelease();
     unlock();
   }, [scopeKey, detachWindowRelease, unlock]);
@@ -138,7 +157,12 @@ export function useStableListOrder(scopeKey: string, root?: { current: HTMLEleme
   const bind = useCallback(
     (visible: readonly { item: StatusItem }[]) => {
       const visibleIds = visible.map((entry) => entry.item.id);
-      const known = knownIdsOf(visible);
+      const known = new Set(knownIdsOf(visible));
+      const { groups, gone } = departedMembers(groupsRef.current, visible);
+      groupsRef.current = groups;
+      for (const id of gone) departedRef.current.add(id);
+      for (const id of known) departedRef.current.delete(id);
+      for (const id of departedRef.current) known.add(id);
       lastVisibleRef.current = { ids: visibleIds, known };
       return {
         onPointerEnter: (event: { pointerType?: string }) => {
@@ -181,7 +205,7 @@ export function useStableListOrder(scopeKey: string, root?: { current: HTMLEleme
       clearTimer();
       if (!hoveringRef.current) return unlock();
       const ids = entries.map((entry) => entry.item.id);
-      const known = knownIdsOf(entries);
+      const known = new Set([...knownIdsOf(entries), ...departedRef.current]);
       lockedRef.current = ids;
       knownRef.current = known;
       setLockedOrder(ids);

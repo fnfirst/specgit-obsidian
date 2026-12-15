@@ -49,7 +49,7 @@ export function vaultReads(app: App): Pick<UploadDeps, "listed" | "config" | "ow
       const file: TFile | null = isVaultFile(path) ? vault.getFileByPath(path) : null;
       return new Uint8Array(file ? await vault.readBinary(file) : await adapter.readBinary(path));
     },
-    hashFile: async (path, size) => (isVaultFile(path) ? hashVaultBinary(app, path, size) : gitBlobSha(await adapter.readBinary(path))),
+    hashFile: async (path, size, algo = "sha1") => (isVaultFile(path) ? hashVaultBinary(app, path, size, undefined, algo) : gitBlobSha(await adapter.readBinary(path), algo)),
     readBlob: async (path) => {
       if (!isVaultFile(path)) return new Uint8Array(await adapter.readBinary(path));
       const file = vault.getFileByPath(path);
@@ -115,6 +115,7 @@ export function setUpOnboard(plugin: Plugin, deps: OnboardSetupDeps): VaultOnboa
         isCurrent: () => control.isCurrent(),
         progress: (state) => control.progress(state),
         ...(control.expectPrivate !== undefined ? { expectPrivate: control.expectPrivate } : {}),
+        ...(control.hashAlgorithm !== undefined ? { hashAlgorithm: control.hashAlgorithm } : {}),
       }).run(repo),
     record: new UploadRecords({ load: (key) => app.loadLocalStorage(key) as unknown, save: (key, value) => app.saveLocalStorage(key, value) }),
     openUrl: (url) => void openExternalUrl(url, deps.server?.()),

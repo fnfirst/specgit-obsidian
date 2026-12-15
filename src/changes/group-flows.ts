@@ -1,12 +1,13 @@
 import { type Attachment, withBytes } from "./attachment-memory";
 import { carriesAttachments } from "./attachment-links";
 import { noteName } from "../mapping";
-import { REVIEW_UNCHECKED, REVIEW_UNCHECKED_TITLE } from "./flow-helpers";
+import { limitOf, REVIEW_UNCHECKED, REVIEW_UNCHECKED_TITLE } from "./flow-helpers";
+import type { PauseCause } from "../shared/review-flow";
 import { toLf } from "../disk/line-endings";
 import { isTextOfBytes } from "./blob-sha";
 import { BURST_FROM, leftOutWords, newUploadId, planBurst, planBurstParts, sendBurst } from "./burst";
 import { attachmentAnswer, BURST_ATTACHMENT_MAX_RAW, nameAttachments, type NamedAttachment } from "./attachment-send";
-import { isLostAnswerResult, type StepResult } from "../review/review-api";
+import { isLostAnswerResult, pausedBy, type StepResult } from "../review/review-api";
 import { isLimited } from "./flow-helpers";
 import type { Sent } from "./flow-helpers";
 import { type ChangeRow, type ChangesModel, type Doing } from "./model";
@@ -54,7 +55,7 @@ const releasedFilesOf = (raw: unknown): ReleasedFile[] => (Array.isArray(raw) ? 
 
 const fileNameOf = (path: string): string => path.split("/").pop() ?? path;
 
-export type GroupChange = { ok: true; id?: string; grouped?: number; ungrouped?: UngroupAnswer; writes?: number } | { ok: false; limited?: true; retryAfterMs?: number; writes?: number };
+export type GroupChange = { ok: true; id?: string; grouped?: number; ungrouped?: UngroupAnswer; writes?: number } | { ok: false; limited?: true; retryAfterMs?: number; by?: PauseCause; writes?: number };
 
 export interface GroupHost {
   readonly deps: FlowDeps;
@@ -94,7 +95,7 @@ export class GroupFlows {
   private async limitedRefusal(answer: Extract<StepResult, { ok: false }>): Promise<GroupChange> {
     const failed = await this.refused(answer);
     if (!isLimited(answer)) return failed;
-    return { ...failed, limited: true, ...(answer.retryAfterMs === undefined ? {} : { retryAfterMs: answer.retryAfterMs }) };
+    return { ...failed, limited: true, ...limitOf({ retryAfterMs: answer.retryAfterMs, ...pausedBy(answer.body) }) };
   }
 
   private leftOutWords(rows: readonly ChangeRow[], same: ReadonlySet<string>, answer: Record<string, unknown>): string | null {
@@ -102,12 +103,12 @@ export class GroupFlows {
     return sameAsGitHubWords(rows.filter((row) => same.has(row.change.path) || server.has(row.doc.path)).map((row) => fileNameOf(row.change.path)));
   }
 
-  private async sendAll(rows: readonly ChangeRow[], group: string): Promise<ReadonlySet<string> | false | { limited: true; retryAfterMs?: number }> {
+  private async sendAll(rows: readonly ChangeRow[], group: string): Promise<ReadonlySet<string> | false | { limited: true; retryAfterMs?: number; by?: PauseCause }> {
     const sent = await this.host.syncAll(rows, group);
     if ("held" in sent) return false;
     if (!sent.ok) {
       await this.groupFailed(sent.message);
-      return "limited" in sent && sent.limited === true ? { limited: true, ...(sent.retryAfterMs === undefined ? {} : { retryAfterMs: sent.retryAfterMs }) } : false;
+      return "limited" in sent && sent.limited === true ? { limited: true, ...limitOf(sent) } : false;
     }
     return new Set("same" in sent ? sent.same : []);
   }
@@ -171,7 +172,7 @@ export class GroupFlows {
     if (await this.unchecked(read)) return { ok: false };
     const same = await this.sendAll(read, "the new group");
     if (same === false) return { ok: false };
-    if ("limited" in same) return { ok: false, limited: true, ...(same.retryAfterMs === undefined ? {} : { retryAfterMs: same.retryAfterMs }) };
+    if ("limited" in same) return { ok: false, limited: true, ...limitOf(same) };
     const files = await this.remaining(read, same, 2);
     if (files === null) return { ok: false };
     const repo = files[0]!.doc.repo;
@@ -242,7 +243,7 @@ export class GroupFlows {
       if (!list) continue;
       const have = await withBytes(list);
       this.host.deps.attachmentTold?.(pick.row.change.path, have.told);
-      const found = await nameAttachments(have.attachments);
+      const found = await nameAttachments(have.attachments, this.host.model.hashAlgorithm?.() ?? "sha1");
       if (found.length > 0) attachmentsOf.set(pick.row.doc.path, found);
     }
     const pause = (ms: number): Promise<void> => this.host.deps.pause?.(ms) ?? new Promise((resume) => window.setTimeout(resume, ms));
@@ -314,7 +315,7 @@ export class GroupFlows {
     if (await this.unchecked(read)) return { ok: false };
     const same = await this.sendAll(read, name);
     if (same === false) return { ok: false };
-    if ("limited" in same) return { ok: false, limited: true, ...(same.retryAfterMs === undefined ? {} : { retryAfterMs: same.retryAfterMs }) };
+    if ("limited" in same) return { ok: false, limited: true, ...limitOf(same) };
     if (quiet && read.every((row) => same.has(row.change.path))) return { ok: true };
     const files = await this.remaining(read, same, 1);
     if (files === null) return { ok: false };

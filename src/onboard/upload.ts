@@ -1,6 +1,6 @@
 import type { ApiAnswer } from "../api";
 import { AuthError } from "../auth/errors";
-import { gitBlobShaOfStream } from "../changes/blob-sha";
+import { gitBlobShaOfStream, type HashAlgorithm, hashAlgorithmOfOid, isGitOid, parseHashAlgorithm } from "../changes/blob-sha";
 import {
   GITHUB_TEMPLATE_FILES,
   JSON_ATTACHMENT_MAX_BYTES,
@@ -29,8 +29,8 @@ export interface UploadDeps {
   config(): Promise<Array<{ path: string; size: number }>>;
   ownGitignore(): Promise<string | null>;
   read(path: string): Promise<Uint8Array>;
-  blobSha(bytes: Uint8Array): Promise<string>;
-  hashFile?(path: string, size: number): Promise<string>;
+  blobSha(bytes: Uint8Array, algo?: HashAlgorithm): Promise<string>;
+  hashFile?(path: string, size: number, algo?: HashAlgorithm): Promise<string>;
   readBlob?(path: string): Promise<Blob | Uint8Array>;
   sendPack?(meta: VaultPackMeta, blobs: readonly (Blob | Uint8Array)[]): Promise<ApiAnswer>;
   wait(ms: number): Promise<void>;
@@ -39,6 +39,7 @@ export interface UploadDeps {
   progress(state: UploadProgress): void;
   configDir: string;
   expectPrivate?: boolean;
+  hashAlgorithm?: HashAlgorithm;
 }
 
 const OFFLINE_WAITS_MS = [5_000, 15_000, 30_000, 60_000];
@@ -61,6 +62,7 @@ type Asked = { answer: ApiAnswer } | "again" | "ended";
 interface Branch {
   workHead: string;
   files: Record<string, string>;
+  hashAlgorithm: HashAlgorithm;
 }
 
 const asString = (value: unknown): string | null => (typeof value === "string" && value !== "" ? value : null);
@@ -72,13 +74,17 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-async function hashPayload(payload: Blob | Uint8Array, blobSha: (bytes: Uint8Array) => Promise<string>): Promise<string> {
-  if (ArrayBuffer.isView(payload)) return blobSha(payload);
+async function hashPayload(
+  payload: Blob | Uint8Array,
+  blobSha: (bytes: Uint8Array, algo?: HashAlgorithm) => Promise<string>,
+  algo: HashAlgorithm,
+): Promise<string> {
+  if (ArrayBuffer.isView(payload)) return blobSha(payload, algo);
   if (payload.size <= SMALL_HASH_BYTES && typeof payload.arrayBuffer === "function") {
-    return blobSha(new Uint8Array(await payload.arrayBuffer()));
+    return blobSha(new Uint8Array(await payload.arrayBuffer()), algo);
   }
-  if (typeof payload.stream === "function") return gitBlobShaOfStream(payload.size, payload.stream());
-  return blobSha(new Uint8Array(await payload.arrayBuffer()));
+  if (typeof payload.stream === "function") return gitBlobShaOfStream(payload.size, payload.stream(), algo);
+  return blobSha(new Uint8Array(await payload.arrayBuffer()), algo);
 }
 
 export class VaultUpload {
@@ -87,8 +93,11 @@ export class VaultUpload {
   private offlineCount = 0;
   private packUnsupported = false;
   private badPackRetries = 0;
+  private algo: HashAlgorithm;
 
-  constructor(private readonly deps: UploadDeps) {}
+  constructor(private readonly deps: UploadDeps) {
+    this.algo = deps.hashAlgorithm ?? "sha1";
+  }
 
   private usePack(): boolean {
     return this.deps.sendPack !== undefined && !this.packUnsupported;
@@ -141,7 +150,7 @@ export class VaultUpload {
 
   private async hashEntry(path: string, size: number, plan: VaultPlan): Promise<Entry> {
     if (this.deps.hashFile && path !== ".gitignore") {
-      return { sha: await this.deps.hashFile(path, size), size };
+      return { sha: await this.deps.hashFile(path, size, this.algo), size };
     }
     return (await this.measure(path, plan)).entry;
   }
@@ -149,7 +158,7 @@ export class VaultUpload {
   private async measure(path: string, plan: VaultPlan): Promise<{ bytes: Uint8Array; entry: Entry }> {
     const bytes = path === ".gitignore" ? new TextEncoder().encode(plan.gitignore) : await this.deps.read(path);
     const kind = sendAs(path, bytes, this.deps.configDir);
-    return { bytes, entry: { sha: await this.deps.blobSha(bytes), size: bytes.length, kind, weight: vaultWeight(kind, bytes.length) } };
+    return { bytes, entry: { sha: await this.deps.blobSha(bytes, this.algo), size: bytes.length, kind, weight: vaultWeight(kind, bytes.length) } };
   }
 
   private stopped(): "ended" {
@@ -206,17 +215,33 @@ export class VaultUpload {
     const workHead = asString(answer.body?.workHead);
     const files = asFiles(answer.body?.files);
     if (answer.status !== 200 || workHead === null || files === null) return this.end("failed");
-    return { workHead, files };
+    let hashAlgorithm = parseHashAlgorithm(answer.body?.hashAlgorithm);
+    if (hashAlgorithm === undefined && isGitOid(workHead)) hashAlgorithm = hashAlgorithmOfOid(workHead);
+    if (hashAlgorithm === undefined) {
+      for (const sha of Object.values(files)) {
+        if (isGitOid(sha)) {
+          hashAlgorithm = hashAlgorithmOfOid(sha);
+          break;
+        }
+      }
+    }
+    return { workHead, files, hashAlgorithm: hashAlgorithm ?? this.algo };
   }
 
   private async pass(repo: string): Promise<"again" | "ended"> {
     const { entries } = this;
     for (let round = 0; ; round++) {
-      const plan = await this.sync();
+      let plan = await this.sync();
       if (typeof plan === "string") return plan;
       const branch = await this.start(repo, plan);
       if (typeof branch === "string") return branch;
       if (!this.deps.isCurrent()) return this.stopped();
+      if (branch.hashAlgorithm !== this.algo) {
+        this.algo = branch.hashAlgorithm;
+        entries.clear();
+        plan = await this.sync();
+        if (typeof plan === "string") return plan;
+      }
       const paths = plan.files.map((file) => file.path);
       const send = paths.filter((path) => branch.files[path] !== entries.get(path)?.sha);
       const deletes = Object.keys(branch.files).filter((path) => !entries.has(path) && !GITHUB_TEMPLATE_FILES.includes(path));
@@ -275,7 +300,7 @@ export class VaultUpload {
           entries.delete(path);
           return "again";
         }
-        const sha = await hashPayload(blob, (bytes) => deps.blobSha(bytes));
+        const sha = await hashPayload(blob, (bytes, algo) => deps.blobSha(bytes, algo), this.algo);
         if (!deps.isCurrent()) return this.stopped();
         entries.set(path, { sha, size: blobSize });
         batchBytes += blobSize;

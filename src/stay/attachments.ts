@@ -190,7 +190,7 @@ export class StayAttachments {
         if (sent.result === "limited") {
           this.retrying.delete(path);
           if (!this.reported.has(path) && this.left.has(path) && !this.queue.includes(path)) this.queue.unshift(path);
-          this.ctx.budget.limited(sent.retryAfterMs);
+          this.ctx.budget.limited(sent.retryAfterMs, sent.by);
           this.scheduleWake(Math.max(0, this.ctx.budget.backoff().until - this.ctx.ports.now()), generation);
           return;
         }

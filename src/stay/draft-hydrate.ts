@@ -1,6 +1,6 @@
 import type { NewFilePermit } from "./rename-verdicts";
 import type { BranchFile, MainFile } from "../auth/git-copy";
-import { gitBlobShaOfText } from "../changes/blob-sha";
+import { gitBlobShaOfText, hashAlgorithmOfOid } from "../changes/blob-sha";
 import { agreedOf, type CacheEntry } from "../changes/cache";
 import type { Looked } from "../changes/model";
 import { unchangedHere } from "../changes/unchanged-here";
@@ -105,7 +105,7 @@ export async function resolveReopenedDeletedDraft(input: {
   ports.choice?.(path, null);
   state.data.committed.push(changeKey({ kind: "new", path }));
   const holdsDraft = stripBom(toLf(chosen)) === stripBom(toLf(there.text));
-  await input.onRestored(path, there.sha, chosen, holdsDraft ? gitBlobShaOfText(chosen) : undefined);
+  await input.onRestored(path, there.sha, chosen, holdsDraft ? gitBlobShaOfText(chosen, hashAlgorithmOfOid(there.sha)) : undefined);
   state.save();
   ports.lookAgain();
 }
@@ -168,9 +168,10 @@ export async function resolvePausedRenameConflict(input: {
   notices?.hide(from, "paused-rename-conflict");
   ports.choice?.(from, null);
   state.data.committed.push(changeKey({ kind: "new", path: to }), changeKey({ kind: "renamed", path: to, from }));
-  await rewriteCanvasFileRefsOnRename(ports.vault, activity, state, ports.now(), from, to, (canvasPath) => looked.drafts?.byPath.has(canvasPath) === true);
+  const thereAlgo = hashAlgorithmOfOid(there.sha);
+  await rewriteCanvasFileRefsOnRename(ports.vault, activity, state, ports.now(), from, to, (canvasPath) => looked.drafts?.byPath.has(canvasPath) === true, thereAlgo);
   const holdsDraft = stripBom(toLf(nextText)) === stripBom(toLf(there.text));
-  input.onRenamed(from, to, there.sha, holdsDraft ? gitBlobShaOfText(nextText) : undefined, draft);
+  input.onRenamed(from, to, there.sha, holdsDraft ? gitBlobShaOfText(nextText, thereAlgo) : undefined, draft);
   state.save();
   ports.lookAgain();
 }
@@ -259,9 +260,10 @@ export async function runSettleDraftNow(input: {
     }
     const entry = looked.files.get(path);
     if (isFreshLocalUntitled(path, entry)) return;
+    const algo = hashAlgorithmOfOid(there.sha);
     if (stripBom(toLf(mine)) === stripBom(toLf(there.text))) {
       resolvedChoice = { text: mine, base: there.text };
-      input.agreeDraft(path, entry, { sent: there.sha, to: draftKey(draft), agreed: gitBlobShaOfText(mine) });
+      input.agreeDraft(path, entry, { sent: there.sha, to: draftKey(draft), agreed: gitBlobShaOfText(mine, algo) });
       input.clearConflict(path);
       input.onResolved?.(path);
       ports.notify(CHOOSE_MATCHED);
@@ -271,7 +273,7 @@ export async function runSettleDraftNow(input: {
     const base = await input.readBase(path, doc, entry, draft);
     if (!input.isCurrent()) return;
     const merged = mergeFile(path, base === null ? null : stripBom(toLf(base)), stripBom(toLf(mine)), stripBom(toLf(there.text)), new Budget(400));
-    const mineSha = gitBlobShaOfText(mine);
+    const mineSha = gitBlobShaOfText(mine, algo);
     const clean = input.isRemoteRoom(path, mineSha) || (entry !== undefined && mineSha === entry.sha && isClean({ sha: entry.sha, ...(agreedOf(entry) !== undefined ? { agreed: agreedOf(entry)! } : {}), unchanged: unchangedHere(entry) }));
     let chosen: string | null;
     if (clean) chosen = there.text;
@@ -286,7 +288,7 @@ export async function runSettleDraftNow(input: {
     if (!wrote.ok) return;
     const holdsDraft = stripBom(toLf(wrote.text)) === stripBom(toLf(there.text));
     resolvedChoice = { text: wrote.text, base: holdsDraft ? wrote.text : base };
-    input.agreeDraft(path, entry, { sent: there.sha, to: draftKey(draft), ...(holdsDraft ? { agreed: gitBlobShaOfText(wrote.text) } : {}) });
+    input.agreeDraft(path, entry, { sent: there.sha, to: draftKey(draft), ...(holdsDraft ? { agreed: gitBlobShaOfText(wrote.text, algo) } : {}) });
     input.clearConflict(path);
     input.onResolved?.(path);
     ports.lookAgain();
@@ -318,10 +320,10 @@ export async function runDraftTake(input: {
   const there = await input.readDraft(path, doc, draft);
   if (there === null) return false;
   const mine = input.knownMine ?? (await ports.vault.read(path));
-  if (mine === null || gitBlobShaOfText(mine) !== entry.sha) return false;
+  if (mine === null || gitBlobShaOfText(mine, hashAlgorithmOfOid(entry.sha)) !== entry.sha) return false;
   const wrote = await input.writeText(path, mine, there.text);
   if (!wrote.ok) return false;
-  input.agreeDraft(path, entry, { sent: there.sha, to: draftKey(draft), agreed: gitBlobShaOfText(wrote.text) });
+  input.agreeDraft(path, entry, { sent: there.sha, to: draftKey(draft), agreed: gitBlobShaOfText(wrote.text, hashAlgorithmOfOid(there.sha)) });
   input.settled(path);
   input.clearConflict(path);
   input.onResolved?.(path);
@@ -349,10 +351,11 @@ export async function runDraftCreate(input: {
   const { path, doc, draft, ports, activity, state } = input;
   const there = await input.readDraft(path, doc, draft);
   if (there === null) return false;
+  const algo = hashAlgorithmOfOid(there.sha);
   const made = await activity.during(
     [path],
     () => ports.vault.create(path, there.text, input.permit),
-    (outcome) => (outcome === "created" ? { [path]: gitBlobShaOfText(there.text) } : null),
+    (outcome) => (outcome === "created" ? { [path]: gitBlobShaOfText(there.text, algo) } : null),
   );
   if (made !== "created") {
     activity.notWritten(path);
@@ -365,7 +368,7 @@ export async function runDraftCreate(input: {
   }
   input.caseIndex.add(path);
   state.data.committed.push(changeKey({ kind: "new", path }));
-  input.awaiting.set(path, { sent: there.sha, to: draftKey(draft), agreed: gitBlobShaOfText(there.text) });
+  input.awaiting.set(path, { sent: there.sha, to: draftKey(draft), agreed: gitBlobShaOfText(there.text, algo) });
   input.settled(path);
   await input.created();
   await input.attachments(path, doc, draft, true, there.text);
@@ -403,7 +406,7 @@ export async function runDraftMergeOrClassify(input: {
   const there = await input.readDraft(path, doc, draft);
   if (there === null) return false;
   const mine = input.knownMine ?? (await ports.vault.read(path));
-  if (!input.isCurrent() || mine === null || gitBlobShaOfText(mine) !== entry.sha) return false;
+  if (!input.isCurrent() || mine === null || gitBlobShaOfText(mine, hashAlgorithmOfOid(entry.sha)) !== entry.sha) return false;
   const resolved = await input.resolveBase(path, doc, entry, draft, true);
   if (!input.isCurrent()) return false;
   if (resolved.kind === "transient") {
@@ -462,11 +465,12 @@ export async function runDraftMergeOrClassify(input: {
   }
   const wrote = await input.writeText(path, mine, merged.text);
   if (!wrote.ok) return false;
+  const algo = hashAlgorithmOfOid(there.sha);
   if (levelledMain !== null) {
     ports.recordBase(path, doc, toLf(levelledMain), levelledMain);
-    ports.rebase(path, gitBlobShaOfText(levelledMain));
+    ports.rebase(path, gitBlobShaOfText(levelledMain, algo));
   }
-  const nextSha = gitBlobShaOfText(wrote.text);
+  const nextSha = gitBlobShaOfText(wrote.text, algo);
   const holdsDraft = stripBom(toLf(wrote.text)) === stripBom(toLf(there.text));
   const clearGithub = holds.editHoldReason(path) === "github";
   input.agreeDraft(path, entry, { sent: there.sha, to: draftKey(draft), ...(holdsDraft ? { agreed: nextSha } : {}) });
@@ -529,7 +533,7 @@ export async function runDraftEnd(input: {
     return false;
   }
   const mine = await ports.vault.read(path);
-  if (mine === null || (!choose && gitBlobShaOfText(mine) !== entry.sha)) {
+  if (mine === null || (!choose && gitBlobShaOfText(mine, hashAlgorithmOfOid(entry.sha)) !== entry.sha)) {
     if (choose && mine === null) ports.notify(CHOOSE_UNREADABLE);
     return false;
   }
@@ -558,7 +562,7 @@ export async function runDraftEnd(input: {
   input.endedMemo.delete(path);
   state.save();
   const alreadyDeleted = input.isLiveDeleted?.(path) === true;
-  const nextSha = gitBlobShaOfText(wrote.text);
+  const nextSha = gitBlobShaOfText(wrote.text, hashAlgorithmOfOid(main.sha));
   if (nextSha === main.sha || stripBom(toLf(wrote.text)) === stripBom(toLf(main.text))) {
     if (input.holds.isEditHeld(path, entry.sha)) input.holds.clearEditHold(path);
   } else if (kind === "end-own" && discarded && !alreadyDeleted) {

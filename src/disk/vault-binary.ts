@@ -1,6 +1,14 @@
 import { type App, type DataAdapter, requireApiVersion } from "obsidian";
 import { attachmentMove } from "../changes/attachment-memory";
-import { gitBlobSha, gitBlobShaOfStream, readStreamBounded, StreamingSha1 } from "../changes/blob-sha";
+import {
+  gitBlobSha,
+  gitBlobShaOfStream,
+  type HashAlgorithm,
+  hashAlgorithmOfOid,
+  readStreamBounded,
+  StreamingSha1,
+  StreamingSha256,
+} from "../changes/blob-sha";
 import { isVaultTarget } from "../mapping";
 import { MAX_ATTACHMENT_BYTES } from "../shared/review-flow";
 import { guardedBinaryCreate, hasVaultCaseCollision } from "./guarded-vault";
@@ -17,8 +25,14 @@ export type StreamReplaceResult = { outcome: "replaced"; sha: string } | { outco
 
 export type CommitScope = <T>(run: () => Promise<T>) => Promise<T>;
 
+type HashAlgorithmSource = HashAlgorithm | (() => HashAlgorithm);
+
+const resolveHashAlgorithm = (source?: HashAlgorithmSource, fallback: HashAlgorithm = "sha1"): HashAlgorithm =>
+  typeof source === "function" ? source() : (source ?? fallback);
+
 export interface StreamingVaultPorts {
   configDir?: string;
+  hashAlgorithm?: HashAlgorithmSource;
   exists(path: string): Promise<boolean> | boolean;
   ensureFolder(path: string): Promise<void>;
   writeBinary(path: string, data: ArrayBuffer): Promise<void>;
@@ -27,8 +41,8 @@ export interface StreamingVaultPorts {
   remove(path: string): Promise<void>;
   createBinary(path: string, data: ArrayBuffer): Promise<"created" | "exists" | "failed">;
   modifyBinary(path: string, data: ArrayBuffer): Promise<boolean>;
-  hashExisting(path: string): Promise<string | null>;
-  hashPath(path: string, size: number): Promise<string>;
+  hashExisting(path: string, algo?: HashAlgorithm): Promise<string | null>;
+  hashPath(path: string, size: number, algo?: HashAlgorithm): Promise<string>;
   randomHex?: () => string;
 }
 
@@ -59,6 +73,7 @@ async function streamToTempFile(
   stream: ReadableStream<Uint8Array>,
   expectedSize?: number,
   maxBytes = MAX_ATTACHMENT_BYTES,
+  algo: HashAlgorithm = resolveHashAlgorithm(ports.hashAlgorithm),
 ): Promise<StagedTemp> {
   if (expectedSize !== undefined && (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || expectedSize > maxBytes)) {
     await stream.cancel().catch(() => undefined);
@@ -66,7 +81,10 @@ async function streamToTempFile(
   }
   const tmp = hiddenSibling(targetPath, "specgit-tmp", (ports.randomHex ?? defaultRandomHex)());
   const reader = stream.getReader();
-  const hasher = expectedSize !== undefined ? new StreamingSha1().update(new TextEncoder().encode(`blob ${expectedSize}\0`)) : null;
+  const hasher =
+    expectedSize !== undefined
+      ? (algo === "sha256" ? new StreamingSha256() : new StreamingSha1()).update(new TextEncoder().encode(`blob ${expectedSize}\0`))
+      : null;
   const pending: Uint8Array[] = [];
   let pendingBytes = 0;
   let written = 0;
@@ -143,7 +161,7 @@ async function streamToTempFile(
       await ports.writeBinary(tmp, new ArrayBuffer(0));
       createdTmp = true;
     }
-    const sha = hasher !== null ? hasher.digestHex() : await ports.hashPath(tmp, written);
+    const sha = hasher !== null ? hasher.digestHex() : await ports.hashPath(tmp, written, algo);
     return { ok: true, tmp, sha, written };
   } catch {
     await ports.remove(tmp).catch(() => undefined);
@@ -170,15 +188,16 @@ export async function createBinaryFromStream(
     await stream.cancel().catch(() => undefined);
     return { status: "exists" };
   }
+  const algo = resolveHashAlgorithm(ports.hashAlgorithm);
   if (!ports.appendBinary) {
     const got = await readStreamBounded(stream, maxBytes, size);
     if (!got.ok) return { status: got.outage ? "outage" : "failed" };
-    const sha = await gitBlobSha(got.bytes);
+    const sha = await gitBlobSha(got.bytes, algo);
     if (await ports.exists(path)) return { status: "exists" };
     const status = await commit(() => ports.createBinary(path, got.bytes));
     return status === "created" ? { status: "created", sha } : { status };
   }
-  const staged = await streamToTempFile(ports, path, stream, size, maxBytes);
+  const staged = await streamToTempFile(ports, path, stream, size, maxBytes, algo);
   if (!staged.ok) return { status: staged.outage ? "outage" : "failed" };
   let moved = false;
   try {
@@ -208,25 +227,26 @@ export async function replaceBinaryFromStream(
     await stream.cancel().catch(() => undefined);
     return { outcome: "skipped" };
   }
+  const algo = resolveHashAlgorithm(ports.hashAlgorithm, hashAlgorithmOfOid(options.vaultSha));
   if (!ports.appendBinary) {
     const got = await readStreamBounded(stream, maxBytes, options.size);
     if (!got.ok) return { outcome: got.outage ? "outage" : "skipped" };
-    const draftSha = await gitBlobSha(got.bytes);
+    const draftSha = await gitBlobSha(got.bytes, algo);
     const move = attachmentMove(options.vaultSha, options.agreed, draftSha);
     if (move === "same") return { outcome: "same", sha: draftSha };
     if (move === "both") return { outcome: "both" };
-    const currentSha = await ports.hashExisting(path);
+    const currentSha = await ports.hashExisting(path, algo);
     if (currentSha === null || currentSha !== options.vaultSha) return { outcome: "skipped" };
     return (await commit(() => ports.modifyBinary(path, got.bytes))) ? { outcome: "replaced", sha: draftSha } : { outcome: "skipped" };
   }
-  const staged = await streamToTempFile(ports, path, stream, options.size, maxBytes);
+  const staged = await streamToTempFile(ports, path, stream, options.size, maxBytes, algo);
   if (!staged.ok) return { outcome: staged.outage ? "outage" : "skipped" };
   let moved = false;
   try {
     const move = attachmentMove(options.vaultSha, options.agreed, staged.sha);
     if (move === "same") return { outcome: "same", sha: staged.sha };
     if (move === "both") return { outcome: "both" };
-    const currentSha = await ports.hashExisting(path);
+    const currentSha = await ports.hashExisting(path, algo);
     if (currentSha === null || currentSha !== options.vaultSha) return { outcome: "skipped" };
     return await commit(async () => {
       try {
@@ -261,20 +281,21 @@ async function streamHashResource(
   fallbackRead: () => Promise<ArrayBuffer>,
   fetchFn: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> = (input, init) => window.fetch(input, init),
   allowLargeFallback = true,
+  algo: HashAlgorithm = "sha1",
 ): Promise<string | null> {
   if (size > STREAM_HASH_THRESHOLD) {
     const url = adapter?.getResourcePath?.(path);
     if (url) {
       try {
         const res = await fetchFn(url);
-        if (res.ok && res.body) return await gitBlobShaOfStream(size, res.body);
+        if (res.ok && res.body) return await gitBlobShaOfStream(size, res.body, algo);
         await res.body?.cancel().catch(() => undefined);
       } catch {
         if (!allowLargeFallback) return null;
       }
     }
   }
-  return gitBlobSha(await fallbackRead());
+  return gitBlobSha(await fallbackRead(), algo);
 }
 
 export async function readVaultBinaryBlob(
@@ -305,6 +326,7 @@ export async function hashVaultBinary(
   path: string,
   size: number,
   fetchFn: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> = (input, init) => window.fetch(input, init),
+  algo: HashAlgorithm = "sha1",
 ): Promise<string> {
   const adapter = app.vault.adapter as DataAdapter | undefined;
   const sha = await streamHashResource(
@@ -317,18 +339,21 @@ export async function hashVaultBinary(
       return app.vault.readBinary(file);
     },
     fetchFn,
+    true,
+    algo,
   );
   if (sha === null) throw new Error("gone");
   return sha;
 }
 
-function obsidianStreamingPorts(app: App): StreamingVaultPorts {
+function obsidianStreamingPorts(app: App, hashAlgorithm?: HashAlgorithmSource): StreamingVaultPorts {
   const { vault } = app;
   const adapter = vault.adapter as DataAdapter | undefined;
   const canAppend = requireApiVersion("1.12.3") && adapter !== undefined && typeof adapter.appendBinary === "function";
   const binaryCreate = guardedBinaryCreate(app);
   return {
     configDir: configDirOf(app),
+    ...(hashAlgorithm === undefined ? {} : { hashAlgorithm }),
     exists: async (path) => {
       if (vault.getAbstractFileByPath(path) !== null) return true;
       if (hasVaultCaseCollision(vault, path)) return true;
@@ -359,7 +384,7 @@ function obsidianStreamingPorts(app: App): StreamingVaultPorts {
       await vault.modifyBinary(file, data);
       return true;
     },
-    hashExisting: async (path) => {
+    hashExisting: async (path, algo) => {
       try {
         const hasStat = adapter !== undefined && typeof adapter.stat === "function";
         const liveStat = hasStat ? await adapter.stat(path) : null;
@@ -377,21 +402,33 @@ function obsidianStreamingPorts(app: App): StreamingVaultPorts {
           },
           undefined,
           false,
+          algo ?? resolveHashAlgorithm(hashAlgorithm),
         );
       } catch {
         return null;
       }
     },
-    hashPath: async (path, size) => {
-      const sha = await streamHashResource(adapter, path, size, () => adapter!.readBinary(path));
+    hashPath: async (path, size, algo) => {
+      const sha = await streamHashResource(
+        adapter,
+        path,
+        size,
+        () => adapter!.readBinary(path),
+        undefined,
+        true,
+        algo ?? resolveHashAlgorithm(hashAlgorithm),
+      );
       if (sha === null) throw new Error("gone");
       return sha;
     },
   };
 }
 
-export function guardedBinaryCreateStream(app: App): (path: string, stream: ReadableStream<Uint8Array>, size?: number, commit?: CommitScope) => Promise<StreamCreateResult> {
-  const ports = obsidianStreamingPorts(app);
+export function guardedBinaryCreateStream(
+  app: App,
+  hashAlgorithm?: HashAlgorithmSource,
+): (path: string, stream: ReadableStream<Uint8Array>, size?: number, commit?: CommitScope) => Promise<StreamCreateResult> {
+  const ports = obsidianStreamingPorts(app, hashAlgorithm);
   return async (path, stream, size, commit) => {
     if (!isVaultTarget(path, configDirOf(app))) {
       await stream.cancel().catch(() => undefined);
@@ -403,8 +440,9 @@ export function guardedBinaryCreateStream(app: App): (path: string, stream: Read
 
 export function replaceAttachmentStream(
   app: App,
+  hashAlgorithm?: HashAlgorithmSource,
 ): (path: string, stream: ReadableStream<Uint8Array>, options: { agreed: string; vaultSha: string; size?: number }, commit?: CommitScope) => Promise<StreamReplaceResult> {
-  const ports = obsidianStreamingPorts(app);
+  const ports = obsidianStreamingPorts(app, hashAlgorithm);
   return async (path, stream, options, commit) => {
     if (!isVaultTarget(path, configDirOf(app))) {
       await stream.cancel().catch(() => undefined);

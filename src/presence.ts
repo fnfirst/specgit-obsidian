@@ -1,6 +1,6 @@
 import type { Awareness } from "y-protocols/awareness";
 import { ACTOR_FIELD, BRIDGE_FIELD, LOGIN_FIELD, OBSIDIAN_ACTOR } from "./protocol";
-import { agentPresenceOf, drawableAvatar, faceInitials, nameInObsidian, type OwnPlaces, ownPlaces, type RoomPerson, roomPerson } from "./shared/review-flow";
+import { actorMayLeadSaves, agentPresenceOf, drawableAvatar, faceInitials, nameInObsidian, type OwnPlaces, ownPlaces, type RoomPerson, roomPerson } from "./shared/review-flow";
 
 export interface Identity {
   name: string;
@@ -33,6 +33,14 @@ export function publishIdentity(awareness: Awareness, identity: Identity): void 
 const fieldOf = (state: unknown, field: string): unknown => (typeof state === "object" && state !== null ? Reflect.get(state, field) : undefined);
 
 export const isAgentState = (state: unknown): boolean => fieldOf(fieldOf(state, ACTOR_FIELD), "kind") === "agent";
+
+export function anotherMayLeadSaves(awareness: Awareness): boolean {
+  for (const [client, state] of awareness.getStates()) {
+    if (client === awareness.clientID || fieldOf(state, BRIDGE_FIELD) !== undefined) continue;
+    if (actorMayLeadSaves(fieldOf(state, ACTOR_FIELD))) return true;
+  }
+  return false;
+}
 
 export function othersIn(awareness: Awareness): number {
   return othersOf(awareness).size;

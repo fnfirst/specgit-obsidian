@@ -1,5 +1,5 @@
 import { type Bearer, withBearer } from "../auth/bearer";
-import { GIT_PROVIDER, NOTE_BRANCH, normalizeServer, VERSION_HEADER } from "../auth/config";
+import { GIT_PROVIDER, HASH_ALGORITHMS_HEADER, NOTE_BRANCH, normalizeServer, SUPPORTED_HASH_ALGORITHMS, VERSION_HEADER } from "../auth/config";
 import { NETWORK_MESSAGE, SIGNED_OUT_MESSAGE } from "../auth/errors";
 import { jsonObject, type Transport } from "../auth/transport";
 import type { DocumentRef } from "../mapping";
@@ -53,7 +53,11 @@ export class CommentsApi implements CommentsPort {
         this.options.transport({
           url: `${this.server}${path}`,
           method: init.method,
-          headers: { Authorization: `Bearer ${token}`, [VERSION_HEADER]: this.options.version },
+          headers: {
+            Authorization: `Bearer ${token}`,
+            [VERSION_HEADER]: this.options.version,
+            [HASH_ALGORITHMS_HEADER]: SUPPORTED_HASH_ALGORITHMS,
+          },
           ...(init.body === undefined ? {} : { contentType: "application/json", body: JSON.stringify(init.body) }),
         }),
       );

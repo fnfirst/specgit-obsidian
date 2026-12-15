@@ -1,3 +1,4 @@
+import type { HashAlgorithm } from "../changes/blob-sha";
 import { roomShas } from "./room-writes";
 import type { StayState } from "./state";
 
@@ -6,7 +7,7 @@ export const OWN_PINNED_PER_NOTE = 16;
 
 const PIN_PREFIX = "!";
 
-const revOfText = (text: string): string => roomShas(text).join("|");
+const revOfText = (text: string, algo: HashAlgorithm): string => roomShas(text, algo).join("|");
 
 const isPinned = (item: string): boolean => item.startsWith(PIN_PREFIX);
 
@@ -22,6 +23,7 @@ export class OwnBlobs {
   constructor(
     private readonly state: StayState,
     private readonly onChange: () => void,
+    private readonly hashAlgorithm: () => HashAlgorithm = () => state.data.hashAlgorithm ?? "sha1",
   ) {}
 
   stop(): void {
@@ -44,7 +46,7 @@ export class OwnBlobs {
   }
 
   recordText(path: string, text: string, currentBase?: string | null): void {
-    const rev = revOfText(text);
+    const rev = revOfText(text, this.hashAlgorithm());
     if (currentBase !== undefined && currentBase !== null && revMatches(rev, currentBase)) return;
     this.append(path, rev, false);
   }
@@ -53,7 +55,7 @@ export class OwnBlobs {
     const map = this.state.data.ownBlobs;
     const list = map?.[path];
     if (!map || !list) return;
-    const rev = revOfText(text);
+    const rev = revOfText(text, this.hashAlgorithm());
     let existing = -1;
     for (let i = list.length - 1; i >= 0; i--) {
       if (revOverlaps(stripPin(list[i]!), rev)) {

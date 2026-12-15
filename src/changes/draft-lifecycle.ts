@@ -1,6 +1,6 @@
 import { isGroupBranch } from "../shared/review-flow";
 import { reviewIsOpen, type ReviewStatus } from "../review/review-api";
-import { gitBlobShaOfText } from "./blob-sha";
+import { gitBlobShaOfText, hashAlgorithmOfOid, isGitOid } from "./blob-sha";
 import { type ActiveDraftLifecycle, type DoomedDraftInfo, type DoomedDraftRef, RETIRED_DRAFT_TTL_MS } from "./draft-lifecycle-store";
 import type { FlowDeps } from "./flow-deps";
 import { isAnotherAuthor } from "./review-owner";
@@ -404,7 +404,7 @@ export async function closeOneDoomedDraft(
         const rawBlob = deps.model.rawDraftBlobFor(path, statusPrNum);
         if (rawBlob !== null && rawBlob !== activeInfo.doomed.sha) {
           const diskText = await deps.readText(path);
-          if (diskText !== null && gitBlobShaOfText(diskText) === rawBlob) prHoldsRecreatedDisk = true;
+          if (diskText !== null && gitBlobShaOfText(diskText, hashAlgorithmOfOid(rawBlob)) === rawBlob) prHoldsRecreatedDisk = true;
         }
       }
       if (sentMatchesPr || sentDiffersFromDoomed || prHoldsRecreatedDisk) {
@@ -492,6 +492,6 @@ export async function closeOneDoomedDraft(
     if (!existsNow) deps.model.settledDelete(path);
   }
   const tipSha = closed.ok ? closed.body.closedHeadSha : undefined;
-  const closedReview = expectPr !== undefined && typeof tipSha === "string" && /^[0-9a-f]{40}$/.test(tipSha) ? { prNumber: expectPr, reviewBranch: status.reviewBranch, tipSha } : null;
+  const closedReview = expectPr !== undefined && typeof tipSha === "string" && isGitOid(tipSha) ? { prNumber: expectPr, reviewBranch: status.reviewBranch, tipSha } : null;
   return { outcome: "done", closed: closed.ok, ...(closedReview ? { closedReview } : {}) };
 }

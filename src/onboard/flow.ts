@@ -1,4 +1,5 @@
 import type { ApiAnswer } from "../api";
+import { type HashAlgorithm, hashAlgorithmOfOid, isGitOid, parseHashAlgorithm } from "../changes/blob-sha";
 import { isRepoName } from "../mapping";
 import { type PauseCause, VAULT_MAX_FILES, VAULT_MAX_TOTAL_BYTES, type VaultNextStep } from "../shared/review-flow";
 import { type VaultPlan, safeRepoName } from "./plan";
@@ -83,6 +84,7 @@ export interface UploadControl {
   progress(state: UploadProgress): void;
   isCurrent(): boolean;
   expectPrivate?: boolean;
+  hashAlgorithm?: HashAlgorithm;
 }
 
 export interface OnboardDeps {
@@ -93,7 +95,7 @@ export interface OnboardDeps {
   call(action: string, body: Record<string, unknown>): Promise<ApiAnswer>;
   plan(): Promise<VaultPlan>;
   upload(repo: string, control: UploadControl): Promise<void>;
-  record: { read(): UploadRecord | null; write(repo: string, isPrivate?: boolean): void; markUploaded(): void; clear(): void };
+  record: { read(): UploadRecord | null; write(repo: string, isPrivate?: boolean, hashAlgorithm?: HashAlgorithm): void; markUploaded(): void; clear(): void };
   openUrl(url: string): void;
   onFront(listener: () => void): () => void;
   wait(ms: number): Promise<void>;
@@ -122,7 +124,7 @@ interface Session {
   problem: string | null;
   view: OnboardView | null;
   windowOpen: boolean;
-  upload: { repo: string; counts: { kind: "reading" | "uploading"; done: number; total: number } | null; waiting: "slow" | "offline" | null; slowBy?: PauseCause } | null;
+  upload: { repo: string; counts: { kind: "reading" | "uploading"; done: number; total: number } | null; waiting: "slow" | "offline" | null; slowBy?: PauseCause; hashAlgorithm?: HashAlgorithm } | null;
   stopRequested: boolean;
   notice: { set(message: string): void; hide(): void } | null;
   watching: object | null;
@@ -199,7 +201,7 @@ export class VaultOnboarding {
       s.upload = { repo: record.repo, counts: null, waiting: null };
       return void this.link(s, record.repo);
     }
-    this.beginUpload(s, record.repo);
+    this.beginUpload(s, record.repo, record.hashAlgorithm);
   }
 
   bringForward(): void {
@@ -312,7 +314,7 @@ export class VaultOnboarding {
         const { upload, view } = s;
         if (!upload || view?.step !== "problem") return;
         if (view.why === "link") void this.link(s, upload.repo);
-        else this.beginUpload(s, upload.repo);
+        else this.beginUpload(s, upload.repo, upload.hashAlgorithm);
       }),
       openOnGitHub: live(() => {
         if (s.upload) this.deps.openUrl(`https://github.com/${s.upload.repo}`);
@@ -428,8 +430,10 @@ export class VaultOnboarding {
     if (ok) {
       s.private = false;
       s.confirmedPublic = repo;
-      this.deps.record.write(repo, false);
-      this.beginUpload(s, repo);
+      const algo = s.upload?.hashAlgorithm;
+      if (algo === undefined) this.deps.record.write(repo, false);
+      else this.deps.record.write(repo, false, algo);
+      this.beginUpload(s, repo, algo);
       return;
     }
     this.deps.record.clear();
@@ -462,13 +466,17 @@ export class VaultOnboarding {
   private async create(s: Session): Promise<void> {
     const { name } = s;
     this.show(s, { step: "creating", name });
-    const answer = await this.ask("create", { name, private: s.private });
+    const answer = await this.ask("create", { name, private: s.private, hashAlgorithm: "sha256" });
     const made = answer?.status === 200 && typeof answer.body?.repo === "string" && isRepoName(answer.body.repo) ? answer.body.repo : null;
-    if (made !== null) this.deps.record.write(made, s.private);
+    const hashAlgorithm = parseHashAlgorithm(answer?.body?.hashAlgorithm);
+    if (made !== null) {
+      if (hashAlgorithm === undefined) this.deps.record.write(made, s.private);
+      else this.deps.record.write(made, s.private, hashAlgorithm);
+    }
     if (s.ended) return;
     if (made !== null) {
       s.refused = false;
-      return this.beginUpload(s, made);
+      return this.beginUpload(s, made, hashAlgorithm);
     }
     if (answer?.code === "name_taken") return this.back(s, nameTaken(name));
     if (answer?.code === "bad_name") return this.back(s, BAD_NAME);
@@ -524,8 +532,11 @@ export class VaultOnboarding {
           return true;
         }
         if (answer.status === 200) {
-          this.deps.record.write(repo, s.private);
-          this.beginUpload(s, repo);
+          const workHead = typeof answer.body?.workHead === "string" ? answer.body.workHead : "";
+          const hashAlgorithm = parseHashAlgorithm(answer.body?.hashAlgorithm) ?? (isGitOid(workHead) ? hashAlgorithmOfOid(workHead) : undefined);
+          if (hashAlgorithm === undefined) this.deps.record.write(repo, s.private);
+          else this.deps.record.write(repo, s.private, hashAlgorithm);
+          this.beginUpload(s, repo, hashAlgorithm);
           return true;
         }
         if (answer.code !== "not_empty") return false;
@@ -579,12 +590,17 @@ export class VaultOnboarding {
     return underWay(kind, done, total);
   }
 
-  private beginUpload(s: Session, repo: string): void {
-    s.upload = { repo, counts: null, waiting: null };
+  private beginUpload(s: Session, repo: string, hashAlgorithm?: HashAlgorithm): void {
+    s.upload = { repo, counts: null, waiting: null, ...(hashAlgorithm === undefined ? {} : { hashAlgorithm }) };
     s.watching = null;
     this.show(s, this.uploadView(s));
     this.emit();
-    void this.deps.upload(repo, { progress: (state) => this.progressed(s, state), isCurrent: () => !s.ended && !s.stopRequested && !this.unloaded, expectPrivate: s.private });
+    void this.deps.upload(repo, {
+      progress: (state) => this.progressed(s, state),
+      isCurrent: () => !s.ended && !s.stopRequested && !this.unloaded,
+      expectPrivate: s.private,
+      ...(hashAlgorithm === undefined ? {} : { hashAlgorithm }),
+    });
   }
 
   private hide(s: Session): void {

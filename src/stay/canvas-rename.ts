@@ -1,4 +1,4 @@
-import { gitBlobShaOfText } from "../changes/blob-sha";
+import { gitBlobShaOfText, type HashAlgorithm } from "../changes/blob-sha";
 import type { GuardedVault } from "../disk/guarded-vault";
 import { hasBom, stripBom, withBomAndEol } from "../disk/line-endings";
 import { isHiddenPath } from "../mapping";
@@ -286,6 +286,7 @@ export async function rewriteCanvasFileRefsOnRename(
   from: string,
   to: string,
   skipPath?: (path: string) => boolean,
+  algo: HashAlgorithm = state.data.hashAlgorithm ?? "sha1",
 ): Promise<number> {
   if (from === to) return 0;
   const entries = vault.loadedEntries?.() ?? [];
@@ -305,7 +306,7 @@ export async function rewriteCanvasFileRefsOnRename(
       activity.notWritten(entry.path);
       continue;
     }
-    (state.data.typed ??= {})[entry.path] = { sha: gitBlobShaOfText(writtenText), at: now };
+    (state.data.typed ??= {})[entry.path] = { sha: gitBlobShaOfText(writtenText, algo), at: now };
     updated++;
   }
   return updated;

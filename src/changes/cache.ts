@@ -1,7 +1,7 @@
 import type { LocalState } from "../disk/bases";
 import { stripBom, toLf } from "../disk/line-endings";
 import { hashText } from "../hash";
-import { gitBlobSha, gitBlobShaOfText } from "./blob-sha";
+import { gitBlobSha, gitBlobShaOfText, type HashAlgorithm, hashAlgorithmOfOid, isGitOid, isOidForAlgorithm, parseHashAlgorithm } from "./blob-sha";
 import {
   DraftLifecycleStore,
   DraftTextSnapshots,
@@ -91,7 +91,25 @@ export const clearSent = (entry: CacheEntry): void => {
   delete entry.sentAt;
 };
 
-const normalizedLfSha = (bytes: ArrayBuffer, sha: string): string | undefined => {
+const isMismatchedOid = (value: string, algo: HashAlgorithm): boolean => isGitOid(value) && !isOidForAlgorithm(value, algo);
+
+const sanitizeEntryForAlgorithm = (entry: CacheEntry, algo: HashAlgorithm): CacheEntry | null => {
+  if (isMismatchedOid(entry.sha, algo)) return null;
+  const next: CacheEntry = { ...entry };
+  if (next.lfSha !== undefined && isMismatchedOid(next.lfSha, algo)) delete next.lfSha;
+  if (next.base !== null && isMismatchedOid(next.base, algo)) next.base = null;
+  if (next.sent !== undefined && isMismatchedOid(next.sent, algo)) clearSent(next);
+  if (next.agreed !== undefined && isMismatchedOid(next.agreed, algo)) delete next.agreed;
+  if (next.sentCommit !== undefined && isMismatchedOid(next.sentCommit, algo)) delete next.sentCommit;
+  if (next.same !== undefined && isMismatchedOid(next.same, algo)) {
+    delete next.same;
+    delete next.sameBy;
+  }
+  if (next.differs !== undefined && isMismatchedOid(next.differs, algo)) delete next.differs;
+  return next;
+};
+
+const normalizedLfSha = (bytes: ArrayBuffer, sha: string, algo: HashAlgorithm = "sha1"): string | undefined => {
   const view = new Uint8Array(bytes);
   const hasBom = view.length >= 3 && view[0] === 0xef && view[1] === 0xbb && view[2] === 0xbf;
   let hasCr = false;
@@ -99,7 +117,7 @@ const normalizedLfSha = (bytes: ArrayBuffer, sha: string): string | undefined =>
     for (let i = 0; i < view.length; i++) if (view[i] === 0x0d) { hasCr = true; break; }
   }
   if (!hasBom && !hasCr) return undefined;
-  const lfSha = gitBlobShaOfText(stripBom(toLf(utf8Decoder.decode(view))));
+  const lfSha = gitBlobShaOfText(stripBom(toLf(utf8Decoder.decode(view))), algo);
   return lfSha !== sha ? lfSha : undefined;
 };
 
@@ -140,6 +158,7 @@ export class FileCache {
   private pendingSave: (() => void) | null = null;
 
   private readonly key: string;
+  private algo: HashAlgorithm;
 
   constructor(
     place: string,
@@ -148,38 +167,109 @@ export class FileCache {
     private readonly schedule: SaveScheduler = defaultSchedule,
     private readonly debounceMs: number = CACHE_SAVE_DEBOUNCE_MS,
     repoIdentity?: string,
+    hashAlgorithm?: HashAlgorithm,
   ) {
     this.key = repoIdentity ? `${KEY_PREFIX}-${hashText(`${repoIdentity}\0${place}`)}` : `${KEY_PREFIX}-${hashText(place)}`;
+    this.algo = hashAlgorithm ?? "sha1";
     this.lifecycle = new DraftLifecycleStore(this.now);
-    this.load();
+    this.load(hashAlgorithm);
   }
 
-  private load(): void {
+  hashAlgorithm(): HashAlgorithm {
+    return this.algo;
+  }
+
+  setHashAlgorithm(next: HashAlgorithm): boolean {
+    if (this.algo === next) return false;
+    this.algo = next;
+    for (const [path, entry] of [...this.entries]) {
+      const clean = isOidForAlgorithm(entry.sha, next) ? sanitizeEntryForAlgorithm(entry, next) : null;
+      if (clean === null) this.entries.delete(path);
+      else this.entries.set(path, clean);
+    }
+    for (const [path, gone] of [...this.removed]) {
+      if (!isOidForAlgorithm(gone.sha, next)) {
+        this.removed.delete(path);
+        continue;
+      }
+      const nextBase = gone.base !== null && isMismatchedOid(gone.base, next) ? null : gone.base;
+      const nextSent = gone.sent !== undefined && isMismatchedOid(gone.sent, next) ? undefined : gone.sent;
+      if (nextBase !== gone.base || nextSent !== gone.sent) {
+        const { sent: _sent, ...rest } = gone;
+        this.removed.set(path, { ...rest, base: nextBase, ...(nextSent === undefined ? {} : { sent: nextSent }) });
+      }
+    }
+    for (const [path, sha] of [...this.foreign]) {
+      if (!isOidForAlgorithm(sha, next)) {
+        this.foreign.delete(path);
+        this.foreignFrom.delete(path);
+      }
+    }
+    for (const [path, copied] of [...this.copied]) {
+      if (!isOidForAlgorithm(copied.sha, next)) this.copied.delete(path);
+    }
+    this.dirty = true;
+    this.save();
+    return true;
+  }
+
+  private load(explicitAlgo?: HashAlgorithm): void {
     try {
       const stored = this.state.load(this.key);
       const record =
         typeof stored === "object" && stored !== null
-          ? (stored as { files?: unknown; removed?: unknown; foreign?: unknown; foreignFrom?: unknown; copied?: unknown; draftLifecycle?: unknown; draftRenames?: unknown; retiredDraftSources?: unknown; recentlyAbandonedDrafts?: unknown })
+          ? (stored as { hashAlgorithm?: unknown; files?: unknown; removed?: unknown; foreign?: unknown; foreignFrom?: unknown; copied?: unknown; draftLifecycle?: unknown; draftRenames?: unknown; retiredDraftSources?: unknown; recentlyAbandonedDrafts?: unknown })
           : {};
-      for (const [path, kept] of Object.entries((typeof record.copied === "object" && record.copied !== null ? record.copied : {}) as Record<string, unknown>)) {
-        if (Array.isArray(kept) && typeof kept[0] === "string" && typeof kept[1] === "number") this.copied.set(path, { sha: kept[0], at: kept[1] });
-      }
-      for (const [path, entry] of Object.entries((record.files ?? {}) as Record<string, unknown>)) if (isEntry(entry)) this.entries.set(path, entry);
-      for (const [path, sha] of Object.entries((typeof record.foreign === "object" && record.foreign !== null ? record.foreign : {}) as Record<string, unknown>)) if (typeof sha === "string") this.foreign.set(path, sha);
-      for (const [path, repo] of Object.entries((typeof record.foreignFrom === "object" && record.foreignFrom !== null ? record.foreignFrom : {}) as Record<string, unknown>)) if (typeof repo === "string" && repo !== "") this.foreignFrom.set(path, repo);
-      this.lifecycle.load(record.draftLifecycle, record, new Set(this.entries.keys()));
-      for (const gone of Array.isArray(record.removed) ? (record.removed as unknown[]) : []) {
-        const candidate = gone as Partial<Gone> | null;
-        if (candidate && typeof candidate.path === "string" && typeof candidate.sha === "string") {
-          this.removed.set(candidate.path, {
-            path: candidate.path,
-            sha: candidate.sha,
-            base: candidate.base ?? null,
-            ...(typeof candidate.sent === "string" && candidate.sent !== "" ? { sent: candidate.sent } : {}),
-            ...(candidate.localOnly === true ? { localOnly: true as const } : {}),
-          });
+      const storedAlgo = parseHashAlgorithm(record.hashAlgorithm);
+      if (explicitAlgo === undefined) {
+        if (storedAlgo !== undefined) {
+          this.algo = storedAlgo;
+        } else {
+          for (const entry of Object.values((record.files ?? {}) as Record<string, unknown>)) {
+            if (isEntry(entry) && isGitOid(entry.sha)) {
+              this.algo = hashAlgorithmOfOid(entry.sha);
+              break;
+            }
+          }
         }
       }
+      const algoMismatch = explicitAlgo !== undefined && storedAlgo !== undefined && storedAlgo !== this.algo;
+      if (!algoMismatch) {
+        for (const [path, kept] of Object.entries((typeof record.copied === "object" && record.copied !== null ? record.copied : {}) as Record<string, unknown>)) {
+          if (Array.isArray(kept) && typeof kept[0] === "string" && typeof kept[1] === "number" && !isMismatchedOid(kept[0], this.algo)) {
+            this.copied.set(path, { sha: kept[0], at: kept[1] });
+          }
+        }
+        for (const [path, entry] of Object.entries((record.files ?? {}) as Record<string, unknown>)) {
+          if (!isEntry(entry)) continue;
+          const clean = sanitizeEntryForAlgorithm(entry, this.algo);
+          if (clean !== null) this.entries.set(path, clean);
+        }
+        for (const [path, sha] of Object.entries((typeof record.foreign === "object" && record.foreign !== null ? record.foreign : {}) as Record<string, unknown>)) {
+          if (typeof sha === "string" && !isMismatchedOid(sha, this.algo)) this.foreign.set(path, sha);
+        }
+        for (const [path, repo] of Object.entries((typeof record.foreignFrom === "object" && record.foreignFrom !== null ? record.foreignFrom : {}) as Record<string, unknown>)) {
+          if (typeof repo === "string" && repo !== "" && this.foreign.has(path)) this.foreignFrom.set(path, repo);
+        }
+      }
+      this.lifecycle.load(record.draftLifecycle, record, new Set(this.entries.keys()));
+      if (!algoMismatch) {
+        for (const gone of Array.isArray(record.removed) ? (record.removed as unknown[]) : []) {
+          const candidate = gone as Partial<Gone> | null;
+          if (candidate && typeof candidate.path === "string" && typeof candidate.sha === "string" && !isMismatchedOid(candidate.sha, this.algo)) {
+            const base = typeof candidate.base === "string" && !isMismatchedOid(candidate.base, this.algo) ? candidate.base : null;
+            const sent = typeof candidate.sent === "string" && candidate.sent !== "" && !isMismatchedOid(candidate.sent, this.algo) ? candidate.sent : undefined;
+            this.removed.set(candidate.path, {
+              path: candidate.path,
+              sha: candidate.sha,
+              base,
+              ...(sent !== undefined ? { sent } : {}),
+              ...(candidate.localOnly === true ? { localOnly: true as const } : {}),
+            });
+          }
+        }
+      }
+      if (algoMismatch) this.dirty = true;
       capMap(this.foreign, MAX_FOREIGN);
       capMap(this.removed, MAX_REMOVED);
     } catch {
@@ -204,6 +294,7 @@ export class FileCache {
     try {
       const draftLifecycle = this.lifecycle.serialize();
       this.state.save(this.key, {
+        hashAlgorithm: this.algo,
         files: Object.fromEntries(this.entries),
         removed: [...this.removed.values()],
         ...(this.foreign.size > 0 ? { foreign: Object.fromEntries(this.foreign) } : {}),
@@ -278,6 +369,7 @@ export class FileCache {
     pause: () => Promise<void> = () => new Promise((resolve) => window.setTimeout(resolve, 0)),
     clock: () => number = () => performance.now(),
   ): Promise<Scanned> {
+    const algo = this.algo;
     const startGen = this.restoreGen;
     const scanDropped = new Set<string>();
     const scanRenamedTargets = new Set<string>();
@@ -288,7 +380,7 @@ export class FileCache {
       const stale: Listed[] = [];
       for (const file of listed) {
         const before = this.entries.get(file.path);
-        if (before && before.mtime === file.mtime && before.size === file.size && before.at - file.mtime > RACY_MS) next.set(file.path, before);
+        if (before && !isMismatchedOid(before.sha, algo) && before.mtime === file.mtime && before.size === file.size && before.at - file.mtime > RACY_MS) next.set(file.path, before);
         else stale.push(file);
       }
       let hashed = 0;
@@ -297,25 +389,25 @@ export class FileCache {
       const work = async (): Promise<void> => {
         while (at < stale.length) {
           const file = stale[at++]!;
-          if (scanDropped.has(file.path)) continue;
+          if (scanDropped.has(file.path) || this.algo !== algo) continue;
           let bytes: ArrayBuffer;
           try {
             bytes = await read(file.path);
           } catch {
             const before = this.entries.get(file.path);
-            if (before && !scanDropped.has(file.path)) next.set(file.path, before);
+            if (before && !isMismatchedOid(before.sha, algo) && !scanDropped.has(file.path)) next.set(file.path, before);
             continue;
           }
-          if (scanDropped.has(file.path)) continue;
-          const sha = await gitBlobSha(bytes);
-          if (scanDropped.has(file.path)) continue;
+          if (scanDropped.has(file.path) || this.algo !== algo) continue;
+          const sha = await gitBlobSha(bytes, algo);
+          if (scanDropped.has(file.path) || this.algo !== algo) continue;
           const before = this.entries.get(file.path);
           hashed++;
           const written = this.copied.get(file.path)?.sha;
           this.copied.delete(file.path);
           const base = before?.base ?? this.removed.get(file.path)?.base ?? (written === sha ? sha : null);
           if (base === null) this.snapshots.remember(file.path, utf8Decoder.decode(bytes));
-          const lfSha = normalizedLfSha(bytes, sha);
+          const lfSha = normalizedLfSha(bytes, sha, algo);
           next.set(file.path, withMeta({ mtime: file.mtime, size: file.size, sha, ...(lfSha !== undefined ? { lfSha } : {}), at: this.now() }, base, before));
           this.removed.delete(file.path);
           if (clock() - sliceStart >= SLICE_MS && at < stale.length) {
@@ -325,6 +417,7 @@ export class FileCache {
         }
       };
       await Promise.all(Array.from({ length: Math.min(SCAN_CONCURRENCY, stale.length) }, work));
+      if (this.algo !== algo) return { files: new Map(this.entries), gone: [], hashed: 0 };
       const present = new Set<string>();
       const files = new Map<string, CacheEntry>();
       for (const file of listed) {

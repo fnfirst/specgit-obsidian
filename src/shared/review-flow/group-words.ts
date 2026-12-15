@@ -58,6 +58,15 @@ export const GROUP_FAILED_TITLE = "Couldn't change the group";
 
 export const GROUP_FLOW_PARTIAL = "group_flow_partial";
 
+const GROUP_NOT_CURRENT = "group_not_current";
+
+const GROUP_LAG_WAITS_MS = [1_500, 3_000] as const;
+
+export function groupLagWait(refusal: { status: number; code?: string | null; retry?: boolean; written?: number }, tried: number): number | null {
+  if (refusal.status !== 409 || refusal.code !== GROUP_NOT_CURRENT || refusal.retry !== true || (refusal.written ?? 0) > 0) return null;
+  return GROUP_LAG_WAITS_MS[tried] ?? null;
+}
+
 export const flowPartialWords = (written: number, total: number): string => `${written} of ${total} files took the change from GitHub before this stopped. Try again to finish.`;
 
 export const TRY_AGAIN_WORDS = "Try again in a moment.";

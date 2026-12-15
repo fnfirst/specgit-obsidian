@@ -1,6 +1,7 @@
 import { isHydrationUnknown } from "./hydration-unknown";
 import type { Plugin } from "obsidian";
-import { gitBlobShaOfText } from "../changes/blob-sha";
+import { gitBlobSha, gitBlobShaOfText, type HashAlgorithm, hashAlgorithmOfOid } from "../changes/blob-sha";
+import { limitOf } from "../changes/flow-helpers";
 import type { ChangesFlows } from "../changes/flows";
 import type { ChangesModel } from "../changes/model";
 import type { Connections } from "../connect/connections";
@@ -25,7 +26,6 @@ import { fileAttachmentLinks } from "../changes/attachment-links";
 import { attachmentPlacement, type BringPorts, AttachmentLooks, draftElseMain } from "../changes/bring-attachments";
 import { isAttachmentPath } from "../shared/review-flow";
 import type { AttachmentMemory } from "../changes/attachment-memory";
-import { gitBlobSha } from "../changes/blob-sha";
 import { replaceAttachment } from "./replace-attachment";
 import { isLeftOutKind, leftOutKinds } from "../changes/left-out";
 import { copyingWords } from "../pick/words";
@@ -290,7 +290,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
           ...(deps.gitAttachment ? { gitAttachment: (from, at, path) => deps.gitAttachment!(from, at ?? NOTE_BRANCH, path) } : {}),
           create: (path, text) => (engine ? engine.createNew(path, text) : vault.create(path, text)),
           createBinary: guardedBinaryCreate(app),
-          createBinaryStream: guardedBinaryCreateStream(app),
+          createBinaryStream: guardedBinaryCreateStream(app, () => deps.model.hashAlgorithm?.() ?? "sha1"),
           agreed: (repoPath, sha) => deps.attachmentMemory?.().agree(repoPath, sha),
           recordBase: (file, _text, sha) => deps.model.copiedFrom(file.path, sha),
           checkpoint: () => (quietWaitMs() > 0 && !unloaded ? deferredCheckpoint() : deps.model.checkpoint()),
@@ -310,7 +310,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
             deps.model.copying(now);
           },
         };
-        const result = await copyIn(copying, plan.files, skipped, { ...plan.options, top });
+        const result = await copyIn(copying, plan.files, skipped, { ...plan.options, top, hashAlgorithm: deps.model.hashAlgorithm?.() ?? "sha1" });
         showNotice(copiedWords(result));
         copiedNow = result.created;
         return result;
@@ -395,18 +395,18 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
             ),
       vaultSha: (file) => {
         const target = app.vault.getFileByPath(file.path);
-        return memory && target ? memory.hash(file.path, file, () => hashVaultBinary(app, file.path, file.size)) : Promise.resolve("");
+        return memory && target ? memory.hash(file.path, file, () => hashVaultBinary(app, file.path, file.size, undefined, deps.model.hashAlgorithm?.() ?? "sha1")) : Promise.resolve("");
       },
-      shaOf: (bytes) => gitBlobSha(bytes),
+      shaOf: (bytes) => gitBlobSha(bytes, deps.model.hashAlgorithm?.() ?? "sha1"),
       notWritten: (path) => activity.notWritten(path),
       during: (paths, run, left) => activity.during(paths, run, left),
       replace: (path, bytes, expectedSha) => replaceAttachment(app.vault, path, bytes, expectedSha),
-      replaceStream: replaceAttachmentStream(app),
+      replaceStream: replaceAttachmentStream(app, () => deps.model.hashAlgorithm?.() ?? "sha1"),
       create: async (path, bytes) => {
         const made = await guardedBinaryCreate(app)(path, bytes);
         return made;
       },
-      createStream: guardedBinaryCreateStream(app),
+      createStream: guardedBinaryCreateStream(app, () => deps.model.hashAlgorithm?.() ?? "sha1"),
       branchActive: (candidate) => {
         const drafts = lastLooked?.drafts;
         if (!drafts || !drafts.level) return true;
@@ -437,6 +437,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     now: () => Date.now(),
     enabled: () => deps.settings().stayConnected,
     signedIn: deps.signedIn,
+    hashAlgorithm: (): HashAlgorithm => deps.model.hashAlgorithm?.() ?? "sha1",
     activePath: () => app.workspace?.getActiveFile?.()?.path ?? null,
     documentFor: mapped,
     phaseOf: (path) => deps.status.phaseOf(path),
@@ -469,7 +470,8 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     baseText: (path, sha) => {
       const read = deps.bases.read(path);
       if (sha === null || read.status !== "found") return null;
-      return gitBlobShaOfText(withEol(read.base.text, read.base.eol)) === sha || gitBlobShaOfText(read.base.text) === sha ? read.base.text : null;
+      const algo = hashAlgorithmOfOid(sha);
+      return gitBlobShaOfText(withEol(read.base.text, read.base.eol), algo) === sha || gitBlobShaOfText(read.base.text, algo) === sha ? read.base.text : null;
     },
     recordBase: (path, doc, _text, raw) => recordMainBase(deps.bases, path, doc, raw),
     rebase: (path, sha) => deps.model.rebased(path, sha),
@@ -555,7 +557,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
       return {
         outcome: made.ok ? "made" : made.limited === true ? "limited" : "failed",
         writes: made.writes ?? 0,
-        ...(!made.ok && made.retryAfterMs !== undefined ? { retryAfterMs: made.retryAfterMs } : {}),
+        ...(made.ok ? {} : limitOf(made)),
       };
     },
     diagnose: (what) => console.debug(`specgit: stay connected: ${what}`),
@@ -649,7 +651,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
               const ownSha = activity.isOwnWrite(file.path) && !activity.isWriting(file.path) ? activity.lastWrittenSha(file.path) : undefined;
               if (ownSha !== undefined) {
                 void vault.read(file.path).then((text) => {
-                  if (unloaded || text === null || gitBlobShaOfText(text) === ownSha) return;
+                  if (unloaded || text === null || gitBlobShaOfText(text, hashAlgorithmOfOid(ownSha)) === ownSha) return;
                   activity.clearOwnWrite(file.path);
                   touched(file.path);
                   engine?.panesChanged(file.path);
@@ -665,7 +667,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
         const ownSha = activity.isOwnWrite(file.path) && !activity.isWriting(file.path) ? activity.lastWrittenSha(file.path) : undefined;
         if (ownSha !== undefined) {
           void vault.read(file.path).then((text) => {
-            if (unloaded || text === null || gitBlobShaOfText(text) === ownSha) return;
+            if (unloaded || text === null || gitBlobShaOfText(text, hashAlgorithmOfOid(ownSha)) === ownSha) return;
             activity.clearOwnWrite(file.path);
             touched(file.path);
             engine?.panesChanged(file.path);
@@ -921,7 +923,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
             ...(deps.gitBlobsByOid ? { gitBlobsByOid: deps.gitBlobsByOid } : {}),
             branchFile: deps.branchFile,
             vaultPaths: () => app.vault.getFiles().map((file) => file.path),
-            create: (target, text) => activity.during([target], () => (engine ? engine.createNew(target, text) : vault.create(target, text)), (result) => (result === "created" ? { [target]: gitBlobShaOfText(text) } : null)),
+            create: (target, text) => activity.during([target], () => (engine ? engine.createNew(target, text) : vault.create(target, text)), (result) => (result === "created" ? { [target]: gitBlobShaOfText(text, deps.model.hashAlgorithm?.() ?? "sha1") } : null)),
             bringFor,
           },
           path,
