@@ -49,6 +49,8 @@ const OLD_SERVER_WAIT_S = 60;
 
 const isIds = (value: unknown): value is string[] => Array.isArray(value) && value.every((one) => typeof one === "string");
 
+const timeOf = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined);
+
 function stepsOf(value: unknown): RoomSteps["said"] {
   if (typeof value !== "object" || value === null) return null;
   const { before, after } = value as Record<string, unknown>;
@@ -219,7 +221,7 @@ export class SpecgitTokenSource implements TokenSource {
   }
 
   private joined(key: string, body: Record<string, unknown> | null, asked: readonly AskedStep[]): RoomTokenAnswer {
-    const { url, room, token, readOnly, joinedAt, steps } = body ?? {};
+    const { url, room, token, readOnly, joinedAt, steps, endedByDeleteAt } = body ?? {};
     if (typeof url !== "string" || typeof room !== "string" || typeof token !== "string") {
       throw new RoomTokenError("unexpected", "This version of specgit is out of date. Update it in Community plugins.", 200, null);
     }
@@ -231,11 +233,15 @@ export class SpecgitTokenSource implements TokenSource {
     this.retiredPaths.delete(key);
     const failed = body !== null && "steps" in body && steps === null;
     const hint = bridgeHintFrom(body);
+    const joinedTime = timeOf(joinedAt);
+    const deletedTime = timeOf(endedByDeleteAt);
     return {
       url: safeUrl,
       room,
       token,
       ...(readOnly === true ? { readOnly: true } : {}),
+      ...(joinedTime === undefined ? {} : { joinedAt: joinedTime }),
+      ...(deletedTime === undefined ? {} : { endedByDeleteAt: deletedTime }),
       ...(asked.length === 0 ? {} : { steps: { asked, said: stepsOf(steps), ...(failed ? { failed: true as const } : {}) } }),
       ...(hint.waitSeconds === undefined ? {} : { bridgeWaitSeconds: hint.waitSeconds }),
       ...(hint.reason === undefined ? {} : { bridgeReason: hint.reason }),

@@ -41,6 +41,7 @@ export interface Looked {
   repo: ReadonlyMap<string, string>;
   deleted: readonly Gone[];
   rows: readonly ChangeRow[];
+  foreign?: ReadonlySet<string>;
   hashAlgorithm?: HashAlgorithm;
   drafts?: { byPath: ReadonlyMap<string, Draft>; level: boolean; asOf?: number };
 }
@@ -104,7 +105,7 @@ export interface ChangesDeps {
     ) => Promise<Map<number, PrInfo> | null | "failed" | { limited: true; retryAfterMs?: number; by?: PauseCause } | { unavailable: true; retryAfterMs?: number; fastFail?: boolean }>;
     invalidateDetails?: (repo?: string, numbers?: readonly number[]) => void;
   };
-  groups?(options?: { fresh?: boolean }): Promise<GroupsRead>;
+  groups?(options?: { fresh?: boolean; signal?: AbortSignal }): Promise<GroupsRead>;
   presence?(): Promise<PresenceRead>;
   vaultPath?(path: string): string;
   documentFor(path: string): DocumentRef | null;

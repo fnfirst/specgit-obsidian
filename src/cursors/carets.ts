@@ -3,10 +3,11 @@ import { Decoration, type DecorationSet, type EditorView, type ViewUpdate, Widge
 import type { Awareness } from "y-protocols/awareness";
 import * as Y from "yjs";
 import { isAgentState } from "../presence";
-import { CURSOR_FIELD } from "../protocol";
+import { AGENT_ROOT, CURSOR_FIELD, readAgentRecord, TREE_ROOT } from "../protocol";
 import { fillChip, forgetCaretName, pictureFailed, roomPerson, showCaretName, watchCaretChips } from "../shared/review-flow";
 import { Alignment, type TreePoint } from "./alignment";
 import type { TreeIndex } from "./tree-index";
+import { resolveInFragment } from "./yjs-reanchor";
 
 export const redrawCarets = StateEffect.define<null>();
 
@@ -88,6 +89,7 @@ class Caret extends WidgetType {
 
 interface PeerState {
   [CURSOR_FIELD]?: { anchor?: unknown; head?: unknown } | null;
+  changeId?: unknown;
 }
 
 function treeText(doc: Y.Doc, json: unknown): TreePoint | null {
@@ -142,11 +144,15 @@ export class CaretLayer {
     };
     view.contentDOM.addEventListener("focusin", onFocusIn);
     view.contentDOM.addEventListener("focusout", onFocusOut);
+    const agentMap = doc.getMap(AGENT_ROOT);
+    const onAgent = (): void => this.schedule();
+    agentMap.observeDeep(onAgent);
     this.names = watchCaretChips(view.dom, { chip: ".specgit-caret-chip", caret: ".specgit-caret" });
     this.stops.push(
       () => view.contentDOM.removeEventListener("focusin", onFocusIn),
       () => view.contentDOM.removeEventListener("focusout", onFocusOut),
       () => awareness.off("change", onPresence),
+      () => agentMap.unobserveDeep(onAgent),
       tree.subscribe(() => this.schedule()),
       () => this.names.stop(),
     );
@@ -279,6 +285,32 @@ export class CaretLayer {
       const person = roomPerson(state);
       const color = person.color;
       const fields: CaretFields = { color, label: person.label, initials: person.initials, photo: isAgentState(state) ? null : person.picture, placed: JSON.stringify(cursor.head) };
+
+      if (typeof state?.changeId === "string" && state.changeId.length > 0) {
+        const record = readAgentRecord(this.doc, state.changeId);
+        const resolved = record ? resolveInFragment(this.doc, record) : null;
+        if (resolved && resolved.status === "current") {
+          alignment ??= this.alignment();
+          const anchorAt =
+            resolved.kind === "inline"
+              ? alignment.toText(resolved.text, resolved.from, resolved.from === resolved.to ? -1 : 0)
+              : alignment.toText(this.doc.getXmlFragment(TREE_ROOT), resolved.from, 0);
+          const headAt =
+            resolved.kind === "inline"
+              ? alignment.toText(resolved.text, resolved.to, -1)
+              : alignment.toText(this.doc.getXmlFragment(TREE_ROOT), resolved.to, -1);
+          if (anchorAt !== null && headAt !== null) {
+            const [from, to] = [Math.min(anchorAt, length), Math.min(headAt, length)];
+            this.lastPlaced.set(client, { from, to, fields, heldSince: null });
+            emit(client, from, to, fields);
+            return;
+          }
+        }
+        if (resolved && resolved.status === "out_of_date") {
+          this.lastPlaced.delete(client);
+          return;
+        }
+      }
 
       if (anchor && head) {
         alignment ??= this.alignment();

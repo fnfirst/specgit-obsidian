@@ -1,6 +1,7 @@
-import { isGroupBranch, isSomeoneElses, sameLogin, type ChangeSetEntry, type InFlightBranch, type PrInfo } from "../shared/review-flow";
+import { draftWorkItems, inFlightEntries, isGroupBranch, isSomeoneElses, mergedInFlightMap, sameLogin, type ChangeSetEntry, type InFlightBranch, type InFlightResponse, type PrInfo } from "../shared/review-flow";
 import type { DocExtra, ReviewFacts, StatusPerson } from "../shared/status-panel";
 import { writersOf } from "../changes/aware";
+import { withViewerSavePaths } from "../changes/batch-reviews";
 import { draftEntry, type ChangeRow, type ChangesState } from "../changes/model";
 import { noteName, type DocumentRef } from "../mapping";
 import { shownIn } from "../presence";
@@ -130,4 +131,33 @@ export function fromChangeOf(ctx: FromChangeContext, row: ChangeRow, fileBehind?
       ...(mtime !== undefined && mtime > 0 ? { changed: mtime } : {}),
     },
   };
+}
+
+export function withViewerSaveFlight(flight: InFlightResponse | null, viewer: string): InFlightResponse | null {
+  if (!flight) return null;
+  const paths = withViewerSavePaths(flight.paths, viewer);
+  const commentPrs = flight.commentPrs ? withViewerSavePaths(flight.commentPrs, viewer) : undefined;
+  if (paths === flight.paths && commentPrs === flight.commentPrs) return flight;
+  return { ...flight, paths, ...(commentPrs ? { commentPrs } : {}) };
+}
+
+export function branchesOf(flight: InFlightResponse | null, viewer: string): Map<string, InFlightBranch> {
+  const branches = new Map<string, InFlightBranch>();
+  if (!flight) return branches;
+  for (const { path, entry } of draftWorkItems(mergedInFlightMap(flight), viewer, flight.base)) if (!branches.has(path)) branches.set(path, entry);
+  return branches;
+}
+
+export function ownListedOf(flight: InFlightResponse | null, viewer: string): Map<string, ChangeSetEntry> {
+  const own = new Map<string, ChangeSetEntry>();
+  if (!flight) return own;
+  const mine = new Set<string>();
+  const seen = new Set<string>();
+  for (const { path, entry, isViewer } of draftWorkItems(mergedInFlightMap(flight), viewer, flight.base)) {
+    if (seen.has(path)) continue;
+    seen.add(path);
+    if (isViewer && !isGroupBranch(entry.branch)) mine.add(path);
+  }
+  for (const entry of inFlightEntries(flight, viewer, flight.base)) if (mine.has(entry.path)) own.set(entry.path, entry);
+  return own;
 }

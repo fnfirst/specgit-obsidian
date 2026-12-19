@@ -9,6 +9,7 @@ export interface ThreadComment {
   prNumber?: number;
   url?: string | null;
   pending?: boolean;
+  sendId?: string;
 }
 
 export interface ThreadSegmentView {
@@ -36,7 +37,7 @@ export interface AnchoredThreadView {
   resolved: boolean;
   subjectType: "line" | "file" | "issue";
   reanchorStatus: "exact" | "fuzzy" | "outdated" | "unknown";
-  anchor: { lineStart: number; lineEnd: number; quotedText: string; exactText?: string; path?: string; commitSha?: string } | null;
+  anchor: { lineStart: number; lineEnd: number; quotedText: string; exactText?: string; exactCopy?: number; prefix?: string; suffix?: string; path?: string; commitSha?: string } | null;
   displayComments: ThreadComment[];
   pending?: boolean;
   prNumber?: number;

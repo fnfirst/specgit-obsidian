@@ -3,14 +3,14 @@ import { EMPTY_BLOB_SHA1, EMPTY_BLOB_SHA256, gitBlobShaOfText, hashAlgorithmOfOi
 import { agreedOf, clearSent, RACY_MS, type CacheEntry } from "../changes/cache";
 import type { Looked } from "../changes/model";
 import { unchangedHere } from "../changes/unchanged-here";
-import { type DocumentRef, noteName } from "../mapping";
+import { type DocumentRef, lookedRenamedNames } from "../mapping";
 import { sameLogin } from "../shared/review-flow";
 import type { NotePhase } from "../status";
 import type { DraftContext } from "./draft-inbound";
 import { type Draft, draftKey, draftWriter, follows, isClean, type LeftAlone } from "./draft-state";
 import { EMPTY_BLOB, READS_PER_PASS } from "./inbound";
 import { changeKey } from "./outbound";
-import { BLANK_CANVAS_SHAS } from "./outbound-pass";
+import { BLANK_BASE_SHAS, BLANK_CANVAS_SHAS } from "./outbound-pass";
 import { rewriteCanvasFileRefsOnRename } from "./canvas-rename";
 import { renamedWords } from "./rename-notice";
 import { type NewFilePermit, RenameVerdicts, type Verdict } from "./rename-verdicts";
@@ -25,6 +25,7 @@ const TRIVIAL_BOILERPLATE_SHAS: ReadonlySet<string> = new Set([
   EMPTY_BLOB_SHA1,
   EMPTY_BLOB_SHA256,
   ...BLANK_CANVAS_SHAS,
+  ...BLANK_BASE_SHAS,
   ...[
     "\n",
     "\r\n",
@@ -36,13 +37,6 @@ const TRIVIAL_BOILERPLATE_SHAS: ReadonlySet<string> = new Set([
     '{\n\t"nodes": [],\n\t"edges": []\n}\r\n',
     '{\n\t"nodes":[],\n\t"edges":[]\n}',
     '{\n\t"nodes":[],\n\t"edges":[]\n}\n',
-    "views:\n  - type: table\n    name: Table\n",
-    "views:\n  - type: table\n    name: Table",
-    "views:\r\n  - type: table\r\n    name: Table\r\n",
-    "views:\r\n  - type: table\r\n    name: Table",
-    "views: []",
-    "views: []\n",
-    "views: []\r\n",
   ].flatMap((text) => [gitBlobShaOfText(text, "sha1"), gitBlobShaOfText(text, "sha256")]),
 ]);
 
@@ -263,6 +257,10 @@ export class DraftRenames {
     return this.rules.permitNew(looked, to, draft, expires);
   }
 
+  isConflictBlocked(looked: Looked, to: string, draft: Draft): boolean {
+    return this.rules.isConflictBlocked(looked, to, draft);
+  }
+
   permitUnrelated(path: string): NewFilePermit | null {
     return this.rules.permitUnrelated(path);
   }
@@ -462,11 +460,12 @@ export class DraftRenames {
     draft: Draft,
     out: { paths: Set<string> },
     editedLocally = true,
+    noticeLooked: Looked = looked,
   ): void {
     const { ports, state } = this.ctx;
     const token = looked.repo.get(from) ?? state.data.seen?.[from] ?? draft.branch;
     if (state.noteRenameTold(from, to, token, ports.now())) {
-      ports.notify(DRAFT_SAID.renameKept(noteName(from), noteName(to), editedLocally));
+      ports.notify(DRAFT_SAID.renameKept(...lookedRenamedNames(noticeLooked, from, to), editedLocally));
     }
     if (!byPath.has(from)) {
       if (entry.sent !== undefined) {
@@ -486,7 +485,7 @@ export class DraftRenames {
     return runTellSiblingRename(env, looked, to, draft);
   }
 
-  async pair(looked: Looked, byPath: ReadonlyMap<string, Draft>): Promise<{ changed: number; paths: Set<string>; heldFrom: Set<string> }> {
+  async pair(looked: Looked, byPath: ReadonlyMap<string, Draft>, noticeLooked: Looked = looked): Promise<{ changed: number; paths: Set<string>; heldFrom: Set<string> }> {
     const { ports, activity, state } = this.ctx;
     const out = { changed: 0, paths: new Set<string>(), heldFrom: new Set<string>() };
     let byBytes: Map<string, Array<[string, CacheEntry]>> | null = null;
@@ -595,7 +594,7 @@ export class DraftRenames {
       if (!this.ctx.current()) break;
       if (looked.files.has(to)) {
         byBytes ??= indexByBytes(looked.files);
-        out.changed += await this.repairPair(looked, byPath, byBytes, to, draft, out.paths);
+        out.changed += await this.repairPair(looked, byPath, byBytes, to, draft, out.paths, noticeLooked);
         continue;
       }
       if (looked.repo.has(to) || (deletedPaths?.has(to) ?? false) || ports.wasDeletedLocally?.(to) === true || ports.inGroup(to)) continue;
@@ -803,7 +802,7 @@ export class DraftRenames {
           if (!byPath.has(from)) out.heldFrom.add(from);
           continue;
         }
-        this.keepBothOnRename(looked, byPath, from, to, entry, draft, out, !unchangedHere(entry));
+        this.keepBothOnRename(looked, byPath, from, to, entry, draft, out, !unchangedHere(entry), noticeLooked);
         continue;
       }
       if (wasPaused) {
@@ -820,7 +819,7 @@ export class DraftRenames {
           if (!byPath.has(from)) out.heldFrom.add(from);
           continue;
         }
-        this.keepBothOnRename(looked, byPath, from, to, entry, draft, out, left === "unsaved");
+        this.keepBothOnRename(looked, byPath, from, to, entry, draft, out, left === "unsaved", noticeLooked);
         continue;
       }
       activity.ownWrite(from, to);
@@ -870,7 +869,7 @@ export class DraftRenames {
         const cur = looked.files.get(canvasPath);
         return cur === undefined || (cur.sha !== pending.blob && cur.same !== pending.blob);
       }, hashAlgorithmOfOid(draft.blob));
-      if (from !== to) ports.notify(await renamedWords(ports, this.knownRenames.get(from), from, to, draft));
+      if (from !== to) ports.notify(await renamedWords(ports, this.knownRenames.get(from), from, to, draft, noticeLooked));
       out.paths.add(from);
       out.paths.add(to);
       out.changed += 1 + updatedCanvases;
@@ -925,7 +924,7 @@ export class DraftRenames {
     return now - since <= RENAME_HOLD_MS;
   }
 
-  private async repairPair(looked: Looked, byPath: ReadonlyMap<string, Draft>, byBytes: ReadonlyMap<string, Array<[string, CacheEntry]>>, to: string, draft: Draft, paths: Set<string>): Promise<number> {
+  private async repairPair(looked: Looked, byPath: ReadonlyMap<string, Draft>, byBytes: ReadonlyMap<string, Array<[string, CacheEntry]>>, to: string, draft: Draft, paths: Set<string>, noticeLooked: Looked = looked): Promise<number> {
     const { ports, activity } = this.ctx;
     const at = looked.files.get(to);
     if (!at || ports.inGroup(to) || looked.repo.has(to)) return 0;
@@ -980,7 +979,7 @@ export class DraftRenames {
       this.ctx.clearOwnBlobs?.(from);
       this.host.forgetEnded(from);
       this.host.settled(from);
-      if (sameReview && !isRenamedFrom(draft, from, to) && !isRemovedBy(draft, from)) ports.notify(await renamedWords(ports, this.knownRenames.get(from), from, to, draft));
+      if (sameReview && !isRenamedFrom(draft, from, to) && !isRemovedBy(draft, from)) ports.notify(await renamedWords(ports, this.knownRenames.get(from), from, to, draft, noticeLooked));
       paths.add(from);
       return 1 + updatedCanvases;
     }

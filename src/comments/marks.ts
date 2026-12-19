@@ -9,9 +9,14 @@ export interface MarkThread {
   anchor: AnchorWords | null;
 }
 
+export type SuggestionPlacement =
+  | { status: "current"; span: Span }
+  | { status: "out_of_date"; span: Span | null };
+
 interface MarkSuggestion {
   id: string;
   before: string;
+  resolve?: (docText: string) => Span | SuggestionPlacement | null;
 }
 
 const setMarks = StateEffect.define<MarkThread[]>();
@@ -25,25 +30,79 @@ const OFFER = "menu-offer";
 interface MarkState {
   ranges: ReadonlyMap<string, Span>;
   suggestions: ReadonlyMap<string, Span>;
+  resolvedSuggestions: ReadonlySet<string>;
+  outOfDateSuggestions: ReadonlySet<string>;
   suggestionItems: readonly MarkSuggestion[];
   tracked: ReadonlyMap<string, Span>;
   active: string | null;
   decorations: DecorationSet;
 }
 
-function placeSuggestions(docText: string, items: readonly MarkSuggestion[], existing?: ReadonlyMap<string, Span>): Map<string, Span> {
-  const next = new Map<string, Span>();
+function isPlacementResult(result: Span | SuggestionPlacement | null): result is SuggestionPlacement {
+  return result !== null && typeof result === "object" && "status" in result;
+}
+
+function placeSuggestions(
+  docText: string,
+  items: readonly MarkSuggestion[],
+  existing?: ReadonlyMap<string, Span>,
+  existingResolved?: ReadonlySet<string>,
+): { spans: Map<string, Span>; resolved: Set<string>; outOfDate: Set<string> } {
+  const spans = new Map<string, Span>();
+  const resolved = new Set<string>();
+  const outOfDate = new Set<string>();
   for (const item of items) {
     const kept = existing?.get(item.id);
+    if (item.resolve) {
+      const result = item.resolve(docText);
+      if (isPlacementResult(result)) {
+        if (result.status === "out_of_date") {
+          outOfDate.add(item.id);
+          if (result.span && result.span.from >= 0 && result.span.to <= docText.length && result.span.to > result.span.from) {
+            spans.set(item.id, result.span);
+          }
+          continue;
+        }
+        const span = result.span;
+        if (span.from >= 0 && span.to <= docText.length && span.to > span.from) {
+          spans.set(item.id, span);
+          resolved.add(item.id);
+        }
+        continue;
+      }
+      if (result && result.from >= 0 && result.to <= docText.length && result.to > result.from) {
+        spans.set(item.id, result);
+        resolved.add(item.id);
+        continue;
+      }
+      if (item.before.trim() === "") continue;
+      const fallback = kept ?? findWords(docText, item.before);
+      if (fallback) spans.set(item.id, fallback);
+      continue;
+    }
+    if (kept && existingResolved?.has(item.id)) {
+      spans.set(item.id, kept);
+      resolved.add(item.id);
+      continue;
+    }
     if (kept) {
-      next.set(item.id, kept);
+      spans.set(item.id, kept);
       continue;
     }
     if (item.before.trim() === "") continue;
     const span = findWords(docText, item.before);
-    if (span) next.set(item.id, span);
+    if (span) spans.set(item.id, span);
   }
-  return next;
+  return { spans, resolved, outOfDate };
+}
+
+function sameSpans(a: ReadonlyMap<string, Span>, b: ReadonlyMap<string, Span>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [id, span] of a) {
+    const other = b.get(id);
+    if (!other || other.from !== span.from || other.to !== span.to) return false;
+  }
+  return true;
 }
 
 function mapped(ranges: ReadonlyMap<string, Span>, changes: ChangeDesc): Map<string, Span> {
@@ -56,7 +115,12 @@ function mapped(ranges: ReadonlyMap<string, Span>, changes: ChangeDesc): Map<str
   return next;
 }
 
-function decorate(ranges: ReadonlyMap<string, Span>, suggestions: ReadonlyMap<string, Span>, active: string | null): DecorationSet {
+function decorate(
+  ranges: ReadonlyMap<string, Span>,
+  suggestions: ReadonlyMap<string, Span>,
+  active: string | null,
+  outOfDate: ReadonlySet<string>,
+): DecorationSet {
   return Decoration.set(
     [
       ...[...ranges].map(([id, span]) =>
@@ -67,7 +131,7 @@ function decorate(ranges: ReadonlyMap<string, Span>, suggestions: ReadonlyMap<st
       ),
       ...[...suggestions].map(([id, span]) =>
         Decoration.mark({
-          class: "specgit-agent-suggestion",
+          class: `specgit-agent-suggestion${outOfDate.has(id) ? " is-outdated" : ""}`,
           attributes: { "data-agent-suggestion": id, title: AGENT_SUGGESTION_TIP },
         }).range(span.from, span.to),
       ),
@@ -76,10 +140,12 @@ function decorate(ranges: ReadonlyMap<string, Span>, suggestions: ReadonlyMap<st
   );
 }
 
+const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean => a.size === b.size && [...a].every((id) => b.has(id));
+
 const marks = StateField.define<MarkState>({
-  create: () => ({ ranges: new Map(), suggestions: new Map(), suggestionItems: [], tracked: new Map(), active: null, decorations: Decoration.none }),
+  create: () => ({ ranges: new Map(), suggestions: new Map(), resolvedSuggestions: new Set(), outOfDateSuggestions: new Set(), suggestionItems: [], tracked: new Map(), active: null, decorations: Decoration.none }),
   update(value, transaction) {
-    let { ranges, suggestions, suggestionItems, tracked, active } = value;
+    let { ranges, suggestions, resolvedSuggestions, outOfDateSuggestions, suggestionItems, tracked, active } = value;
     let changed = false;
     if (transaction.docChanged) {
       if (ranges.size > 0) {
@@ -87,15 +153,27 @@ const marks = StateField.define<MarkState>({
         changed = true;
       }
       if (suggestions.size > 0) {
-        suggestions = mapped(suggestions, transaction.changes);
+        const nextSuggestions = mapped(suggestions, transaction.changes);
+        const touched = new Set<string>();
+        transaction.changes.iterChangedRanges((fromA, toA) => {
+          for (const [id, span] of suggestions) {
+            if (fromA < span.to && toA > span.from) touched.add(id);
+          }
+        });
+        suggestions = nextSuggestions;
+        if (resolvedSuggestions.size > 0) {
+          resolvedSuggestions = new Set([...resolvedSuggestions].filter((id) => suggestions.has(id) && !touched.has(id)));
+        }
         changed = true;
       }
-      if (suggestionItems.length > 0 && suggestions.size < suggestionItems.length) {
-        const replaced = placeSuggestions(transaction.state.doc.toString(), suggestionItems, suggestions);
-        if (replaced.size !== suggestions.size) {
-          suggestions = replaced;
+      if (suggestionItems.some((item) => !suggestions.has(item.id) || (item.resolve && !resolvedSuggestions.has(item.id)))) {
+        const placed = placeSuggestions(transaction.state.doc.toString(), suggestionItems, suggestions, resolvedSuggestions);
+        if (!sameSpans(placed.spans, suggestions) || !sameSet(placed.outOfDate, outOfDateSuggestions)) {
+          suggestions = placed.spans;
           changed = true;
         }
+        resolvedSuggestions = placed.resolved;
+        outOfDateSuggestions = placed.outOfDate;
       }
       if (tracked.size > 0) tracked = mapped(tracked, transaction.changes);
     }
@@ -117,9 +195,19 @@ const marks = StateField.define<MarkState>({
         changed = true;
       } else if (effect.is(setSuggestions)) {
         suggestionItems = effect.value;
-        if (effect.value.length === 0 && suggestions.size === 0) continue;
-        suggestions = placeSuggestions(transaction.state.doc.toString(), effect.value);
-        changed = true;
+        if (effect.value.length === 0 && suggestions.size === 0) {
+          if (resolvedSuggestions.size > 0) resolvedSuggestions = new Set();
+          if (outOfDateSuggestions.size > 0) outOfDateSuggestions = new Set();
+          continue;
+        }
+        const placed = placeSuggestions(transaction.state.doc.toString(), effect.value, suggestions, resolvedSuggestions);
+        resolvedSuggestions = placed.resolved;
+        const outChanged = !sameSet(placed.outOfDate, outOfDateSuggestions);
+        outOfDateSuggestions = placed.outOfDate;
+        if (!sameSpans(placed.spans, suggestions) || outChanged) {
+          suggestions = placed.spans;
+          changed = true;
+        }
       } else if (effect.is(setActive)) {
         if (effect.value === active) continue;
         active = effect.value;
@@ -135,8 +223,26 @@ const marks = StateField.define<MarkState>({
         tracked = next;
       }
     }
-    if (!changed && active === value.active && tracked === value.tracked && suggestionItems === value.suggestionItems) return value;
-    return { ranges, suggestions, suggestionItems, tracked, active, decorations: changed ? decorate(ranges, suggestions, active) : value.decorations };
+    if (
+      !changed &&
+      active === value.active &&
+      tracked === value.tracked &&
+      suggestionItems === value.suggestionItems &&
+      resolvedSuggestions === value.resolvedSuggestions &&
+      sameSet(outOfDateSuggestions, value.outOfDateSuggestions)
+    ) {
+      return value;
+    }
+    return {
+      ranges,
+      suggestions,
+      resolvedSuggestions,
+      outOfDateSuggestions,
+      suggestionItems,
+      tracked,
+      active,
+      decorations: changed ? decorate(ranges, suggestions, active, outOfDateSuggestions) : value.decorations,
+    };
   },
   provide: (field) => EditorView.decorations.from(field, (value) => value.decorations),
 });
@@ -154,6 +260,7 @@ export function marksChanged(update: ViewUpdate): boolean {
 export interface MarkEvents {
   clicked(path: string, threadId: string | null): void;
   selected?(read: boolean): void;
+  docChanged?(path: string): void;
 }
 
 export type ApplyStatus = "applied" | "not_found" | "failed";
@@ -170,6 +277,13 @@ export class CommentMarks {
       marks,
       EditorView.updateListener.of((update) => {
         if (update.selectionSet) events.selected?.(update.transactions.every((tr) => !tr.selection || tr.annotation(Transaction.userEvent) === "select"));
+        if (update.docChanged && events.docChanged) {
+          const path = pathOf(update.view);
+          if (path === null) return;
+          const prevOut = update.startState.field(marks, false)?.outOfDateSuggestions;
+          const nextOut = update.state.field(marks, false)?.outOfDateSuggestions;
+          if (prevOut && nextOut && !sameSet(prevOut, nextOut)) events.docChanged(path);
+        }
       }),
       ViewPlugin.define(
         (view): PluginValue => {

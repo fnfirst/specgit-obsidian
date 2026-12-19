@@ -121,6 +121,19 @@ export const BLANK_CANVAS_SHAS: ReadonlySet<string> = new Set(
   ].flatMap((text) => [gitBlobShaOfText(text, "sha1"), gitBlobShaOfText(text, "sha256")]),
 );
 
+const BLANK_BASE_MAX_BYTES = 64;
+export const BLANK_BASE_SHAS: ReadonlySet<string> = new Set(
+  [
+    "views:\n  - type: table\n    name: Table\n",
+    "views:\n  - type: table\n    name: Table",
+    "views:\r\n  - type: table\r\n    name: Table\r\n",
+    "views:\r\n  - type: table\r\n    name: Table",
+    "views: []",
+    "views: []\n",
+    "views: []\r\n",
+  ].flatMap((text) => [gitBlobShaOfText(text, "sha1"), gitBlobShaOfText(text, "sha256")]),
+);
+
 export const isFreshLocalUntitled = (path: string, entry: Pick<CacheEntry, "base" | "sent"> | undefined): boolean =>
   entry !== undefined && entry.base === null && entry.sent === undefined && UNTITLED_NOTE.test(path);
 
@@ -130,8 +143,9 @@ export const isBlankLocalNew = (
 ): boolean => {
   if (entry === undefined || entry.base !== null || entry.sent !== undefined) return false;
   if (entry.size === 0) return true;
-  if (!/\.canvas$/i.test(path) || entry.size > BLANK_CANVAS_MAX_BYTES) return false;
-  return BLANK_CANVAS_SHAS.has(entry.sha);
+  if (/\.canvas$/i.test(path)) return entry.size <= BLANK_CANVAS_MAX_BYTES && BLANK_CANVAS_SHAS.has(entry.sha);
+  if (/\.base$/i.test(path) && UNTITLED_NOTE.test(path)) return entry.size <= BLANK_BASE_MAX_BYTES && BLANK_BASE_SHAS.has(entry.sha);
+  return false;
 };
 
 export const isBlankLocalUntitled = (
@@ -139,20 +153,28 @@ export const isBlankLocalUntitled = (
   entry: Pick<CacheEntry, "base" | "sent" | "size" | "sha"> | undefined,
 ): boolean => isFreshLocalUntitled(path, entry) && isBlankLocalNew(path, entry);
 
-export async function fetchDraftTextBatches(
+export interface DraftTextBatchResult {
+  texts: Map<string, string>;
+  outage: boolean;
+  failedShas: Set<string>;
+}
+
+export async function fetchDraftBlobBatchResult(
   asked: ReadonlyArray<{ doc: DocumentRef; sha: string }>,
   fetchBatch: (repo: string, files: ReadonlyArray<{ sha: string; path: string }>) => Promise<BlobsAnswer>,
   batchSize: number,
   concurrency = BATCHES_AT_ONCE,
-): Promise<Map<string, string>> {
-  const found = new Map<string, string>();
-  if (asked.length === 0) return found;
+): Promise<DraftTextBatchResult> {
+  const texts = new Map<string, string>();
+  const failedShas = new Set<string>();
+  if (asked.length === 0) return { texts, outage: false, failedShas };
   const chunks: Array<ReadonlyArray<{ doc: DocumentRef; sha: string }>> = [];
   for (let at = 0; at < asked.length; at += batchSize) {
     chunks.push(asked.slice(at, at + batchSize));
   }
   let cursor = 0;
   let stopped = false;
+  let outage = false;
   const worker = async (): Promise<void> => {
     while (!stopped) {
       const index = cursor++;
@@ -163,17 +185,28 @@ export async function fetchDraftTextBatches(
         run.map(({ doc, sha }) => ({ sha, path: doc.path })),
       );
       if (answer.kind !== "answered") {
+        outage = answer.kind === "outage";
         stopped = true;
         return;
       }
       for (const { sha } of run) {
         const read = answer.files.get(sha);
-        if (read?.kind === "text") found.set(sha, read.text);
+        if (read?.kind === "text") texts.set(sha, read.text);
+        else if (read?.kind === "too_large" || read?.kind === "not_text") failedShas.add(sha);
       }
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, chunks.length) }, () => worker()));
-  return found;
+  return { texts, outage, failedShas };
+}
+
+export async function fetchDraftTextBatches(
+  asked: ReadonlyArray<{ doc: DocumentRef; sha: string }>,
+  fetchBatch: (repo: string, files: ReadonlyArray<{ sha: string; path: string }>) => Promise<BlobsAnswer>,
+  batchSize: number,
+  concurrency = BATCHES_AT_ONCE,
+): Promise<Map<string, string>> {
+  return (await fetchDraftBlobBatchResult(asked, fetchBatch, batchSize, concurrency)).texts;
 }
 
 export function isExternalLookChange(prev: Looked | null, next: Looked, activity: Pick<Activity, "isWriting" | "lastWrittenSha">): boolean {

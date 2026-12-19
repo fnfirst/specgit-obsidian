@@ -7,17 +7,18 @@ import type { SpecgitApi } from "../api";
 import { isDefaultServer, normalizeServer, NOTE_BRANCH } from "../auth/config";
 import { RoomPool } from "../room/pool";
 import { giveAccessUrl, openExternalUrl } from "../links";
-import type { BaseStore } from "../disk/bases";
+import { baseBelongsToRepo, type BaseStore } from "../disk/bases";
 import { guardedVault } from "../disk/guarded-vault";
 import { hashVaultBinary, readVaultBinaryBlob } from "../disk/vault-binary";
 import { trashOption } from "../disk/obsidian-config";
-import type { NotePhase } from "../status";
+import type { NotePhase, NoteStatus } from "../status";
 import { changesBetween } from "../disk/merge";
 import { cameInWords, changesIn } from "../disk/regions";
 import { stripBom, toLf } from "../disk/line-endings";
-import { type DocumentRef, fileFor, LISTED_FILE, type MappingSettings, normalizeFolder, underFolder } from "../mapping";
+import { type DocumentRef, fileFor, LISTED_FILE, type MappingSettings, normalizeFolder, underMappingFolder } from "../mapping";
 import { pageSignals } from "../comments/setup";
 import { showNoticeWithAction, showProgress } from "../notices";
+import { renameHeldNote } from "./name-hold-notices";
 import type { PanelTabs } from "../panel/panel";
 import { PANEL_TYPE } from "../panel/view";
 import { nativeHost } from "../status/host";
@@ -33,6 +34,8 @@ import type { BranchFile, MainFile } from "../auth/git-copy";
 import { gitBlobShaOfText, hashAlgorithmOfOid } from "./blob-sha";
 import { DirtyCheck } from "./clean-check";
 import { FileCache } from "./cache";
+import { inheritForeignOnSwitch, prepareSwitchCache } from "./foreign-switch";
+import { reconcileLookedDirtyPaths } from "./dirty-paths";
 import type { CopyInFile } from "./copy-in";
 import { writeIfHolds } from "./guarded-write";
 import { openNote } from "./open-note";
@@ -77,6 +80,7 @@ export interface ChangesSetup {
   signedIn: () => boolean;
   viewerLogin: () => string;
   phaseOf: (path: string) => NotePhase;
+  noteStatus?: (path: string) => NoteStatus | null;
   othersHere: (path: string) => number;
   ownRestarts: Pick<OwnRestarts, "expect" | "sent" | "done">;
   server: () => string;
@@ -95,7 +99,7 @@ export interface ChangesSetup {
   deleted?: (path: string, at: number) => void;
   deletedAt?: (path: string) => number | null;
   restored?: (path: string) => void;
-  conflictResolved?: (path: string, head?: string) => void;
+  conflictResolved?: (path: string, head?: string, settled?: { mainBlob?: string; resolvedSha?: string; preSha?: string; clear?: boolean; resolvedText?: string }) => void;
   chose?: (doc: DocumentRef, mine: string, resolved: string) => () => void;
   touchNote?: (path: string) => void;
   bringFor?: (path: string, text: string) => Promise<void>;
@@ -108,8 +112,14 @@ export interface ChangesSetup {
   isPendingInboundRenameTarget?: (path: string) => boolean;
   isPendingInboundMove?: (path: string) => boolean;
   isInboundMovePair?: (from: string, to: string) => boolean;
+  isInboundDraftMove?: (from: string, to: string) => boolean;
   pendingMoveSignature?: () => string;
   isRemoteDeleted?: (path: string) => boolean;
+  isRemoteDeletedEdited?: (path: string) => boolean;
+  clearRemoteDeleted?: (path: string, options?: { keepCreateOver?: boolean }) => void;
+  noteDeletedAt?: (path: string, at: number) => void;
+  approvedCreateOver?: (path: string) => number | null;
+  wasDeleted?: (doc: DocumentRef) => Promise<{ deletedAt: number } | null | "unknown">;
   onSavedHeld?: (path: string) => void;
   join?: (path: string) => void | Promise<unknown>;
   addToMyNote?: (path: string) => void;
@@ -157,13 +167,14 @@ function ignoreAdapterOf(vault: { adapter?: unknown }): IgnoreAdapter | null {
   };
 }
 
-export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { model: ChangesModel; flows: ChangesFlows; review: ReviewApi; panelOffer: { drawn: () => boolean; subscribe: (listener: () => void) => () => void }; settingsChanged: () => void; attachments: () => AttachmentMemory; liveFiles: LiveFiles; sentBase: (path: string, doc: DocumentRef, since?: number, signal?: AbortSignal) => Promise<string | null> | null; noteUpgradeOpened: () => void; live: { heard: (event: LiveEvent) => void; catchUp: (first?: boolean) => void } } {
+export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { heard: number; pending: boolean } }, deps: ChangesSetup): PanelTabs & { model: ChangesModel; flows: ChangesFlows; review: ReviewApi; panelOffer: { drawn: () => boolean; subscribe: (listener: () => void) => () => void }; prepareSwitch: () => Promise<void>; settingsChanged: () => void; attachments: () => AttachmentMemory; liveFiles: LiveFiles; sentBase: (path: string, doc: DocumentRef, since?: number, signal?: AbortSignal) => Promise<string | null> | null; noteUpgradeOpened: () => void; live: { heard: (event: LiveEvent) => void; catchUp: (first?: boolean) => void } } {
   const { app } = plugin;
   const repo = (): string => deps.settings().repo;
   const folder = (): string => normalizeFolder(deps.settings().folder);
   const mapped = (path: string): DocumentRef | null => fileFor(deps.settings(), path);
   const localState = { load: (name: string) => app.loadLocalStorage(name) as unknown, save: (name: string, value: unknown) => app.saveLocalStorage(name, value) };
   const review = new ReviewApi(deps.api, deps.binary, localState);
+  plugin.register(() => review.dispose());
   const sentText = new Map<string, SentRecord>();
   const dirtyPaths = new Set<string>();
   const forgottenOnSwitch = new Set<string>();
@@ -180,6 +191,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
       const left = current;
       left?.cache.flush();
       sentText.clear();
+      const leftDirty = new Set(dirtyPaths);
       if (left) for (const path of dirtyPaths) forgottenOnSwitch.add(path);
       dirtyPaths.clear();
       heldCommits.clear();
@@ -188,9 +200,14 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
       const cache = new FileCache(key, localState, undefined, undefined, undefined, repoIdentity, knownAlgo);
       const algo = knownAlgo ?? cache.hashAlgorithm();
       if (left) {
-        const leftRepo = left.key.split("\n")[0] ?? "";
-        cache.inherit(left.cache.foreignFiles(), (path) => left.cache.foreignOrigin(path) ?? "");
-        cache.inherit(left.cache.matchedFiles(), () => leftRepo);
+        inheritForeignOnSwitch({
+          left: left.cache,
+          next: cache,
+          leftRepo: left.key.split("\n")[0] ?? "",
+          nextRepo: repo(),
+          dirtyPaths: leftDirty,
+          statOf: (path) => (app.vault.getFileByPath(path) as { stat?: { mtime?: unknown; size?: unknown } } | null)?.stat,
+        });
       }
       current = { key, cacheKey, cache, mirror, attachments: new AttachmentMemory(key, localState, algo) };
     }
@@ -276,13 +293,13 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     isOwnWrite: (path) => isOwnWrite(path),
     onHashAlgorithm: (algo) => placed().attachments.setHashAlgorithm(algo),
   });
-  const repoPathOf = (path: string): string | null => underFolder(folder(), path);
+  const repoPathOf = (path: string): string | null => underMappingFolder(deps.settings(), path);
   const ownOnly = (path: string): ((link: string) => boolean) => (link) => deps.ownLinks?.has(path, link) === true;
   const mineFor = async (path: string, links: readonly string[], query: AttachmentQuery): Promise<(link: string) => boolean> => {
     if (deps.isLive(path)) return ownOnly(path);
     const known: string[] = [...(query.baselines ?? [])];
     const stored = deps.bases.read(path);
-    if (stored.status === "found") known.push(stored.base.text);
+    if (stored.status === "found" && baseBelongsToRepo(stored.base, deps.settings().repo)) known.push(stored.base.text);
     const cacheEntry = placed().cache.get(path);
     const draft = model.draftFor(path);
     const theirs = model.theirReview(path);
@@ -375,7 +392,11 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
       const view = leaf.view as { file?: { path: string } | null; editor?: { getValue(): string }; getViewData?: () => string };
       if (view?.file?.path !== path) return;
       if (typeof view.editor?.getValue === "function") {
-        found = view.editor.getValue();
+        try {
+          found = view.editor.getValue();
+        } catch {
+          void 0;
+        }
       } else if (typeof view.getViewData === "function") {
         try {
           const data = view.getViewData();
@@ -404,11 +425,18 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     },
     vault,
     phaseOf: deps.phaseOf,
+    ...(deps.noteStatus ? { statusOf: deps.noteStatus } : {}),
+    ...(deps.stayOn ? { stayOn: deps.stayOn } : {}),
+    ...(deps.isRemoteDeleted ? { isRemoteDeleted: deps.isRemoteDeleted } : {}),
+    ...(deps.clearRemoteDeleted ? { clearRemoteDeleted: deps.clearRemoteDeleted } : {}),
+    ...(deps.noteDeletedAt ? { noteDeletedAt: deps.noteDeletedAt } : {}),
+    ...(deps.approvedCreateOver ? { approvedCreateOver: deps.approvedCreateOver } : {}),
+    ...(deps.wasDeleted ? { wasDeleted: deps.wasDeleted } : {}),
     othersHere: deps.othersHere,
     ownRestarts: deps.ownRestarts,
     hasRoomBase: (path) => {
       const read = deps.bases.read(path);
-      return read.status === "found" && read.base.room !== null;
+      return read.status === "found" && read.base.room !== null && baseBelongsToRepo(read.base, deps.settings().repo);
     },
     keepBase: (path, doc, raw) => keepGitBase(deps.bases, path, doc, raw),
     deletesForGood: () => trashOption(app) === "none",
@@ -420,7 +448,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     gitBlob: deps.gitBlob,
     baseText: (path) => {
       const read = deps.bases.read(path);
-      return read.status === "found" && read.base.room === null ? read.base.text : null;
+      return read.status === "found" && read.base.room === null && baseBelongsToRepo(read.base, deps.settings().repo) ? read.base.text : null;
     },
     sentCommit: (path) => placed().cache.get(path)?.sentCommit,
     sentText,
@@ -534,6 +562,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     place: placeKey,
     activePath,
     storage: { load: (name) => app.loadLocalStorage(name) as unknown, save: (name, value) => app.saveLocalStorage(name, value) },
+    renameHeld: (path) => renameHeldNote(app, model, path),
     note: { open: (path) => openNote(app, path), openInSpecgit: deps.openInSpecgit, openUrl: actions.openUrl, ...(deps.join ? { join: deps.join } : {}) },
     copyIn: actions.copyIn,
     bringInNewer: () => deps.bringInNewer?.() ?? Promise.resolve(),
@@ -547,13 +576,18 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
         : app.vault.getFileByPath(path) !== null ||
           placed().cache.get(path) !== undefined ||
           model.wasDeletedLocally(path) ||
-          deps.bases.read(path).status !== "none",
+          (() => {
+            const read = deps.bases.read(path);
+            return read.status === "found" ? baseBelongsToRepo(read.base, deps.settings().repo) : read.status !== "none";
+          })(),
     ...(deps.isRetiredRenameSource ? { isRetiredRenameSource: deps.isRetiredRenameSource } : {}),
     ...(deps.isPendingInboundRenameTarget ? { isPendingInboundRenameTarget: deps.isPendingInboundRenameTarget } : {}),
     ...(deps.isPendingInboundMove ? { isPendingInboundMove: deps.isPendingInboundMove } : {}),
     ...(deps.isInboundMovePair ? { isInboundMovePair: deps.isInboundMovePair } : {}),
+    ...(deps.isInboundDraftMove ? { isInboundDraftMove: deps.isInboundDraftMove } : {}),
     ...(deps.pendingMoveSignature ? { pendingMoveSignature: deps.pendingMoveSignature } : {}),
     ...(deps.isRemoteDeleted ? { isRemoteDeleted: deps.isRemoteDeleted } : {}),
+    ...(deps.isRemoteDeletedEdited ? { isRemoteDeletedEdited: deps.isRemoteDeletedEdited } : {}),
     isLocallyDirty: (path) => dirtyPaths.has(path),
     settleText,
     isLive: (path) => deps.isLive(path),
@@ -725,7 +759,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
         if (LISTED_FILE.test(file.path) || LISTED_FILE.test(oldPath)) status.noteRenamed(oldPath, file.path);
       }
       watch(file, typeof oldPath === "string" ? oldPath : undefined);
-      if (LISTED_FILE.test(file.path) || underFolder(folder(), file.path) === null) return;
+      if (LISTED_FILE.test(file.path) || underMappingFolder(deps.settings(), file.path) === null) return;
       const timer = window.setTimeout(() => {
         renames.delete(timer);
         attachmentRenamed(
@@ -756,56 +790,26 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
   const unquiet = (): void => watcher.unquiet();
   plugin.register(
     model.onLooked((looked) => {
-      let changed = false;
-      if (dirtyPaths.size > 0) {
-        for (const path of [...dirtyPaths]) {
-          if (model.row(path) || !looked?.files.has(path)) {
-            dirtyPaths.delete(path);
-            changed = true;
-            continue;
-          }
-          const repoSha = looked.repo.get(path);
-          const vf = looked.files.get(path);
-          const live = liveText(path);
-          if (live === null || !repoSha) {
-            dirtyPaths.delete(path);
-            changed = true;
-            continue;
-          }
-          if (matchesCleanFile(live, repoSha, vf?.sha ?? null)) {
-            dirtyPaths.delete(path);
-            changed = true;
-          }
-        }
-      }
-      if (looked !== null) {
-        for (const path of [...forgottenOnSwitch]) {
-          const vf = looked.files.get(path);
-          const repoSha = looked.repo.get(path);
-          const live = liveText(path);
-          if (model.row(path) || !vf || !repoSha || live === null || matchesCleanFile(live, repoSha, vf.sha)) {
-            forgottenOnSwitch.delete(path);
-          }
-        }
-        const openEditors = new Map<string, string>();
-        app.workspace.iterateAllLeaves((leaf) => {
-          const view = leaf.view as { file?: { path?: string } | null; editor?: { getValue?: () => string } } | null;
-          const path = view?.file?.path;
-          if (!path || openEditors.has(path) || typeof view?.editor?.getValue !== "function") return;
-          openEditors.set(path, view.editor.getValue());
-        });
-        for (const [path, live] of openEditors) {
-          if (!/\.md$/i.test(path) || mapped(path) === null || isFreshUntitled(plugin, path)) continue;
-          if (model.row(path) || dirtyPaths.has(path) || forgottenOnSwitch.has(path)) continue;
-          const vf = looked.files.get(path);
-          const repoSha = looked.repo.get(path);
-          if (!vf || !repoSha) continue;
-          if (!matchesCleanFile(live, repoSha, vf.sha)) {
-            dirtyPaths.add(path);
-            changed = true;
-          }
-        }
-      }
+      const changed = reconcileLookedDirtyPaths({
+        looked,
+        dirtyPaths,
+        forgottenOnSwitch,
+        hasRow: (path) => Boolean(model.row(path)),
+        liveText,
+        isRemoteDeleted: (path) => deps.isRemoteDeleted?.(path) === true,
+        matchesCleanFile,
+        isCandidatePath: (path) => /\.md$/i.test(path) && mapped(path) !== null && !isFreshUntitled(plugin, path),
+        openEditors: () => {
+          const editors = new Map<string, string>();
+          app.workspace.iterateAllLeaves((leaf) => {
+            const view = leaf.view as { file?: { path?: string } | null; editor?: { getValue?: () => string } } | null;
+            const path = view?.file?.path;
+            if (!path || editors.has(path) || typeof view?.editor?.getValue !== "function") return;
+            editors.set(path, view.editor.getValue());
+          });
+          return editors;
+        },
+      });
       if (changed) status.noteLocalEdit();
       watcher.looked(watchSignature(looked));
     }),
@@ -848,6 +852,8 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     lookSoon("poll");
   });
   plugin.register(reaction.start());
+  let heardEvents = 0;
+  plugin.liveEventsReaction = () => ({ heard: heardEvents, pending: reaction.pending });
   if (deps.onAuth) {
     plugin.register(
       deps.onAuth((event) => {
@@ -904,6 +910,29 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
     sentBase,
     noteUpgradeOpened,
     attachments: () => placed().attachments,
+    prepareSwitch: async () => {
+      if (!current) return;
+      const openPaths: string[] = [];
+      app.workspace.iterateAllLeaves((leaf) => {
+        const path = (leaf.view as { file?: { path?: string } | null } | undefined)?.file?.path;
+        if (typeof path === "string" && path !== "") openPaths.push(path);
+      });
+      await prepareSwitchCache({
+        cache: current.cache,
+        dirtyPaths,
+        openPaths,
+        liveText,
+        getFile: (path) => app.vault.getFileByPath(path),
+        readText: (file) => app.vault.read(file),
+        readBinary: (file) => app.vault.readBinary(file),
+        listFiles: () =>
+          app.vault.getFiles().map((file) => {
+            const stat = (file as { stat?: { mtime?: unknown; size?: unknown } }).stat;
+            return { path: file.path, mtime: typeof stat?.mtime === "number" ? stat.mtime : 0, size: typeof stat?.size === "number" ? stat.size : 0 };
+          }),
+        settleText,
+      });
+    },
     settingsChanged: () => {
       review.invalidateDetails();
       void model.refreshPresence(true);
@@ -912,7 +941,9 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
         return;
       }
       lookedAt = placeKey();
-      lookSoon();
+      clearLookTimer();
+      firstUserEventAt = null;
+      void model.refresh();
     },
     subscribe: (listener) => {
       const stops = [model.subscribe(listener), status.subscribe(listener)];
@@ -922,6 +953,7 @@ export function setUpChanges(plugin: Plugin, deps: ChangesSetup): PanelTabs & { 
       heard: (event) => {
         if (event.kind === "presence") return void model.refreshPresence();
         reviewEvents.heard(event, Date.now());
+        heardEvents += 1;
         reaction.heard(event);
       },
       catchUp: (first = false) => {

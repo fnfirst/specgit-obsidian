@@ -1,4 +1,5 @@
-import { COMMENT_WORDS } from "./comment-copy";
+import { COMMENT_WORDS, commentWords } from "./comment-copy";
+import type { Noun } from "./status-list";
 import { threadVersions } from "./comment-groups";
 import { hasSuggestionBody } from "./suggestion-block";
 import { type AnchoredThreadView, anchorWords, isResolvedEarlier, type RevisionView, type ThreadFilter } from "./threads";
@@ -23,7 +24,7 @@ export function agentPrefixShown(body: string, author: { login: string; name?: s
   return `🤖 **${byline[1]} for ${markdownSafe(name)}**${body.slice(byline[0].length)}`;
 }
 
-const MENTION_USER = /^([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?)\b/;
+const MENTION_USER = /^([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?)(?![\w-]|:\d)/;
 
 function scanFenceEnd(markdown: string, lineStart: number): number | null {
   const nl = markdown.indexOf("\n", lineStart);
@@ -204,8 +205,9 @@ export function offersVersion(thread: AnchoredThreadView, revisions: readonly Re
   return surfaceShowsVersions && (isResolvedEarlier(thread) || thread.reanchorStatus === "outdated") && threadVersions(thread, revisions).length > 0;
 }
 
-export function emptyListWords(canWrite: boolean): string {
-  return canWrite ? COMMENT_WORDS.emptyWriter : COMMENT_WORDS.emptyReader;
+export function emptyListWords(canWrite: boolean, noun: Noun = "document"): string {
+  const words = commentWords(noun);
+  return canWrite ? words.emptyWriter : words.emptyReader;
 }
 
 interface EmptyListView {
@@ -214,9 +216,10 @@ interface EmptyListView {
   howTo: boolean;
 }
 
-export function emptyListView(filter: ThreadFilter, canWrite: boolean, threadsExist: boolean): EmptyListView {
-  if (filter === "all") return { words: canWrite ? COMMENT_WORDS.emptyAll : COMMENT_WORDS.emptyReader, offersAll: false, howTo: canWrite };
-  return { words: filter === "open" ? COMMENT_WORDS.emptyOpen : COMMENT_WORDS.emptyResolved, offersAll: threadsExist, howTo: canWrite && !threadsExist };
+export function emptyListView(filter: ThreadFilter, canWrite: boolean, threadsExist: boolean, noun: Noun = "document"): EmptyListView {
+  const words = commentWords(noun);
+  if (filter === "all") return { words: canWrite ? words.emptyAll : words.emptyReader, offersAll: false, howTo: canWrite };
+  return { words: filter === "open" ? words.emptyOpen : words.emptyResolved, offersAll: threadsExist, howTo: canWrite && !threadsExist };
 }
 
 export function historyPending(filter: ThreadFilter, historyLoaded: boolean | undefined, revisions: readonly RevisionView[] | undefined): boolean {

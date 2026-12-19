@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ComponentPropsWithoutRef, type ReactNode, type RefObject } from "react";
-import { anonymousDisplayName, faceInitials, publishRenamedWords, renamedToWords, STATUS_DOING, STATUS_LABELS, STATUS_NO_STEP, STATUS_PILL_WORDS, STATUS_TIPS, statusControlMoreTip, statusControlSelectTip, STATUS_OTHER_STEP, statusOtherStepLine, statusWho, type ActiveOperation, type StatusPillState } from "../review-flow";
+import { anonymousDisplayName, COMMENT_ONLY_DETAIL, faceInitials, publishRenamedWords, renamedToWords, STATUS_DOING, STATUS_LABELS, STATUS_NO_STEP, STATUS_PILL_WORDS, STATUS_TIPS, statusControlMoreTip, statusControlSelectTip, STATUS_OTHER_STEP, statusOtherStepLine, statusWho, type ActiveOperation, type StatusPillState } from "../review-flow";
 import { entityLabelOf } from "./command-state";
 import { inNote, PANEL_ARRIVE_MS } from "./doing";
 import { loginsOf, type Checkable } from "./logic";
@@ -11,6 +11,8 @@ export interface Ctx {
   noun: StatusNoun;
   changesAsModal?: boolean;
   stepActive?: (active: boolean) => void;
+  openHistory?: () => void;
+  prefetchHistory?: () => void;
   readOnly: boolean;
   offline: boolean;
   busy: boolean;
@@ -31,6 +33,7 @@ export interface Ctx {
   openMenuId: string | null;
   openingId?: string | null;
   openGroups: ReadonlySet<string>;
+  setGroupOpen: (id: string, open: boolean) => void;
   toggle: (id: string, shift?: boolean) => void;
   tips: Tips;
   menuFor: (id: string, anchor: HTMLElement) => void;
@@ -104,9 +107,11 @@ export function pillTip(
     case "offline":
       return { picture: "ladder", lit: null, name, line: reason ?? STATUS_TIPS.offline };
     case "deleted":
-      return reason ? { picture: "ladder", lit: null, name, line: reason } : null;
+      return { picture: "ladder", lit: null, name, line: reason ?? STATUS_NO_STEP.deleted.line };
     case "published":
-      return null;
+      return { picture: "ladder", lit: null, name, line: reason ?? "Up to date with the published version." };
+    case "comments":
+      return { picture: "ladder", lit: null, name, line: reason ?? COMMENT_ONLY_DETAIL };
     default: {
       const _exhaustive: never = state;
       return _exhaustive;
@@ -134,6 +139,7 @@ export function StepPill({ className, text, step, ctx, disabled }: { className: 
       aria-haspopup="menu"
       aria-expanded={ctx.openMenuId === step.menuId}
       aria-label={step.label}
+      title={step.label}
       aria-disabled={inactive ? true : undefined}
       data-sp-menu={step.menuId}
       onClick={(event) => {
@@ -152,10 +158,10 @@ export function Pill({ state, tipPeople, reason, asksYou, autoPublish, approved,
   const word = STATUS_PILL_WORDS[state];
   if (step) return <StepPill className={`sp-pill-${state}`} text={word} step={step} ctx={ctx} />;
   const tip = pillTip(state, tipPeople, reason, asksYou, autoPublish, approved, ctx.publishQuotaExhausted, ctx.publishResetLabel, { teammate, author, unassignedReview });
-  if (!tip) return <span className={`sp-pill sp-pill-${state}`}>{word}</span>;
+  if (!tip) return <span className={`sp-pill sp-pill-${state}`} title={word}>{word}</span>;
   const key = `${id}:pill:${state}`;
   return (
-    <button type="button" className={`sp-pill sp-pill-${state}`} aria-describedby={ctx.tips.open?.key === key ? ctx.tips.id : undefined} {...ctx.tips.bind(key, tip)} onClick={(event) => ctx.tips.toggle(event.currentTarget, key, tip)}>
+    <button type="button" className={`sp-pill sp-pill-${state}`} title={word} aria-describedby={ctx.tips.open?.key === key ? ctx.tips.id : undefined} {...ctx.tips.bind(key, tip)} onClick={(event) => ctx.tips.toggle(event.currentTarget, key, tip)}>
       {word}
     </button>
   );
@@ -198,6 +204,8 @@ function noStepTip(item: StatusDoc | StatusGroup, noun: StatusNoun): TipContent 
       return card(STATUS_NO_STEP.deleted);
     case "published":
       return card(STATUS_NO_STEP.published);
+    case "comments":
+      return card({ name: STATUS_NO_STEP.comments.name, line: item.reason ?? STATUS_NO_STEP.comments.line });
     case "draft":
     case "edited":
     case "ready":

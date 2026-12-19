@@ -15,6 +15,7 @@ export interface NoteStatus {
   alsoIn?: string;
   paused?: boolean;
   choosing?: boolean;
+  updateWaiting?: true;
   why?: "read-only" | "revoked" | "github-reconnect" | "unreachable" | "deleted" | "full" | "timeout" | "behind" | "too-large";
   retryAt?: number;
   bridgeRetryAt?: number;
@@ -44,6 +45,8 @@ export function wordFor({ phase, online, paused, choosing }: NoteStatus): NoteWo
   }
 }
 
+export const UPDATE_WAITING = "GitHub has newer changes. They come in when someone finishes choosing what to keep on specgit.com.";
+
 export const NOT_CONNECTED = "Couldn't connect this note just now. Try again in a moment.";
 
 export function joinFailedWords(problem: string): string {
@@ -59,24 +62,25 @@ export function statusText(status: NoteStatus | undefined, joinsByItself = false
   return word === "Live" && status.readOnly ? "Live, read-only" : word;
 }
 
-export function statusTip(status: { phase: NotePhase; online?: boolean; readOnly?: boolean; paused?: boolean; choosing?: boolean; why?: NoteStatus["why"] }): string {
-  if (status.choosing === true) return "specgit: choose what to keep before this note connects.";
+export function statusTip(status: { phase: NotePhase; online?: boolean; readOnly?: boolean; paused?: boolean; choosing?: boolean; updateWaiting?: boolean; why?: NoteStatus["why"] }): string {
+  if (status.choosing === true) return "specgit: this note changed here and on GitHub. Choose what to keep before reconnecting.";
   switch (status.phase) {
     case "local":
       return status.paused === true
-        ? "specgit: working offline on this note. Your edits stay in this vault until you resume sync."
+        ? "specgit: you're working offline on this note. Your edits stay in this vault until you resume sync."
         : "specgit: this note is Local. Your edits stay in this vault until you connect it.";
     case "joining":
-      return "specgit: connecting this note for live editing.";
+      return "specgit: connecting this note for live editing. Your edits stay safe in this vault while it connects.";
     case "live":
-      if (status.online === false) return "specgit: connection lost. Your edits are kept and shared when it's back.";
-      return status.readOnly === true ? "specgit: this note is live. You can read it as others type, but not change it." : "specgit: this note is live. Everyone editing it sees your changes as you type.";
+      if (status.online === false) return "specgit: connection lost. Your edits stay safe here and will sync once you're back online.";
+      if (status.updateWaiting === true && status.readOnly !== true) return `specgit: this note is live. ${UPDATE_WAITING}`;
+      return status.readOnly === true ? "specgit: this note is live. You can read it as others edit, but you can't change it." : "specgit: this note is live. Everyone editing it sees your changes as you type.";
     case "offline":
     case "blocked":
-      return "specgit: this note isn't live just now. Your edits stay in this vault.";
+      return "specgit: this note isn't live right now. Your edits stay in this vault.";
     case "locked":
-      if (status.why === "deleted") return "specgit: this note was deleted on specgit.com, so it can't be edited here.";
-      return "specgit: this note is read-only and isn't live. Reconnect it from the specgit panel to fix it.";
+      if (status.why === "deleted") return "specgit: this note was deleted on specgit.com, so you can't edit it here.";
+      return "specgit: this note is read-only and isn't live. Reconnect it from the specgit panel to edit again.";
   }
 }
 
@@ -100,6 +104,7 @@ export class StatusBoard extends Board<NoteStatus> {
   private readonly joiningSince = new Map<string, number>();
   private readonly gaveUp = new Set<string>();
   stayOn: () => boolean = () => true;
+  nameHeld?: (path: string) => boolean;
 
   renamed(from: string, to: string): void {
     const since = this.joiningSince.get(from);
@@ -118,6 +123,7 @@ export class StatusBoard extends Board<NoteStatus> {
 
   joinsByItself(path: string, input: { fresh: boolean; phase: NotePhase; now: number }): boolean {
     const stay = this.stayOn();
+    if (this.nameHeld?.(path) === true) return (this.forget(path), false);
     if (this.get(path)?.paused === true) return (this.forget(path), false);
     if (input.phase === "joining" && stay) return false;
     if (input.phase !== "local" || !stay) return (this.forget(path), false);

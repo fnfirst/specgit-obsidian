@@ -1,7 +1,9 @@
-import { changeSetCounts, changeSetScope, reviewStage, viewerRequestedOn, waitsOnViewer, type ChangeSet, type ChangeSetEntry, type ReviewStage } from "./change-set";
+import { changeSetSummary, reviewStage, viewerRequestedOn, waitsOnViewer, type ChangeSet, type ChangeSetEntry, type ReviewStage } from "./change-set";
+import { sameLogin } from "./people";
 import type { PrInfo } from "./pr-info";
 import { CONFLICTS_NAME } from "./merge-copy";
-import { describePublishBlock, type PublishBlock } from "./publish-policy";
+import { formatChangesRequestedTip, formatStatusWho } from "./changes-requested-tip";
+import { changesRequestedReviewersOf, describePublishBlock, PUBLISH_BLOCK_LABEL, UNKNOWN_PUBLISH_BLOCK_DETAIL, type PublishBlock } from "./publish-policy";
 
 export type ReviewTone = "muted" | "info" | "danger";
 
@@ -24,7 +26,7 @@ const BLOCK_ICON: Record<PublishBlock["kind"], ReviewIcon> = {
   unknown: "hourglass",
 };
 
-const notLiveDraft = (pr: number): string => `Draft, not sent for review yet (review #${pr}). Your edits are added to it when you submit or publish, or as you type once you connect live.`;
+const NOT_LIVE_DRAFT = "These changes aren't in review yet. specgit adds your edits when you submit or publish, or as you type once you connect live.";
 
 function stageState(
   stage: ReviewStage,
@@ -33,34 +35,132 @@ function stageState(
     yourReview,
     needsReview = false,
     requested,
-    pr,
+    changesRequestedBy = [],
+    viewerLogin = "",
     savesAsYouType = true,
     approved = false,
-  }: { block: PublishBlock | null; yourReview: boolean; needsReview?: boolean; requested: readonly string[]; pr: number; savesAsYouType?: boolean; approved?: boolean },
+    policyLoading = false,
+  }: {
+    block: PublishBlock | null;
+    yourReview: boolean;
+    needsReview?: boolean;
+    requested: readonly string[];
+    changesRequestedBy?: readonly string[];
+    viewerLogin?: string;
+    savesAsYouType?: boolean;
+    approved?: boolean;
+    policyLoading?: boolean;
+  },
 ): ReviewState {
-  const said = (text: string) => `${text.replace(/\.$/, "")} (review #${pr}).`;
-  if (yourReview) return { kind: stage, label: "Your review", short: "Your review", icon: "user-check", tone: "info", title: said("Waiting on your review") };
-  if (needsReview) return { kind: stage, label: "Needs review", short: "Needs review", icon: "user-check", tone: "info", title: said("Needs an approval") };
+  if (yourReview) {
+    return {
+      kind: stage,
+      label: "Your review",
+      short: "Your review",
+      icon: "user-check",
+      tone: "info",
+      title: "A teammate asked you to review these changes. Open Status to approve or ask for changes.",
+    };
+  }
+  if (needsReview) {
+    return {
+      kind: stage,
+      label: "Needs review",
+      short: "Needs review",
+      icon: "user-check",
+      tone: "info",
+      title: "These changes need an approval before they can go live. Open Status to review and approve them.",
+    };
+  }
   switch (stage) {
     case "conflicts":
-      return { kind: stage, label: CONFLICTS_NAME, short: CONFLICTS_NAME, icon: "alert-triangle", tone: "danger", title: said("This review conflicts with the published file. Resolve the conflicts to publish") };
+      return {
+        kind: stage,
+        label: CONFLICTS_NAME,
+        short: CONFLICTS_NAME,
+        icon: "alert-triangle",
+        tone: "danger",
+        title: "Both this review and the version everyone sees changed in the same place. Open Status to pick what to keep.",
+      };
     case "in_progress":
-      return { kind: stage, label: "Draft", short: "Draft", icon: "git-pull-request", tone: "muted", title: savesAsYouType ? `Draft, not sent for review yet. Your edits are saved to it as you type (review #${pr}).` : notLiveDraft(pr) };
+      return {
+        kind: stage,
+        label: "Draft",
+        short: "Draft",
+        icon: "git-pull-request",
+        tone: "muted",
+        title: savesAsYouType
+          ? "These changes aren't in review yet. specgit saves as you edit, and nothing goes live until you publish."
+          : NOT_LIVE_DRAFT,
+      };
     case "waiting":
       return {
         kind: stage,
         label: block?.label ?? "Waiting on review",
-        short: block?.kind === "check_failed" ? "A check failed" : "Waiting",
+        short: block?.kind === "check_failed" ? "A check failed" : block?.kind === "changes_requested" ? PUBLISH_BLOCK_LABEL.changes : "Waiting",
         icon: block ? BLOCK_ICON[block.kind] : "hourglass",
         tone: "muted",
-        title: said(block?.detail ?? "Waiting on a required review or check"),
+        title: block?.detail ?? UNKNOWN_PUBLISH_BLOCK_DETAIL,
       };
     case "auto_publish":
-      return { kind: stage, label: "Auto-publish", short: "Auto-publish", icon: "rocket", tone: "muted", title: said(block?.detail ?? "Publishes by itself once it's approved") };
-    case "in_review":
-      return requested.length
-        ? { kind: stage, label: "In review", short: "In review", icon: "git-pull-request", tone: "muted", title: said(`Asked: ${requested.join(", ")}. Nothing blocks publishing`) }
-        : { kind: stage, label: "Ready to publish", short: "Ready", icon: "rocket", tone: "info", title: said(approved ? "Approved. Publish when you like" : "Nothing blocks publishing") };
+      return {
+        kind: stage,
+        label: "Auto-publish",
+        short: "Auto-publish",
+        icon: "rocket",
+        tone: "muted",
+        title: block?.detail ?? "specgit will publish these changes as soon as a teammate approves them.",
+      };
+    case "in_review": {
+      if (changesRequestedBy.length > 0) {
+        const who = viewerLogin
+          ? changesRequestedBy.map((login) => (sameLogin(login, viewerLogin) ? "you" : login))
+          : changesRequestedBy;
+        const title =
+          who.length === 1 && who[0] === "you"
+            ? "You asked for changes on this review. Open Status when you're ready to approve."
+            : `${formatChangesRequestedTip(who).replace(/\.$/, "")} before publishing. Open Status to see the review.`;
+        return {
+          kind: stage,
+          label: PUBLISH_BLOCK_LABEL.changes,
+          short: PUBLISH_BLOCK_LABEL.changes,
+          icon: "message-square-warning",
+          tone: "muted",
+          title,
+        };
+      }
+      const requestedPeople = requested.filter((login) => login.trim() !== "");
+      if (requestedPeople.length > 0) {
+        return {
+          kind: stage,
+          label: "In review",
+          short: "In review",
+          icon: "git-pull-request",
+          tone: "muted",
+          title: `This is with ${formatStatusWho(requestedPeople)} for review. You can publish whenever you're ready.`,
+        };
+      }
+      if (policyLoading && !approved) {
+        return {
+          kind: stage,
+          label: "In review",
+          short: "In review",
+          icon: "git-pull-request",
+          tone: "muted",
+          title: "This is in review while specgit checks review rules.",
+        };
+      }
+      return {
+        kind: stage,
+        label: "Ready to publish",
+        short: "Ready",
+        icon: "rocket",
+        tone: "info",
+        title: approved
+          ? "These changes are approved. Open Status to publish whenever you're ready."
+          : "No approvals are needed here. Open Status to publish whenever you're ready.",
+      };
+    }
     default: {
       const _exhaustive: never = stage;
       return _exhaustive;
@@ -68,25 +168,57 @@ function stageState(
   }
 }
 
-export function publishedState(branch: string | null): ReviewState {
+export function publishedState(_branch: string | null): ReviewState {
   return {
     kind: "published",
     label: "Published",
     short: "Published",
     icon: "check",
     tone: "muted",
-    title: branch ? `Your changes are live on ${branch}` : "Your changes are live",
+    title: "Your changes are live in the version everyone sees.",
   };
 }
 
 export const PENDING_REVIEW_LABEL = "Saved, not in review yet";
 export type NewFileNoun = "document" | "board" | "base";
-export const newFileUnsavedDetail = (noun: NewFileNoun = "document"): string => `New ${noun}, not saved yet.`;
+const NEW_FILE_ACTION: Record<NewFileNoun, string> = {
+  document: "start typing",
+  board: "add something",
+  base: "make a change",
+};
+export const newFileUnsavedDetail = (noun: NewFileNoun = "document"): string =>
+  `This is a new ${noun}. specgit saves it to GitHub as soon as you ${NEW_FILE_ACTION[noun]}.`;
 export const EMPTY_REVIEW_LABEL = "No changes to publish";
-export const EMPTY_REVIEW_DETAIL = "This review matches the published file, so there is nothing to publish.";
+export const EMPTY_REVIEW_DETAIL = "These changes match the version everyone sees right now. You can keep editing or close this review.";
+export const COMMENT_ONLY_LABEL = "Comments";
+export const COMMENT_ONLY_DETAIL = "Open comments, no edits yet.";
+export const UP_TO_DATE_DETAIL = "This document matches the version everyone sees. Nothing is waiting for review.";
 export const CLOSE_REVIEW_LABEL = "Close review";
 
-const NONE: ReviewState = { kind: "none", label: "Up to date", short: "Up to date", icon: "circle-dashed", tone: "muted", title: "No open review" };
+export const CHECKING_STATUS_LABEL = "Checking status…";
+const NONE: ReviewState = {
+  kind: "none",
+  label: "Up to date",
+  short: "Up to date",
+  icon: "circle-dashed",
+  tone: "muted",
+  title: UP_TO_DATE_DETAIL,
+};
+const CHECKING: ReviewState = {
+  kind: "none",
+  label: CHECKING_STATUS_LABEL,
+  short: CHECKING_STATUS_LABEL,
+  icon: "circle-dashed",
+  tone: "muted",
+  title: CHECKING_STATUS_LABEL,
+};
+export function isPolicyUnresolved(policy: PrInfo["reviewPolicy"]): boolean {
+  return (
+    policy === undefined ||
+    policy === null ||
+    (policy.reviewDecision === null && ((policy.requiredApprovals ?? 0) > 0 || policy.requiresCodeOwnerReview))
+  );
+}
 function newFileState(noun: NewFileNoun = "document"): ReviewState {
   return { kind: "in_progress", label: "Draft", short: "Draft", icon: "git-pull-request", tone: "muted", title: newFileUnsavedDetail(noun) };
 }
@@ -96,7 +228,7 @@ const PENDING: ReviewState = {
   short: PENDING_REVIEW_LABEL,
   icon: "git-pull-request",
   tone: "muted",
-  title: "Saved, not in review yet. Submit for review when you're ready.",
+  title: "Your changes are saved to GitHub. Open Status when you're ready to submit them for review.",
 };
 
 function docStage(pr: PrInfo) {
@@ -105,25 +237,30 @@ function docStage(pr: PrInfo) {
     block: pr.state === "open" ? describePublishBlock(pr.mergeableState, pr.reviewPolicy, pr.autoMergeEnabled) : null,
     authorLogin: pr.authorLogin ?? null,
     requestedReviewers: pr.requestedReviewers ?? [],
+    changesRequestedBy: changesRequestedReviewersOf(pr).map((one) => one.login),
   };
 }
 
 export function isEmptyOpenPr(pr: PrInfo | null | undefined): boolean {
-  return Boolean(pr?.emptyDiff && pr.state === "open" && !pr.isDraft);
+  return Boolean(pr?.emptyDiff && pr.state === "open" && !pr.isDraft && !(pr.openThreads !== undefined && pr.openThreads > 0));
+}
+
+export function isCommentOnlyPr(pr: PrInfo | null | undefined): boolean {
+  return Boolean(pr?.emptyDiff && (pr.state === "open" || pr.state === "draft") && (pr.openThreads ?? 0) > 0);
 }
 
 export function viewerCanApprove(pr: PrInfo | null, viewerLogin: string): boolean {
-  return pr !== null && pr.state === "open" && !isEmptyOpenPr(pr) && waitsOnViewer(docStage(pr), viewerLogin);
+  return pr !== null && pr.state === "open" && !isEmptyOpenPr(pr) && !isCommentOnlyPr(pr) && waitsOnViewer(docStage(pr), viewerLogin);
 }
 
 export function fileReviewState(
   pr: PrInfo | null,
   liveBranch: string | null,
   viewerLogin: string,
-  { noun, ...options }: { savesAsYouType?: boolean; pending?: boolean; isNew?: boolean; noun?: NewFileNoun } = {},
+  { noun, policyLoading = false, prLoading = false, behind = false, ...options }: { savesAsYouType?: boolean; pending?: boolean; isNew?: boolean; noun?: NewFileNoun; policyLoading?: boolean; prLoading?: boolean; behind?: boolean } = {},
 ): ReviewState {
   if (liveBranch || pr?.state === "merged") return publishedState(liveBranch ?? pr?.baseRef ?? null);
-  if (!pr || pr.state === "closed") return options.pending ? PENDING : options.isNew ? newFileState(noun) : NONE;
+  if (!pr || pr.state === "closed") return options.pending ? PENDING : options.isNew ? newFileState(noun) : prLoading ? CHECKING : NONE;
   const doc = docStage(pr);
   if (isEmptyOpenPr(pr)) {
     return {
@@ -135,33 +272,68 @@ export function fileReviewState(
       title: EMPTY_REVIEW_DETAIL,
     };
   }
+  if (isCommentOnlyPr(pr)) {
+    return {
+      kind: doc.stage,
+      label: COMMENT_ONLY_LABEL,
+      short: COMMENT_ONLY_LABEL,
+      icon: "circle-dashed",
+      tone: "muted",
+      title: COMMENT_ONLY_DETAIL,
+    };
+  }
+  if (behind && doc.stage !== "conflicts") {
+    return {
+      kind: doc.stage,
+      label: "Out of date",
+      short: "Out of date",
+      icon: "alert-triangle",
+      tone: "muted",
+      title: "The published version changed. Open Status to catch up before publishing.",
+    };
+  }
   const canApprove = viewerCanApprove(pr, viewerLogin);
   const asked = canApprove && viewerRequestedOn(pr.requestedReviewers, viewerLogin);
+  const hasChangesReq = doc.block?.kind === "changes_requested" || doc.changesRequestedBy.length > 0;
   return stageState(doc.stage, {
     block: doc.block,
     yourReview: asked,
-    needsReview: canApprove && !asked,
+    needsReview: canApprove && !asked && !hasChangesReq,
     requested: pr.requestedReviewers ?? [],
-    pr: pr.number,
-    approved: pr.reviewPolicy?.reviewDecision === "approved",
+    changesRequestedBy: doc.changesRequestedBy,
+    viewerLogin,
+    approved: !hasChangesReq && pr.reviewPolicy?.reviewDecision === "approved",
+    policyLoading: policyLoading && isPolicyUnresolved(pr.reviewPolicy),
     ...options,
   });
 }
 
 export function entryReviewState(entry: ChangeSetEntry, viewerLogin: string): ReviewState {
-  const canApprove = waitsOnViewer(entry, viewerLogin);
+  const changesRequestedBy = changesRequestedReviewersOf(entry).map((one) => one.login);
+  const canApprove = waitsOnViewer({ ...entry, changesRequestedBy }, viewerLogin);
   const asked = canApprove && viewerRequestedOn(entry.requestedReviewers, viewerLogin);
-  return stageState(entry.stage, { block: entry.block, yourReview: asked, needsReview: canApprove && !asked, requested: entry.requestedReviewers, pr: entry.prNumber });
+  const hasChangesReq = entry.block?.kind === "changes_requested" || changesRequestedBy.length > 0;
+  return stageState(entry.stage, {
+    block: entry.block,
+    yourReview: asked,
+    needsReview: canApprove && !asked && !hasChangesReq,
+    requested: entry.requestedReviewers,
+    changesRequestedBy,
+    viewerLogin,
+    approved: !hasChangesReq && entry.reviewPolicy?.reviewDecision === "approved",
+  });
 }
 
-export function changeSetReviewState(set: ChangeSet, viewerLogin: string): ReviewState | null {
-  const scope = changeSetScope(set);
-  if (!scope || !set.stage) return null;
+export function changeSetReviewState(set: ChangeSet, viewerLogin: string, container: "board" | "base" = "board"): ReviewState | null {
+  if (set.entries.length === 0 || !set.stage) return null;
   const pick =
     set.entries.find((e) => e.stage === "conflicts") ??
     set.entries.find((e) => waitsOnViewer(e, viewerLogin)) ??
     set.entries.find((e) => e.stage === set.stage)!;
-  return { ...entryReviewState(pick, viewerLogin), title: `${scope}: ${changeSetCounts(set)}.` };
+  const base = entryReviewState(pick, viewerLogin);
+  if (set.entries.length === 1 && set.entries[0]?.kind === "board") return base;
+  const summary = changeSetSummary(set, container);
+  return summary ? { ...base, title: summary } : base;
 }
 
 export interface StatusBadge {
@@ -191,8 +363,15 @@ export function statusBadge(state: ReviewState | null, opts: { publishedHere: bo
   return badgeOf(!state || (state.kind === "published" && !opts.publishedHere) ? NONE : state, opts.count);
 }
 
-export function changeSetBadge(set: ChangeSet, viewerLogin: string, publishedCount: number, publishedBranch: string, notOnGithub?: NewFileNoun): StatusBadge {
-  const state = changeSetReviewState(set, viewerLogin) ?? (publishedCount ? publishedState(publishedBranch) : notOnGithub ? newFileState(notOnGithub) : null);
+export function changeSetBadge(
+  set: ChangeSet,
+  viewerLogin: string,
+  publishedCount: number,
+  publishedBranch: string,
+  notOnGithub?: NewFileNoun,
+  container: "board" | "base" = "board",
+): StatusBadge {
+  const state = changeSetReviewState(set, viewerLogin, container) ?? (publishedCount ? publishedState(publishedBranch) : notOnGithub ? newFileState(notOnGithub) : null);
   return statusBadge(state, { publishedHere: true, count: set.entries.length });
 }
 

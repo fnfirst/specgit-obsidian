@@ -1,5 +1,5 @@
 export const DELETED_WORDS = {
-  title: "This document was deleted",
+  title: "This note was deleted",
   typed: "What you typed after it was deleted isn't saved. Copy it if you want to keep it.",
   copy: "Copy text",
   close: "Close",

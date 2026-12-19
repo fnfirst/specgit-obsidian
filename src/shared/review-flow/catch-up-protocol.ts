@@ -1,3 +1,5 @@
+import { CATCH_UP } from "./catch-up-copy";
+
 export interface ChangeLine {
   kind: "added" | "changed" | "removed" | "moved" | "resized";
   text: string;
@@ -56,7 +58,7 @@ export function nothingToCatchUp(preview: Exclude<CatchUpPreview, { kind: "behin
     case "unsupported":
       return { code: "cannot_catch_up", text: preview.message };
     default:
-      return { code: "cannot_catch_up", text: "Couldn't read the published version." };
+      return { code: "cannot_catch_up", text: CATCH_UP.unread };
   }
 }
 

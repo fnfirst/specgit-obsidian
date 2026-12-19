@@ -5,13 +5,14 @@ import { TreeIndex } from "../cursors/tree-index";
 import { RoomUndo } from "../editor/undo";
 import type { DocumentRef } from "../mapping";
 import { AuthError, type AuthErrorCode } from "../auth/errors";
-import type { BridgeReason } from "../auth/token-source";
+import { type BridgeReason, RoomTokenError } from "../auth/token-source";
 import { type Here, type Identity, otherPeople, othersIn, ownPlacesIn, publishIdentity } from "../presence";
 import { obsidianAlsoIn, personClientId } from "../shared/review-flow";
 import { AGENT_ROOT, type AgentSuggestion, BRIDGE_FIELD, MARKDOWN_ROOT, readPendingAgentSuggestions, sessionSeedClaim, TREE_ROOT } from "../protocol";
 import type { RoomSteps } from "../token-source";
 import { type BridgeHint, BridgeRequests, isTerminalBridgeError } from "./bridge-requests";
 import { isBridgeBehind, isFresh, refusedBy, showsBridge, watchFreshness } from "./freshness";
+import { mergeLedgerOf } from "./merge-claims";
 import { outdatedRooms, PLUGIN_OUTDATED_BANNER } from "./outdated";
 import { OwnChanges } from "./own-changes";
 import type { OpenTransport, Stop, Transport } from "./transport";
@@ -35,7 +36,9 @@ export const BRIDGE_GRACE_MS = 1_500;
 export const OFFLINE_GRACE_MS = 10_000;
 
 const suggestionSig = (list: readonly AgentSuggestion[]): string =>
-  list.map((one) => `${one.id}\0${one.agentName}\0${one.workstream ?? ""}\0${one.onBehalfOf}\0${one.before}\0${one.after}\0${one.summary ?? ""}`).join("\n");
+  list
+    .map((one) => `${one.id}\0${one.agentName}\0${one.workstream ?? ""}\0${one.onBehalfOf}\0${one.start ?? ""}\0${one.end ?? ""}\0${one.before}\0${one.after}\0${one.summary ?? ""}`)
+    .join("\n");
 
 export class Room {
   readonly doc = Object.assign(new Y.Doc(), { clientID: personClientId() });
@@ -52,6 +55,7 @@ export class Room {
   private stopWatchingTransport: (() => void) | null = null;
   private failure: string | null = null;
   private failedWith: AuthErrorCode | null = null;
+  private deletedAtValue: number | undefined;
   private ready = false;
   private destroyed = false;
   private lastSeen = "";
@@ -78,6 +82,7 @@ export class Room {
   private readonly refusedListeners = new Set<(why: "riff" | "schema") => void>();
   private readonly leaving = new Map<number, boolean>();
   private wroteLocally = false;
+  private waitsOnReview = false;
   private seenBridgeHint: BridgeHint | null = null;
   private createOnConnect: boolean;
   private readonly onCreated?: () => void;
@@ -107,6 +112,7 @@ export class Room {
             this.refresh();
           } else if (error instanceof AuthError && error.code === "document_deleted") {
             this.failedWith = "document_deleted";
+            this.deletedAtValue = error instanceof RoomTokenError ? error.deletedAt : undefined;
             this.stopRechecking();
             this.bridgeRequests.stop();
             this.refresh();
@@ -170,6 +176,14 @@ export class Room {
     return this.transport?.steps ?? null;
   }
 
+  get joinedAt(): number | null {
+    return this.transport?.joinedAt ?? null;
+  }
+
+  get endedByDeleteAt(): number | null {
+    return this.transport?.endedByDeleteAt ?? null;
+  }
+
   get online(): boolean {
     return (this.transport?.online ?? false) && !this.bridgeWentSilent;
   }
@@ -188,6 +202,10 @@ export class Room {
 
   get stopped(): Stop | null {
     return this.transport?.stopped ?? (this.failedWith === "document_deleted" ? "deleted" : null);
+  }
+
+  get deletedAt(): number | undefined {
+    return this.deletedAtValue;
   }
 
   get bridgeHere(): boolean {
@@ -270,6 +288,16 @@ export class Room {
     return isBridgeBehind(this.doc, this.awareness);
   }
 
+  get updateWaits(): boolean {
+    return this.waitsOnReview;
+  }
+
+  waitOnReview(waits: boolean): void {
+    if (this.destroyed || this.waitsOnReview === waits) return;
+    this.waitsOnReview = waits;
+    this.refresh();
+  }
+
   retry(): void {
     if (this.state !== "failed" || this.destroyed || this.ready || this.failedWith === "plugin_outdated" || this.failedWith === "document_deleted") return;
     this.stopWaitingToRetry();
@@ -288,7 +316,7 @@ export class Room {
   nudgeBridge(force = false): void {
     if (
       this.destroyed ||
-      (this.state !== "joining" && !this.bridgeBehind) ||
+      (this.state !== "joining" && !this.bridgeBehind && !(this.state === "ready" && !this.present)) ||
       this.stopped !== null ||
       this.startOver ||
       this.readOnly ||
@@ -368,6 +396,7 @@ export class Room {
       }
       this.failure = error instanceof Error ? error.message : "Couldn't reach specgit.";
       this.failedWith = error instanceof AuthError ? error.code : null;
+      this.deletedAtValue = error instanceof RoomTokenError ? error.deletedAt : undefined;
       if (this.failedWith !== "signed_out" && this.failedWith !== "document_deleted" && !isTerminalBridgeError(error)) {
         this.retryLater(retryAfterFromError(error));
       }
@@ -512,11 +541,12 @@ export class Room {
     this.bridgeRequests.missing(synced && !fresh && !halted, clearHint);
     if (!this.ready && synced && fresh) {
       this.ready = true;
+      mergeLedgerOf(this);
       this.present = true;
       this.vouchedText = this.text.toJSON();
       this.recheck();
     } else if (this.ready) this.followBridge(synced, fresh);
-    const seen = `${this.state}/${this.online}/${this.readOnly}/${this.present}/${this.startOver}/${this.stopped}/${this.others}/${this.alsoIn}/${this.retryAtMs}/${this.failedWith ?? ""}/${this.bridgeRetryAt ?? ""}/${this.bridgeReason ?? ""}/${this.bridgeBehind}`;
+    const seen = `${this.state}/${this.online}/${this.readOnly}/${this.present}/${this.startOver}/${this.stopped}/${this.others}/${this.alsoIn}/${this.retryAtMs}/${this.failedWith ?? ""}/${this.bridgeRetryAt ?? ""}/${this.bridgeReason ?? ""}/${this.bridgeBehind}/${this.waitsOnReview}`;
     if (seen === this.lastSeen) return;
     this.lastSeen = seen;
     this.notify();

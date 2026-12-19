@@ -26,6 +26,12 @@ export function catchUpQuestion(row: ChangeRow, preview: CatchUpPreview | null):
   };
 }
 
+export function draftsReadOf(model: Partial<Pick<ChangesModel, "draftsKnown" | "draftsShown" | "groupsUnreadable">>): { known: boolean; shown: boolean; unreachable: boolean } {
+  const known = typeof model.draftsKnown === "function" ? model.draftsKnown() : true;
+  const shown = typeof model.draftsShown === "function" ? model.draftsShown() : known;
+  return { known, shown, unreachable: typeof model.groupsUnreadable === "function" && model.groupsUnreadable() };
+}
+
 export function collectReviewNumbers(
   state: ChangesState,
   flight: InFlightResponse | null,

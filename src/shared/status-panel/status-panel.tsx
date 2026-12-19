@@ -1,22 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  BUSY_WORDS, GROUP_CARD, STATUS_BAR, STATUS_CHIPS, STATUS_COUNTS_LOADING, STATUS_EMPTY, STATUS_FAILED, STATUS_HELD_REASONS,
-  STATUS_LABELS, STATUS_NO_STEP, STATUS_OFFLINE, STATUS_RESOLVE, STATUS_RETRY, STATUS_ROW_MENU, STATUS_SELECT_ALL, STATUS_SEPARATE,
-  STATUS_CHIP_TIPS, STATUS_CONTROL_TIPS, STATUS_TIPS, STATUS_TITLE, STATUS_VIEW_ONLY, statusBarCount, statusBulkResult, statusDiscard,
-  statusScopeHeading, statusShowMore, statusApproveLabel, statusPublishLabel, statusSubmitLabel, formatPublishResetCountdown, publishQuotaTone, type StatusGroupMenuItem,
+  BUSY_WORDS, GROUP_CARD, STATUS_BAR, STATUS_CHIPS, STATUS_COUNTS_LOADING, STATUS_EMPTY, STATUS_FAILED,
+  STATUS_LABELS, STATUS_RESOLVE, STATUS_RETRY, STATUS_ROW_MENU, STATUS_SELECT_ALL, STATUS_SEPARATE,
+  STATUS_CHIP_TIPS, STATUS_CONTROL_TIPS, STATUS_TIPS, STATUS_TITLE, STATUS_VIEW_ONLY, statusBarCount, statusBulkResult, statusDiscard, statusDiscardDrafts,
+  statusPinnedHeading, statusScopeHeading, statusShowMore, statusApproveLabel, statusPublishLabel, statusSubmitLabel, formatPublishResetCountdown, publishQuotaTone, type StatusGroupMenuItem,
 } from "../review-flow";
 import { CloseIcon } from "./icons";
 import { cardMenuItemsFor } from "./card-menu";
 import { FoldRow } from "./folds";
+import { dimGroupReasonOf, groupButtonOf, kindsOf } from "./group-button";
 import { DRAW_LIMIT, SHOW_MORE_STEP, asksBeforeSubmit, checkablesOf, foldsOnScreen, isSoleOpen, layoutOf, loginsOf, offeredFoldDrawn, selectionOf, type Checkable, type Entry } from "./logic";
 import { ConfirmDialog, MenuPopover, placeMenu, type OpenMenu } from "./overlays";
+import { useOpenGroups, type OpenGroups } from "./open-groups";
 import { PINNED_MENU_LABEL, PinnedCard, type CardButton } from "./pinned";
-import { GroupCard, Row, groupMenuItems, groupMenuLabel, isViewOnlyGroupMenuItem, isViewOnlyRowMenuItem, memberMenuId, menuInOrder, rowMenuItems, rowMenuLabel } from "./rows";
+import { GroupCard, Row, discardsOf, groupMenuItems, groupMenuLabel, isViewOnlyGroupMenuItem, isViewOnlyRowMenuItem, memberMenuId, menuInOrder, rowMenuItems, rowMenuLabel, shouldShowCardReason } from "./rows";
 import { Skeleton, SkeletonRows, bandsInOrder, copyingBand, githubBand, useCoarse, type Band } from "./bands";
+import { offlineBand, useUnreachable } from "./unreachable";
 import { PublishQuotaStrip, publishQuotaBand, publishQuotaStripShows } from "./quota";
 import { actionToOperationSpec, controlFor, entityBlocked, expandEntities, groupMembersMap, liveWordsOf, operationsFromModel, useLocalOperations } from "./command-state";
 import { startsStep } from "./doing";
-import { pinnedSubmitStep, useControlledChipAndStep, useRowOpening, useSubmitHold, type SubmitStepState } from "./pause";
+import { initialSubmitStep, pinnedSubmitStep, useControlledChipAndStep, useRowOpening, useSubmitHold, type SubmitStepState } from "./pause";
 import { ActionBtn, ArrivalContext, ArrivalWatch, boxesWait, buttonsOff, cx, savingNow, useArrivalTracker, DoBtn, DoingLive, doingFor, type Ctx } from "./shared";
 import { checkedWithNewGroup, createdGroupIdOf, deriveChecked, deriveUniformKind, effectiveLocalOperations, followCreatedGroup, hasProvisionalInStep, isProvisionalPublish, reconcileChecked, settleJoinedSelection, startPendingGroup, type PendingGroupCreation } from "./selection-settle";
 import { NewRowsPill, stabilizeEntries, useStableListOrder } from "./stable-order";
@@ -34,11 +37,12 @@ const laneWord = (lane: Exclude<Lane, "none">): string => STATUS_CHIPS[lane];
 const CHIP_LANES = ["approve", "publish", "drafts"] as const;
 
 export function StatusPanel({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
-  if (model.loading && !model.pinned) return <Skeleton model={model} host={host} />;
-  return <Loaded model={model} host={host} />;
+  const open = useOpenGroups(model.start?.openGroups);
+  const { model: shown, slow } = useUnreachable(model);
+  return shown.loading && !shown.pinned ? <Skeleton model={shown} host={host} slow={slow} /> : <Loaded model={shown} host={host} open={open} slow={slow} />;
 }
 
-function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
+function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: PanelHost; open: OpenGroups; slow: boolean }) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const noun = host.noun;
@@ -70,7 +74,7 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
   const pendingGroupRef = useRef<PendingGroupCreation | null>(null);
   const mountedRef = useRef(true);
   const [shownLimits, setShownLimits] = useState<Readonly<Record<string, number>>>({});
-  const [step, setStep] = useState<SubmitStepState | null>(() => (model.start?.step ? { ids: [...model.checked], documents: model.checked.length } : null));
+  const [step, setStep] = useState<SubmitStepState | null>(() => initialSubmitStep(model.start, model.checked, layout.pinned, cardOnly));
   const [menu, setMenu] = useState<(OpenMenu & { id: string }) | null>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
   const [dialog, setDialog] = useState<{ question: ConfirmQuestion; resolve: (id: string) => void } | null>(null);
@@ -399,7 +403,7 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
     [act, groupMembers, host.draftEnd, layout, model.offline, model.readOnly, noun, openNoteItems, operations, runStepItem],
   );
 
-  const stableOrder = useStableListOrder(chip, listRef, menu !== null);
+  const stableOrder = useStableListOrder(chip, listRef, menu !== null, !!model.countsIncomplete);
   const resolveMember = useCallback(
     async (group: string, member: StatusGroupMember) => {
       const targetIds = [group, member.id];
@@ -423,7 +427,6 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
     [act, ask, model.offline, model.readOnly, whileStepping],
   );
 
-  const openGroups = useMemo(() => new Set(model.start?.openGroups ?? []), [model.start?.openGroups]);
   const menuFor = useCallback((id: string, anchor: HTMLElement) => openMenu(itemsFor(id), anchor, id), [itemsFor, openMenu]);
   const openItems = useCallback((items: readonly PanelMenuItem[], anchor: HTMLElement, id: string) => openMenu(items, anchor, id), [openMenu]);
   const memberMenuFor = useCallback(
@@ -473,6 +476,8 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
     () => ({
       noun,
       ...(host.changesAsModal ? { changesAsModal: true } : {}), ...(host.stepActive ? { stepActive: host.stepActive } : {}),
+      ...(host.openHistory ? { openHistory: host.openHistory } : {}),
+      ...(host.prefetchHistory ? { prefetchHistory: host.prefetchHistory } : {}),
       readOnly: !!model.readOnly,
       offline: !!model.offline,
       busy,
@@ -489,7 +494,7 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
       checkables,
       boxes: !model.readOnly && (checkables.size > 0 || held.size > 0),
       flashHeld,
-      openMenuId, openingId: opening.openingId, openGroups,
+      openMenuId, openingId: opening.openingId, openGroups: open.opened, setGroupOpen: open.setGroupOpen,
       toggle,
       tips,
       menuFor,
@@ -500,7 +505,7 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
       act,
       now: readNow,
     }),
-    [noun, host.changesAsModal, host.stepActive, model.readOnly, model.offline, busy, running, held, model.doing, operations, scopedOps, groupMembers, layout.pinned?.id, publishQuotaExhausted, publishResetLabel, ageNow, chip, checkables, flashHeld, openMenuId, opening.openingId, openGroups, toggle, tips, menuFor, openItems, openNoteItems, memberMenuFor, runResolveMember, act, readNow],
+    [noun, host.changesAsModal, host.stepActive, host.openHistory, host.prefetchHistory, model.readOnly, model.offline, busy, running, held, model.doing, operations, scopedOps, groupMembers, layout.pinned?.id, publishQuotaExhausted, publishResetLabel, ageNow, chip, checkables, flashHeld, openMenuId, opening.openingId, open, toggle, tips, menuFor, openItems, openNoteItems, memberMenuFor, runResolveMember, act, readNow],
   );
 
   const things: readonly Checkable[] = selection.checked;
@@ -566,14 +571,7 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
   );
   const onCardMore = (anchor: HTMLElement) => openMenu(cardMenu, anchor, "pinned");
 
-  const dimGroupReason =
-    model.grouping?.reason ??
-    (selection.groups.length > 1
-      ? `Groups can't be joined. Check one group and the ${noun}s to add.`
-      : selection.groups.length === 1
-        ? `Check ${noun}s to add to ${selection.groups[0]!.name}.`
-        : STATUS_BAR.groupReason(noun));
-  const dimGroup: TipContent = { picture: "group", name: STATUS_BAR.group, line: STATUS_TIPS.groupTogether(noun), reason: dimGroupReason, ...(model.grouping?.link ? { link: model.grouping.link } : {}) };
+  const dimGroup: TipContent = { picture: "group", name: STATUS_BAR.group, line: STATUS_TIPS.groupTogether(noun), reason: dimGroupReasonOf(model.grouping, selection.groups, noun), ...(model.grouping?.link ? { link: model.grouping.link } : {}) };
   const liveGroup: TipContent = { picture: "group", name: STATUS_BAR.group, line: STATUS_TIPS.groupTogether(noun) };
 
   const start = model.start;
@@ -601,16 +599,7 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
   }, []);
 
   const stepChip = chip !== "all" && chip !== "live";
-  const { singleKind, groupableDrafts } = useMemo(() => {
-    let only: CheckKind | null | undefined;
-    let draftCount = 0;
-    for (const one of checkables.values()) {
-      if (only === undefined) only = one.kind;
-      else if (only !== one.kind) only = null;
-      if (one.kind === "submit" && one.isDraft && !one.isGroup) draftCount += 1;
-    }
-    return { singleKind: only ?? null, groupableDrafts: draftCount };
-  }, [checkables]);
+  const { singleKind, groupableDrafts } = useMemo(() => kindsOf(checkables), [checkables]);
   const activeStepKind = kind ?? singleKind;
   const ofStep = useMemo(() => [...checkables.values()].filter((one) => one.kind === (activeStepKind ?? one.kind)).map((one) => one.id), [checkables, activeStepKind]);
   const hasStepProvisional = useMemo(() => hasProvisionalInStep(layout, chip, activeStepKind), [layout, chip, activeStepKind]);
@@ -627,21 +616,7 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
     if (allBox.current) allBox.current.indeterminate = someChecked;
   });
 
-  const groupButton = (() => {
-    const { drafts, groups } = selection;
-    if (model.groupsOff) return null;
-    if (chip !== "drafts" && kind !== "submit" && checked.size > 0 && !(chip === "all" && singleKind === "submit" && groupableDrafts >= 2)) return null;
-    if (model.grouping) return { kind: "dim" as const, label: STATUS_BAR.group, run: () => undefined };
-    if (drafts.length >= 1 && groups.length === 1) {
-      const target = groups[0]!;
-      return { kind: "add" as const, label: STATUS_BAR.addTo(drafts.length, target.name), run: () => act({ type: "add-to-group", ids: drafts.map((one) => one.id), group: target.id }) };
-    }
-    if (drafts.length >= 1 && groups.length >= 2) return { kind: "menu" as const, label: STATUS_BAR.addToMenu(drafts.length), run: () => undefined };
-    if (drafts.length >= 2 && groups.length === 0) {
-      return { kind: "group" as const, label: selection.checked.length === drafts.length ? STATUS_BAR.group : STATUS_BAR.groupCount(drafts.length), run: () => act({ type: "group-together", ids: drafts.map((one) => one.id) }) };
-    }
-    return { kind: "dim" as const, label: STATUS_BAR.group, run: () => undefined };
-  })();
+  const groupButton = groupButtonOf({ model, selection, chip, kind, checkedCount: checked.size, singleKind, groupableDrafts, act });
 
   const onGroupButton = (anchor: HTMLElement) => {
     if (!groupButton) return;
@@ -676,25 +651,25 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
   };
 
   const footer = (() => {
-    if (step) return null;
-    if (model.readOnly) return null;
-    if (!kind || selection.documents === 0) return null;
+    if (step || model.readOnly || !kind || selection.documents === 0) return null;
     const label = (kind === "approve" ? statusApproveLabel : kind === "publish" ? statusPublishLabel : statusSubmitLabel)(selection.documents, false, noun);
     const ids = selection.checked.map((one) => one.id);
-    const footerEntities = expandEntities(ids, groupMembers);
-    const footerState = controlFor(operations, { kind, scope: "note", entities: footerEntities, targets: ["footer", ...(ids.length === 1 ? [`row:${ids[0]}:${kind}`] : [])], offline: !!model.offline, readOnly: !!model.readOnly });
-    const discardState = controlFor(operations, { kind: "discard", scope: "note", entities: selection.discardable.map((one) => one.id), offline: !!model.offline, readOnly: !!model.readOnly });
+    const singleTarget = ids.length === 1 && `row:${ids[0]}:${kind}`;
+    const footerState = controlFor(operations, { kind, scope: "note", entities: expandEntities(ids, groupMembers), targets: singleTarget ? ["footer", singleTarget] : ["footer"], offline: !!model.offline, readOnly: !!model.readOnly });
+    const discards = discardsOf(noun, model.discardDrafts === true, selection, entryById);
+    const singleDiscard = discards.ids.length === 1 && `row:${discards.ids[0]}:discard`;
+    const discardState = controlFor(operations, { kind: "discard", scope: "note", entities: expandEntities(discards.ids, groupMembers), targets: singleDiscard ? ["footer:discard", singleDiscard] : ["footer:discard"], offline: !!model.offline, readOnly: !!model.readOnly });
     return (
       <div className="sp-footer" data-testid="sp-footer">
         <div className="sp-footer-buttons">
-          <DoBtn className={cx("sp-btn", !(kind === "publish" && publishQuotaExhausted) && "sp-primary")} doing={footerState.label ?? doingFor(ctx, "footer", ids.length === 1 && `row:${ids[0]}:${kind}`)} disabled={footerState.disabled} onPress={() => (kind === "submit" ? void submitFlow() : act({ type: kind, ids }))}>
+          <DoBtn className={cx("sp-btn", !(kind === "publish" && publishQuotaExhausted) && "sp-primary")} doing={footerState.label ?? doingFor(ctx, "footer", singleTarget)} disabled={footerState.disabled} onPress={() => (kind === "submit" ? void submitFlow() : act({ type: kind, ids }))}>
             {label}
           </DoBtn>
         </div>
-        {noun === "note" && selection.discardCount > 0 ? (
-          <ActionBtn className="sp-link sp-discard" off={discardState.disabled} onPress={() => act({ type: "discard", ids: selection.discardable.map((one) => one.id) })}>
-            {statusDiscard(selection.discardCount, noun)}
-          </ActionBtn>
+        {discards.count > 0 ? (
+          <DoBtn className="sp-link sp-discard" doing={discardState.label ?? doingFor(ctx, "footer:discard", singleDiscard)} disabled={discardState.disabled} onPress={() => act({ type: "discard", ids: discards.ids, ...(discards.hasExcludedOpen ? { hasExcludedOpen: true } : {}) })}>
+            {noun === "note" ? statusDiscard(discards.count, noun, discards.hasExcludedOpen) : statusDiscardDrafts(discards.count, discards.hasExcludedOpen)}
+          </DoBtn>
         ) : null}
       </div>
     );
@@ -779,14 +754,16 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
     ) : null;
 
   const quiet = (!hideList && checked.size > 0) || (step !== null && !model.readOnly);
-  const hasOpenRow = !hideList && !model.loading && !model.loadFailed && layout.all.some((entry) => entry.open && entry.item.kind === "doc");
-  const routineOfflineReason =
-    layout.pinned?.state === "offline" &&
-    (layout.pinned.reason === STATUS_NO_STEP.offline.line || layout.pinned.reason === STATUS_HELD_REASONS.workingOffline);
-  const showCardReason = !hasOpenRow && !routineOfflineReason;
-  const card = layout.pinned ? <PinnedCard pinned={layout.pinned} ctx={ctx} quiet={quiet} hasMore={cardMenu.length > 0} showReason={showCardReason} onButton={onCardButton} onMore={onCardMore} /> : null;
-  const scopeHeading = layout.pinned && (layout.all.length > 0 || layout.live.length > 0) ? statusScopeHeading(model.scope) : null;
-  const retryState = controlFor(operations, { kind: "retry", scope: "action", entities: ["panel:retry"], targets: ["panel"], offline: !!model.offline, readOnly: false, readOnlyAllowed: true });
+  const showCardReason = shouldShowCardReason(layout, hideList, model);
+  const card = layout.pinned ? (
+    <>
+      <h3 className="sp-pinned-heading" data-testid="sp-pinned-heading">{statusPinnedHeading(noun)}</h3>
+      <PinnedCard pinned={layout.pinned} ctx={ctx} quiet={quiet} hasMore={cardMenu.length > 0} showReason={showCardReason} onButton={onCardButton} onMore={onCardMore} />
+    </>
+  ) : null;
+  const scopeHeading = layout.pinned && (layout.all.length > 0 || layout.live.length > 0) ? statusScopeHeading(model.scope, noun) : null;
+  const retryState = controlFor(operations, { kind: "retry", scope: "action", entities: ["panel:retry"], targets: ["panel"], offline: !!model.offline, readOnly: false, readOnlyAllowed: true, offlineAllowed: model.unreachable === true });
+  const retry = { off: retryState.disabled, press: () => act({ type: "retry" }) };
   const failed = (
     <div className="sp-state">
       <p>{STATUS_FAILED}</p>
@@ -799,15 +776,7 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
     ids.reduce((sum, id) => sum + ((layout.pinned?.id === id ? layout.pinned.openComments : layout.entries.find((entry) => entry.item.id === id)?.item.openComments) ?? 0), 0);
   const waitingReviews = visibleQuota?.waitingReviews ?? layout.counts.publish;
   const bandList: ReadonlyArray<Band> = [
-    {
-      key: "offline",
-      shown: !!(model.offline || model.accessLost),
-      draw: (last) => (
-        <div className={cx("sp-band sp-offline", last && "sp-band-last")} role="status" data-testid={model.accessLost ? "sp-access-lost" : undefined}>
-          {model.accessLost ?? STATUS_OFFLINE}
-        </div>
-      ),
-    },
+    offlineBand(model, retry),
     githubBand(model, host),
     {
       key: "rate",
@@ -847,7 +816,7 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
         ) : model.loading ? (
           <>
             {card}
-            <SkeletonRows />
+            <SkeletonRows slow={slow} retry={retry} />
           </>
         ) : model.loadFailed ? (
           <>
@@ -864,7 +833,7 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
           </>
         ) : layout.empty ? (
           <>
-            {layout.pinned?.leftOut ? card : <p className="sp-state">{STATUS_EMPTY}</p>}
+            {layout.pinned?.leftOut || layout.pinned?.remoteDeleted ? card : <p className="sp-state">{STATUS_EMPTY}</p>}
             {foldRows}
           </>
         ) : singleOpen ? (
@@ -873,9 +842,12 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
           <>
             {card}
             {scopeHeading ? (
-              <h3 className="sp-scope-heading" data-testid="sp-scope-heading" title={scopeHeading}>
-                {scopeHeading}
-              </h3>
+              <>
+                <hr className="sp-scope-divider" aria-hidden="true" />
+                <h3 className="sp-scope-heading" data-testid="sp-scope-heading" title={scopeHeading}>
+                  {scopeHeading}
+                </h3>
+              </>
             ) : null}
             {!model.hideChips && chips.length > 1 ? (
             <div className="sp-chip-row" role="group" aria-label={STATUS_TITLE}>
@@ -913,9 +885,9 @@ function Loaded({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
                   </label>
                   {groupButton ? (
                     groupButton.kind === "dim" ? (
-                      <button type="button" className="sp-link sp-bar-dim" aria-disabled="true" data-sp-menu="bar" {...tips.bind("bar:group", dimGroup)} onClick={(event) => (model.grouping?.retry ? act({ type: "retry" }) : tips.toggle(event.currentTarget, "bar:group", dimGroup))}>
+                      <ActionBtn className="sp-link sp-bar-dim" off={model.grouping?.retry ? retryState.disabled : false} aria-disabled={model.grouping?.link || model.grouping?.retry ? undefined : "true"} data-sp-menu="bar" {...tips.bind("bar:group", dimGroup)} onPress={(anchor) => (model.grouping?.retry ? act({ type: "retry" }) : tips.toggle(anchor, "bar:group", dimGroup))}>
                         {groupButton.label}
-                      </button>
+                      </ActionBtn>
                     ) : (
                       <DoBtn
                         className="sp-btn"

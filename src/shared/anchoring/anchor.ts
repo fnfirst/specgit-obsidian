@@ -9,6 +9,8 @@ export function computeAnchor(
   lineEnd: number,
   commitSha: string,
   exactText?: string,
+  exactCopy?: number,
+  options: { html?: boolean } = {},
 ): Anchor {
   const lines = source.split("\n");
   const start = clamp(lineStart, 1, lines.length);
@@ -19,6 +21,8 @@ export function computeAnchor(
   const after = lines.slice(end).join("\n");
   const trimmedExact = exactText?.trim();
   const keepExact = trimmedExact && trimmedExact.length > 0 && trimmedExact.length < quotedText.trim().length;
+  const keepCopy =
+    keepExact && exactCopy !== undefined && Number.isInteger(exactCopy) && exactCopy >= 0 && (exactCopy > 0 || repeatsIn(quotedText, trimmedExact ?? "", options.html === true));
   return {
     path,
     lineStart: start,
@@ -28,7 +32,22 @@ export function computeAnchor(
     suffix: after.slice(0, CONTEXT),
     commitSha,
     ...(keepExact ? { exactText: trimmedExact } : {}),
+    ...(keepCopy ? { exactCopy } : {}),
   };
+}
+
+function repeatsIn(lines: string, words: string, asHtml: boolean): boolean {
+  return asHtml ? htmlCopies(lines, words).length > 1 : copyOffset(lines, words, 1) >= 0;
+}
+
+export function copyOffset(haystack: string, needle: string, copy: number): number {
+  if (needle === "" || !Number.isInteger(copy) || copy < 0) return -1;
+  let at = haystack.indexOf(needle);
+  for (let seen = 0; at !== -1; seen++) {
+    if (seen === copy) return at;
+    at = haystack.indexOf(needle, at + 1);
+  }
+  return -1;
 }
 
 function clamp(n: number, lo: number, hi: number): number {
@@ -136,7 +155,9 @@ export function placeWords(
 }
 
 const HTML_ENTITY_AT = /&(#x[0-9a-f]+|#\d+|[a-z]+);/iy;
-const HTML_IGNORED_AT = /<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>|<!--[\s\S]*?-->/iy;
+const HTML_IGNORED_AT = /<(?:(script|style|title)\b[^>]*>[\s\S]*?<\/\1\s*>|head(?=[\s>])[^>]*>[\s\S]*?<\/head\s*>|!--[\s\S]*?-->)/iy;
+const HTML_FRONTMATTER_OPEN = /^\ufeff?(---|\+\+\+)[ \t]*(?:\r\n|\n)/;
+const HTML_BLANK_LINE_AT = /[ \t]*(?:\r\n|\n)/y;
 const HTML_TAG_AT = /<(?:\/[a-z][a-z0-9:-]*\s*|![a-z][^>]*|[a-z][a-z0-9:-]*(?:\s+(?:"[^"]*"|'[^']*'|[^>"'])*)?\/?)>/iy;
 const HTML_BLOCK_BREAK = /^<(?:\/(?:p|div|li|td|th|tr|h[1-6]|blockquote|section|article|header|footer|aside|main|nav|pre)|(?:br|hr)\b)/i;
 
@@ -151,30 +172,79 @@ function htmlAttr(tag: string, name: string): string {
   return m ? (m[1] ?? m[2] ?? "") : "";
 }
 
-function extractHtmlVisible(source: string): { text: string; lineOf: number[] } {
+function htmlFrontmatterEnd(source: string): number {
+  const open = HTML_FRONTMATTER_OPEN.exec(source);
+  if (!open) return 0;
+  const fence = open[1]!;
+  let at = open[0].length;
+  while (at < source.length) {
+    const newline = source.indexOf("\n", at);
+    const lineEnd = newline === -1 ? source.length : source[newline - 1] === "\r" && newline - 1 >= at ? newline - 1 : newline;
+    const next = newline === -1 ? source.length : newline + 1;
+    if (source.slice(at, lineEnd).replace(/[ \t]+$/, "") === fence) {
+      let end = next;
+      for (;;) {
+        HTML_BLANK_LINE_AT.lastIndex = end;
+        const blank = HTML_BLANK_LINE_AT.exec(source);
+        if (!blank) return end;
+        end += blank[0].length;
+      }
+    }
+    at = next;
+  }
+  return 0;
+}
+
+interface HtmlVisible {
+  text: string;
+  lineOf: number[];
+  rawOf: number[];
+}
+
+let lastHtmlVisible: { source: string; value: HtmlVisible } | null = null;
+
+function extractHtmlVisible(source: string): HtmlVisible {
+  if (lastHtmlVisible && lastHtmlVisible.source === source) return lastHtmlVisible.value;
+  const value = readHtmlVisible(source);
+  lastHtmlVisible = { source, value };
+  return value;
+}
+
+function readHtmlVisible(source: string): HtmlVisible {
   let text = "";
   const lineOf: number[] = [];
+  const rawOf: number[] = [];
   let line = 1;
   let pendingSpace = false;
+  const frontmatterEnd = htmlFrontmatterEnd(source);
 
-  const push = (chunk: string, charLine: number): void => {
+  const push = (chunk: string, charLine: number, rawAt: number): void => {
+    const add = (shown: string): void => {
+      text += shown;
+      for (let unit = 0; unit < shown.length; unit++) {
+        lineOf.push(charLine);
+        rawOf.push(rawAt);
+      }
+    };
     for (const ch of chunk) {
       if (/\s/.test(ch)) {
         if (text.length > 0) pendingSpace = true;
       } else {
         if (pendingSpace) {
-          text += " ";
-          lineOf.push(charLine);
+          add(" ");
           pendingSpace = false;
         }
-        text += ch;
-        lineOf.push(charLine);
+        add(ch);
       }
     }
   };
 
   for (let i = 0; i < source.length; i++) {
     const ch = source[i]!;
+    if (i < frontmatterEnd) {
+      if (ch === "\n") line++;
+      continue;
+    }
     if (ch === "\n") {
       if (text.length > 0) pendingSpace = true;
       line++;
@@ -193,7 +263,7 @@ function extractHtmlVisible(source: string): { text: string; lineOf: number[] } 
       const tagMatch = HTML_TAG_AT.exec(source);
       if (tagMatch) {
         const tag = tagMatch[0];
-        if (/^<img\b/i.test(tag)) push(htmlAttr(tag, "alt").trim() || htmlAttr(tag, "src"), line);
+        if (/^<img\b/i.test(tag)) push(htmlAttr(tag, "alt").trim() || htmlAttr(tag, "src"), line, i);
         else if (HTML_BLOCK_BREAK.test(tag) && text.length > 0) pendingSpace = true;
         line += countNewlines(tag);
         i += tag.length - 1;
@@ -205,14 +275,37 @@ function extractHtmlVisible(source: string): { text: string; lineOf: number[] } 
       const entMatch = HTML_ENTITY_AT.exec(source);
       const decoded = entMatch ? decodeHtmlEntity(entMatch[1]!) : "";
       if (entMatch && decoded) {
-        push(decoded, line);
+        push(decoded, line, i);
         i += entMatch[0].length - 1;
         continue;
       }
     }
-    push(ch, line);
+    push(ch, line, i);
   }
-  return { text, lineOf };
+  return { text, lineOf, rawOf };
+}
+
+export interface HtmlCopy {
+  lineStart: number;
+  lineEnd: number;
+  raw: number;
+}
+
+export function htmlCopies(source: string, words: string): HtmlCopy[] {
+  const needle = words.trim().replace(/\s+/g, " ");
+  if (needle === "") return [];
+  const { text, lineOf, rawOf } = extractHtmlVisible(source);
+  const copies: HtmlCopy[] = [];
+  for (let at = text.indexOf(needle); at !== -1; at = text.indexOf(needle, at + needle.length)) {
+    const lineStart = lineOf[at] ?? 1;
+    copies.push({ lineStart, lineEnd: lineOf[at + needle.length - 1] ?? lineStart, raw: rawOf[at] ?? -1 });
+  }
+  return copies;
+}
+
+export function htmlCopyOffsets(source: string, words: string): number[] {
+  const written = words.trim();
+  return htmlCopies(source, words).map((copy) => (copy.raw >= 0 && source.startsWith(written, copy.raw) ? copy.raw : -1));
 }
 
 function nearestMatch(text: string, needle: string, near: LineRange, lineAt: (offset: number) => number): LineRange | null {
@@ -249,11 +342,21 @@ export function placeHtml(
   );
 }
 
+export function isWholeFileAnchor(
+  anchor: Pick<Anchor, "quotedText" | "prefix" | "suffix" | "exactText" | "outdated">,
+): boolean {
+  return !anchor.outdated && anchor.quotedText === "" && anchor.prefix === "" && anchor.suffix === "" && !anchor.exactText?.trim();
+}
+
 export function reanchor(
   anchor: Anchor,
   newSource: string,
   options: { allowExactTextFallback?: boolean } = {},
 ): ReanchorResult {
+  if (isWholeFileAnchor(anchor)) {
+    return { status: "exact", lineStart: anchor.lineStart, lineEnd: anchor.lineEnd, confidence: 1 };
+  }
+
   const lines = newSource.split("\n");
 
   const exactAtRange = lines.slice(anchor.lineStart - 1, anchor.lineEnd).join("\n");
@@ -558,4 +661,221 @@ export function plainQuote(markdown: string): string {
 
 export function wordsOf(text: string): string {
   return looseText(plainQuote(text).replace(TABLE_SEP, "").replace(/\|/g, " "));
+}
+
+export const QUOTE_CONTEXT_CHARS = 96;
+const IMMEDIATE_CONTEXT_CHARS = 16;
+
+interface QuoteContext {
+  prefix?: string;
+  suffix?: string;
+  occur?: number;
+  minOffset?: number;
+}
+
+export interface QuoteCandidate {
+  from: number;
+  to: number;
+  occur: number;
+}
+
+export function captureQuoteContext(
+  haystack: string,
+  from: number,
+  to: number,
+): { prefix: string; suffix: string; occur: number } {
+  const quote = haystack.slice(from, to);
+  const prefix = haystack.slice(Math.max(0, from - QUOTE_CONTEXT_CHARS), from);
+  const suffix = haystack.slice(to, Math.min(haystack.length, to + QUOTE_CONTEXT_CHARS));
+  let occur = 1;
+  if (quote.length > 0) {
+    let seen = 0;
+    let at = haystack.indexOf(quote);
+    while (at !== -1) {
+      seen += 1;
+      if (at === from) {
+        occur = seen;
+        break;
+      }
+      at = haystack.indexOf(quote, at + 1);
+    }
+  }
+  return { prefix, suffix, occur };
+}
+
+function sideContextScore(stored: string, actual: string, side: "prefix" | "suffix"): number {
+  if (stored.length === 0) return actual.length === 0 ? 1 : 0.4;
+  if (actual.length === 0) return 0;
+  const actualWin =
+    stored.length < QUOTE_CONTEXT_CHARS
+      ? actual
+      : side === "prefix"
+        ? actual.slice(Math.max(0, actual.length - QUOTE_CONTEXT_CHARS))
+        : actual.slice(0, QUOTE_CONTEXT_CHARS);
+  const full = lcsLength(stored, actualWin) / Math.max(stored.length, actualWin.length);
+  const immStored = side === "prefix" ? stored.slice(-IMMEDIATE_CONTEXT_CHARS) : stored.slice(0, IMMEDIATE_CONTEXT_CHARS);
+  const immActual = side === "prefix" ? actual.slice(-IMMEDIATE_CONTEXT_CHARS) : actual.slice(0, IMMEDIATE_CONTEXT_CHARS);
+  const imm = lcsLength(immStored, immActual) / Math.max(immStored.length, immActual.length);
+  return 0.65 * full + 0.35 * imm;
+}
+
+interface LandmarkSpec {
+  linesNeeded: number;
+  landmark: string | null;
+  partialLandmark: boolean;
+  bounded: boolean;
+}
+
+function parseLeftLandmark(storedPre: string, quote: string): LandmarkSpec | null {
+  if (!quote || !storedPre.includes("\n") || !storedPre.includes(quote)) return null;
+  const lines = storedPre.split("\n");
+  let linesNeeded = 0;
+  for (let i = lines.length - 2; i >= 0; i--) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed) continue;
+    if (lines[i]!.includes(quote)) {
+      linesNeeded += 1;
+      continue;
+    }
+    return {
+      linesNeeded,
+      landmark: trimmed,
+      partialLandmark: i === 0 && storedPre.length >= QUOTE_CONTEXT_CHARS,
+      bounded: true,
+    };
+  }
+  if (linesNeeded === 0) return null;
+  return {
+    linesNeeded,
+    landmark: null,
+    partialLandmark: false,
+    bounded: storedPre.length < QUOTE_CONTEXT_CHARS,
+  };
+}
+
+function parseRightLandmark(storedSuf: string, quote: string): LandmarkSpec | null {
+  if (!quote || !storedSuf.includes("\n") || !storedSuf.includes(quote)) return null;
+  const lines = storedSuf.split("\n");
+  let linesNeeded = 0;
+  for (let i = 1; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed) continue;
+    if (lines[i]!.includes(quote)) {
+      linesNeeded += 1;
+      continue;
+    }
+    return {
+      linesNeeded,
+      landmark: trimmed,
+      partialLandmark: i === lines.length - 1 && storedSuf.length >= QUOTE_CONTEXT_CHARS,
+      bounded: true,
+    };
+  }
+  if (linesNeeded === 0) return null;
+  return {
+    linesNeeded,
+    landmark: null,
+    partialLandmark: false,
+    bounded: storedSuf.length < QUOTE_CONTEXT_CHARS,
+  };
+}
+
+function leftLandmarkLinesOk(haystack: string, from: number, spec: LandmarkSpec | null): boolean {
+  if (!spec || !spec.bounded) return true;
+  const lines = haystack.slice(0, from).split("\n");
+  let nonEmpty = 0;
+  if (spec.landmark === null) {
+    for (let i = lines.length - 2; i >= 0; i--) {
+      if (lines[i]!.trim().length > 0) nonEmpty += 1;
+    }
+    return nonEmpty >= spec.linesNeeded;
+  }
+  for (let i = lines.length - 2; i >= 0; i--) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed) continue;
+    const hit = spec.partialLandmark ? trimmed.endsWith(spec.landmark) : trimmed === spec.landmark;
+    if (hit) return nonEmpty >= spec.linesNeeded;
+    nonEmpty += 1;
+  }
+  return true;
+}
+
+function rightLandmarkLinesOk(haystack: string, to: number, spec: LandmarkSpec | null): boolean {
+  if (!spec || !spec.bounded) return true;
+  const lines = haystack.slice(to).split("\n");
+  let nonEmpty = 0;
+  if (spec.landmark === null) {
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i]!.trim().length > 0) nonEmpty += 1;
+    }
+    return nonEmpty >= spec.linesNeeded;
+  }
+  for (let i = 1; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed) continue;
+    const hit = spec.partialLandmark ? trimmed.startsWith(spec.landmark) : trimmed === spec.landmark;
+    if (hit) return nonEmpty >= spec.linesNeeded;
+    nonEmpty += 1;
+  }
+  return true;
+}
+
+export function pickQuoteCandidate<T extends QuoteCandidate>(
+  candidates: readonly T[],
+  haystack: string,
+  context: QuoteContext,
+): T | null {
+  if (candidates.length === 0) return null;
+  const { prefix, suffix, occur: expectedOccur, minOffset } = context;
+  if (prefix === undefined && suffix === undefined) {
+    const eligible = minOffset !== undefined ? candidates.filter((c) => c.from >= minOffset) : candidates;
+    if (eligible.length === 0) return null;
+    if (expectedOccur === undefined) return eligible.length === 1 ? eligible[0]! : null;
+    return eligible.find((c) => c.occur === expectedOccur) ?? null;
+  }
+
+  const quote = haystack.slice(candidates[0]!.from, candidates[0]!.to);
+  const storedPre = prefix ?? "";
+  const storedSuf = suffix ?? "";
+  const leftLandmark = parseLeftLandmark(storedPre, quote);
+  const rightLandmark = parseRightLandmark(storedSuf, quote);
+  const fewerThanExpected = expectedOccur !== undefined && candidates.length < expectedOccur;
+
+  const scored: Array<{ candidate: T; score: number }> = [];
+  for (const candidate of candidates) {
+    if (minOffset !== undefined && candidate.from < minOffset) continue;
+    const actualPre = haystack.slice(Math.max(0, candidate.from - QUOTE_CONTEXT_CHARS), candidate.from);
+    const actualSuf = haystack.slice(candidate.to, Math.min(haystack.length, candidate.to + QUOTE_CONTEXT_CHARS));
+    const prefixScore = prefix !== undefined ? sideContextScore(storedPre, actualPre, "prefix") : 0.5;
+    const suffixScore = suffix !== undefined ? sideContextScore(storedSuf, actualSuf, "suffix") : 0.5;
+
+    if (!leftLandmarkLinesOk(haystack, candidate.from, leftLandmark)) continue;
+    if (!rightLandmarkLinesOk(haystack, candidate.to, rightLandmark)) continue;
+    if (storedPre.length > 0 && actualPre.length === 0 && (storedSuf.length === 0 || suffixScore < 0.75)) continue;
+    if (storedSuf.length > 0 && actualSuf.length === 0 && (storedPre.length === 0 || prefixScore < 0.75)) continue;
+    if (storedPre.length > 0 && storedSuf.length > 0 && prefixScore < 0.25 && suffixScore < 0.25) continue;
+    if (fewerThanExpected && storedPre.length > 0 && storedSuf.length > 0 && Math.min(prefixScore, suffixScore) < 0.45) continue;
+    if (storedPre.length > 0 && storedSuf.length > 0 && Math.max(prefixScore, suffixScore) < 0.5) continue;
+
+    scored.push({ candidate, score: prefixScore + suffixScore });
+  }
+
+  if (scored.length === 0) return null;
+  scored.sort((a, b) => {
+    const diff = b.score - a.score;
+    if (Math.abs(diff) > 0.04) return diff;
+    if (expectedOccur !== undefined) {
+      const occDiff = Math.abs(a.candidate.occur - expectedOccur) - Math.abs(b.candidate.occur - expectedOccur);
+      if (occDiff !== 0) return occDiff;
+    }
+    return diff;
+  });
+
+  const best = scored[0]!;
+  const second = scored[1];
+  if (second && Math.abs(best.score - second.score) <= 1e-6) {
+    if (expectedOccur === undefined) return null;
+    if (Math.abs(best.candidate.occur - expectedOccur) === Math.abs(second.candidate.occur - expectedOccur)) return null;
+  }
+  return best.candidate;
 }

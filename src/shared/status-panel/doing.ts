@@ -27,8 +27,9 @@ export function targetOf(action: PanelAction): StatusTarget {
       return "bar";
     case "approve":
     case "publish":
-    case "discard":
       return action.ids.length === 1 ? `row:${action.ids[0]}:${action.type}` : "footer";
+    case "discard":
+      return action.ids.length === 1 ? `row:${action.ids[0]}:discard` : "footer:discard";
     case "submit":
       return "step";
     case "add-reviewer":
@@ -97,6 +98,8 @@ function wordsOf(action: PanelAction): ActionWords {
         case "discard":
         case "move-to-trash":
           return DISCARDING;
+        case "keep-copy":
+          return { later: STATUS_DOING.saving };
         case "catch-up":
         case "choose":
           return { later: CATCH_UP.busy };

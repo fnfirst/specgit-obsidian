@@ -27,6 +27,10 @@ export function isReviewNotOpen(error: unknown): boolean {
   return error instanceof CommentsError && error.status === 409 && error.code === "conflict";
 }
 
+export function isAmbiguousCommentsError(error: unknown): boolean {
+  return error instanceof CommentsError && (error.status >= 500 || error.status === 0);
+}
+
 export interface CommentsPort {
   io(doc: DocumentRef, opener: { run<T>(write: () => Promise<T>, onPr?: (pr: PrInfo) => void): Promise<T> }): ThreadsIo;
   startReview(doc: DocumentRef): Promise<ReviewStart<PrInfo>>;
@@ -87,7 +91,18 @@ export class CommentsApi implements CommentsPort {
     const body = await this.docCall(
       doc,
       "/api/docs/threads",
-      { method: "POST", body: { lineStart: input.lineStart, lineEnd: input.lineEnd, body: input.body, exactText: input.quotedText } },
+      {
+        method: "POST",
+        body: {
+          lineStart: input.lineStart,
+          lineEnd: input.lineEnd,
+          body: input.body,
+          exactText: input.quotedText,
+          ...(input.exactCopy !== undefined ? { exactCopy: input.exactCopy } : {}),
+          ...(input.key !== undefined ? { sendId: input.key } : {}),
+          ...(input.again ? { again: true } : {}),
+        },
+      },
       COMMENT_WORDS.saveFailed,
     );
     return body.thread as AnchoredThreadView;

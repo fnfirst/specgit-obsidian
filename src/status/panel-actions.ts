@@ -45,6 +45,7 @@ export type StatusFlows = Pick<
   closeHeldDraft?: (path: string) => Promise<boolean>;
   startNewDraftAfterClose?: (path: string) => Promise<boolean>;
   saveHeldNow?: (path: string) => Promise<boolean>;
+  recoverRemoteDeleted?: (path: string) => Promise<boolean>;
   mergeWouldConflict?: (row: ChangeRow, preview: Extract<CatchUpPreview, { kind: "behind" }>) => Promise<boolean | null>;
 };
 
@@ -54,6 +55,7 @@ export interface StatusPorts {
   active: () => string | null;
   choice: (path: string) => NoteChoice | undefined;
   holdOf?: (path: string) => string | null;
+  renameHeld?: (path: string) => void | Promise<unknown>;
   stayOn?: () => boolean;
   inVault: (path: string) => boolean;
   openNote: (path: string) => void;
@@ -80,11 +82,13 @@ export interface StatusPorts {
   setNotice: (notice: StatusNotice | null) => void;
   snapshotPublished?: () => ReadonlySet<string>;
   done: (step: "submit" | "publish", id: string, publishedBefore?: ReadonlySet<string>) => boolean;
-  refresh: () => Promise<void>;
+  refresh: (options?: { restart?: boolean }) => Promise<void>;
   busy: () => boolean;
   busyFor?: (entities: readonly string[]) => boolean;
   rowAfterLook?: (path: string, doing?: { words: string; adopt: false }) => Promise<ChangeRow | undefined>;
   leftOutRow?: (path: string) => ChangeRow | undefined;
+  localDiscardRow?: (path: string, options?: { remoteDeleted?: boolean }) => ChangeRow | undefined;
+  isRemoteDeleted?: (path: string) => boolean;
   toast: (title: string, description?: string) => void;
   notBrought: string;
   accessLost: () => boolean;
@@ -374,12 +378,15 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
           const kind =
             units.resolves?.get(action.id) ??
             (!ports.inVault(action.id) ? "missing-draft" : classifyLocalHold(ports.holdOf?.(action.id) ?? null)?.resolve ?? "closed-on-github");
-          return resolveHeldRow(ports, action.id, kind, row);
+          const resolvedRow = row ?? units.members.get(action.id);
+          return resolveHeldRow(ports, action.id, kind, resolvedRow);
         }
         case "save-now":
           return flows.saveHeldNow ? void (await flows.saveHeldNow(action.id)) : ports.refresh();
         case "resume-sync":
           return void (await ports.connect(action.id));
+        case "rename":
+          return void (await ports.renameHeld?.(action.id));
         case "submit-only":
         case "publish-only":
           return;
@@ -439,10 +446,28 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
           return path === null ? undefined : void (await ports.openNoteInSpecgit(path));
         case "copy-link":
           return path === null ? undefined : void (await ports.copyLink(path));
-        case "discard":
-          return note ? flows.discard([note]) : undefined;
+        case "discard": {
+          const target =
+            path !== null && ports.isRemoteDeleted?.(path)
+              ? (ports.localDiscardRow?.(path, { remoteDeleted: true }) ?? note)
+              : note;
+          return target ? flows.discard([target]) : undefined;
+        }
+        case "keep-copy":
+          return path === null
+            ? undefined
+            : flows.recoverRemoteDeleted
+              ? void (await flows.recoverRemoteDeleted(path))
+              : flows.saveHeldNow
+                ? void (await flows.saveHeldNow(path))
+                : undefined;
         case "move-to-trash": {
-          const left = path === null ? undefined : ports.leftOutRow?.(path);
+          const left =
+            path === null
+              ? undefined
+              : ports.isRemoteDeleted?.(path)
+                ? (ports.localDiscardRow?.(path, { remoteDeleted: true }) ?? note ?? ports.leftOutRow?.(path))
+                : ports.leftOutRow?.(path);
           return left ? flows.discard([left]) : undefined;
         }
         case "view-on-github":
@@ -492,7 +517,7 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
       return rows.length === 0 ? undefined : bulk(ports, rows, "publish", () => (own ? flows.publish(rows, { document: true }) : flows.publish(rows)));
     }
     case "discard":
-      return flows.discard(rowsOf(units, action.ids));
+      return action.hasExcludedOpen ? flows.discard(rowsOf(units, action.ids), { excludedOpen: true }) : flows.discard(rowsOf(units, action.ids));
     case "take-out": {
       const card = units.rows.get(action.group);
       if (!card) return undefined;
@@ -549,6 +574,6 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
       return;
     }
     case "retry":
-      return ports.refresh();
+      return ports.refresh({ restart: true });
   }
 }

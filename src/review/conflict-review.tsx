@@ -109,6 +109,7 @@ export function ConflictReview(props: ConflictReviewProps) {
   const rule = FORMAT_RULES[props.format ?? "note"];
   const words = wordsOf(other, rule.noun);
   const [regions, setRegions] = useState(props.regions);
+  const [settleEpoch, setSettleEpoch] = useState(0);
   const [choices, setChoices] = useState<Array<Choice | undefined>>([]);
   const [told, setTold] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -128,6 +129,7 @@ export function ConflictReview(props: ConflictReviewProps) {
   };
   const pickAll = (side: "ours" | "theirs"): void => {
     setError(null);
+    setSettleEpoch((n) => n + 1);
     setChoices(Array.from({ length: total }, () => (side === "ours" ? "mine" : "theirs")));
   };
 
@@ -140,6 +142,7 @@ export function ConflictReview(props: ConflictReviewProps) {
     if (verdict === null) return props.apply(text);
     if ("error" in verdict) return setError(verdict.error);
     setRegions(verdict.regions);
+    setSettleEpoch((n) => n + 1);
     setChoices([]);
     setPreview(false);
     setTold(words.moved);
@@ -148,7 +151,7 @@ export function ConflictReview(props: ConflictReviewProps) {
   const body = regions.map((region, at) => {
     if (!isConflict(region)) return <Unchanged key={at} text={region.text} />;
     const index = conflicts.indexOf(region);
-    return <Card key={at} number={index + 1} total={total} conflict={region} choice={choices[index]} pick={(choice) => pick(index, choice)} words={words} rule={rule} />;
+    return <Card key={`${settleEpoch}-${at}`} number={index + 1} total={total} conflict={region} choice={choices[index]} pick={(choice) => pick(index, choice)} words={words} rule={rule} />;
   });
   const intro = total > 0 ? (props.fromBase ? MERGE.intro(words.theirs, total) : words.unknown) : props.merged ? MERGED_REVIEW.intro : null;
   const clean = total === 0 && !props.merged ? { title: MERGE.clean.title, body: MERGE.clean.body(words.theirs) } : null;
@@ -192,8 +195,11 @@ interface CardProps {
 }
 
 function Card({ number, total, conflict, choice, pick, words, rule }: CardProps) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
   const marks = wordDiff(conflict.mine, conflict.theirs);
   const edited = typeof choice === "object";
+  const showEditor = rule.allowEdit && (editing || edited);
   const keeps = (side: "mine" | "theirs"): boolean => choice === side || choice === "both";
   return (
     <section class={`specgit-card${choice !== undefined ? " is-resolved" : ""}`} aria-label={MERGE.conflictOf(number, total)}>
@@ -207,22 +213,34 @@ function Card({ number, total, conflict, choice, pick, words, rule }: CardProps)
       </div>
       <div class="specgit-card-actions" role="group" aria-label={`Choose for conflict ${number}`}>
         {rule.sides.map((side) => (
-          <button key={side} type="button" class="specgit-button" aria-pressed={choice === side} onClick={() => pick(side)}>
+          <button key={side} type="button" class="specgit-button" aria-pressed={choice === side} onClick={() => { setEditing(false); pick(side); }}>
             {MERGE.keep(kindOf(side), words.keeps)}
           </button>
         ))}
         {rule.allowEdit && (
-          <button type="button" class="specgit-button" aria-pressed={edited} onClick={() => pick(edited ? choice : { edited: chosen(conflict, choice ?? "mine") })}>
+          <button
+            type="button"
+            class="specgit-button"
+            aria-expanded={editing}
+            aria-pressed={edited}
+            onClick={() => {
+              setDraft(edited ? choice.edited : chosen(conflict, choice ?? "mine"));
+              setEditing(true);
+            }}
+          >
             {MERGE.edit}
           </button>
         )}
       </div>
-      {rule.allowEdit && edited && (
+      {showEditor && (
         <textarea
           class="specgit-card-edit"
           aria-label={MERGE.editAria}
-          value={choice.edited}
-          onInput={(event) => pick({ edited: event.currentTarget.value })}
+          value={editing ? draft : edited ? choice.edited : ""}
+          onInput={(event) => {
+            setDraft(event.currentTarget.value);
+            pick({ edited: event.currentTarget.value });
+          }}
           onFocus={(event) => keepAboveKeyboard(event.currentTarget, { dock: event.currentTarget.closest(".specgit-review")?.querySelector<HTMLElement>(".specgit-review-footer") })}
         />
       )}

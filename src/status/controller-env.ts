@@ -23,6 +23,7 @@ export interface StatusEnv {
   activePath: () => string | null;
   storage: { load: (key: string) => unknown; save: (key: string, value: unknown) => void };
   note: { open: (path: string) => void; openInSpecgit: (path: string) => void; openUrl: (url: string) => void; join?: (path: string) => void | Promise<unknown> };
+  renameHeld?: (path: string) => void | Promise<unknown>;
   copyIn: () => Promise<void>;
   bringInNewer: () => Promise<unknown>;
   bringInDraft: (path: string) => Promise<BroughtDraft>;
@@ -41,8 +42,10 @@ export interface StatusEnv {
   isPendingInboundRenameTarget?: (path: string) => boolean;
   isPendingInboundMove?: (path: string) => boolean;
   isInboundMovePair?: (from: string, to: string) => boolean;
+  isInboundDraftMove?: (from: string, to: string) => boolean;
   pendingMoveSignature?: () => string;
   isRemoteDeleted?: (path: string) => boolean;
+  isRemoteDeletedEdited?: (path: string) => boolean;
   isLocallyDirty?: (path: string) => boolean;
   settleText?: (path: string) => Promise<void>;
   documentFor: (path: string) => DocumentRef | null;

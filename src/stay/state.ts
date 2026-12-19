@@ -43,6 +43,7 @@ export interface StayData {
   gitMark?: StayGitMark;
   renameTold?: Record<string, number>;
   conflictTold?: Record<string, string>;
+  foreignOrigins?: string[];
 }
 
 export const ATTACHMENTS_KEPT = 100;
@@ -160,11 +161,12 @@ function read(stored: unknown): StayData {
   const renameTold = typeof renamed === "object" && renamed !== null && !Array.isArray(renamed) && Object.values(renamed).every((at) => typeof at === "number" && Number.isFinite(at)) ? { renameTold: renamed as Record<string, number> } : {};
   const told = record.conflictTold;
   const conflictTold = typeof told === "object" && told !== null && !Array.isArray(told) && Object.values(told).every((pair) => typeof pair === "string") ? { conflictTold: told as Record<string, string> } : {};
+  const foreignOrigins = isStrings(record.foreignOrigins) ? { foreignOrigins: record.foreignOrigins } : {};
   const baselinePending = record.baselinePending === true ? { baselinePending: true as const } : {};
   const parsedAlgo = parseHashAlgorithm(record.hashAlgorithm);
   const hashAlgorithm = parsedAlgo !== undefined ? { hashAlgorithm: parsedAlgo } : {};
   const out: StayData = { v: 1, baseline: isStrings(record.baseline) ? record.baseline : null, seen, guessed: isStrings(record.guessed) ? record.guessed : [], committed: isStrings(record.committed) ? record.committed : [], held: isStrings(record.held) ? record.held : [], kept: isStrings(record.kept) ? record.kept : [], burst: isStrings(record.burst) ? record.burst : [] };
-  Object.assign(out, hashAlgorithm, baselinePending, heldShas, editsHeld, endedOwn, typed, roomWrote, ownBlobs, heldWhy, flurryUntil, deletedAt, deletedLocally, offerTold, offerDismissed, closedElsewhereMeta, caseHeld, attachments, gitMark, renameTold, conflictTold);
+  Object.assign(out, hashAlgorithm, baselinePending, heldShas, editsHeld, endedOwn, typed, roomWrote, ownBlobs, heldWhy, flurryUntil, deletedAt, deletedLocally, offerTold, offerDismissed, closedElsewhereMeta, caseHeld, attachments, gitMark, renameTold, conflictTold, foreignOrigins);
   return out;
 }
 

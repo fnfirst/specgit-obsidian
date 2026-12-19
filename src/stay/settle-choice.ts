@@ -1,6 +1,7 @@
 import type { App } from "obsidian";
+import type { Looked } from "../changes/model";
 import type { Connections } from "../connect/connections";
-import { type DocumentRef, noteName } from "../mapping";
+import { type DocumentRef, lookedNoticeName } from "../mapping";
 import type { StayPorts } from "./types";
 
 export const CHOOSE_MATCHED = "This note already matches GitHub. Nothing to resolve.";
@@ -61,6 +62,7 @@ export async function pauseLiveInApp(
 export async function runMainSettleNow(input: {
   path: string;
   sha: string;
+  looked: Looked | null;
   ports: StayPorts;
   canDelegateReview?: () => Promise<boolean>;
   runAdd: () => Promise<{ didWrite: boolean; why: "blocked" | "matched" | "review" | undefined }>;
@@ -90,7 +92,8 @@ export async function runMainSettleNow(input: {
       ports.notify(CHOOSE_MATCHED);
     } else if (why !== "review") {
       if (!input.isSettled() && !input.isDeciding() && !input.isDeclined()) {
-        ports.notify(`specgit couldn't merge ${noteName(path)} with the changes on GitHub just now. It stays in the Status tab, where you can catch it up.`);
+        const name = lookedNoticeName(input.looked, path);
+        ports.notify(`specgit couldn't merge ${name} with the changes on GitHub just now. It stays in the Status tab, where you can catch it up.`);
       } else if (!didWrite && !input.isDeciding() && !input.isDeclined()) {
         ports.notify(CHOOSE_MATCHED);
       }

@@ -1,12 +1,20 @@
 import type { RenamedTarget } from "../auth/git-copy";
-import { noteName } from "../mapping";
+import type { Looked } from "../changes/model";
+import { lookedRenamedNames } from "../mapping";
 import { renamedBySomeoneElse, renamedOtherNoteWords, renamedThisNoteWords, sameLogin } from "../shared/review-flow";
 import { type Draft, draftWriter } from "./draft-state";
 import type { StayPorts } from "./types";
 import { DRAFT_SAID } from "./words";
 
-export async function renamedWords(ports: Pick<StayPorts, "login" | "documentFor" | "renamedTo" | "activePath">, known: RenamedTarget | undefined, from: string, to: string, draft: Pick<Draft, "by" | "lastBy">): Promise<string> {
-  const plain = DRAFT_SAID.renamed(noteName(from), noteName(to));
+export async function renamedWords(
+  ports: Pick<StayPorts, "login" | "documentFor" | "renamedTo" | "activePath">,
+  known: RenamedTarget | undefined,
+  from: string,
+  to: string,
+  draft: Pick<Draft, "by" | "lastBy">,
+  looked?: Looked | null,
+): Promise<string> {
+  const plain = DRAFT_SAID.renamed(...lookedRenamedNames(looked, from, to));
   if (sameLogin(draftWriter(draft), ports.login())) return plain;
   let by = known?.by;
   const fromDoc = ports.documentFor(from);
@@ -16,5 +24,5 @@ export async function renamedWords(ports: Pick<StayPorts, "login" | "documentFor
   }
   if (!renamedBySomeoneElse(by, ports.login())) return plain;
   const active = ports.activePath?.() ?? null;
-  return active !== null && (from === active || to === active) ? renamedThisNoteWords(by, to) : renamedOtherNoteWords(by, noteName(from), to);
+  return active !== null && (from === active || to === active) ? renamedThisNoteWords(by, to) : renamedOtherNoteWords(by, from, to);
 }

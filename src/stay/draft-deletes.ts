@@ -1,5 +1,5 @@
 import type { Looked } from "../changes/model";
-import { type DocumentRef, fileName, noteName } from "../mapping";
+import { type DocumentRef, fileName, lookedNoticeName } from "../mapping";
 import { ACTION_MS } from "../notices";
 import type { DraftContext } from "./draft-inbound";
 import { holdsOpenDeletedNote } from "./draft-batch";
@@ -23,6 +23,7 @@ export class DraftDeletes {
   private readonly released = new Set<string>();
   private announced = 0;
   private readonly keptNow: string[] = [];
+  private keptLooked: Looked | null = null;
 
   constructor(
     private readonly ctx: DraftContext,
@@ -72,7 +73,10 @@ export class DraftDeletes {
     this.host.settled(path);
     const newlyTold = this.host.holdDeleted(looked, path, deletedAt);
     this.known.set(path, deletedAt);
-    if (newlyTold && this.host.isLiveDeleted?.(path) !== true) this.keptNow.push(noteName(path));
+    if (newlyTold && this.host.isLiveDeleted?.(path) !== true) {
+      this.keptLooked = looked;
+      this.keptNow.push(path);
+    }
   }
 
   forget(path: string): void {
@@ -80,7 +84,12 @@ export class DraftDeletes {
   }
 
   tellKept(): void {
-    for (const name of this.keptNow.splice(0)) this.ctx.ports.notify(DRAFT_SAID.deletedKept(name));
+    const paths = this.keptNow.splice(0);
+    const looked = this.keptLooked;
+    this.keptLooked = null;
+    if (paths.length === 0) return;
+    const extra = paths.length > 1 && looked ? undefined : paths;
+    for (const path of paths) this.ctx.ports.notify(DRAFT_SAID.deletedKept(lookedNoticeName(looked, path, extra)));
   }
 
   async flush(looked: Looked): Promise<number> {

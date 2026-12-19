@@ -137,11 +137,17 @@ export class MoveFlows {
         if (deleted.has(row.doc.path)) removed.push(path);
       } else into.outcomes.push({ path, status: "failed", reason: why ? NOT_DELETED[why](noteName(path)) : COULD_NOT_PUBLISH });
     }
-    if (removed.length === 1) into.deleteToasts.push(deletedWords(/\.canvas$/i.test(removed[0]!) ? "board" : "note", removed[0]!, null, 0));
+    if (removed.length === 1) into.deleteToasts.push(deletedWords(obsidianDeleteNoun(removed[0]!), removed[0]!, null, 0));
     else if (removed.length > 1) into.deleteToasts.push({ title: "Files deleted", description: `${removed.length} files were removed.` });
   }
 
   private refusedWords(result: Extract<StepResult, { ok: false }>): string {
     return failure(result, COULD_NOT_PUBLISH);
   }
+}
+
+export function obsidianDeleteNoun(path: string): "board" | "base" | "note" {
+  if (/\.canvas$/i.test(path)) return "board";
+  if (/\.base$/i.test(path)) return "base";
+  return "note";
 }

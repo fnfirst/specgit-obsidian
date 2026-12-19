@@ -1,10 +1,15 @@
 .sp-coarse .sp-btn:not(.sp-row-button),
 .sp-coarse .sp-menu-item,
 .sp-coarse .sp-icon-button,
-.sp-coarse .sp-new-pill {
+.sp-coarse .sp-new-pill,
+.sp-coarse .sp-drill-row {
   min-height: 44px;
 }
 .sp-coarse .sp-name-input {
+  min-height: 44px;
+  font-size: 16px;
+}
+.sp-coarse .sp-quota-copy-input {
   min-height: 44px;
   font-size: 16px;
 }
@@ -191,8 +196,22 @@
   opacity: 1;
 }
 @container sp (max-width: 399px) {
+  .sp-coarse .sp-row-one .sp-name-group {
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    gap: 1px;
+    min-width: 0;
+  }
   .sp-coarse .sp-row-one .sp-name-group > .sp-folder {
-    display: none;
+    display: block;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    line-height: 1.25;
   }
   .sp-coarse .sp-edge,
   .sp-coarse .sp-row-one .sp-edge {
@@ -290,10 +309,15 @@
 @media (pointer: coarse) {
   .sp-root .sp-btn:not(.sp-row-button),
   .sp-root .sp-menu-item,
-  .sp-root .sp-icon-button {
+  .sp-root .sp-icon-button,
+  .sp-root .sp-drill-row {
     min-height: 44px;
   }
   .sp-root .sp-name-input {
+    min-height: 44px;
+    font-size: 16px;
+  }
+  .sp-root .sp-quota-copy-input {
     min-height: 44px;
     font-size: 16px;
   }
@@ -481,8 +505,22 @@
     opacity: 1;
   }
   @container sp (max-width: 399px) {
+    .sp-root .sp-row-one .sp-name-group {
+      flex-direction: column;
+      align-items: flex-start;
+      justify-content: center;
+      gap: 1px;
+      min-width: 0;
+    }
     .sp-root .sp-row-one .sp-name-group > .sp-folder {
-      display: none;
+      display: block;
+      flex: 0 1 auto;
+      min-width: 0;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      line-height: 1.25;
     }
     .sp-root .sp-edge,
     .sp-root .sp-row-one .sp-edge {
@@ -576,7 +614,8 @@
   }
 }
 .sp-coarse .sp-rows > li:not(.sp-more-row):active,
-.sp-coarse .sp-member:active {
+.sp-coarse .sp-member:active,
+.sp-coarse .sp-drill-row:active {
   background: var(--sp-hover, color-mix(in srgb, var(--sp-muted) 16%, transparent));
 }
 .sp-coarse .sp-btn:active:not(:disabled):not([aria-disabled="true"]),
@@ -598,7 +637,8 @@
 }
 @media (hover: none), (pointer: coarse) {
   .sp-root .sp-rows > li:not(.sp-more-row):active,
-  .sp-root .sp-member:active {
+  .sp-root .sp-member:active,
+  .sp-root .sp-drill-row:active {
     background: var(--sp-hover, color-mix(in srgb, var(--sp-muted) 16%, transparent));
   }
   .sp-root .sp-btn:active:not(:disabled):not([aria-disabled="true"]),

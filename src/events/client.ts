@@ -42,6 +42,10 @@ export class LiveEvents {
     return this.isConnected && (this.askedAt === null || Date.now() - this.askedAt < HUNG_AFTER_MS);
   }
 
+  listening(): boolean {
+    return this.isConnected && this.askedAt !== null && Date.now() - this.askedAt < HUNG_AFTER_MS;
+  }
+
   onEvent(listener: (event: LiveEvent) => void): () => void {
     this.events.add(listener);
     return () => void this.events.delete(listener);

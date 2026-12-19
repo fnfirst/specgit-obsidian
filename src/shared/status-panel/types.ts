@@ -117,8 +117,9 @@ export interface StatusPinned extends StatusPeople {
   lane?: Lane;
   hasChanges?: boolean;
   showChanges: boolean;
+  showHistory?: boolean;
   reviewers?: readonly StatusReviewer[];
-  step?: "choose";
+  step?: "choose" | "resolve" | "save-now" | "resume-sync" | "rename";
   tipPeople?: readonly string[];
   note?: string;
   warning?: string;
@@ -146,6 +147,7 @@ export interface StatusPinned extends StatusPeople {
   autoPublish?: boolean;
   approved?: boolean;
   leftOut?: { pill: string; line: string; add: string; trash: string };
+  remoteDeleted?: { line: string; keepCopy: string; moveToTrash: string; offlineAllowed?: boolean };
   plugin?: { connected: boolean; joining?: boolean; people?: number; action?: PluginLiveAction; hint?: PluginHint };
 }
 
@@ -173,7 +175,7 @@ export interface StatusFoldItem {
 
 export type RowAction = StatusRowMenuItem | StatusRowButton;
 export type GroupAction = StatusGroupMenuItem | "choose" | "catch-up" | "open-web";
-export type PinnedAction = "add-reviewer" | "catch-up" | "ask-changes" | "choose" | "connect-live" | "disconnect" | "open-in-specgit" | "copy-link" | "discard" | "view-on-github" | "propose" | "move-to-trash";
+export type PinnedAction = "add-reviewer" | "catch-up" | "ask-changes" | "choose" | "connect-live" | "disconnect" | "open-in-specgit" | "copy-link" | "discard" | "view-on-github" | "propose" | "move-to-trash" | "keep-copy";
 
 export type PanelAction =
   | { type: "row"; id: string; action: RowAction }
@@ -184,7 +186,7 @@ export type PanelAction =
   | { type: "submit"; ids: readonly string[]; reviewers: readonly string[] }
   | { type: "approve"; ids: readonly string[] }
   | { type: "publish"; ids: readonly string[] }
-  | { type: "discard"; ids: readonly string[] }
+  | { type: "discard"; ids: readonly string[]; hasExcludedOpen?: boolean }
   | { type: "take-out"; group: string; id: string }
   | { type: "group-together"; ids: readonly string[] }
   | { type: "add-to-group"; ids: readonly string[]; group: string | null }
@@ -227,7 +229,9 @@ export interface StatusPublishQuota extends PublishQuota {
 export interface StatusPanelModel {
   loading?: boolean;
   loadFailed?: boolean;
+  unreachable?: boolean;
   offline?: boolean;
+  offlineReadOnly?: boolean;
   accessLost?: string;
   rateLimited?: string | null;
   busy?: boolean;
@@ -236,6 +240,7 @@ export interface StatusPanelModel {
   failed?: boolean;
   copying?: { done: number; total: number };
   countsIncomplete?: boolean;
+  discardDrafts?: boolean;
   groupsOff?: boolean;
   cardOnly?: boolean;
   grouping?: {
@@ -284,4 +289,6 @@ export interface PanelHost {
   openUrl?: (url: string) => void;
   offeredFold?: (drawn: boolean) => void;
   stepActive?: (active: boolean) => void;
+  openHistory?: () => void;
+  prefetchHistory?: () => void;
 }

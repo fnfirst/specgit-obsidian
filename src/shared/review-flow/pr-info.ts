@@ -5,12 +5,20 @@ export interface PrChecks {
   running: boolean;
 }
 
+export interface PrReviewer {
+  login: string;
+  avatarUrl: string | null;
+  state: "requested" | "approved" | "changes_requested";
+  body?: string | null;
+}
+
 export interface PrReviewPolicy {
   checks?: PrChecks;
   reviewDecision: PrReviewDecision | null;
   approvals: number;
   requiredApprovals: number | null;
   requiresCodeOwnerReview: boolean;
+  reviewers?: PrReviewer[];
 }
 
 export type PrState = "draft" | "open" | "merged" | "closed";
@@ -36,9 +44,11 @@ export interface PrInfo {
   mergeableState?: PrMergeableState | null;
   headSha?: string;
   reviewPolicy?: PrReviewPolicy | null;
+  reviewers?: PrReviewer[];
   authorLogin?: string | null;
   autoMergeEnabled?: boolean;
   requestedReviewers?: string[];
   group?: GroupLabel;
   emptyDiff?: boolean;
+  openThreads?: number;
 }

@@ -4,7 +4,7 @@ import { type ApiAnswer, docParams, splitRepo, type SpecgitApi } from "../api";
 import type { SpecgitBinaryFetch } from "../auth/binary-fetch";
 import { GIT_PROVIDER, NOTE_BRANCH } from "../auth/config";
 import { NETWORK_MESSAGE } from "../auth/errors";
-import { drawableAvatar, GITHUB_UNAVAILABLE_CODE, pauseCauseOfReason, type PauseCause, safeText, sitePreviewUrl, TRY_AGAIN } from "../shared/review-flow";
+import { drawableAvatar, GITHUB_UNAVAILABLE_CODE, type LagRefusal, pauseCauseOfReason, type PauseCause, READ_DEADLINE_MS, refusalFacts, safeText, sitePreviewUrl, TRY_AGAIN, withLagRetry } from "../shared/review-flow";
 import { DOCUMENT_DELETED_CODE } from "../deleted-words";
 import type { LocalState } from "../disk/bases";
 import { hashText } from "../hash";
@@ -125,6 +125,7 @@ export type GroupsRead = (
   | { kind: "rate_limited"; retryAfterMs?: number; by?: PauseCause }
 ) & {
   paths?: InFlightMap;
+  commentPrs?: InFlightMap;
   stale?: true;
   unscanned?: number;
   asOf?: number;
@@ -165,6 +166,8 @@ const claim = (expectMain: string | null | undefined): Record<string, unknown> =
 
 const GITHUB_DID_NOT_ACCEPT_REVIEW = "GitHub didn't accept this review.";
 
+const lagRefusalOf = (result: StepResult): LagRefusal | null => (result.ok ? null : { status: result.status, code: result.code, ...refusalFacts(result.body) });
+
 const failed = (answer: ApiAnswer, fallback: string): StepResult<never> => ({
   ok: false,
   status: answer.status,
@@ -198,7 +201,7 @@ function isPersistedGroupsEntry(value: unknown): value is { v: typeof GROUPS_CAC
   if (typeof snap.base !== "string" || typeof snap.locked !== "boolean") return false;
   if (typeof snap.overviews !== "object" || snap.overviews === null || Array.isArray(snap.overviews)) return false;
   if (!Object.values(snap.overviews).every(isOverview)) return false;
-  return isPathsMap(snap.paths);
+  return isPathsMap(snap.paths) && isPathsMap(snap.commentPrs);
 }
 
 export class ReviewApi {
@@ -207,14 +210,19 @@ export class ReviewApi {
   private readonly detailsInFlight = new Map<string, Map<number, Promise<DetailsResult>>>();
   private readonly detailsCache = new Map<string, Map<number, { detail: PrDetail; at: number }>>();
   private readonly detailsGen = new Map<string, number>();
+  private readonly unloaded = new AbortController();
 
   constructor(
-    private readonly api: SpecgitApi,
+    private readonly api: Pick<SpecgitApi, "call">,
     private readonly binary?: Pick<SpecgitBinaryFetch, "uploadAttachment">,
     private readonly storage?: LocalState,
     private readonly now: () => number = Date.now,
   ) {
     this.canUploadBinary = binary !== undefined;
+  }
+
+  dispose(): void {
+    this.unloaded.abort();
   }
 
   private groupsStorageKey(cacheKey: string): string {
@@ -416,7 +424,7 @@ export class ReviewApi {
     }
   }
 
-  async groups(repo: string, options: { fresh?: boolean } = {}): Promise<GroupsRead> {
+  async groups(repo: string, options: { fresh?: boolean; signal?: AbortSignal } = {}): Promise<GroupsRead> {
     const named = splitRepo(repo);
     if (!named) return { kind: "unknown" };
     const branch = NOTE_BRANCH;
@@ -427,6 +435,8 @@ export class ReviewApi {
       const answer = await this.api.call("GET", `/api/repos/${GIT_PROVIDER}/${named.owner}/${named.repo}/in-flight`, {
         query: { branch, ...(fresh ? { fresh: "1" } : {}) },
         ...(cached ? { etag: cached.etag } : {}),
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+        timeoutMs: READ_DEADLINE_MS,
       });
       if (answer.status === 429 || answer.code === "rate_limited") {
         return { kind: "rate_limited", ...(answer.retryAfterMs === undefined ? {} : { retryAfterMs: answer.retryAfterMs }), ...pausedBy(answer.body) };
@@ -443,6 +453,8 @@ export class ReviewApi {
       const groups = answer.body.groups;
       const found = answer.body.paths;
       const paths = typeof found === "object" && found !== null && !Array.isArray(found) ? { paths: found as InFlightMap } : {};
+      const foundComments = answer.body.commentPrs;
+      const commentPrs = typeof foundComments === "object" && foundComments !== null && !Array.isArray(foundComments) ? { commentPrs: foundComments as InFlightMap } : {};
       const said = answer.body.saves;
       const saves: { saves?: SavesTo } = said === "shared" || said === "own" ? { saves: said } : {};
       const publishQuota = parsePublishQuota(answer.body.publishQuota);
@@ -454,7 +466,7 @@ export class ReviewApi {
       const asOf = typeof age === "number" && Number.isFinite(age) && age >= 0 ? { asOf: this.now() - age } : {};
       const unscanned = typeof answer.body.unscanned === "number" && Number.isFinite(answer.body.unscanned) && answer.body.unscanned > 0 ? answer.body.unscanned : 0;
       const stale = answer.body.stale === true || unscanned > 0;
-      const rest = { ...paths, ...saves, ...known, ...asOf, ...(stale ? { stale: true as const } : {}), ...(unscanned > 0 ? { unscanned } : {}) };
+      const rest = { ...paths, ...commentPrs, ...saves, ...known, ...asOf, ...(stale ? { stale: true as const } : {}), ...(unscanned > 0 ? { unscanned } : {}) };
       let snapshot: GroupsSnapshot;
       if (groups === undefined) {
         snapshot = { kind: "off", ...rest };
@@ -557,7 +569,13 @@ export class ReviewApi {
 
   group(repo: string, action: GroupAction, body: { id?: string; paths?: readonly string[]; name?: string; resolve?: "mine" | "theirs"; discard?: boolean; unsent?: readonly { path: string; sha: string }[]; dryRun?: boolean; upload?: { uploadId: string; last: boolean; files: readonly BurstFile[]; attachments?: readonly { filePath: string; sha: string; size: number; base64?: string }[] } }): Promise<StepResult> {
     const named = splitRepo(repo);
-    const run = () => this.sendRaw("/api/docs/group", named && { provider: GIT_PROVIDER, ...named, branch: NOTE_BRANCH, action, ...body });
+    const post = () => this.sendRaw("/api/docs/group", named && { provider: GIT_PROVIDER, ...named, branch: NOTE_BRANCH, action, ...body });
+    const sentAgain = async (): Promise<StepResult> => {
+      let last: StepResult | undefined;
+      const reply = await withLagRetry(async () => (last = await post()), lagRefusalOf, this.unloaded.signal);
+      return reply ?? last!;
+    };
+    const run = body.upload === undefined ? sentAgain : post;
     return body.dryRun ? run() : this.mutate(repo, run);
   }
 

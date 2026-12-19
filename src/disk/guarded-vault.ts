@@ -1,7 +1,7 @@
 import { type App, TFile } from "obsidian";
 import { sameBaseText } from "../changes/same-base";
 import { mayTrash } from "./trash-guard";
-import { hasPathCaseCollision, isVaultTarget, type VaultPathEntry } from "../mapping";
+import { CasePathIndex, isVaultTarget, type VaultPathEntry } from "../mapping";
 import { sameCanvasText } from "../shared/review-flow";
 import type { OnWindow } from "../windows";
 import { stripBom, toLf } from "./line-endings";
@@ -23,8 +23,49 @@ export function vaultLoadedEntries(vault: VaultIndex): VaultPathEntry[] {
   return [];
 }
 
+interface CaseSnapshot {
+  paths: string[];
+  folders: boolean[];
+  index: CasePathIndex;
+}
+
+const caseSnapshots = new WeakMap<object, CaseSnapshot>();
+
+function loadedList(vault: VaultIndex): Array<{ path: string; children?: unknown }> {
+  if (typeof vault.getAllLoadedFiles === "function") return vault.getAllLoadedFiles();
+  if (typeof vault.getFiles === "function") return vault.getFiles();
+  return [];
+}
+
+function caseIndexOf(vault: VaultIndex): CasePathIndex {
+  const live = loadedList(vault);
+  const kept = caseSnapshots.get(vault);
+  if (kept !== undefined && live.length >= kept.paths.length) {
+    let unchanged = true;
+    for (let i = 0; unchanged && i < kept.paths.length; i++) {
+      const entry = live[i] as { path: string; children?: unknown };
+      unchanged = entry.path === kept.paths[i] && Array.isArray(entry.children) === kept.folders[i];
+    }
+    if (unchanged) {
+      for (let i = kept.paths.length; i < live.length; i++) {
+        const entry = live[i] as { path: string; children?: unknown };
+        const folder = Array.isArray(entry.children);
+        kept.index.add(entry.path, folder);
+        kept.paths.push(entry.path);
+        kept.folders.push(folder);
+      }
+      return kept.index;
+    }
+  }
+  const paths = live.map((entry) => entry.path);
+  const folders = live.map((entry) => Array.isArray(entry.children));
+  const index = CasePathIndex.from(paths.map((path, i) => ({ path, folder: folders[i] })));
+  caseSnapshots.set(vault, { paths, folders, index });
+  return index;
+}
+
 export function hasVaultCaseCollision(vault: VaultIndex, target: string, excludeFrom?: string): boolean {
-  return hasPathCaseCollision(vaultLoadedEntries(vault), target, excludeFrom);
+  return caseIndexOf(vault).collision(target, excludeFrom) !== null;
 }
 
 export interface ProcessOptions {

@@ -4,7 +4,7 @@ import { supportPageUrl } from "./report/report";
 import { DEFAULT_SERVER, isDefaultServer, isServerAddress, normalizeServer, serverHost } from "./auth/config";
 import type { SignInKeeping } from "./auth/storage";
 import { safeExternalUrl } from "./links";
-import { isRepoName, type MappingSettings, normalizeFolder } from "./mapping";
+import { isRepoName, type MappingSettings, normalizeFolder, parseRepoFolderEntry, repoFolderKey } from "./mapping";
 import { CHANGE, CHOOSE_A_REPOSITORY_FIRST, CHOOSE_REPOSITORY, NO_REPOSITORY_YET, outsideStays, WHOLE_VAULT } from "./pick/words";
 import type { Identity } from "./presence";
 import { SOMEONE } from "./shared/review-flow";
@@ -25,7 +25,24 @@ export interface Settings extends MappingSettings {
 const DEVICE_KEYS: ReadonlySet<keyof Settings> = new Set<keyof Settings>(["stayConnected", "stayOffered", "login", "displayName", "avatarUrl"]);
 
 export function withoutDeviceSettings(settings: Settings): Partial<Settings> {
-  return Object.fromEntries(Object.entries(settings).filter(([key]) => !DEVICE_KEYS.has(key as never)));
+  const entries = Object.entries(settings).filter(([key, value]) => {
+    if (DEVICE_KEYS.has(key as never)) return false;
+    if (key === "repoFolders") return typeof value === "object" && value !== null && Object.keys(value as Record<string, unknown>).length > 0;
+    return true;
+  });
+  return Object.fromEntries(entries);
+}
+
+function readRepoFolders(value: unknown): Record<string, string> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, rawFolder] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof rawFolder !== "string") continue;
+    const parsed = parseRepoFolderEntry(key);
+    if (!parsed) continue;
+    out[repoFolderKey(parsed.repo, parsed.server)] = normalizeFolder(rawFolder);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 const DEVICE_KEY = "specgit-device-settings";
@@ -161,6 +178,8 @@ export function readSettings(stored: unknown): Settings {
   }
   settings.stayDrafts = given.stayDrafts === "mine" ? "mine" : "everyone";
   settings.server = isServerAddress(settings.server) ? normalizeServer(settings.server) : DEFAULT_SERVER;
+  const repoFolders = readRepoFolders(given.repoFolders);
+  if (repoFolders) settings.repoFolders = repoFolders;
   return settings;
 }
 
@@ -186,7 +205,7 @@ export interface SettingsHost {
   onSaved?(listener: () => void): () => void;
 }
 
-type TypedSetting = Exclude<{ [K in keyof Settings]: Settings[K] extends string ? K : never }[keyof Settings], "login" | "displayName" | "avatarUrl" | "stayDrafts">;
+type TypedSetting = Exclude<{ [K in keyof Settings]-?: Settings[K] extends string ? K : never }[keyof Settings], "login" | "displayName" | "avatarUrl" | "stayDrafts">;
 
 function accountText(signedIn: boolean, login: string, server: string): string {
   if (!signedIn) return "Not signed in. Sign in with GitHub to edit notes live.";

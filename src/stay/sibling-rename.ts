@@ -2,7 +2,7 @@ import { isEmptyBlob } from "../changes/blob-sha";
 import { type CacheEntry } from "../changes/cache";
 import { unchangedHere } from "../changes/unchanged-here";
 import type { Looked } from "../changes/model";
-import { noteName } from "../mapping";
+import { lookedRenamedNames } from "../mapping";
 import type { Draft } from "./draft-state";
 import type { StayState } from "./state";
 import type { StayPorts } from "./types";
@@ -42,7 +42,7 @@ export async function runTellSiblingRename(env: SiblingRenameEnv, looked: Looked
     }
     const editedLocally = !clean && !unchangedHere(entry);
     if (state.noteRenameTold(from, to, token, ports.now())) {
-      ports.notify(DRAFT_SAID.renameKept(noteName(from), noteName(to), editedLocally));
+      ports.notify(DRAFT_SAID.renameKept(...lookedRenamedNames(looked, from, to), editedLocally));
     }
     return;
   }

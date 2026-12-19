@@ -4,7 +4,7 @@ import { sameLogin } from "./people";
 import type { InFlightMergeableState } from "./pr-info";
 import { branchNamespace, isSaveBranchFor, SHARED_NAMESPACE, type SavesTo, userNamespace } from "./review-branch-names";
 
-export const IN_FLIGHT_ANSWER_SHAPE = 4;
+export const IN_FLIGHT_ANSWER_SHAPE = 5;
 
 export type InFlightActivity = "fresh" | "idle" | "stale";
 
@@ -31,6 +31,7 @@ export interface InFlightBranch {
   writers?: string[];
   boardNotes?: string[];
   namedForPath?: boolean;
+  openThreads?: number;
 }
 
 export type InFlightMap = Record<string, InFlightBranch[]>;
@@ -38,6 +39,7 @@ export type InFlightMap = Record<string, InFlightBranch[]>;
 export interface InFlightResponse {
   base: string;
   paths: InFlightMap;
+  commentPrs?: InFlightMap;
   pathsKnown?: false;
   groups?: Record<string, GroupOverview>;
   groupsLocked?: true;
@@ -145,6 +147,44 @@ export interface DraftWorkItem {
 export function compareDraftWorkItems(a: DraftWorkItem, b: DraftWorkItem): number {
   if (a.isViewer !== b.isViewer) return a.isViewer ? -1 : 1;
   return b.entry.lastCommitAt.localeCompare(a.entry.lastCommitAt);
+}
+
+export function mergedInFlightMap(inFlight: Pick<InFlightResponse, "paths" | "commentPrs"> | null | undefined): InFlightMap {
+  if (!inFlight) return {};
+  const comments = inFlight.commentPrs;
+  if (!comments || Object.keys(comments).length === 0) return inFlight.paths;
+  const merged: InFlightMap = { ...inFlight.paths };
+  for (const [path, entries] of Object.entries(comments)) {
+    const existing = merged[path];
+    if (!existing || existing.length === 0) {
+      merged[path] = entries;
+      continue;
+    }
+    const seen = new Set(existing.map((entry) => entry.branch));
+    const extra = entries.filter((entry) => !seen.has(entry.branch));
+    if (extra.length > 0) merged[path] = [...existing, ...extra];
+  }
+  return merged;
+}
+
+export function scopeInFlightResponse(inFlight: InFlightResponse, scope: ReadonlySet<string>): InFlightResponse {
+  const groups = Object.fromEntries(
+    Object.entries(inFlight.groups ?? {}).filter(([, overview]) => overview.paths.some((path) => scope.has(path))),
+  );
+  const kept = new Set(scope);
+  for (const overview of Object.values(groups)) {
+    for (const path of overview.paths) kept.add(path);
+  }
+  const commentPrs = inFlight.commentPrs
+    ? Object.fromEntries(Object.entries(inFlight.commentPrs).filter(([path]) => kept.has(path)))
+    : undefined;
+  const { commentPrs: _dropped, ...rest } = inFlight;
+  return {
+    ...rest,
+    paths: Object.fromEntries(Object.entries(inFlight.paths).filter(([path]) => kept.has(path))),
+    ...(commentPrs && Object.keys(commentPrs).length > 0 ? { commentPrs } : {}),
+    ...(inFlight.groups ? { groups } : {}),
+  };
 }
 
 export function draftWorkItems(map: InFlightMap, viewerLogin: string | null, browsedBranch: string): DraftWorkItem[] {

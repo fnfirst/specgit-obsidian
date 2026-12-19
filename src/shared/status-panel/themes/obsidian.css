@@ -15,6 +15,7 @@
   --sp-font-size: var(--nav-item-size, var(--font-ui-small));
   --sp-row-gap: 4px;
   --sp-surface: transparent;
+  --sp-subtle: var(--background-secondary);
   --sp-hover: var(--nav-item-background-hover);
   --sp-row-radius: var(--nav-item-radius);
   --sp-row-fg: var(--nav-item-color);

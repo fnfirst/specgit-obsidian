@@ -1,10 +1,12 @@
+import { formatChangesRequestedTip, formatStatusWho } from "./changes-requested-tip";
 import { anonymousDisplayName } from "./dog-names";
 import { GROUP_BUSY_WORDS } from "./group-words";
 import { BUSY_WORDS, CLOSE_DRAFT, DISCARD_DRAFT, openCommentsWarning, PUBLISH_ONLY_THIS, SUBMIT_ONLY_THIS } from "./lifecycle-copy";
 import { CONFLICTS_NAME } from "./merge-copy";
 import { ALLOWANCE_PAUSE_WORDS, type PauseCause } from "./pause-copy";
+import { COMMENT_ONLY_DETAIL, COMMENT_ONLY_LABEL } from "./review-state";
 
-export const STATUS_PILL_STATES = ["edited", "draft", "in-review", "changes-requested", "ready", "out-of-date", "held", "offline", "published", "changed-in-both", "deleted"] as const;
+export const STATUS_PILL_STATES = ["edited", "draft", "in-review", "changes-requested", "ready", "out-of-date", "held", "offline", "published", "changed-in-both", "deleted", "comments"] as const;
 export type StatusPillState = (typeof STATUS_PILL_STATES)[number];
 
 export const STATUS_PILL_WORDS = {
@@ -19,6 +21,7 @@ export const STATUS_PILL_WORDS = {
   published: "Published",
   "changed-in-both": CONFLICTS_NAME,
   deleted: "Deleted",
+  comments: COMMENT_ONLY_LABEL,
 } as const satisfies Record<StatusPillState, string>;
 
 export type StatusNoun = "document" | "note";
@@ -42,9 +45,11 @@ function statusRepoShort(repo: string): string | null {
   return short || null;
 }
 
-export function statusActiveInRepo(repo: string): string | null {
+export const statusPinnedHeading = (noun: StatusNoun = "document"): string => (noun === "note" ? "This note" : "This document");
+
+export function statusActiveInRepo(repo: string, noun: StatusNoun = "document"): string | null {
   const short = statusRepoShort(repo);
-  return short ? `Active in ${short}` : null;
+  return short ? `Active ${statusPlural(noun, 2)} in ${short}` : null;
 }
 
 export function statusLeftOutWords(from: string, to: string): { pill: string; line: string; add: string; trash: string } {
@@ -61,10 +66,10 @@ export function statusLeftOutWords(from: string, to: string): { pill: string; li
   };
 }
 
-export function statusScopeHeading(scope?: StatusListScope | null): string | null {
+export function statusScopeHeading(scope?: StatusListScope | null, noun: StatusNoun = "document"): string | null {
   if (!scope || typeof scope !== "object") return null;
   if (scope.kind === "board") return STATUS_ACTIVE_ON_BOARD;
-  if (scope.kind === "repo") return statusActiveInRepo(scope.repo);
+  if (scope.kind === "repo") return statusActiveInRepo(scope.repo, noun);
   return null;
 }
 
@@ -93,14 +98,15 @@ export const STATUS_NO_STEP = {
   teammate: { name: "Someone else's", line: (who: string, step: "submit" | "publish"): string => `Only ${who || "the person who wrote it"} can ${step} it.` },
   notInVault: { name: "Not in this vault", line: "Open the ⋯ menu and choose Bring into this vault to submit it here." },
   propose: { name: "Propose instead", line: (repo: string): string => `Propose this to ${repo} from the card above.` },
-  inReview: { name: "In review", line: "You can publish it once it's approved." },
-  changesRequested: { name: "Changes requested", line: "Update it before publishing." },
-  outOfDate: { name: "Catch up first", line: "The published version changed." },
-  changedInBoth: { name: "Choose what to keep first", line: "It changed here and on GitHub." },
+  inReview: { name: "In review", line: "You can publish this once it's approved." },
+  changesRequested: { name: "Changes requested", line: "Update this before publishing." },
+  outOfDate: { name: "Catch up first", line: "The version everyone sees changed." },
+  changedInBoth: { name: "Choose what to keep first", line: "Changed here and on GitHub. Pick what to keep first." },
   held: { name: "Save or resolve first", line: "Save or resolve it before submitting." },
-  offline: { name: "Offline", line: "Working offline on this note only. Resume sync to reconnect." },
+  offline: { name: "Offline", line: "You're working offline on this note. Resume sync to reconnect." },
   deleted: { name: "Deleted", line: "There's nothing to submit or publish." },
   published: { name: "Published", line: "There are no unpublished changes to send." },
+  comments: { name: "No edits yet", line: COMMENT_ONLY_DETAIL },
   nothingToSend: { name: "No step right now", line: "There's nothing to submit or publish here." },
 } as const;
 
@@ -161,11 +167,7 @@ export const STATUS_GROUP_MEMBER_DELETED = "Deleted here, still in group";
 export const statusGroupMembersDeleted = (count: number): string =>
   count === 1 ? STATUS_GROUP_MEMBER_DELETED : `${count} deleted here, still in group`;
 
-export const statusWho = (people: readonly string[], asksYou = false): string => {
-  const shown = people.map(anonymousDisplayName);
-  const list = shown.length <= 1 ? (shown[0] ?? "") : `${shown.slice(0, -1).join(", ")} and ${shown[shown.length - 1]}`;
-  return asksYou ? `${list} asked you` : list;
-};
+export const statusWho = formatStatusWho;
 
 export const statusLiveWho = (logins: readonly string[]): string => {
   const shown = logins.map(anonymousDisplayName);
@@ -183,6 +185,7 @@ export const STATUS_ROW_BUTTONS = {
   resolve: "Resolve…",
   "save-now": "Save now",
   "resume-sync": "Resume sync",
+  rename: "Rename",
 } as const;
 export type StatusRowButton = keyof typeof STATUS_ROW_BUTTONS;
 
@@ -196,6 +199,7 @@ export const STATUS_STEP_MENU = {
   resolve: (name: string): string => `Resolve ${stepName(name)}…`,
   "save-now": (name: string): string => `Save ${stepName(name)} now`,
   "resume-sync": (name: string): string => `Resume sync for ${stepName(name)}`,
+  rename: (): string => STATUS_ROW_BUTTONS.rename,
 } as const;
 export type StatusStepButton = keyof typeof STATUS_STEP_MENU;
 export const statusStepLabel = (button: StatusStepButton, name: string, who = ""): string => (button === "join" ? STATUS_STEP_MENU.join(name, who) : STATUS_STEP_MENU[button](name));
@@ -210,12 +214,15 @@ export const STATUS_HELD_REASONS = {
   notSavedYet: "Not saved yet",
   changedWhileClosed: "Changed while closed",
   couldntSave: "Couldn't save",
+  needsNewName: "Needs a new name",
   closingDraft: "Closing draft…",
   copyingToVault: "Copying to this vault…",
-  workingOffline: "Working offline on this note only.",
-  workingOfflineNewerOnGitHub: "Working offline. GitHub has newer changes. Resume sync to choose.",
-  workingOfflinePublishedChanged: "Working offline. Published version changed on GitHub. Resume sync to update.",
+  workingOffline: "You're working offline on this note.",
+  workingOfflineNewerOnGitHub: "Working offline. GitHub has newer changes, so resume sync to choose what to keep.",
+  workingOfflinePublishedChanged: "Working offline. The version everyone sees changed, so resume sync to catch up.",
 } as const;
+
+export const nameHoldsLine = (count: number): string => `${count} notes need new names to save to GitHub. They're in the Status tab.`;
 
 export const STATUS_RESOLVE = {
   cancel: "Cancel",
@@ -249,6 +256,12 @@ export const STATUS_RESOLVE = {
   },
 } as const;
 
+export const STATUS_REMOTE_DELETED_COPY = {
+  line: "Deleted on GitHub. Your edits stay here.",
+  keepCopy: STATUS_RESOLVE.removedOnGitHub.keepCopy,
+  moveToTrash: STATUS_RESOLVE.removedOnGitHub.moveToTrash,
+} as const;
+
 export interface StatusDraftEnd {
   one: string;
   group: string;
@@ -261,7 +274,7 @@ export const STATUS_DRAFT_END = {
 
 export const STATUS_ROW_MENU = {
   open: "Open",
-  "show-changes": "Show changes",
+  "show-changes": "Unpublished changes",
   "see-github": "See GitHub's changes",
   "see-difference": "See how it differs from GitHub",
   "submit-only": SUBMIT_ONLY_THIS,
@@ -312,7 +325,12 @@ export const STATUS_RUNNING: Record<StatusRunning, string> = { submit: BUSY_WORD
 export const STATUS_DOING = { copying: "Copying…", bringingIn: "Bringing in…", discarding: "Discarding…", saving: STATUS_RUNNING["save-held"] } as const;
 export const statusCopying = (done: number, total: number, noun: StatusNoun): string => `Copying ${done} of ${counted(total, noun)}…`;
 export const STATUS_VIEW_ONLY = "View only";
-export const statusDiscard = (count: number, noun: StatusNoun): string => `Discard changes to ${counted(count, noun)}…`;
+export const statusDiscard = (count: number, noun: StatusNoun, other = false): string =>
+  `Discard changes to ${count} ${other ? "other " : ""}${statusPlural(noun, count)}…`;
+export const statusDiscardDrafts = (count: number, other = false): string =>
+  `Discard ${count} ${other ? "other " : ""}${count === 1 ? "draft" : "drafts"}…`;
+export const statusDiscardExcludedOpen = (noun: StatusNoun): string =>
+  `The open ${noun === "note" ? "note" : "document"} isn't included. Discard it from its menu.`;
 
 export const STATUS_SEPARATE = {
   title: (count: number): string => `Submit ${count} separate reviews?`,
@@ -335,8 +353,9 @@ export const statusOpenComments = (comments: number, documents: number, noun: St
   comments === 0 ? null : documents === 1 ? openCommentsWarning(comments, noun) : `${comments} open ${comments === 1 ? "comment" : "comments"} on these ${statusPlural(noun, 2)}.`;
 
 export const STATUS_PINNED = {
-  showChanges: "Show changes",
-  showChangesModal: "Show changes…",
+  showChanges: "Unpublished changes",
+  showChangesModal: "Unpublished changes…",
+  viewHistory: "View history",
   add: "+ Add",
   catchUp: "Catch up",
   askChanges: "Ask for changes…",
@@ -348,7 +367,9 @@ export const STATUS_EMPTY = "Everything is published.";
 export const STATUS_FAILED = "Couldn't load.";
 export const STATUS_RETRY = "Try again";
 export const STATUS_OFFLINE = "Offline. Your changes are kept.";
-export const ACCESS_LOST_WORDS = "You no longer have access to this repository on GitHub. Ask an owner to add you back.";
+export const STATUS_OFFLINE_READ_ONLY = "Offline. Read-only until connected.";
+export const STATUS_UNREACHABLE = "specgit can't reach GitHub right now and keeps trying.";
+export const ACCESS_LOST_WORDS = "You no longer have access to this repository on GitHub. Ask a repository admin to add you back.";
 export const ACCESS_LOST_CODE = "access_lost";
 export const STATUS_SLOW = "Still waiting for GitHub. It's slower than usual.";
 export const STATUS_RATE_LIMITED = "GitHub asked specgit to slow down. Status will refresh in a moment.";
@@ -368,42 +389,36 @@ export const STATUS_LABELS = {
   more: (name: string): string => `More for ${name}`,
   close: "Close",
   files: (name: string, noun: StatusNoun = "document"): string => `${noun === "note" ? "Notes" : "Documents"} in ${name}`,
-  showChanges: "Show changes",
+  showChanges: "Unpublished changes",
 } as const;
 
 const peopleList = (logins: readonly string[]): string => statusWho(logins);
 const nonEmptyLogins = (logins: readonly string[]): readonly string[] => logins.filter((login) => login.trim() !== "");
 export const STATUS_TIPS = {
-  edited: "Changed here only.",
-  draft: "Not submitted yet.",
+  edited: "These changes are only on this device so far.",
+  draft: "These changes aren't in review yet.",
   inReview: (logins: readonly string[]): string => {
     const named = nonEmptyLogins(logins);
-    return named.length === 0 ? "In review." : `Waiting for ${peopleList(named)}.`;
+    return named.length === 0 ? "This is in review." : `This is with ${peopleList(named)} for review.`;
   },
-  changesRequested: (logins: readonly string[]): string => {
-    const named = nonEmptyLogins(logins);
-    if (named.length === 0) return "Changes were requested.";
-    const list = peopleList(named);
-    const who = list === "you" || list.startsWith("you ") || list.startsWith("you,") ? `You${list.slice(3)}` : list;
-    return `${who} asked for changes.`;
-  },
-  ready: "Approved. Publish when you like.",
-  readyUnblocked: "Nothing blocks publishing. Publish when you like.",
+  changesRequested: formatChangesRequestedTip,
+  ready: "These changes are approved. Publish whenever you're ready.",
+  readyUnblocked: "No approvals are needed here. Publish whenever you're ready.",
   readyForAuthor: (author?: string, approved?: boolean): string => {
     const who = typeof author === "string" && author.trim() !== "" ? anonymousDisplayName(author.trim()) : "";
-    if (who !== "") return approved ? `Approved. Ready for ${who} to publish.` : `Ready for ${who} to publish.`;
-    return approved ? "Approved. Ready for the author to publish." : "Ready for the author to publish.";
+    if (who !== "") return approved ? `Approved, and ready for ${who} to publish.` : `Ready for ${who} to publish.`;
+    return approved ? "Approved, and ready for the author to publish." : "Ready for the author to publish.";
   },
-  needsApproval: "Needs an approval.",
+  needsApproval: "These changes need an approval before they can go live.",
   readyQuotaWaiting: (resetLabel?: string): string =>
     typeof resetLabel === "string" && resetLabel.trim() !== ""
       ? `Ready once free publishes reset (${resetLabel}).`
       : "Ready once free publishes reset.",
-  outOfDate: "The published version changed.",
-  offline: "Working offline on this note only.",
+  outOfDate: "The published version changed. Catch up before publishing.",
+  offline: "You're working offline on this note. Resume sync to reconnect.",
   waitingForYou: (logins: readonly string[]): string => {
     const named = nonEmptyLogins(logins);
-    return named.length === 0 ? "Waiting for your review." : `${peopleList(named)} ${named.length > 1 ? "are" : "is"} waiting for you.`;
+    return named.length === 0 ? "A teammate asked for your review." : `${peopleList(named)} asked for your review.`;
   },
   live: (count: number): string => (count > 1 ? "Are in it now." : "Is in it now."),
   worked: "Has worked on it.",
@@ -412,7 +427,7 @@ export const STATUS_TIPS = {
   join: "Open it and write with them.",
   groupTogether: (noun: StatusNoun): string => `One review for the checked ${statusPlural(noun, 2)}.`,
   showChanges: "Highlights what's new since it was published.",
-  autoPublish: "Publishes by itself once it's approved.",
+  autoPublish: "specgit will publish this as soon as it's approved.",
 } as const;
 
 export const STATUS_CONTROL_TIPS = {
@@ -423,7 +438,7 @@ export const STATUS_CONTROL_TIPS = {
   more: { name: "More", line: "Other things you can do with this note." },
   workOffline: { name: "Work offline", line: "Pause live editing and saving for this note only. Your other notes stay connected." },
   disconnect: { name: "Disconnect", line: "Disconnect this note from live editing." },
-  resumeSync: { name: "Resume sync", line: "Reconnect this note and merge any changes with GitHub." },
+  resumeSync: { name: "Resume sync", line: "Reconnect this note and bring it back in sync with GitHub." },
 } as const;
 
 export const statusControlSelectTip = (noun: StatusNoun = "note"): { name: string; line: string } => ({

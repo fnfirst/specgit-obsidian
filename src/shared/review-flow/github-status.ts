@@ -44,7 +44,7 @@ export const GITHUB_STATUS_COPY = {
   bannerWebhooks: "GitHub updates are delayed right now. Live refresh may take a few minutes.",
   bannerSignIn: "GitHub is having trouble right now, so sign-in and loading may fail. Try again shortly.",
   saveWaitingLabel: "Waiting on GitHub",
-  saveWaitingText: "Your edits stay safe here. specgit will save to GitHub once it's back.",
+  saveWaitingText: "GitHub is having trouble right now. Your changes are safe here, and specgit will save them once it's back.",
   actionPaused: "GitHub isn't answering right now, so this action is paused. Try again in a moment.",
   recoveredSaved: "GitHub is back. Your changes are saved.",
   recoveredOnline: "GitHub is back.",

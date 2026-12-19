@@ -41,10 +41,10 @@
   min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;
+  overscroll-behavior: contain;
   scrollbar-gutter: stable;
   padding: 4px 12px max(12px, var(--sp-safe-bottom, 0px));
 }
-
 .sp-btn {
   position: relative;
   display: inline-flex;
@@ -75,7 +75,7 @@
 .sp-btn.sp-primary:hover:not(:disabled):not([aria-disabled="true"]) {
   background: color-mix(in srgb, var(--sp-accent) 88%, var(--sp-fg));
 }
-.sp-btn[aria-disabled="true"], .sp-link[aria-disabled="true"]:not(.sp-bar-dim), .sp-chip-add[aria-disabled="true"], .sp-icon-button[aria-disabled="true"], .sp-pill-step[aria-disabled="true"], .sp-switch[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
+.sp-btn[aria-disabled="true"], .sp-link[aria-disabled="true"]:not(.sp-bar-dim):not(.sp-doing), .sp-chip-add[aria-disabled="true"], .sp-icon-button[aria-disabled="true"], .sp-pill-step[aria-disabled="true"], .sp-switch[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
 .sp-btn.sp-primary[aria-disabled="true"]:not(.sp-doing) { opacity: 0.45; }
 .sp-btn.sp-doing, .sp-doing { opacity: 1; cursor: progress; }
 .sp-arriving { animation: sp-arrive 300ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)) both; }
@@ -316,10 +316,8 @@
 .sp-faces {
   display: inline-flex;
   align-items: center;
+  gap: 4px;
   flex: none;
-}
-.sp-faces .sp-face + .sp-face {
-  margin-inline-start: -5px;
 }
 .sp-faces .sp-face {
   box-shadow: 0 0 0 2px var(--sp-bg);
@@ -360,10 +358,10 @@
   flex: none;
   min-width: 0;
 }
-.sp-line > :is(.sp-pill-slot, .sp-row-button, .sp-edge) {
+.sp-line > :is(.sp-who, .sp-live-who, .sp-pill-slot, .sp-row-button, .sp-edge) {
   margin-inline-start: auto;
 }
-.sp-line > :is(.sp-pill-slot, .sp-row-button, .sp-edge) ~ :is(.sp-pill-slot, .sp-row-button, .sp-edge) {
+.sp-line > :is(.sp-who, .sp-live-who, .sp-pill-slot, .sp-row-button, .sp-edge) ~ :is(.sp-who, .sp-live-who, .sp-pill-slot, .sp-row-button, .sp-edge) {
   margin-inline-start: 0;
 }
 .sp-live-dot {
@@ -582,8 +580,9 @@ button.sp-pill.sp-pill-step { display: inline-flex; align-items: center; gap: 4p
 .sp-pinned-head.sp-pinned-head-more { padding-inline-end: 28px; }
 .sp-pinned-head > .sp-more {
   position: absolute;
-  inset-block-start: 0;
+  inset-block-start: 50%;
   inset-inline-end: -4px;
+  translate: 0 -50%;
 }
 .sp-grow {
   flex: 1 1 auto;
@@ -661,11 +660,14 @@ button.sp-pill.sp-pill-step { display: inline-flex; align-items: center; gap: 4p
   border-radius: 50%;
   object-fit: cover;
 }
+img.sp-face {
+  background: var(--sp-bg);
+}
 .sp-face-letter {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: color-mix(in srgb, var(--sp-muted) 18%, var(--sp-bg));
+  background: var(--sp-subtle, color-mix(in srgb, var(--sp-muted) 18%, var(--sp-bg)));
   color: var(--sp-fg);
   font-size: 11px;
   font-weight: 600;
@@ -730,7 +732,7 @@ button.sp-pill.sp-pill-step { display: inline-flex; align-items: center; gap: 4p
   padding: 6px 8px;
   border-radius: var(--sp-radius);
   background: color-mix(in srgb, var(--sp-warning) 14%, transparent);
-  color: color-mix(in srgb, var(--sp-warning) 78%, var(--sp-fg));
+  color: color-mix(in srgb, var(--sp-warning) 55%, var(--sp-fg));
   font-size: 0.9em;
   line-height: 1.35;
   overflow-wrap: break-word;

@@ -1,23 +1,23 @@
-import { ACCESS_LOST_WORDS, type CatchUpPreview, STATUS_DRAFT_END, TRY_AGAIN } from "../shared/review-flow";
+import { holdLineOf } from "../changes/name-hold-notices";
+import { ACCESS_LOST_WORDS, type CatchUpPreview, STATUS_DRAFT_END } from "../shared/review-flow";
 import { ActionTrack, type ActionAnswer, type PanelAction, type PanelHost, type ReviewFacts, type StatusNotice, type StatusReviewer } from "../shared/status-panel";
 import { onGitHubFiles, type VaultStates } from "../changes/vault-state";
 import { type Built, panelModelFromVault, type VaultPanelBase, vaultPanelOf } from "./panel-model";
-import { type ChangesRowLookup, rowAfterLook, rowForChangesView } from "../changes/look-first";
-import { CHANGES_VIEW } from "../review/words";
-import { runAction, type StatusPorts } from "./panel-actions";
+import { statusPortsOf } from "./controller-ports";
+import { runAction } from "./panel-actions";
 import type { ChangeRow, ChangesPhase, ChangesState, Looked } from "../changes/model";
 import type { PanelState } from "../panel/model";
 import type { PanelActions } from "../panel/panel";
 import { factsOf } from "../review/review-api";
-import { isNotLive, isRetiredOnGitHub, phaseOf } from "../status";
+import { isRetiredOnGitHub, phaseOf } from "../status";
 import { activeFileOf, BaseChangeTracker } from "./base-refresh";
 import { JoinsWatch } from "./joins-watch";
 import { needsGitHub } from "./needs-github";
 import { outdatedRooms } from "../room/outdated";
-import { catchUpQuestion, collectReviewNumbers, ControllerTrackers, draftSigsOf, isStepDone, OptimisticRenames, reviewNumbersAt, saverSignature, SinceView, statusSignature, unchangedSignature, vaultConflictViews } from "./controller-state";
+import { catchUpQuestion, collectReviewNumbers, ControllerTrackers, draftsReadOf, draftSigsOf, OptimisticRenames, reviewNumbersAt, saverSignature, SinceView, statusSignature, unchangedSignature, vaultConflictViews } from "./controller-state";
 import { activeRateLimitUntil, DraftHold, HELD_RECHECK_MS } from "./draft-hold";
 import { UncomputedRechecks } from "./uncomputed-recheck";
-import { isModelReviewOpen, isOfflineHold } from "./held-rows";
+import { isOfflineHold } from "./held-rows";
 import { publishQuotaSignature } from "./publish-quota";
 import { askWithModal } from "./op-wiring";
 import type { StatusEnv } from "./controller-env";
@@ -311,6 +311,7 @@ export class StatusController {
     for (const [id, prev] of this.vaultBuilt.value.holdById) if (model.holdOf(id) !== prev) return true;
     for (const [id, prev] of this.vaultBuilt.value.liveDeleteById) if ((typeof model.liveDeleteState === "function" ? model.liveDeleteState(id) : null) !== prev) return true;
     for (const [id, prev] of this.vaultBuilt.value.remoteDeletedById) if ((this.env.isRemoteDeleted?.(id) === true) !== prev) return true;
+    for (const [id, prev] of this.vaultBuilt.value.remoteDeletedEditedById) if ((this.env.isRemoteDeletedEdited?.(id) === true) !== prev) return true;
     for (const [id, prev] of this.vaultBuilt.value.pausedById) if ((this.env.isPaused?.(id) === true) !== prev) return true;
     for (const [id, prev] of this.vaultToldById) if (model.toldWords(id) !== prev) return true;
     return false;
@@ -670,7 +671,7 @@ export class StatusController {
     }
     const rawState = model.state();
     const vault = model.vault();
-    const rawFlight = this.trackers.gated(model.flightAnswer());
+    const rawFlight = this.trackers.gated(typeof model.flightShown === "function" ? model.flightShown() : model.flightAnswer());
     const activeRenames = this.renames.activeMap((one) => model.vaultHas(one), this.env.documentFor);
     const renameSig = this.renames.signature(activeRenames);
     const state = this.renames.remapState(rawState, activeRenames, this.env.documentFor);
@@ -704,8 +705,9 @@ export class StatusController {
     const hold = path !== null ? holdOf(path) : null;
     const activeLiveDelete = path !== null && typeof model.liveDeleteState === "function" ? model.liveDeleteState(path) : null;
     const activeRemoteDeleted = path !== null && this.env.isRemoteDeleted?.(path) === true;
+    const activeRemoteDeletedEdited = activeRemoteDeleted && path !== null && this.env.isRemoteDeletedEdited?.(path) === true;
     this.trackCurrentFlight(false);
-    const vaultKey: unknown[] = [rawState, this.facts, this.vaultVersion, vault, offered, viewer, linked, this.editing, this.trackers.flightSignature(), hydratingDraftsCount, stay, renameSig, copyKey, this.env.sitePreview?.snapshot(), `${this.env.pendingMoveSignature?.() ?? ""}#${model.possibleMoveSignature?.() ?? ""}`, this.trackers.gateSignature()];
+    const vaultKey: unknown[] = [rawState, this.facts, this.vaultVersion, vault, offered, viewer, linked, this.editing, this.trackers.flightSignature(), hydratingDraftsCount, stay, renameSig, copyKey, this.env.sitePreview?.snapshot(), `${this.env.pendingMoveSignature?.() ?? ""}#${model.possibleMoveSignature?.() ?? ""}`, this.trackers.gateSignature(), rawFlight?.stale === true];
     let learnedExpired = false;
     if (this.vaultBuilt !== null) {
       for (const one of this.vaultBuilt.value.learnedProtected) {
@@ -723,6 +725,7 @@ export class StatusController {
       !(path !== null && !this.vaultBuilt.value.looseByPath.has(path) && this.vaultBuilt.value.holdById.has(path) && hold !== this.vaultBuilt.value.holdById.get(path)) &&
       !(path !== null && this.vaultBuilt.value.liveDeleteById.has(path) && activeLiveDelete !== this.vaultBuilt.value.liveDeleteById.get(path)) &&
       !(path !== null && this.vaultBuilt.value.remoteDeletedById.has(path) && activeRemoteDeleted !== this.vaultBuilt.value.remoteDeletedById.get(path)) &&
+      !(path !== null && this.vaultBuilt.value.remoteDeletedEditedById.has(path) && activeRemoteDeletedEdited !== this.vaultBuilt.value.remoteDeletedEditedById.get(path)) &&
       !(path !== null && (this.env.isPaused?.(path) === true || isOfflineHold(hold)) !== (this.vaultBuilt.value.pausedById.get(path) === true)) &&
       ![...this.vaultBuilt.value.pausedById.keys()].some((one) => !(this.env.isPaused?.(one) === true || isOfflineHold(holdOf(one))));
     let vaultBase: VaultPanelBase;
@@ -761,7 +764,9 @@ export class StatusController {
         ...(this.env.isRetiredRenameSource ? { isRetiredRenameSource: this.env.isRetiredRenameSource } : {}),
         ...(this.env.isPendingInboundRenameTarget ? { isPendingInboundRenameTarget: this.env.isPendingInboundRenameTarget } : {}),
         isPendingInboundMove: (one) => this.env.isPendingInboundMove?.(one) === true || model.isPossibleMove?.(one) === true,
+        ...(this.env.isInboundDraftMove ? { isInboundDraftMove: this.env.isInboundDraftMove } : {}),
         ...(this.env.isRemoteDeleted ? { isRemoteDeleted: this.env.isRemoteDeleted } : {}),
+        ...(this.env.isRemoteDeletedEdited ? { isRemoteDeletedEdited: this.env.isRemoteDeletedEdited } : {}),
         isDraftNewer: (one) => this.trackers.isDraftNewer(one),
         ...(vault ? { repoShaOf: (one) => vault.files.get(one)?.repoSha ?? null } : {}),
         openComments: (one) => this.env.openComments(one),
@@ -805,7 +810,7 @@ export class StatusController {
       this.checked = [];
       this.checkedFor = place;
     }
-    const draftsKnown = typeof model.draftsKnown === "function" ? model.draftsKnown() : true;
+    const { known: draftsKnown, shown: draftsShown, unreachable: groupsUnreachable } = draftsReadOf(model);
     if (this.checked.length > 0 && state.phase === "ready" && draftsKnown) {
       const validIds = new Set(vaultBase.items.map((one) => one.id));
       if (path !== null && unchanged?.entry) validIds.add(path);
@@ -815,11 +820,17 @@ export class StatusController {
     const githubStatus = this.env.githubStatus?.snapshot() ?? null;
     const activePeople = liveCapable && phaseOf(status) === "local" && (view?.state.people ?? 0) > 0 ? view!.state.people! : 0;
     const activeLearned = path !== null && model.isLearned?.(path) === true;
-    const activePublished = path === null ? true : !this.isLocalOnlyNew(path) && (vault === null || typeof model.hasRepoFile !== "function" || model.hasRepoFile(path));
+    const isPublishedPath = (one: string): boolean => {
+      if (this.isLocalOnlyNew(one)) return false;
+      if (state.phase === "loading" || state.phase === "signed-out") return false;
+      if (typeof model.hasRepoFile === "function") return vault !== null && model.hasRepoFile(one);
+      return true;
+    };
+    const activePublished = path === null ? true : isPublishedPath(path);
     const activeJoinsByItself = path !== null && liveCapable && this.joins.check(this.env.joinsByItself?.(path, { fresh: this.isLocalOnlyNew(path) && !isRetiredOnGitHub(this.env.model.row(path)?.change.onGitHub), phase: phaseOf(status), now: this.now() }) === true, () => this.changed(false));
     const activeDirty = path !== null && this.env.isLocallyDirty?.(path) === true;
     const activeLeftOutFrom = path !== null && !this.isLocalOnlyNew(path) ? (model.foreignOrigin?.(path) ?? undefined) : undefined;
-    const key: unknown[] = [vaultBase, this.version, path, liveCapable, behind, statusSignature(status), activePeople, saverSignature(saver), stay, paused, hold, showChanges, unchangedSignature(unchanged), activeComments, activeLearned, draftsKnown, activePublished, activeJoinsByItself, activeDirty, activeLeftOutFrom, activeLiveDelete, activeRemoteDeleted, this.checked, this.notice, githubStatus, this.reviewers, readOnly, accessLost, plansUrl, serverUrl, publishQuotaSig, joinKey, repo, outdated, hydratingDraftsCount, renameSig, copyKey, state.operations, ...this.track.signature];
+    const key: unknown[] = [vaultBase, this.version, path, liveCapable, behind, statusSignature(status), activePeople, saverSignature(saver), stay, paused, hold, showChanges, unchangedSignature(unchanged), activeComments, activeLearned, draftsKnown, draftsShown, groupsUnreachable, activePublished, activeJoinsByItself, activeDirty, activeLeftOutFrom, activeLiveDelete, activeRemoteDeleted, this.checked, this.notice, githubStatus, this.reviewers, readOnly, accessLost, plansUrl, serverUrl, publishQuotaSig, joinKey, repo, outdated, hydratingDraftsCount, renameSig, copyKey, state.operations, ...this.track.signature];
     if (this.built && this.built.key.length === key.length && this.built.key.every((one, at) => one === key[at])) {
       this.lastView = view;
       return this.built.value;
@@ -834,14 +845,17 @@ export class StatusController {
       ...(publishQuota ? { publishQuota } : {}),
       ...(this.env.onUpgradeOpened ? { onUpgradeOpened: this.env.onUpgradeOpened } : {}),
       holdOf: (one) => (one === path ? hold : holdOf(one)),
+      holdLine: (one) => holdLineOf(model.nameHold?.(one) ?? null, one),
       isLive: (one) => this.env.isLive(one),
-      draftsKnown,
+      draftsKnown: draftsShown, groupsUnreachable,
       ...(hydratingDraftsCount > 0 ? { hydratingDraftsCount } : {}),
       ...(copyProgress ? { copyProgress } : {}),
       ...(this.env.isPendingInboundRenameTarget ? { isPendingInboundRenameTarget: this.env.isPendingInboundRenameTarget } : {}),
       ...(this.env.isRemoteDeleted ? { isRemoteDeleted: this.env.isRemoteDeleted } : {}),
+      ...(this.env.isRemoteDeletedEdited ? { isRemoteDeletedEdited: this.env.isRemoteDeletedEdited } : {}),
+      ...(this.env.stayOn ? { stayOn: this.env.stayOn } : {}),
       isDraftNewer: (one) => this.trackers.isDraftNewer(one),
-      isPublished: (one) => (one === path ? activePublished : !this.isLocalOnlyNew(one) && (vault === null || typeof model.hasRepoFile !== "function" || model.hasRepoFile(one))),
+      isPublished: (one) => (one === path ? activePublished : isPublishedPath(one)),
       ...(typeof model.liveDeleteState === "function" ? { liveDeleteState: (one) => model.liveDeleteState(one) } : {}),
       stay,
       joinsByItself: (one) => one === path && activeJoinsByItself,
@@ -910,81 +924,27 @@ export class StatusController {
       env.dialogs.toast(ACCESS_LOST_WORDS);
       return Promise.resolve();
     }
-    const view = this.lastView;
-    const ports: StatusPorts = {
-      flows: env.flows,
+    const ports = statusPortsOf(env, {
+      view: this.lastView,
       units: () => this.units,
-      active: () => this.activeFile(view)?.path ?? null,
-      choice: (path) => env.model.state().choices.get(path),
-      holdOf: (path) => env.model.holdOf(path),
-      ...(env.stayOn ? { stayOn: env.stayOn } : {}),
-      inVault: env.inVault,
-      openNote: env.note.open,
-      openInSpecgit: env.note.openInSpecgit,
-      openNoteInSpecgit: (path) => view?.actions.openInSpecgit(path),
-      openUrl: env.note.openUrl,
-      join: (path) => env.note.join?.(path),
-      connect: (path) => {
-        if (view && path === this.activeFile(view)?.path && isNotLive(phaseOf(view.state.status))) {
-          if (view.state.status?.why === "revoked") return view.actions.signIn();
-          if (view.actions.tryNow) return view.actions.tryNow();
-        }
-        return view ? view.actions.connect(path) : env.note.join?.(path);
-      },
-      disconnect: (path) => view?.actions.disconnect(path),
-      copyLink: (path) => view?.actions.copyLink(path),
-      copyIn: env.copyIn,
-      moveHeldDeletes: () => env.model.state().heldDeletes?.move(),
-      addOffered: () => env.addOffered?.(),
-      vaultFile: (path) => env.model.vault()?.files.get(path),
-      bringInNewer: env.bringInNewer,
-      bringInDraft: env.bringInDraft,
-      showSince: async (path, on) => {
-        if (!on) return env.since.close();
-        const lookup: ChangesRowLookup = env.settleText ? await rowForChangesView(env.model, path, env.settleText) : (env.model.row(path) ? { status: "found", row: env.model.row(path)! } : { status: "none" });
-        if (lookup.status === "busy") return;
-        if (lookup.status === "none") return env.dialogs.toast(CHANGES_VIEW.none);
-        try {
-          env.since.expect(path);
-          return await env.flows.showRowChanges(lookup.row, lookup.handle);
-        } finally {
-          lookup.handle?.finish();
-        }
-      },
-      ask: this.modalAsk,
-      subscribe: (listener) => {
-        const stopModel = env.model.subscribe(listener);
-        const stopSelf = this.subscribe(listener);
-        return () => (stopModel(), stopSelf());
-      },
-      isReviewOpen: (path, group) => isModelReviewOpen(env.model, env.documentFor(path)?.path ?? null, path, group),
+      activePath: (view) => this.activeFile(view)?.path ?? null,
+      modalAsk: this.modalAsk,
+      subscribe: this.subscribe,
       confirmCatchUp: (row, preview) => this.confirmCatchUp(row, preview),
       editGroup: (id) => {
         this.editing = id;
         this.changed();
       },
+      reviewersAre: () => this.reviewers,
       setReviewers: (next) => {
-        this.reviewers = next(this.reviewers);
+        this.reviewers = next;
         this.changed(false);
       },
       setNotice: (notice) => {
         this.notice = notice;
         this.changed(false);
       },
-      snapshotPublished: () => new Set(env.model.state().published.map((one) => one.change.path)),
-      done: (step, id, publishedBefore) => isStepDone(env.model.state(), step, id, publishedBefore),
-      refresh: () => {
-        void env.githubStatus?.refresh();
-        return env.model.refresh({ fresh: true });
-      },
-      busy: () => env.model.state().busy,
-      busyFor: (entities) => (env.model.operations ? env.model.operations.conflicts({ kind: "group-settle", scope: "group", entities }) !== null : env.model.state().busy),
-      leftOutRow: (path) => env.model.leftOutRow(path),
-      ...(env.settleText ? { rowAfterLook: (path: string, doing?: { words: string; adopt: false }) => rowAfterLook(env.model, path, env.settleText!, doing, doing?.adopt) } : {}),
-      toast: (title, description) => env.dialogs.toast(title, description),
-      notBrought: TRY_AGAIN,
-      accessLost: () => env.model.accessLost(),
-    };
+    });
     if (action.type === "submit" || action.type === "approve" || action.type === "publish") {
       this.notice = null;
       this.changed(false);

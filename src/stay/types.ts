@@ -6,6 +6,7 @@ import type { BranchFile, MainFile, RenamedTarget } from "../auth/git-copy";
 import type { HashAlgorithm } from "../changes/blob-sha";
 import type { AutoCommit, AutoCommitOutcome } from "../changes/flow-helpers";
 import type { Draft, StayDrafts } from "./draft-state";
+import type { DraftTextBatchResult } from "./draft-batch";
 import type { End, ReviewEndsResult } from "./ends";
 import type { ChangeRow } from "../changes/model";
 import type { CopyInFile, CopyInResult } from "../changes/copy-in";
@@ -57,6 +58,7 @@ export interface StayPorts {
   wasDeletedLocally?(path: string): boolean;
   isDoomedDraft?(path: string): boolean;
   isMoving?(path: string): boolean;
+  nameHeld?(path: string): boolean;
   movedAway?(path: string): boolean;
   keptOpenAfterDelete?(path: string, prNumber: number | null): boolean;
   deletesForGood?(): boolean;
@@ -79,6 +81,7 @@ export interface StayPorts {
   policy(): StayDrafts;
   confirmGone?(docs: ReadonlyArray<DocumentRef>): Promise<Map<string, boolean> | null>;
   draftTexts?(files: ReadonlyArray<{ doc: DocumentRef; sha: string }>): Promise<Map<string, string>>;
+  draftBatch?(files: ReadonlyArray<{ doc: DocumentRef; sha: string }>): Promise<DraftTextBatchResult>;
   draftFile(doc: DocumentRef, branch: string): Promise<BranchFile>;
   draftBase?(doc: DocumentRef, branch: string): Promise<DraftBase | null>;
   wasDeleted(doc: DocumentRef): Promise<{ deletedAt: number } | null | "unknown">;

@@ -85,7 +85,7 @@ export const INVALID_BASE_YAML = "That result isn't valid YAML. Choose one versi
 export type ChangesContext =
   | { kind: "yours"; name: string }
   | { kind: "mine"; name: string; what: string }
-  | { kind: "came-in" }
+  | { kind: "came-in"; draftBy?: string }
   | { kind: "from-github" }
   | { kind: "github"; name: string; what: string }
   | { kind: "difference"; name: string; what: string };
@@ -125,7 +125,7 @@ export const CHANGES_VIEW = {
   },
   cameIn: {
     title: "Changes that came in",
-    intro: "These changes were added to your note when it connected live. They are in your note now.",
+    intro: (draftBy?: string): string => `These changes were added to your note when it connected live${draftBy === undefined ? "" : `, including unpublished ones from ${draftBy}'s draft`}. They are in your note now.`,
     before: "Before",
     after: "Now",
     beforeEmpty: "Nothing here before",
@@ -141,7 +141,7 @@ export const CHANGES_VIEW = {
   },
   none: "Nothing differs from the published version.",
   couldNotRead: "Couldn't read the published version just now. Try again in a moment.",
-  menu: "Show changes",
+  menu: STATUS_ROW_MENU["show-changes"],
 } as const;
 
 export const githubSame = (what: string): string => `Nothing has changed on GitHub since your ${what} last matched it.`;
@@ -170,8 +170,10 @@ export function changesWords(context: ChangesContext): ChangesWords {
       const { mine } = CHANGES_VIEW;
       return { title: mine.title(context.name), intro: mine.intro(context.what), before: mine.before, after: mine.after, beforeEmpty: mine.beforeEmpty, afterEmpty: mine.afterEmpty(context.what) };
     }
-    case "came-in":
-      return { ...CHANGES_VIEW.cameIn };
+    case "came-in": {
+      const { cameIn } = CHANGES_VIEW;
+      return { title: cameIn.title, intro: cameIn.intro(context.draftBy), before: cameIn.before, after: cameIn.after, beforeEmpty: cameIn.beforeEmpty, afterEmpty: cameIn.afterEmpty };
+    }
     case "from-github":
       return { ...CHANGES_VIEW.fromGithub };
     case "github": {

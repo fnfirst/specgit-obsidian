@@ -14,16 +14,42 @@ export interface AgentSuggestion {
   workstream?: string;
   onBehalfOf: string;
   at: number;
+  start?: string;
+  end?: string;
   before: string;
   after: string;
+  prefix?: string;
+  suffix?: string;
+  occur?: number;
+  sectionLevel?: number;
   summary?: string;
 }
 
-function parsePendingAgentSuggestion(raw: unknown): AgentSuggestion | null {
+interface AgentTextRecord extends AgentSuggestion {
+  kind: "suggest" | "edit";
+  state: "suggested" | "applied" | "accepted";
+}
+
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+const MAX_ANCHOR_CHARS = 512;
+
+export function decodeAnchor(anchor: string | undefined): Y.RelativePosition | null {
+  if (!anchor || anchor.length > MAX_ANCHOR_CHARS || !BASE64.test(anchor)) return null;
+  try {
+    const binary = atob(anchor);
+    return Y.decodeRelativePosition(Uint8Array.from(binary, (char) => char.charCodeAt(0)));
+  } catch {
+    return null;
+  }
+}
+
+function parseAgentTextRecord(raw: unknown): AgentTextRecord | null {
   const value = raw instanceof Y.Map ? raw.toJSON() : raw;
   if (typeof value !== "object" || value === null) return null;
   const record = value as Record<string, unknown>;
-  if (record.v !== 1 || record.kind !== "suggest" || record.state !== "suggested") return null;
+  if (record.v !== 1) return null;
+  if (record.kind !== "suggest" && record.kind !== "edit") return null;
+  if (record.state !== "suggested" && record.state !== "applied" && record.state !== "accepted") return null;
   if (typeof record.id !== "string" || record.id.trim() === "") return null;
   const target = record.target as Record<string, unknown> | null | undefined;
   if (!target || target.type !== "text" || typeof target.before !== "string" || typeof target.after !== "string") return null;
@@ -38,17 +64,54 @@ function parsePendingAgentSuggestion(raw: unknown): AgentSuggestion | null {
         ? actor.login.trim()
         : "";
   const at = typeof record.at === "number" && Number.isFinite(record.at) ? record.at : 0;
+  const start = typeof target.start === "string" && target.start.trim() !== "" ? target.start.trim() : undefined;
+  const end = typeof target.end === "string" && target.end.trim() !== "" ? target.end.trim() : undefined;
+  const prefix = typeof target.prefix === "string" ? target.prefix : undefined;
+  const suffix = typeof target.suffix === "string" ? target.suffix : undefined;
+  const occur = typeof target.occur === "number" && Number.isInteger(target.occur) && target.occur >= 1 ? target.occur : undefined;
+  const sectionLevel =
+    typeof target.sectionLevel === "number" && Number.isInteger(target.sectionLevel) && target.sectionLevel >= 1 && target.sectionLevel <= 6
+      ? target.sectionLevel
+      : undefined;
   const summary = typeof record.summary === "string" && record.summary.trim() !== "" ? record.summary.trim() : undefined;
   return {
     id: record.id,
+    kind: record.kind,
+    state: record.state,
     agentName,
     ...(workstream ? { workstream } : {}),
     onBehalfOf,
     at,
+    ...(start ? { start } : {}),
+    ...(end ? { end } : {}),
     before: target.before,
     after: target.after,
+    ...(prefix !== undefined ? { prefix } : {}),
+    ...(suffix !== undefined ? { suffix } : {}),
+    ...(occur !== undefined ? { occur } : {}),
+    ...(sectionLevel !== undefined ? { sectionLevel } : {}),
     ...(summary ? { summary } : {}),
   };
+}
+
+function parsePendingAgentSuggestion(raw: unknown): AgentSuggestion | null {
+  const parsed = parseAgentTextRecord(raw);
+  return parsed && parsed.kind === "suggest" && parsed.state === "suggested" ? parsed : null;
+}
+
+export function readAgentRecord(doc: Y.Doc, changeId: string): AgentTextRecord | null {
+  if (!changeId) return null;
+  const agent = doc.getMap(AGENT_ROOT);
+  const direct = agent.get(`${AGENT_CHANGE_PREFIX}${changeId}`);
+  if (direct !== undefined) {
+    const parsed = parseAgentTextRecord(direct);
+    if (parsed && parsed.id === changeId) return parsed;
+  }
+  for (const [, value] of agent.entries()) {
+    const parsed = parseAgentTextRecord(value);
+    if (parsed && parsed.id === changeId) return parsed;
+  }
+  return null;
 }
 
 export function readPendingAgentSuggestions(doc: Y.Doc): AgentSuggestion[] {

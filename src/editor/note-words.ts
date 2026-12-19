@@ -1,3 +1,4 @@
+import { STATUS_CARD } from "../shared/review-flow";
 import { changedInBothWords } from "../stay/words";
 
 export const JOIN_PATIENCE_MS = 8_000;
@@ -11,13 +12,15 @@ export const MAX_REBINDS = 3;
 export const DRAFT_AUTHOR_PATIENCE_MS = 5_000;
 
 export const SAID = {
-  outOfStep: "Live editing stopped because this note got out of sync. Click Disconnect, then Connect Live.",
+  outOfStep: (stayOn = true): string =>
+    `Live editing stopped because this note got out of sync. Click ${stayOn ? STATUS_CARD.workOffline : STATUS_CARD.disconnect}, then ${stayOn ? STATUS_CARD.resumeSync : STATUS_CARD.connect}.`,
   paused: "specgit is updating this note, so you can't type in it for a moment.",
   stillPaused: "Reconnecting. Keep writing, and your changes are shared when it's back.",
   readOnly: "You can read this note but not change it. You don't have write access on GitHub.",
-  diverged:
-    "Some of your changes couldn't be shared, so this note is read-only. Click Disconnect, then Connect Live to add them.",
-  declined: "Nothing was changed, and you can choose what to keep when you Connect Live again.",
+  diverged: (stayOn = true): string =>
+    `Some of your changes couldn't be shared, so this note is read-only. Click ${stayOn ? STATUS_CARD.workOffline : STATUS_CARD.disconnect}, then ${stayOn ? STATUS_CARD.resumeSync : STATUS_CARD.connect} to add them.`,
+  declined: (stayOn = true): string =>
+    `Nothing was changed, and you can choose what to keep when you ${stayOn ? STATUS_CARD.resumeSync : STATUS_CARD.connect} again.`,
   refused: (name: string, why: "riff" | "schema"): string =>
     why === "schema"
       ? `A change to ${name} couldn't be kept because specgit.com can't show it. It was put back.`

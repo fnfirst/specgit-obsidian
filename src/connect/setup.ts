@@ -6,7 +6,7 @@ import type { Shown } from "../disk/regions";
 import { noteUrl, openExternalUrl } from "../links";
 import type { DocumentRef, Place } from "../mapping";
 import { showNotice } from "../notices";
-import type { PanelModel } from "../panel/model";
+import { cameInContext, type PanelModel } from "../panel/model";
 import type { OnboardingWatch, PanelComments } from "../panel/panel";
 import { type PanelHandle, setUpPanel } from "../panel/setup";
 import type { CopyInProgressState } from "../pick/flow";
@@ -150,7 +150,7 @@ export function setUpConnect(plugin: Plugin, deps: ConnectDeps): PanelHandle {
         const shown = deps.cameIn.get(path);
         if (shown) {
           dismissCameIn(path);
-          showChanges(plugin.app, shown);
+          showChanges(plugin.app, shown, cameInContext(shown));
         }
       },
       dismissCameIn,

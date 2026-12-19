@@ -7,6 +7,7 @@ export interface Anchor {
   suffix: string;
   commitSha: string;
   exactText?: string;
+  exactCopy?: number;
   outdated?: boolean;
 }
 

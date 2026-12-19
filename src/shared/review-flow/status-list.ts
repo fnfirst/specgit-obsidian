@@ -1,8 +1,8 @@
 import { REVIEW_STAGES, reviewStage, waitsOnViewer, type ChangeSetEntry, type ReviewStage } from "./change-set";
 import { describePublishBlock } from "./publish-policy";
-import type { PrMergeableState, PrReviewDecision } from "./pr-info";
+import type { PrMergeableState, PrReviewDecision, PrReviewer } from "./pr-info";
 import { classifyOutside, GROUP_BRANCH_PREFIX, heldKind, type GroupOverview } from "./groups";
-import { draftWorkItems, type InFlightResponse, openedBy } from "./in-flight";
+import { draftWorkItems, mergedInFlightMap, type InFlightResponse, openedBy } from "./in-flight";
 import { sameLogin } from "./people";
 import { endingWaitsForPick, endingWords } from "./ending";
 import { groupConflictWords, groupNotInVaultWords, HOLD_PICKS } from "./group-words";
@@ -108,7 +108,7 @@ export function groupEntry(group: GroupOverview): ChangeSetEntry {
 
 export function inFlightEntries(inFlight: InFlightResponse, viewerLogin: string | null, browsedBranch: string): ChangeSetEntry[] {
   const seen = new Set<string>();
-  return draftWorkItems(inFlight.paths, viewerLogin, browsedBranch).flatMap(({ path, entry }) => {
+  return draftWorkItems(mergedInFlightMap(inFlight), viewerLogin, browsedBranch).flatMap(({ path, entry }) => {
     if (seen.has(path)) return [];
     seen.add(path);
     const isDraft = entry.prIsDraft !== false;
@@ -128,7 +128,7 @@ export function inFlightEntries(inFlight: InFlightResponse, viewerLogin: string 
         next: isDraft ? ("submit" as const) : stage === "conflicts" ? null : ("publish" as const),
         existsOnBase: entry.changedStatus !== "added",
         requestedReviewers: [],
-        openComments: 0,
+        openComments: entry.openThreads ?? 0,
       },
     ];
   });
@@ -142,11 +142,18 @@ export interface ReviewFactsLike {
   requestedReviewers: readonly string[];
   authorLogin: string | null;
   autoMergeEnabled?: boolean;
+  reviewers?: readonly { login: string; avatarUrl?: string; state: "requested" | "approved" | "changes_requested"; body?: string }[];
 }
 
 export function withReviewFacts(entry: ChangeSetEntry, facts: ReviewFactsLike): ChangeSetEntry {
   const open = facts.state === "open";
   const stage = reviewStage({ isDraft: facts.isDraft, mergeableState: facts.mergeableState, autoMergeEnabled: facts.autoMergeEnabled });
+  const reviewers: PrReviewer[] | undefined = facts.reviewers?.map((one) => ({
+    login: one.login,
+    avatarUrl: one.avatarUrl ?? null,
+    state: one.state,
+    ...(one.body ? { body: one.body } : {}),
+  }));
   const policy = { reviewDecision: facts.reviewDecision, approvals: 0, requiredApprovals: null, requiresCodeOwnerReview: false };
   const authorLogin = entry.authorLogin ?? facts.authorLogin;
   const { ownerUnknown, ...rest } = entry;
@@ -158,6 +165,7 @@ export function withReviewFacts(entry: ChangeSetEntry, facts: ReviewFactsLike): 
     block: open ? describePublishBlock(facts.mergeableState, policy, facts.autoMergeEnabled) : null,
     next: facts.isDraft ? "submit" : stage === "conflicts" ? null : "publish",
     requestedReviewers: [...facts.requestedReviewers],
+    ...(reviewers && reviewers.length > 0 ? { reviewers } : {}),
     authorLogin,
   };
 }

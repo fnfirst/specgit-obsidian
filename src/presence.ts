@@ -1,6 +1,6 @@
 import type { Awareness } from "y-protocols/awareness";
 import { ACTOR_FIELD, BRIDGE_FIELD, LOGIN_FIELD, OBSIDIAN_ACTOR } from "./protocol";
-import { actorMayLeadSaves, agentPresenceOf, drawableAvatar, faceInitials, nameInObsidian, type OwnPlaces, ownPlaces, type RoomPerson, roomPerson } from "./shared/review-flow";
+import { actorInObsidian, actorMayLeadSaves, agentPresenceOf, drawableAvatar, faceInitials, type LeaderHold, leaderHoldOf, nameInObsidian, type OwnPlaces, ownPlaces, type RoomPerson, roomPerson } from "./shared/review-flow";
 
 export interface Identity {
   name: string;
@@ -34,12 +34,21 @@ const fieldOf = (state: unknown, field: string): unknown => (typeof state === "o
 
 export const isAgentState = (state: unknown): boolean => fieldOf(fieldOf(state, ACTOR_FIELD), "kind") === "agent";
 
-export function anotherMayLeadSaves(awareness: Awareness): boolean {
+export function leadingTab(awareness: Awareness): { hold: LeaderHold | null } | null {
+  let elected: number | null = null;
   for (const [client, state] of awareness.getStates()) {
     if (client === awareness.clientID || fieldOf(state, BRIDGE_FIELD) !== undefined) continue;
-    if (actorMayLeadSaves(fieldOf(state, ACTOR_FIELD))) return true;
+    if (actorMayLeadSaves(fieldOf(state, ACTOR_FIELD)) && (elected === null || client < elected)) elected = client;
   }
-  return false;
+  return elected === null ? null : { hold: leaderHoldOf(awareness.getStates().get(elected)) };
+}
+
+export function obsidianWindowsIn(awareness: Awareness): Set<number> {
+  const windows = new Set<number>();
+  for (const [client, state] of awareness.getStates()) {
+    if (client !== awareness.clientID && fieldOf(state, BRIDGE_FIELD) === undefined && actorInObsidian(fieldOf(state, ACTOR_FIELD))) windows.add(client);
+  }
+  return windows;
 }
 
 export function othersIn(awareness: Awareness): number {

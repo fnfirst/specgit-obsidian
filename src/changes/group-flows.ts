@@ -31,6 +31,7 @@ import {
   newGroupName,
   NOTHING_TO_GROUP,
   nothingToGroupWords,
+  refusalFacts,
   releasedChange,
   sameAsGitHubWords,
   type UngroupAnswer,
@@ -82,9 +83,7 @@ export class GroupFlows {
   }
 
   private async groupFailed(message: string, code?: string | null, body?: Record<string, unknown> | null): Promise<{ ok: false }> {
-    const written = typeof body?.written === "number" ? body.written : undefined;
-    const retry = typeof body?.retry === "boolean" ? body.retry : undefined;
-    await this.host.alert({ title: GROUP_FAILED_TITLE, description: groupFailedWords(message || "Something went wrong.", code, { ...(written === undefined ? {} : { written }), ...(retry === undefined ? {} : { retry }) }) });
+    await this.host.alert({ title: GROUP_FAILED_TITLE, description: groupFailedWords(message || "Something went wrong.", code, refusalFacts(body)) });
     return { ok: false };
   }
 

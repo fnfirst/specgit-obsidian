@@ -1,3 +1,5 @@
+import { DEFAULT_SERVER, normalizeServer } from "./auth/config";
+
 export interface DocumentRef {
   repo: string;
   path: string;
@@ -8,6 +10,8 @@ export const docKey = (doc: DocumentRef): string => `${doc.repo}\0${doc.path}`;
 export interface MappingSettings {
   repo: string;
   folder: string;
+  server?: string;
+  repoFolders?: Readonly<Record<string, string>>;
 }
 
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -43,6 +47,79 @@ export function uniqueNoteName(path: string, maxLength = MAX_UNIQUE_NOTE_NAME): 
   return name.length > maxLength ? `${name.slice(0, Math.max(1, maxLength - 1))}…` : name;
 }
 
+function noticeNoteName(path: string, peers: Iterable<string>): string {
+  const base = noteName(path).toLowerCase();
+  const self = path.toLowerCase();
+  for (const other of peers) {
+    if (other.toLowerCase() !== self && noteName(other).toLowerCase() === base) {
+      return uniqueNoteName(path);
+    }
+  }
+  return noteName(path);
+}
+
+interface KnownNoticeLook {
+  files: ReadonlyMap<string, unknown>;
+  repo: ReadonlyMap<string, unknown>;
+  drafts?: { byPath: ReadonlyMap<string, unknown> };
+}
+
+interface CachedBasenameIndex {
+  filesSize: number;
+  repoSize: number;
+  draftsSize: number;
+  index: Map<string, string | null>;
+}
+
+const NOTICE_BASENAME_INDEX = new WeakMap<KnownNoticeLook, CachedBasenameIndex>();
+
+function basenameIndexFor(looked: KnownNoticeLook): Map<string, string | null> {
+  const filesSize = looked.files.size;
+  const repoSize = looked.repo.size;
+  const draftsSize = looked.drafts?.byPath.size ?? -1;
+  const cached = NOTICE_BASENAME_INDEX.get(looked);
+  if (cached && cached.filesSize === filesSize && cached.repoSize === repoSize && cached.draftsSize === draftsSize) {
+    return cached.index;
+  }
+  const index = new Map<string, string | null>();
+  const add = (path: string): void => {
+    const base = noteName(path).toLowerCase();
+    const self = path.toLowerCase();
+    const prev = index.get(base);
+    if (prev === undefined) index.set(base, self);
+    else if (prev !== self) index.set(base, null);
+  };
+  for (const path of looked.files.keys()) add(path);
+  for (const path of looked.repo.keys()) add(path);
+  if (looked.drafts) for (const path of looked.drafts.byPath.keys()) add(path);
+  NOTICE_BASENAME_INDEX.set(looked, { filesSize, repoSize, draftsSize, index });
+  return index;
+}
+
+export const lookedNoticeName = (
+  looked: KnownNoticeLook | null | undefined,
+  path: string,
+  extra?: Iterable<string>,
+): string => {
+  const base = noteName(path).toLowerCase();
+  const self = path.toLowerCase();
+  if (looked) {
+    const hit = basenameIndexFor(looked).get(base);
+    if (hit === null || (hit !== undefined && hit !== self)) return uniqueNoteName(path);
+  }
+  if (extra) return noticeNoteName(path, extra);
+  return noteName(path);
+};
+
+export const lookedRenamedNames = (
+  looked: KnownNoticeLook | null | undefined,
+  from: string,
+  to: string,
+): [string, string] => {
+  const extra = [from, to];
+  return [lookedNoticeName(looked, from, extra), lookedNoticeName(looked, to, extra)];
+};
+
 export const LISTED_FILE = /\.(md|canvas|base)$/i;
 
 const KIND_OF: Record<string, "note" | "board" | "base"> = { md: "note", canvas: "board", base: "base" };
@@ -55,15 +132,75 @@ export type FileKind = "board" | "base" | "other";
 
 export type PathKind = "note" | FileKind;
 
-export type Place = RepoFile | { kind: "other" | "unlinked" } | { kind: "outside"; file: PathKind };
+export type Place = RepoFile | { kind: "other" | "unlinked" } | { kind: "outside"; file: PathKind; owner?: { repo: string; folder: string } };
 
 export const isRepoFile = (place: Place): place is RepoFile => "doc" in place;
 
 export const pathKind = (vaultPath: string): PathKind => KIND_OF[LISTED_FILE.exec(vaultPath)?.[1]?.toLowerCase() ?? ""] ?? "other";
 
+export const repoFolderKey = (repo: string, server = DEFAULT_SERVER): string => `${normalizeServer(server)}\n${repo.trim()}`;
+
+export function parseRepoFolderEntry(key: string): { server: string; repo: string } | null {
+  const split = key.indexOf("\n");
+  if (split === -1) {
+    const repo = key.trim();
+    return isRepoName(repo) ? { server: normalizeServer(DEFAULT_SERVER), repo } : null;
+  }
+  const server = key.slice(0, split).trim();
+  const repo = key.slice(split + 1).trim();
+  return server !== "" && isRepoName(repo) ? { server: normalizeServer(server), repo } : null;
+}
+
+export function withRepoFolder(
+  current: Readonly<Record<string, string>> | undefined,
+  repo: string,
+  folder: string,
+  server = DEFAULT_SERVER,
+): Record<string, string> {
+  const next: Record<string, string> = {};
+  const targetServer = normalizeServer(server);
+  const targetRepoLower = repo.trim().toLowerCase();
+  for (const [key, value] of Object.entries(current ?? {})) {
+    const parsed = parseRepoFolderEntry(key);
+    if (!parsed || typeof value !== "string") continue;
+    if (parsed.server === targetServer && parsed.repo.toLowerCase() === targetRepoLower) continue;
+    next[repoFolderKey(parsed.repo, parsed.server)] = normalizeFolder(value);
+  }
+  if (isRepoName(repo.trim())) next[repoFolderKey(repo, targetServer)] = normalizeFolder(folder);
+  return next;
+}
+
+export function otherRepoFolderOwner(settings: MappingSettings, vaultPath: string): { repo: string; folder: string } | null {
+  if (!isRepoName(settings.repo) || !settings.repoFolders) return null;
+  const activeServer = normalizeServer(settings.server ?? DEFAULT_SERVER);
+  const activeRepoLower = settings.repo.trim().toLowerCase();
+  const activeFolder = normalizeFolder(settings.folder);
+  let best: { repo: string; folder: string } | null = null;
+  for (const [key, rawFolder] of Object.entries(settings.repoFolders)) {
+    if (typeof rawFolder !== "string") continue;
+    const parsed = parseRepoFolderEntry(key);
+    if (!parsed) continue;
+    if (parsed.server === activeServer && parsed.repo.toLowerCase() === activeRepoLower) continue;
+    const otherFolder = normalizeFolder(rawFolder);
+    if (otherFolder === "") continue;
+    if (activeFolder !== "" && !otherFolder.startsWith(`${activeFolder}/`)) continue;
+    if (underFolder(otherFolder, vaultPath) === null) continue;
+    if (best === null || otherFolder.length > best.folder.length) {
+      best = { repo: parsed.repo, folder: otherFolder };
+    }
+  }
+  return best;
+}
+
 export function underFolder(folder: string, vaultPath: string): string | null {
   if (folder === "") return vaultPath;
   return vaultPath.startsWith(`${folder}/`) ? vaultPath.slice(folder.length + 1) : null;
+}
+
+export function underMappingFolder(settings: MappingSettings, vaultPath: string): string | null {
+  if (!isRepoName(settings.repo)) return null;
+  if (otherRepoFolderOwner(settings, vaultPath) !== null) return null;
+  return underFolder(normalizeFolder(settings.folder), vaultPath);
 }
 
 export function placeOf(settings: MappingSettings, vaultPath: string): Place {
@@ -72,6 +209,8 @@ export function placeOf(settings: MappingSettings, vaultPath: string): Place {
   const kind = pathKind(vaultPath);
   const path = underFolder(folder, vaultPath);
   if (path === null) return { kind: "outside", file: kind };
+  const owner = otherRepoFolderOwner(settings, vaultPath);
+  if (owner !== null) return { kind: "outside", file: kind, owner };
   return kind === "other" ? { kind: "other" } : { kind, doc: { repo: settings.repo, path } };
 }
 

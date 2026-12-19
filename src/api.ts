@@ -1,6 +1,7 @@
 import { type Bearer, withBearer } from "./auth/bearer";
 import { GIT_PROVIDER, HASH_ALGORITHMS_HEADER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, SUPPORTED_HASH_ALGORITHMS, VERSION_HEADER } from "./auth/config";
 import { headerOf, parseApiAnswer, type Transport } from "./auth/transport";
+import { bounded } from "./api/bounded";
 import { isFastFailResponse, retryAfterFromResponse } from "./api/retry-after";
 import type { DocumentRef } from "./mapping";
 import { PLUGIN_OUTDATED_BANNER } from "./room/outdated";
@@ -55,25 +56,27 @@ export class SpecgitApi {
     this.onWriteRefused = options.onWriteRefused;
   }
 
-  async call(method: "GET" | "POST", path: string, input: { query?: Record<string, string>; body?: unknown; signal?: AbortSignal; maxRetryAfterMs?: number; etag?: string } = {}): Promise<ApiAnswer> {
+  async call(method: "GET" | "POST", path: string, input: { query?: Record<string, string>; body?: unknown; signal?: AbortSignal; maxRetryAfterMs?: number; etag?: string; timeoutMs?: number } = {}): Promise<ApiAnswer> {
     const query = input.query ? `?${new URLSearchParams(input.query).toString()}` : "";
-    const response = await withBearer(
-      this.options.auth,
-      (token) =>
-        this.options.transport({
-          url: `${this.server}${path}${query}`,
-          method,
-          headers: {
-            Authorization: `Bearer ${token}`,
-            [VERSION_HEADER]: this.options.version,
-            [HASH_ALGORITHMS_HEADER]: SUPPORTED_HASH_ALGORITHMS,
-            ...(input.etag !== undefined && input.etag !== "" ? { "If-None-Match": input.etag } : {}),
-          },
-          ...(input.body === undefined ? {} : { contentType: "application/json", body: JSON.stringify(input.body) }),
-          ...(input.signal === undefined ? {} : { signal: input.signal }),
-        }),
-      input.signal,
-    );
+    const send = (signal: AbortSignal | undefined) =>
+      withBearer(
+        this.options.auth,
+        (token) =>
+          this.options.transport({
+            url: `${this.server}${path}${query}`,
+            method,
+            headers: {
+              Authorization: `Bearer ${token}`,
+              [VERSION_HEADER]: this.options.version,
+              [HASH_ALGORITHMS_HEADER]: SUPPORTED_HASH_ALGORITHMS,
+              ...(input.etag !== undefined && input.etag !== "" ? { "If-None-Match": input.etag } : {}),
+            },
+            ...(input.body === undefined ? {} : { contentType: "application/json", body: JSON.stringify(input.body) }),
+            ...(signal === undefined ? {} : { signal }),
+          }),
+        signal,
+      );
+    const response = input.timeoutMs === undefined ? await send(input.signal) : await bounded(input.timeoutMs, input.signal, send);
     const answer = parseApiAnswer(response.status, response.text);
     if (answer.status === 426 || answer.code === PLUGIN_OUTDATED_CODE) {
       this.onOutdated?.(answer.message ?? PLUGIN_OUTDATED_BANNER);

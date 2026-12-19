@@ -18,7 +18,7 @@ export interface GitBasesDeps {
 export const MISSED_LIMIT = 25;
 
 export class GitBases {
-  private readonly asked = new Set<string>();
+  private readonly asked = new Map<string, string>();
   private readonly under = new Map<string, Promise<void>>();
   private readonly missed = new Map<string, DocumentRef>();
 
@@ -30,8 +30,12 @@ export class GitBases {
     return () => stops.forEach((stop) => stop());
   }
 
+  private hasBaseFor(path: string): boolean {
+    return this.deps.bases.has(path);
+  }
+
   opened(path: string, doc: DocumentRef): void {
-    if (this.asked.has(path) || this.deps.bases.has(path)) return;
+    if (this.asked.get(path) === doc.repo || this.hasBaseFor(path)) return;
     if (!this.deps.signedIn()) {
       this.missed.delete(path);
       this.missed.set(path, doc);
@@ -39,7 +43,7 @@ export class GitBases {
       return;
     }
     this.missed.delete(path);
-    this.asked.add(path);
+    this.asked.set(path, doc.repo);
     const recording: Promise<void> = within(this.record(path, doc), GIT_COPY_PATIENCE_MS, undefined).finally(() => {
       if (this.under.get(path) === recording) this.under.delete(path);
     });
@@ -67,7 +71,7 @@ export class GitBases {
     if (read.status === "found" && read.base.room === null && doc && read.base.doc === docKey(doc)) {
       this.deps.bases.move(from, to);
       this.asked.delete(from);
-      this.asked.add(to);
+      this.asked.set(to, doc.repo);
     } else this.gone(from);
   }
 
@@ -79,7 +83,7 @@ export class GitBases {
       const held = known !== null && isTextOfBytes(file, known) ? file : await this.deps.gitCopy(doc);
       const mine = toLf(file);
       if (held === null || withoutFinalBreaks(mine) !== withoutFinalBreaks(toLf(held))) return;
-      if ((await this.deps.vault.read(path)) === null || this.deps.bases.has(path)) return;
+      if ((await this.deps.vault.read(path)) === null || this.hasBaseFor(path)) return;
       this.deps.bases.write(path, { room: null, doc: docKey(doc), text: mine, eol: eolOf(file), lineage: [] });
     } catch {
       void 0;

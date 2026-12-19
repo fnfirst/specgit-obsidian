@@ -4,11 +4,12 @@ import {
   approveConfirm,
   approved,
   APPROVE_FAILED,
+  askChangesPrompt,
+  askChangesSent,
   BUSY_WORDS,
   REVIEW_NOT_ACCEPTED,
   ASK_CHANGES_FAILED,
-  ASK_CHANGES_PROMPT,
-  ASK_CHANGES_SENT,
+  combineReviewEnforced,
   groupApproveWords,
   type ItemOutcome,
   NOT_EVERYTHING_WENT_THROUGH,
@@ -63,21 +64,24 @@ export class ApproveFlows {
     let rows: ChangeRow[];
     let note: string | null;
     let paths: string[];
+    let enforced: boolean | null = null;
     try {
       rows = await this.host.readUnits(asked);
       if (rows.length === 0 || guard?.stale()) return [];
       paths = this.pathsOf(rows);
+      enforced = this.enforcedOf(rows);
+      const askCopy = askChangesPrompt(enforced);
       note = await withModalConfirm(
         this.host.deps.model.operations,
         { kind: "ask-changes", scope: rows.some((row) => row.group !== undefined) ? "group" : "note", entities: this.entitiesOf(rows, paths) },
         () =>
           this.host.deps.dialogs.askNote({
-            title: ASK_CHANGES_PROMPT.title,
-            description: ASK_CHANGES_PROMPT.description,
-            label: ASK_CHANGES_PROMPT.label,
-            placeholder: ASK_CHANGES_PROMPT.placeholder,
-            confirmLabel: ASK_CHANGES_PROMPT.confirm,
-            required: ASK_CHANGES_PROMPT.required,
+            title: askCopy.title,
+            description: askCopy.description,
+            label: askCopy.label,
+            placeholder: askCopy.placeholder,
+            confirmLabel: askCopy.confirm,
+            required: askCopy.required,
             ...(guard ? { signal: guard.signal } : {}),
           }),
         null,
@@ -86,7 +90,11 @@ export class ApproveFlows {
     } finally {
       guard?.stop();
     }
-    return this.host.busy(() => this.each(rows, "request_changes", note, ASK_CHANGES_FAILED), { words: BUSY_WORDS["ask-changes"], paths });
+    return this.host.busy(() => this.each(rows, "request_changes", note, ASK_CHANGES_FAILED, enforced), { words: BUSY_WORDS["ask-changes"], paths });
+  }
+
+  private enforcedOf(rows: readonly ChangeRow[]): boolean | null {
+    return combineReviewEnforced(rows.map((row) => row.review?.pr));
   }
 
   private autoMerges(row: ChangeRow): boolean {
@@ -109,13 +117,16 @@ export class ApproveFlows {
     return asking;
   }
 
-  private async each(rows: readonly ChangeRow[], verdict: "approve" | "request_changes", note: string | undefined, failedTitle: string): Promise<ItemOutcome[]> {
+  private async each(rows: readonly ChangeRow[], verdict: "approve" | "request_changes", note: string | undefined, failedTitle: string, enforcedFallback: boolean | null = null): Promise<ItemOutcome[]> {
     const outcomes: ItemOutcome[] = [];
+    const reviewedPrs: (PrInfo | undefined)[] = [];
     for (const row of rows) {
       const result = await this.host.deps.review.review(row.doc, verdict, note);
       const path = row.change.path;
       if (result.ok) {
-        this.learn(row, result.body.pr as PrInfo | undefined);
+        const nextPr = result.body.pr as PrInfo | undefined;
+        reviewedPrs.push(nextPr);
+        this.learn(row, nextPr);
         outcomes.push({ path, status: "done" });
       } else {
         outcomes.push({ path, status: "failed", reason: this.host.refusal(result, row.doc, REVIEW_NOT_ACCEPTED) || failure(result, REVIEW_NOT_ACCEPTED) });
@@ -128,7 +139,8 @@ export class ApproveFlows {
       else await this.host.alert({ title: NOT_EVERYTHING_WENT_THROUGH, description: outcomes.map((one) => outcomeLine(one, nameOf)).join("\n") });
     }
     if (failed.length < outcomes.length) {
-      const done = verdict === "request_changes" ? ASK_CHANGES_SENT : approved(rows.length === 1 && this.autoMerges(rows[0]!));
+      const sentEnforced = combineReviewEnforced(reviewedPrs) ?? enforcedFallback;
+      const done = verdict === "request_changes" ? askChangesSent(sentEnforced) : approved(rows.length === 1 && this.autoMerges(rows[0]!));
       this.host.deps.dialogs.toast(done.title, done.description);
     }
     return outcomes;

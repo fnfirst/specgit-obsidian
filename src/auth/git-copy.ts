@@ -117,8 +117,8 @@ export class SpecgitGitCopy {
   }
 
   async readBranchFile(doc: DocumentRef, branch: string, signal?: AbortSignal): Promise<BranchFile> {
-    const body = await this.content(doc, { branch }, signal);
-    if (!body) return { kind: "unreadable" };
+    const { body, outage } = await this.contentOrOutage(doc, { branch }, signal);
+    if (!body) return outage ? { kind: "unreadable", outage: true } : { kind: "unreadable" };
     if (body.exists === false || (typeof body.gitBranch === "string" && body.gitBranch !== branch)) return { kind: "absent" };
     if (body.exists === true && typeof body.source === "string" && typeof body.sha === "string") {
       const hashAlgorithm = parseHashAlgorithm(body.hashAlgorithm);

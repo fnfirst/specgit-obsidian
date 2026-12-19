@@ -446,19 +446,14 @@ function renderInline(parent: HTMLElement, text: string, ctx: RenderContext, ini
   let i = 0;
   while (i < text.length) {
     if (text[i] === "\n") {
-      if (plain.endsWith("  ")) {
-        plain = plain.slice(0, -2);
-        flushPlain();
-        parent.createEl("br");
-        prev = "\n";
-      } else if (plain.endsWith("\\")) {
+      if (plain.endsWith("\\")) {
         plain = plain.slice(0, -1);
-        flushPlain();
-        parent.createEl("br");
-        prev = "\n";
       } else {
-        plain += "\n";
+        plain = plain.replace(/ +$/, "");
       }
+      flushPlain();
+      parent.createEl("br");
+      prev = "\n";
       i++;
       continue;
     }

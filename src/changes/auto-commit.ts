@@ -18,6 +18,7 @@ export interface SendOptions {
   toReview?: boolean;
   quiet?: boolean;
   afresh?: boolean;
+  createOver?: number;
   carried?: Carried;
   auto?: { deps: FlowDeps; memory: SentMemory };
   edit?: boolean;
@@ -35,6 +36,7 @@ export interface AutoCommitHost {
   readonly meter: { writes: number };
   readonly goneAt: Map<string, number>;
   isClosingDeletedDraft(path: string): boolean;
+  hasApprovedCreateOver(path: string): boolean;
   sendOnce(row: ChangeRow, options: SendOptions): Promise<Sent>;
   sendAttachmentsAlone(row: FileRow, deps: FlowDeps): Promise<Sent | null>;
 }
@@ -178,7 +180,7 @@ export class AutoCommitFlows {
       if (draft === null) {
         if (hooks.ended === true) return { result: "later" };
         if (this.host.model.sentSha(row.change.path) !== null) {
-          if (!this.host.model.wasRecentlyClosedDraft(row.change.path)) return { result: "held" };
+          if (!this.host.model.wasRecentlyClosedDraft(row.change.path) && !this.host.hasApprovedCreateOver(row.change.path)) return { result: "held" };
           this.host.model.learnSent(row.change.path, null);
         }
       }

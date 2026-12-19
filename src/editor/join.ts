@@ -1,4 +1,5 @@
 import { gitBlobShaOfText, hashAlgorithmOfOid } from "../changes/blob-sha";
+import { baseBelongsToRepo } from "../disk/bases";
 import { Budget, diffTokens, withoutFinalBreaks } from "../disk/diff";
 import { toLf } from "../disk/line-endings";
 import { reconcile, roomIsUnwritten } from "../disk/reconcile";
@@ -9,6 +10,7 @@ import { holdsLineage, roomBaseSha } from "../room/lineage";
 import type { Room } from "../room/room";
 import { reconcileRemoteBranch, type RemoteBranchState } from "./resume-branch";
 import type { EditorServices, ReviewSide } from "./services";
+import { STATUS_CARD } from "../shared/review-flow";
 
 const MERGE_MS = 400;
 
@@ -18,7 +20,8 @@ export const TOO_LARGE_MESSAGE = "This note is too large to edit live. Split it 
 
 const SAID = {
   startedOver: "The live note was reset while you were away. Your changes were added to it.",
-  locked: "Couldn't connect this note safely, so it's read-only. Click Disconnect, then Connect Live.",
+  locked: (stayOn = true): string =>
+    `Couldn't connect this note safely, so it's read-only. Click ${stayOn ? STATUS_CARD.workOffline : STATUS_CARD.disconnect}, then ${stayOn ? STATUS_CARD.resumeSync : STATUS_CARD.connect}.`,
   emptyRoom: "The live note is empty and you can only read it, so this note isn't live. Your note wasn't changed.",
   apart: "You can only read this note, and yours differs from the live note, so it stays Local.",
 };
@@ -55,9 +58,16 @@ interface Apart {
   readonly fromGit: boolean;
   readonly fromStore?: boolean;
   readonly at?: number;
+  readonly typedInRoomJoinedAt?: number;
 }
 
 const NO_BASE: Apart = { base: null, startedOver: false, fromGit: false };
+const NO_BASE_STARTED_OVER: Apart = { base: null, startedOver: true, fromGit: false };
+
+function madeAgain(apart: Apart, room: Room, roomText: string, editor: string): boolean {
+  const deletedAt = room.endedByDeleteAt;
+  return apart.startedOver && apart.base !== null && apart.typedInRoomJoinedAt !== undefined && deletedAt !== null && deletedAt >= apart.typedInRoomJoinedAt && !roomIsUnwritten(roomText, editor);
+}
 
 export interface Snapshot {
   mine: string;
@@ -105,6 +115,10 @@ export class Join {
     private readonly host: JoinHost,
   ) {}
 
+  get hasResolved(): boolean {
+    return this.resolved !== null;
+  }
+
   resolveWith(text: string, base: string | null): void {
     this.resolved = { text: toLf(text), base: base === null ? null : toLf(base) };
     this.checkRemote = false;
@@ -149,8 +163,8 @@ export class Join {
     this.gitAbort = null;
   }
 
-  cutOff(base: string, startedOver: boolean): void {
-    this.apart = { base, startedOver, fromGit: false };
+  cutOff(base: string, startedOver: boolean, typedInRoomJoinedAt: number | null = null): void {
+    this.apart = { base, startedOver, fromGit: false, ...(typedInRoomJoinedAt === null ? {} : { typedInRoomJoinedAt }) };
     this.cancelSent();
   }
 
@@ -206,9 +220,10 @@ export class Join {
       this.resolved = null;
       this.apart = { base: pending.text, startedOver: false, fromGit: false };
     }
-    const apart = this.apartFrom(room);
-    if (apart === "unreadable") return { kind: "lock", why: SAID.locked };
+    const held = this.apartFrom(room);
+    if (held === "unreadable") return { kind: "lock", why: SAID.locked(this.services.stayOn?.() !== false) };
     const roomText = toLf(room.text.toJSON());
+    const apart = madeAgain(held, room, roomText, editor) ? NO_BASE_STARTED_OVER : held;
     if (tooLarge(editor) || tooLarge(roomText)) return { kind: "block", why: TOO_LARGE_MESSAGE };
     if (room.readOnly && editor !== "" && roomIsUnwritten(roomText, editor)) return { kind: "block", why: SAID.emptyRoom };
     const emptied = editor === "" && (!!this.letOutWith || (this.joiningFrom !== null && this.joiningFrom !== ""));
@@ -506,8 +521,9 @@ export class Join {
     if (read.status === "unreadable") return "unreadable";
     if (read.status === "none") return NO_BASE;
     const { base } = read;
+    const ref = this.host.ref();
+    if (ref && !baseBelongsToRepo(base, ref.repo)) return NO_BASE;
     if (base.room === null) {
-      const ref = this.host.ref();
       return ref && base.doc === docKey(ref) ? { base: base.text, startedOver: false, fromGit: true } : NO_BASE;
     }
     const startedOver = !holdsLineage(room.doc, base.lineage);

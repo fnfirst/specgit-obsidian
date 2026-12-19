@@ -27,6 +27,8 @@ export const CHOICE_WORDS = {
 
 export const changedInBothWords = (name: string): string => `${name} changed in both your vault and GitHub. Choose what to keep.`;
 
+export const renamedPhrase = (from: string, to: string): string => (from === to ? `Moved ${to}` : `Renamed ${from} to ${to}`);
+
 export const DRAFT_SAID = {
   notApplied: (name: string): string => `${name} changed while you were choosing, so nothing was overwritten. Try again.`,
   discarded: (name: string): string => `The unpublished changes to ${name} were dropped, so it shows the published version again.`,
@@ -40,7 +42,7 @@ export const DRAFT_SAID = {
     editedLocally
       ? `${name} was renamed to ${newName} elsewhere, and you changed it here. Both are in Status.`
       : `${name} was renamed to ${newName} elsewhere. Both are in Status.`,
-  renamed: (from: string, to: string): string => (from === to ? `Moved ${to} to match GitHub.` : `Renamed ${from} to ${to}, to match GitHub.`),
+  renamed: (from: string, to: string): string => `${renamedPhrase(from, to)} to match GitHub.`,
   renamedWhileOffline: (newName: string): string => `Renamed to ${newName} on GitHub. Resume sync to update.`,
   renamePendingTarget: (oldName: string, paused = false): string =>
     paused ? `Renamed from ${oldName}. Resume sync to update.` : `Waiting for ${oldName} to finish renaming.`,
@@ -74,7 +76,7 @@ export const STAY_HELD = {
   deleted: "Deleted on GitHub. Submit it to bring it back.",
   baseline: "Here before Stay connected was turned on. Not saved yet.",
   held: "Not saved automatically. Edit it to try again.",
-  offline: "Working offline on this note only. Resume sync to reconnect.",
+  offline: "Working offline on this note. Resume sync to reconnect.",
 } as const;
 
 export { ATTACHMENTS_SAID } from "../changes/attachment-memory";

@@ -80,22 +80,22 @@ export interface PlanLimitModalCopy {
 
 const PRO_MODAL_BULLETS = [
   "Unlimited publishes and unlimited repositories",
-  "Group together: bundle related files into one review and one publish",
+  "Group together: group related files into one review and one publish",
   "$8 per editor a month ($6.40 billed annually). Viewers and commenters are always free.",
 ] as const;
 
 const COPIED_LABEL = "Copied";
 const COPY_FAILED_LABEL = "Couldn't copy. The link is selected for you.";
 const PLAN_COPIED_LABEL = "Link copied";
-const PLAN_COPY_FAILED_LABEL = "Could not copy link";
+const PLAN_COPY_FAILED_LABEL = "Couldn't copy link";
 const DEFAULT_WEEKLY_LIMIT = 5;
 
 function ownerLabel(ownerLogin?: string): string {
-  return ownerLogin ? `@${ownerLogin}` : "The repository owner";
+  return ownerLogin ? `@${ownerLogin}` : "A repository admin";
 }
 
 function ownerMidSentence(ownerLogin?: string): string {
-  return ownerLogin ? `@${ownerLogin}` : "the repository owner";
+  return ownerLogin ? `@${ownerLogin}` : "a repository admin";
 }
 
 function resetWordsOf(resetAt?: number, now: number = Date.now()): string {

@@ -12,7 +12,7 @@ import type { Shown } from "../disk/regions";
 import { stripBom, toLf, withBomAndEol } from "../disk/line-endings";
 import { buildReviewRequest, mergeFile } from "../disk/structured-merge";
 import type { ReviewPayload } from "../editor/services";
-import { CasePathIndex, casePathKey, type DocumentRef, fileName, noteName } from "../mapping";
+import { CasePathIndex, casePathKey, type DocumentRef, fileName, lookedNoticeName, lookedRenamedNames } from "../mapping";
 import { ACTION_MS } from "../notices";
 import type { Activity } from "./activity";
 import { rewriteCanvasFileRefsOnRename } from "./canvas-rename";
@@ -25,7 +25,7 @@ import { yieldQuiet } from "./outbound-pass";
 import type { NewFilePermit } from "./rename-verdicts";
 import { pairTrailingNewlineMoves, type PairedMove, trailingNewlineMatch } from "./text-match";
 import { CHOOSE_UNREADABLE, runMainSettleNow } from "./settle-choice";
-import { CHOICE_WORDS, changedInBothWords, DRAFT_SAID } from "./words";
+import { CHOICE_WORDS, changedInBothWords, DRAFT_SAID, renamedPhrase } from "./words";
 import type { StayState } from "./state";
 import type { StayPorts } from "./types";
 import { BackoffWaits, WakeClock } from "./wait";
@@ -75,7 +75,7 @@ interface Said {
   moved: Array<{ from: string; to: string }>;
   trashed: string[];
   trashedSpecgit: string[];
-  came: Array<{ name: string; shown: Shown[] }>;
+  came: Array<{ path: string; shown: Shown[] }>;
 }
 
 export class Inbound {
@@ -137,7 +137,7 @@ export class Inbound {
       this.settled(from, null);
     }
     this.clearPending(path);
-    if (this.holds.holdCaseCollision(path, sha)) this.ctx.ports.notify(caseCollisionWords(noteName(path)));
+    if (this.holds.holdCaseCollision(path, sha)) this.ctx.ports.notify(caseCollisionWords(lookedNoticeName(this.looked, path, from !== undefined ? [path, from] : [path])));
   }
 
   release(path: string): void {
@@ -360,15 +360,15 @@ export class Inbound {
 
   private tell(said: Said): void {
     const parts: string[] = [];
-    const list = (names: string[], verb: string): void => {
-      if (names.length) parts.push(`${verb} ${names.length === 1 ? names[0]! : `${names.length} notes`}`);
+    const list = (paths: string[], verb: string): void => {
+      if (paths.length) parts.push(`${verb} ${paths.length === 1 ? lookedNoticeName(this.looked, paths[0]!) : `${paths.length} notes`}`);
     };
     list(said.updated, "Updated");
     list(said.merged, "Merged GitHub's changes into");
     list(said.created, "Added");
-    if (said.moved.length === 1) parts.push(`Renamed ${said.moved[0]!.from} to ${said.moved[0]!.to}`);
+    if (said.moved.length === 1) parts.push(renamedPhrase(...lookedRenamedNames(this.looked, said.moved[0]!.from, said.moved[0]!.to)));
     else if (said.moved.length > 1) parts.push(`Renamed ${said.moved.length} notes`);
-    const matched = parts.length ? [`${parts.join(". ")}, to match GitHub.`] : [];
+    const matched = parts.length ? [`${parts.join(". ")} to match GitHub.`] : [];
     const permanent = this.ctx.ports.deletesForGood?.() === true;
     const trashed = [
       ...(said.trashed.length ? [trashedWords(said.trashed, { permanent })] : []),
@@ -381,9 +381,10 @@ export class Inbound {
     const hasTrashed = said.trashed.length > 0 || said.trashedSpecgit.length > 0;
     const noticeOptions = permanentDeleted ? { lasting: true, pinned: true } : hasTrashed ? { durationMs: ACTION_MS } : undefined;
     if (ports.seeChanges && said.came.length) {
+      const looked = this.looked;
       ports.notify(
         message,
-        { label: "See changes", run: () => ports.seeChanges?.(said.came.flatMap(({ name, shown }) => (said.came.length > 1 ? [{ kind: "heading" as const, text: name }, ...shown] : shown))) },
+        { label: "See changes", run: () => ports.seeChanges?.(said.came.flatMap(({ path, shown }) => (said.came.length > 1 ? [{ kind: "heading" as const, text: lookedNoticeName(looked, path) }, ...shown] : shown))) },
         noticeOptions,
       );
     } else ports.notify(message, undefined, noticeOptions);
@@ -440,7 +441,7 @@ export class Inbound {
 
   private askConflict(path: string, sha: string, run: () => void | Promise<unknown>): void {
     const quiet = this.ctx.state.markConflictTold(path, this.looked?.files.get(path)?.sha ?? "", sha);
-    this.askChoice(path, CHOICE_WORDS.main, CHOICE_WORDS.choose, run, changedInBothWords(noteName(path)), undefined, quiet);
+    this.askChoice(path, CHOICE_WORDS.main, CHOICE_WORDS.choose, run, changedInBothWords(lookedNoticeName(this.looked, path)), undefined, quiet);
   }
 
   private askChoice(path: string, words: string, label: string, run: () => void | Promise<unknown>, notice: string, plain: string = notice, quiet = false): void {
@@ -477,9 +478,7 @@ export class Inbound {
     this.opening.add(path);
     const settleDoc = this.ctx.ports.documentFor(path);
     return runMainSettleNow({
-      path,
-      sha,
-      ports: this.ctx.ports,
+      path, sha, looked, ports: this.ctx.ports,
       canDelegateReview: async () =>
         settleDoc !== null &&
         this.ctx.ports.phaseOf(path) === "live" &&
@@ -638,7 +637,8 @@ export class Inbound {
     const seen = this.ctx.state.data.seen?.[path];
     if (!entry || entry.sha === sha || entry.sha === seen || this.isUnchanged(path, entry) || this.reviewTold.get(path) === sha) return;
     this.reviewTold.set(path, sha);
-    this.askChoice(path, CHOICE_WORDS.review, CHOICE_WORDS.catchUp, () => this.ctx.ports.settleReview(path), `${noteName(path)} is in review and was also changed on GitHub. Catch up adds the GitHub changes, and asks only about places you both changed.`, `${noteName(path)} changed on GitHub while in review. Click Catch up to bring the changes in.`);
+    const name = lookedNoticeName(this.looked, path);
+    this.askChoice(path, CHOICE_WORDS.review, CHOICE_WORDS.catchUp, () => this.ctx.ports.settleReview(path), `${name} is in review and was also changed on GitHub. Catch up adds the GitHub changes, and asks only about places you both changed.`, `${name} changed on GitHub while in review. Click Catch up to bring the changes in.`);
   }
 
   private unwritten(path: string, sha: string, ...also: string[]): void {
@@ -774,7 +774,7 @@ export class Inbound {
     await this.bring(path, main.text);
     this.keepAsBase(path, doc, main);
     this.settled(path, main.sha);
-    said.created.push(noteName(path));
+    said.created.push(path);
     this.came(said, path, "", main.text);
   }
 
@@ -788,7 +788,7 @@ export class Inbound {
 
   private came(said: Said, path: string, before: string, after: string): void {
     const shown = changesBetween(toLf(before), toLf(after));
-    if (shown) said.came.push({ name: noteName(path), shown });
+    if (shown) said.came.push({ path, shown });
   }
 
   private async update(path: string, doc: DocumentRef, expected: string, main: MainText, said: Said): Promise<void> {
@@ -810,7 +810,7 @@ export class Inbound {
     this.keepAsBase(path, doc, main);
     delete this.ctx.state.data.endedOwn?.[path];
     this.settled(path, main.sha);
-    said.updated.push(noteName(path));
+    said.updated.push(path);
   }
 
   private async merge(path: string, doc: DocumentRef, entry: CacheEntry, before: string | null, main: MainText, said: Said): Promise<void> {
@@ -840,7 +840,7 @@ export class Inbound {
       const written = await ports.vault.process(path, (current) => (current === mine ? merged : null));
       if (written !== "written") return this.refusedWrite(path, main.sha, written);
       await this.bring(path, merged);
-      said.merged.push(noteName(path));
+      said.merged.push(path);
       this.came(said, path, mine, merged);
     } else this.rescan = true;
     this.keepAsBase(path, doc, main);
@@ -870,7 +870,7 @@ export class Inbound {
         const text = withBomAndEol(chosen, mine);
         activity.ownWrite(path);
         if ((await ports.vault.process(path, (current) => (current === mine ? text : null), { confirmed: true })) !== "written") {
-          ports.notify(DRAFT_SAID.notApplied(noteName(path)));
+          ports.notify(DRAFT_SAID.notApplied(lookedNoticeName(this.looked, path)));
           return this.unwritten(path, main.sha);
         }
         await this.bring(path, text);
@@ -944,7 +944,7 @@ export class Inbound {
     this.settled(move.from, null);
     this.settled(move.to, move.sha);
     this.holds.landPendingMove(move.from);
-    said.moved.push({ from: noteName(move.from), to: noteName(move.to) });
+    said.moved.push({ from: move.from, to: move.to });
   }
 
   private async remove(looked: Looked, path: string, sha: string, said: Said): Promise<void> {
@@ -961,7 +961,7 @@ export class Inbound {
       if (!state.data.kept.includes(path)) state.data.kept.push(path);
       const moved = this.pendingRenames.get(path);
       if (moved !== undefined && moved.sha === sha && state.noteRenameTold(path, moved.to, sha, ports.now())) {
-        ports.notify(DRAFT_SAID.renameKept(noteName(path), noteName(moved.to), true));
+        ports.notify(DRAFT_SAID.renameKept(...lookedRenamedNames(looked, path, moved.to), true));
       }
       return this.settled(path, null);
     }

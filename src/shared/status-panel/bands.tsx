@@ -1,6 +1,6 @@
-import { Fragment, useEffect, useLayoutEffect, useState, type ReactNode } from "react";
-import { GITHUB_STATUS_COPY, GITHUB_STATUS_PAGE_URL, STATUS_SLOW, githubStatusHeadline, statusCopying, githubStatusTone, type GithubStatusSnapshot } from "../review-flow";
-import { cx } from "./shared";
+import { Fragment, useLayoutEffect, useState, type ReactNode } from "react";
+import { GITHUB_STATUS_COPY, GITHUB_STATUS_PAGE_URL, STATUS_RETRY, STATUS_SLOW, githubStatusHeadline, statusCopying, githubStatusTone, type GithubStatusSnapshot } from "../review-flow";
+import { ActionBtn, cx } from "./shared";
 import { safeTipHref } from "./tips";
 import type { PanelHost, StatusPanelModel } from "./types";
 
@@ -19,21 +19,26 @@ export function useCoarse(): boolean {
 
 export const SLOW_LOOK_MS = 8_000;
 
-export function SkeletonRows() {
-  const [slow, setSlow] = useState(false);
-  useEffect(() => {
-    const timer = window.setTimeout(() => setSlow(true), SLOW_LOOK_MS);
-    return () => window.clearTimeout(timer);
-  }, []);
+export interface Retry {
+  off: boolean;
+  press: () => unknown;
+}
+
+export function SkeletonRows({ slow, retry }: { slow: boolean; retry: Retry }) {
   return (
     <>
       {[0, 1, 2, 3].map((n) => (
         <div key={n} className="sp-skeleton" />
       ))}
       {slow ? (
-        <p className="sp-state" role="status" data-testid="sp-slow">
-          {STATUS_SLOW}
-        </p>
+        <div className="sp-state">
+          <p role="status" data-testid="sp-slow">
+            {STATUS_SLOW}
+          </p>
+          <ActionBtn className="sp-btn" off={retry.off} onPress={() => retry.press()}>
+            {STATUS_RETRY}
+          </ActionBtn>
+        </div>
       ) : null}
     </>
   );
@@ -102,12 +107,12 @@ export const copyingBand = (model: StatusPanelModel, host: PanelHost): Band<"cop
   };
 };
 
-export function Skeleton({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
+export function Skeleton({ model, host, slow }: { model: StatusPanelModel; host: PanelHost; slow: boolean }) {
   const bands = bandsInOrder<"github" | "copying">([githubBand(model, host), copyingBand(model, host)], false);
   return (
     <div className="sp-root" aria-busy="true" data-testid="sp-panel">
       <div className={cx("sp-list", bands.any && "sp-list-before-band")}>
-        <SkeletonRows />
+        <SkeletonRows slow={slow} retry={{ off: false, press: () => model.onAction({ type: "retry" }) }} />
       </div>
       {bands.nodes}
     </div>

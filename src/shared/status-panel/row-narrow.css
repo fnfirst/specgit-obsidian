@@ -1,7 +1,9 @@
-.sp-root .sp-line-doing > :is(.sp-who, .sp-live-who, .sp-group-count) {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
+@container sp (max-width: 479px) {
+  .sp-line-doing .sp-who,
+  .sp-line-doing .sp-live-names,
+  .sp-line-doing .sp-group-count {
+    display: none;
+  }
 }
 @container sp (max-width: 380px) {
   .sp-root .sp-line {
@@ -49,15 +51,23 @@
     flex-basis: 100%;
     width: 100%;
   }
-  .sp-line-doing .sp-who,
-  .sp-line-doing .sp-live-names,
-  .sp-line-doing .sp-group-count {
+}
+@container sp (max-width: 319px) {
+  .sp-root .sp-line-doing:not(.sp-group-has-pill) > .sp-live-who {
     display: none;
+  }
+  @media not (pointer: coarse) {
+    .sp-root:not(.sp-coarse) .sp-line-doing.sp-group-has-pill > .sp-live-who {
+      display: none;
+    }
   }
 }
 @container sp (max-width: 299px) {
   .sp-row .sp-pill-doing {
     padding-inline: 5px;
+  }
+  .sp-row .sp-pill-doing::before {
+    display: none;
   }
 }
 @container sp (max-width: 279px) {
@@ -67,16 +77,14 @@
   .sp-row .sp-pill-doing {
     padding-inline: 4px;
   }
-  .sp-row .sp-pill-doing::before {
-    margin-inline-end: 4px;
-  }
 }
 @container sp (max-width: 259px) {
   .sp-root .sp-line.sp-line-doing {
     gap: 3px;
   }
-  .sp-row .sp-pill-doing::before {
-    display: none;
+  .sp-row .sp-pill-doing {
+    padding-inline: 0;
+    background: none;
   }
 }
 @container sp (max-width: 239px) {

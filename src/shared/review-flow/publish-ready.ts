@@ -17,7 +17,7 @@ export function unpublishedNotesReason(names: string[]): string {
 
 export function publishReason(pr: PublishablePr, err?: { message?: string; code?: string }, branch = "the published branch"): string {
   if (pr.state === "merged") {
-    return "This pull request is already merged. Your changes are live.";
+    return "This review is already published. Your changes are live.";
   }
   if (pr.isDraft) {
     return "This hasn't been submitted for review yet. Submit it first.";

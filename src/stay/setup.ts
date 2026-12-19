@@ -13,13 +13,13 @@ import { guardedBinaryCreateStream, hashVaultBinary, replaceAttachmentStream } f
 import type { BlobsAnswer, BranchFile, AttachmentFile, MainFile, RenamedTarget } from "../auth/git-copy";
 import type { ReviewKey } from "../changes/review-key";
 import { showChanges } from "../review/modals";
-import { type DocumentRef, fileFor, isHiddenPath, normalizeFolder, underFolder } from "../mapping";
+import { type DocumentRef, fileFor, isHiddenPath, normalizeFolder, underMappingFolder } from "../mapping";
 import { bringInDraft, bringInNewer, type BroughtDraft, type BroughtNewer } from "../changes/bring-in";
 import { copiedWords, copyIn, FILES_PER_BATCH, type CopyInFile, type CopyInOptions, type CopyInPorts, type CopyInResult } from "../changes/copy-in";
 import { deferDuringUntitled, untitledCreateRemainingMs } from "../changes/local-new";
 import { registerPluginOwnWrites } from "../changes/setup";
 
-import { fetchDraftTextBatches } from "./draft-batch";
+import { fetchDraftBlobBatchResult, fetchDraftTextBatches } from "./draft-batch";
 import { readReviewEnds, resolveReviewEnd } from "./ends";
 import { StayHolds } from "./holds";
 import { fileAttachmentLinks } from "../changes/attachment-links";
@@ -30,7 +30,8 @@ import { replaceAttachment } from "./replace-attachment";
 import { isLeftOutKind, leftOutKinds } from "../changes/left-out";
 import { copyingWords } from "../pick/words";
 import { CopyTally, type CopyProgress } from "../changes/copy-tally";
-import { showNotice, showNoticeWithAction, showProgress } from "../notices";
+import { showNotice, showNoticeWithAction, showNoticeWithActions, showProgress } from "../notices";
+import { holdRenameFor, renameHeldNote, setUpNameHoldNotices } from "../changes/name-hold-notices";
 import { type ReviewApi, reviewIsOpen } from "../review/review-api";
 import { ENDING_WRITES_PER_HOUR, GROUP_BUSY_WORDS, STATUS_DOING, type OperationHandle, type OperationSpec } from "../shared/review-flow";
 import { withNestedModal, wrapChoiceAction } from "../status/op-wiring";
@@ -46,6 +47,7 @@ import { tiedTo } from "./tie";
 import { NOTE_BRANCH } from "../auth/config";
 import { GitWatch } from "./git-watch";
 import { StayConnected } from "./engine";
+import { createStaySwitchGate } from "./switch-gate";
 import { type Draft, follows, type StayDrafts } from "./draft-state";
 import { WriteBudget } from "./limits";
 import { StayState } from "./state";
@@ -84,10 +86,12 @@ export interface StayDeps {
   dialogs: Dialogs;
   wakePromptly?: (delayMs?: number) => void;
   isRemoteDeleted?: (path: string) => boolean;
+  switchFenced?: () => boolean;
 }
 
 export interface StayHandle {
   settingsChanged(): void;
+  switchChanged(): void;
   flush(): void;
   offer(): Promise<void>;
   groupHeld(): Promise<void>;
@@ -96,7 +100,7 @@ export interface StayHandle {
   deletedOnGithub(path: string, at: number): void;
   deletedAt(path: string): number | null;
   restored(path: string): void;
-  conflictResolved(path: string, head?: string): void;
+  conflictResolved(path: string, head?: string, settled?: { mainBlob?: string; resolvedSha?: string; preSha?: string; clear?: boolean }): void;
   heldWhy(path: string): string | null;
   isLaunchHeld(path: string): boolean;
   hydratingDraftsCount(): number;
@@ -106,6 +110,7 @@ export interface StayHandle {
   isPendingInboundRenameTarget(path: string): boolean;
   isPendingInboundMove(path: string): boolean;
   isInboundMovePair(from: string, to: string): boolean;
+  isInboundDraftMove(from: string, to: string): boolean;
   pendingMoveSignature(): string;
   clearHoldFor(path: string): void;
   refreshBurstNotice(path?: string): void;
@@ -254,7 +259,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
   let toastSet: ((text: string) => void) | null = null;
   const sampleCopy = (): CopyProgress | null => {
     const pending = engine ? engine.hydratingDraftPaths() : new Set<string>();
-    if (!isHydrationUnknown(pending)) tally.drafts(pending);
+    if (!isHydrationUnknown(pending)) tally.drafts(pending, engine?.skippedHydratingDraftPaths());
     return tally.progress();
   };
   const registerOp = (spec: OperationSpec): OperationHandle | undefined => deps.model.operations?.registerExternal(spec);
@@ -355,6 +360,8 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     if (!deps.gitBlobsByOid) return new Map();
     return fetchDraftTextBatches(asked, (repo, files) => deps.gitBlobsByOid!(repo, files), FILES_PER_BATCH);
   };
+  const draftBatch = (asked: ReadonlyArray<{ doc: DocumentRef; sha: string }>) =>
+    fetchDraftBlobBatchResult(asked, (repo, files) => deps.gitBlobsByOid!(repo, files), FILES_PER_BATCH);
 
   const confirmGone = async (docs: ReadonlyArray<DocumentRef>): Promise<Map<string, boolean> | null> => {
     if (!deps.gitExist) return null;
@@ -382,7 +389,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
         const file = app.metadataCache.getFirstLinkpathDest(link, from);
         return file ? { path: file.path, mtime: file.stat.mtime, size: file.stat.size } : null;
       },
-      repoPathOf: (vaultPath) => underFolder(folder, vaultPath),
+      repoPathOf: (vaultPath) => underMappingFolder(deps.settings(), vaultPath),
       vaultPathOf: (repoPath) => attachmentPlacement(folder, repoPath, configDir),
       findAttachment: (link) => deps.gitFindAttachment!(doc.repo, branch, doc.path, link),
       told: (path, words) => deps.model.attachmentTold(path, words, "bring"),
@@ -446,6 +453,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     disconnected: (doc) => deps.connections.isDisconnected(doc),
     ...(typeof deps.model.wasDeletedLocally === "function" ? { wasDeletedLocally: (path: string) => deps.model.wasDeletedLocally(path) } : {}),
     ...(typeof deps.model.hasDoomedDraft === "function" ? { isDoomedDraft: (path: string) => deps.model.hasDoomedDraft(path) } : {}),
+    ...(typeof deps.model.nameHold === "function" ? { nameHeld: (path: string) => deps.model.nameHold(path) !== null } : {}),
     ...(typeof deps.flows.isMovingRename === "function" ? { isMoving: (path: string) => deps.flows.isMovingRename(path) } : {}),
     ...(typeof deps.flows.isMovedAway === "function" ? { movedAway: (path: string) => deps.flows.isMovedAway(path) } : {}),
     ...(typeof deps.model.wasKeptOpen === "function" ? { keptOpenAfterDelete: (path: string, prNumber: number | null) => deps.model.wasKeptOpen(path, prNumber) } : {}),
@@ -456,7 +464,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     ...(deps.renamedTo ? { renamedTo: deps.renamedTo } : {}),
     git: { checkSince: (saved) => git.checkSince(saved), poll: () => git.poll() },
     ...(deps.gitBlobs ? { blobTexts: blobTexts } : {}),
-    ...(deps.gitBlobsByOid ? { draftTexts } : {}),
+    ...(deps.gitBlobsByOid ? { draftTexts, draftBatch } : {}),
     ...(deps.gitExist ? { confirmGone } : {}),
     ...(deps.gitAttachment && deps.gitFindAttachment ? { bringAttachments, bringFor } : {}),
     attachmentRow: (path, words) => engine?.attachmentRow(path, words),
@@ -515,7 +523,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
       else deps.model.learnSent(path, agreement.sent, agreement.to as ReviewKey | null, { ...(agreement.agreed === undefined ? {} : { agreed: agreement.agreed }), ...(agreement.commit === undefined ? {} : { commit: agreement.commit }) });
     },
     agreedAs: (path, agreed) => deps.model.learnAgreed(path, agreed),
-    notify: (message, action, options) => (action ? showNoticeWithAction(message, action.label, action.run, options?.lasting === true, { ...(options?.onDismiss ? { onDismiss: options.onDismiss } : {}), pinned: options?.pinned === true }) : showNotice(message, options?.lasting === true, undefined, options?.onDismiss, options?.durationMs)),
+    notify: (message, action, options) => (action ? showNoticeWithAction(message, action.label, action.run, options?.lasting === true, { ...(options?.onDismiss ? { onDismiss: options.onDismiss } : {}), pinned: options?.pinned === true, coalesce: true }) : showNotice(message, options?.lasting === true, undefined, options?.onDismiss, options?.durationMs, true)),
     holdsChanged: () => {
       deps.model.redraw?.();
       deps.connections.defaultsChanged();
@@ -589,6 +597,8 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     engine?.lookedAt(looked);
   });
   plugin.register(stop);
+  const stopEarly = deps.model.beforeTold?.((looked) => engine?.publishMoving(looked));
+  if (stopEarly) plugin.register(stopEarly);
   plugin.register(() => {
     engine?.stop();
     stopOneShots();
@@ -628,16 +638,36 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     const allowed: StayPorts = always ? { ...ports, enabled: () => true } : ports;
     const at = identity();
     if (!always) engineIdentity = at;
-    const settings = { repo: deps.settings().repo, folder: deps.settings().folder };
+    const current = deps.settings();
+    const settings = { repo: current.repo, folder: current.folder, server: current.server, ...(current.repoFolders ? { repoFolders: current.repoFolders } : {}) };
     const tied = tiedTo(allowed, at, identity, (path) => fileFor(settings, path), activity);
     const state = new StayState(place(), localState, undefined, undefined, quietWaitMs);
     const serverTakes = (): number => (deps.model.state().groups.some((row) => row.group?.overview.ending !== undefined && row.group.overview.ending.stopped === undefined) ? ENDING_WRITES_PER_HOUR : 0);
     return new StayConnected(tied, state, activity, WriteBudget.open(localState, deps.login(), Date.now, serverTakes), { quietWaitMs });
   };
 
-  const touched = (path: string, deferRead = false): void => activity.touched(path, deferRead);
+  const touched = (path: string, deferRead = false): void => {
+    if (deps.switchFenced?.() === true) return;
+    activity.touched(path, deferRead);
+  };
   const isTrackedPath = (path: string): boolean => !isHiddenPath(path) && mapped(path) !== null;
   const isTrackedFile = (file: { path: string; children?: unknown }): boolean => !("children" in file) && isTrackedPath(file.path);
+  if (typeof deps.model.nameProblem === "function") {
+    setUpNameHoldNotices(plugin, app, {
+      nameHold: (path) => deps.model.nameProblem(path),
+      active: () => deps.signedIn() && deps.settings().stayConnected && deps.settings().repo !== "" && deps.model.state().phase !== "offline",
+      show: (message, actions) => showNoticeWithActions(message, actions, true, { key: "specgit-name-hold" }),
+      rename: (path) => void renameHeldNote(app, deps.model, path),
+      labelFor: (path) => holdRenameFor(app, deps.model, path)?.label ?? "",
+      openStatus: () => deps.openStatus?.(),
+      later: (run, ms) => {
+        const timer = window.setTimeout(run, ms);
+        return () => window.clearTimeout(timer);
+      },
+      tracked: isTrackedPath,
+      subscribe: (listener) => deps.model.subscribe(listener),
+    });
+  }
   app.workspace.onLayoutReady(() => {
     plugin.registerEvent(app.vault.on("create", (file) => (isTrackedFile(file) ? touched(file.path, true) : undefined)));
     plugin.registerEvent(
@@ -747,25 +777,21 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
 
   plugin.registerInterval(window.setInterval(() => void engine?.pollGit(), 1_000));
 
-  let moving = false;
-  const sync = (): void => {
-    moving = false;
-    const wanted = deps.settings().stayConnected;
-    if (engine && engineIdentity !== identity()) {
-      engine.stop();
-      engine = null;
-    }
-    if (wanted && !engine) {
-      stopOneShots();
-      engine = fresh();
-    }
-    if (wanted) engine?.enable();
-    else if (engine) {
-      engine.stop();
-      engine = null;
-    }
-    deps.connections.defaultsChanged();
-  };
+  const { sync, settingsChanged, switchChanged } = createStaySwitchGate({
+    settleMs: PLACE_SETTLES_MS,
+    settings: () => deps.settings(),
+    ...(deps.switchFenced ? { switchFenced: deps.switchFenced } : {}),
+    identity,
+    currentIdentity: () => engineIdentity,
+    getEngine: () => engine,
+    setEngine: (next) => {
+      engine = next;
+    },
+    createEngine: () => fresh(),
+    stopOneShots,
+    defaultsChanged: () => deps.connections.defaultsChanged(),
+    registerCleanup: (cleanup) => plugin.register(cleanup),
+  });
   sync();
 
   plugin.addCommand({
@@ -778,32 +804,9 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     },
   });
 
-  let lastWanted = deps.settings().stayConnected;
-  let lastDrafts = deps.settings().stayDrafts;
-  let settling: number | undefined;
-  plugin.register(() => window.clearTimeout(settling));
-  const settingsChanged = (): void => {
-    window.clearTimeout(settling);
-    const wanted = deps.settings().stayConnected;
-    const drafts = deps.settings().stayDrafts;
-    const flipped = wanted !== lastWanted;
-    const draftsChanged = drafts !== lastDrafts;
-    lastWanted = wanted;
-    lastDrafts = drafts;
-    if (engine !== null && engineIdentity !== identity()) {
-      moving = true;
-      if (wanted) engine.stop();
-      else engine.disable();
-      engine = null;
-    }
-    if (!flipped && (wanted === (engine !== null) || (moving && wanted))) {
-      if (draftsChanged && wanted) deps.connections.defaultsChanged();
-      if (!draftsChanged || moving) settling = window.setTimeout(sync, PLACE_SETTLES_MS);
-    } else sync();
-  };
-
   return {
     settingsChanged,
+    switchChanged,
     flush: flushAll,
     groupHeld: async () => {
       const op = registerOp({ kind: "group-create", scope: "repo", entities: [], label: GROUP_BUSY_WORDS.create, source: "user", phase: "executing" });
@@ -818,7 +821,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     deletedOnGithub: (path, at) => engine?.deletedOnGithub(path, at),
     deletedAt: (path) => engine?.deletedAt(path) ?? null,
     restored: (path) => engine?.restored(path),
-    conflictResolved: (path, head) => engine?.conflictResolved(path, head),
+    conflictResolved: (path, head, settled) => engine?.conflictResolved(path, head, settled),
     heldWhy: (path) => {
       if (engine) return engine.heldWhy(path);
       const persisted = new StayState(place(), localState, undefined, undefined, quietWaitMs);
@@ -837,6 +840,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     isPendingInboundRenameTarget: (path) => engine?.isPendingInboundRenameTarget(path) === true,
     isPendingInboundMove: (path) => engine?.pendingMoves?.isPendingMovePath(path) === true,
     isInboundMovePair: (from, to) => engine?.pendingMoves?.isPendingMovePair(from, to) === true,
+    isInboundDraftMove: (from, to) => engine?.pendingMoves?.isDraftMovePair(from, to) === true,
     pendingMoveSignature: () => engine?.pendingMoves?.pendingMoveSignature() ?? "",
     clearHoldFor: (path) => engine?.clearHoldFor(path),
     refreshBurstNotice: (path) => engine?.refreshBurstNotice(path),
@@ -957,5 +961,6 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
 export const pendingMoveHooks = (stay: () => StayHandle | null | undefined) => ({
   isPendingInboundMove: (path: string): boolean => stay()?.isPendingInboundMove(path) === true,
   isInboundMovePair: (from: string, to: string): boolean => stay()?.isInboundMovePair(from, to) === true,
+  isInboundDraftMove: (from: string, to: string): boolean => stay()?.isInboundDraftMove(from, to) === true,
   pendingMoveSignature: (): string => stay()?.pendingMoveSignature() ?? "",
 });

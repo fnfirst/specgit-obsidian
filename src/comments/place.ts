@@ -1,10 +1,13 @@
-import { BLOCK_ANCHOR_MIN, isBlockAnchor as isBlockLength, locateQuote, looseText, quoteNeedles } from "../shared/anchoring/anchor";
+import { BLOCK_ANCHOR_MIN, isBlockAnchor as isBlockLength, locateQuote, looseText, quoteNeedles, reanchor } from "../shared/anchoring/anchor";
 
 export interface AnchorWords {
   lineStart: number;
   lineEnd: number;
   quotedText: string;
   exactText?: string;
+  exactCopy?: number;
+  prefix?: string;
+  suffix?: string;
 }
 
 export interface Span {
@@ -41,7 +44,22 @@ function loosely(text: string, within: Span): { norm: string; at: number[] } {
   return { norm, at };
 }
 
-export function findWords(text: string, words: string, within: Span = { from: 0, to: text.length }, near?: number): Span | null {
+function copiesIn(text: string, words: string, within: Span): Span[] {
+  const needle = looseText(words);
+  if (needle === "") return [];
+  const { norm, at } = loosely(text, within);
+  const spans: Span[] = [];
+  for (let index = norm.indexOf(needle); index !== -1; index = norm.indexOf(needle, index + 1)) {
+    spans.push({ from: at[index]!, to: at[index + needle.length - 1]! + 1 });
+  }
+  return spans;
+}
+
+export function findWords(text: string, words: string, within: Span = { from: 0, to: text.length }, near?: number, copy?: number): Span | null {
+  if (copy !== undefined && copy > 0) {
+    const all = copiesIn(text, words, within);
+    return all[copy] ?? all[0] ?? null;
+  }
   const needle = looseText(words);
   if (needle === "") return null;
   const { norm, at } = loosely(text, within);
@@ -53,6 +71,13 @@ export function findWords(text: string, words: string, within: Span = { from: 0,
     if (near === undefined || gap === 0) break;
   }
   return best && best.span;
+}
+
+export function copyOfWords(text: string, lines: { lineStart: number; lineEnd: number }, words: string, at: number): number | undefined {
+  const spans = lineSpans(text);
+  if (lines.lineStart < 1 || lines.lineEnd < lines.lineStart || lines.lineEnd > spans.length) return undefined;
+  const all = copiesIn(text, words, regionOf(spans, lines));
+  return all.length > 1 ? all.filter((span) => span.from < at).length : undefined;
 }
 
 export function insideCodeFence(text: string, offset: number): boolean {
@@ -73,10 +98,40 @@ function lineSpans(text: string): Span[] {
 
 const withoutCarriageReturn = (line: string): string => line.replace(/\r$/, "");
 
+const hasExactLines = (text: string, quotedText: string): boolean => {
+  const lines = text.split("\n");
+  const quoted = quotedText.split("\n").map(withoutCarriageReturn);
+  if (quoted.join("") === "") return false;
+  for (let start = 0; start + quoted.length <= lines.length; start++) {
+    if (quoted.every((line, offset) => lines[start + offset] === line)) return true;
+  }
+  return false;
+};
+
 export function locateLines(text: string, anchor: AnchorWords): { lineStart: number; lineEnd: number } | null {
   const lines = text.split("\n");
   const quoted = anchor.quotedText.split("\n").map(withoutCarriageReturn);
   if (quoted.join("") === "") return null;
+  if (anchor.prefix || anchor.suffix) {
+    const result = reanchor(
+      {
+        path: "",
+        lineStart: anchor.lineStart,
+        lineEnd: anchor.lineEnd,
+        quotedText: anchor.quotedText,
+        prefix: anchor.prefix ?? "",
+        suffix: anchor.suffix ?? "",
+        commitSha: "",
+        exactText: anchor.exactText,
+        exactCopy: anchor.exactCopy,
+      },
+      text,
+      { allowExactTextFallback: false },
+    );
+    if (result.status !== "outdated") return { lineStart: result.lineStart, lineEnd: result.lineEnd };
+    if (hasExactLines(text, anchor.quotedText)) return null;
+    return locateQuote(text, anchor.quotedText, { lineStart: anchor.lineStart, lineEnd: anchor.lineEnd });
+  }
   let best: { lineStart: number; gap: number } | null = null;
   for (let start = 0; start + quoted.length <= lines.length; start++) {
     if (!quoted.every((line, offset) => lines[start + offset] === line)) continue;
@@ -109,8 +164,9 @@ export function placeMark(text: string, anchor: AnchorWords): Span | null {
   const words = narrowWords(anchor);
   if (lines) {
     const region = regionOf(lineSpans(text), lines);
-    return (words && findWords(text, words, region)) || trimmed(text, region);
+    return (words && findWords(text, words, region, undefined, anchor.exactCopy)) || trimmed(text, region);
   }
+  if ((anchor.prefix || anchor.suffix) && hasExactLines(text, anchor.quotedText)) return null;
   const near = lineSpans(text)[Math.min(anchor.lineStart, text.split("\n").length) - 1]?.from;
   const quote = words ?? anchor.quotedText;
   for (const needle of quoteNeedles(quote)) {
@@ -125,5 +181,5 @@ export function placeEdit(text: string, anchor: AnchorWords): Span | null {
   if (!lines) return null;
   const region = regionOf(lineSpans(text), lines);
   const words = narrowWords(anchor);
-  return words ? findWords(text, words, region) : region;
+  return words ? findWords(text, words, region, undefined, anchor.exactCopy) : region;
 }

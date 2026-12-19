@@ -72,6 +72,7 @@ export function useTips(rootRef: { current: HTMLElement | null }): Tips {
   const arrived = useRef(new WeakMap<Node, number>());
   const held = useRef<{ anchor: HTMLElement; x: number; y: number } | null>(null);
   const lastSeen = useRef<{ x: number; y: number } | null>(null);
+  const frozenAt = useRef<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
     const root = rootRef.current;
@@ -80,16 +81,53 @@ export function useTips(rootRef: { current: HTMLElement | null }): Tips {
     const win = doc.defaultView ?? window;
     const watch = new win.MutationObserver((records) => {
       const now = Date.now();
-      for (const record of records) for (const node of record.addedNodes) if (node.nodeType === 1) arrived.current.set(node, now);
+      for (const record of records) {
+        for (const node of record.addedNodes) {
+          if (node.nodeType === 1) {
+            arrived.current.set(node, now);
+            if (lastSeen.current && !(node as Element).classList?.contains("sp-tip")) frozenAt.current = lastSeen.current;
+          }
+        }
+        if (lastSeen.current) {
+          for (const node of record.removedNodes) {
+            if (node.nodeType === 1 && !(node as Element).classList?.contains("sp-tip")) frozenAt.current = lastSeen.current;
+          }
+        }
+      }
     });
     watch.observe(root, { childList: true, subtree: true });
     const note = (event: PointerEvent) => {
-      lastSeen.current = { x: event.clientX, y: event.clientY };
+      if (event.pointerType === "touch") return;
+      const pt = { x: event.clientX, y: event.clientY };
+      const frozen = frozenAt.current;
+      if (frozen && (Math.abs(pt.x - frozen.x) >= MOVED_PX || Math.abs(pt.y - frozen.y) >= MOVED_PX)) {
+        frozenAt.current = null;
+      }
+      lastSeen.current = pt;
+    };
+    const noteDown = (event: PointerEvent) => {
+      if (event.pointerType === "touch") return;
+      const pt = { x: event.clientX, y: event.clientY };
+      frozenAt.current = pt;
+      lastSeen.current = pt;
+    };
+    const noteClick = (event: MouseEvent) => {
+      if (event.detail > 0) {
+        const pt = { x: event.clientX, y: event.clientY };
+        frozenAt.current = pt;
+        lastSeen.current = pt;
+      } else if (lastSeen.current) {
+        frozenAt.current = lastSeen.current;
+      }
     };
     doc.addEventListener("pointermove", note, true);
+    doc.addEventListener("pointerdown", noteDown, true);
+    doc.addEventListener("click", noteClick, true);
     return () => {
       watch.disconnect();
       doc.removeEventListener("pointermove", note, true);
+      doc.removeEventListener("pointerdown", noteDown, true);
+      doc.removeEventListener("click", noteClick, true);
     };
   }, [rootRef]);
 
@@ -217,9 +255,12 @@ export function useTips(rootRef: { current: HTMLElement | null }): Tips {
         clearLeave();
         const anchor = event.currentTarget;
         const at = { x: event.clientX ?? 0, y: event.clientY ?? 0 };
+        const frozen = frozenAt.current;
+        const frozenHere = frozen !== null && Math.abs(at.x - frozen.x) < MOVED_PX && Math.abs(at.y - frozen.y) < MOVED_PX;
+        if (frozen !== null && !frozenHere) frozenAt.current = null;
         const before = lastSeen.current;
         const stayed = !before || (Math.abs(at.x - before.x) < MOVED_PX && Math.abs(at.y - before.y) < MOVED_PX);
-        if (stayed && justArrived(anchor)) {
+        if (frozenHere || (stayed && justArrived(anchor))) {
           window.clearTimeout(timer.current);
           pending.current = null;
           held.current = { anchor, ...at };
@@ -376,8 +417,47 @@ export function TipCard({
   onPointerLeave?: () => void;
 }) {
   const card = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useLayoutEffect(() => {
-    if (card.current) positionCard(card.current, tip.anchor, root.current);
+    const win = tip.anchor.ownerDocument.defaultView ?? window;
+    const reposition = () => {
+      if (!tip.anchor.isConnected) {
+        onCloseRef.current?.();
+        return;
+      }
+      const rect = tip.anchor.getBoundingClientRect();
+      const hasBox = rect.width > 0 || rect.height > 0;
+      if (hasBox && win.innerWidth > 0 && win.innerHeight > 0 && (rect.bottom <= 0 || rect.top >= win.innerHeight || rect.right <= 0 || rect.left >= win.innerWidth)) {
+        onCloseRef.current?.();
+        return;
+      }
+      if (card.current) positionCard(card.current, tip.anchor, root.current);
+    };
+    reposition();
+    const frame = win.requestAnimationFrame(reposition);
+    win.addEventListener("resize", reposition, { passive: true });
+    win.visualViewport?.addEventListener("resize", reposition, { passive: true });
+    let observer: ResizeObserver | null = null;
+    if (typeof win.ResizeObserver === "function") {
+      observer = new win.ResizeObserver(reposition);
+      const targets = new Set<Element>();
+      const container = root.current;
+      if (container) {
+        targets.add(container);
+        for (const el of container.querySelectorAll(".sp-pinned, .sp-list, .sp-rows")) targets.add(el);
+      }
+      targets.add(tip.anchor);
+      const row = tip.anchor.closest("li, .sp-row");
+      if (row) targets.add(row);
+      for (const target of targets) observer.observe(target);
+    }
+    return () => {
+      win.cancelAnimationFrame(frame);
+      win.removeEventListener("resize", reposition);
+      win.visualViewport?.removeEventListener("resize", reposition);
+      observer?.disconnect();
+    };
   }, [tip, root]);
   const linkHref = tip.content.link ? safeTipHref(tip.content.link.href) : null;
   const interactive = linkHref !== null;

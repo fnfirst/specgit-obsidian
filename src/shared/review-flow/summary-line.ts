@@ -34,7 +34,7 @@ function phrase(state: ReviewState, branch: string, savesAsYouType: boolean): st
     case "auto_publish":
       return "Publishes when approved";
     case "in_review":
-      return state.label === "Ready to publish" ? "Nothing blocks it" : "Asked for review";
+      return state.label === "Ready to publish" ? "Nothing blocks it" : state.label === "Changes requested" ? "Asked for changes" : "Asked for review";
     default: {
       const _exhaustive: never = state.kind;
       return _exhaustive;
@@ -45,7 +45,7 @@ function phrase(state: ReviewState, branch: string, savesAsYouType: boolean): st
 export function summaryLine(state: ReviewState, { pr, branch, group, savesAsYouType = true }: { pr: number | null; branch: string; group?: GroupLabel | null; savesAsYouType?: boolean }): SummaryLine {
   const number = state.kind === "none" || state.kind === "published" ? null : pr;
   if (state.kind === "none") return { short: phrase(state, branch, savesAsYouType), full: upToDateWords(branch), pr: null };
-  if (state.kind === "published") return { short: phrase(state, branch, savesAsYouType), full: `${state.title}.`, pr: null };
+  if (state.kind === "published") return { short: phrase(state, branch, savesAsYouType), full: state.title.endsWith(".") ? state.title : `${state.title}.`, pr: null };
   if (group) {
     return { short: `In ${group.name} · ${group.files} ${group.files === 1 ? "file" : "files"}`, full: `${state.title.replace(/\.$/, "")}. ${groupStanding(group)}`, pr: number };
   }

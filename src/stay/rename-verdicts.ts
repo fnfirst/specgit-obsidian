@@ -147,6 +147,11 @@ export class RenameVerdicts {
     return null;
   }
 
+  isConflictBlocked(looked: Looked, to: string, draft: Draft): boolean {
+    const verdict = this.compute(looked, to, draft, false, false);
+    return verdict.kind === "conflict" && !this.env.keptBoth(verdict.from, to);
+  }
+
   movedAway(path: string): boolean {
     return this.env.movedAway(path);
   }

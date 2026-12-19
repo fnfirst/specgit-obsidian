@@ -32,9 +32,9 @@ export class CopyTally {
     if (this.pending.size === 0) this.total = this.done = 0;
   }
 
-  drafts(paths: ReadonlySet<string>): void {
+  drafts(paths: ReadonlySet<string>, notCopied?: ReadonlySet<string>): void {
     for (const path of paths) if (!this.pending.has(path)) this.total += 1;
-    for (const path of this.pending) if (!paths.has(path)) this.done += 1;
+    for (const path of this.pending) if (!paths.has(path) && !notCopied?.has(path)) this.done += 1;
     this.pending = new Set(paths);
   }
 

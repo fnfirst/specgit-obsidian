@@ -20,8 +20,9 @@ const isOfflineRenameHold = (rawHold: string | null): boolean =>
 export function isOfflineHold(rawHold: string | null): boolean {
   if (rawHold === null) return false;
   return (
-    rawHold === STAY_HELD.offline ||
+    rawHold.startsWith(STAY_HELD.offline) ||
     rawHold === STATUS_HELD_REASONS.workingOfflinePublishedChanged ||
+    rawHold === STATUS_HELD_REASONS.workingOfflineNewerOnGitHub ||
     rawHold.startsWith(STATUS_HELD_REASONS.workingOffline) ||
     isOfflineRenameHold(rawHold)
   );
@@ -107,6 +108,9 @@ export function classifyLocalHold(rawHold: string | null): HeldDecoration | null
     rawHold === STATUS_HELD_REASONS.notSavedYet
   ) {
     return { reason: STATUS_HELD_REASONS.notSavedYet, button: "save-now" };
+  }
+  if (rawHold === STATUS_HELD_REASONS.needsNewName) {
+    return { reason: rawHold, button: "rename", stripCheck: true };
   }
   if (rawHold === STAY_HELD.group) {
     return { reason: rawHold };

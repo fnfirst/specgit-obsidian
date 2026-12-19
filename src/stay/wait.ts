@@ -45,6 +45,11 @@ export class BackoffWaits<T = undefined> {
     wake.at(delay);
   }
 
+  failures(key: string, tag: T): number {
+    const entry = this.entries.get(key);
+    return entry && entry.tag === tag ? entry.strikes + 1 : 0;
+  }
+
   has(key: string): boolean {
     return this.entries.has(key);
   }

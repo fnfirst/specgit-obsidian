@@ -18,6 +18,8 @@ export interface Transport {
   readonly name: string;
   readonly steps: RoomSteps | null;
   readonly bridgeHint?: BridgeHint | null;
+  readonly joinedAt?: number | null;
+  readonly endedByDeleteAt?: number | null;
   setSteps(steps: RoomSteps | null): void;
   readonly synced: boolean;
   readonly acknowledged: boolean;
@@ -146,6 +148,8 @@ class HocuspocusTransport implements Transport {
     private latestSteps: RoomSteps | null,
     private latestBridgeHint: BridgeHint | null = null,
     private readonly random: () => number = Math.random,
+    readonly joinedAt: number | null = null,
+    readonly endedByDeleteAt: number | null = null,
   ) {
     provider.on("unsyncedChanges", (event?: { number?: number }) => this.watchAcknowledgement(event?.number));
     provider.on("synced", () => {
@@ -406,7 +410,7 @@ export function hocuspocusTransport(
       isActive,
     );
     const provider = new ManagedProvider({ websocketProvider: lease.socket, name: first.room, document: doc, awareness, token });
-    transport = new HocuspocusTransport(provider, lease, first.room, doc, first.readOnly === true, first.steps ?? null, hintOfToken(first), random);
+    transport = new HocuspocusTransport(provider, lease, first.room, doc, first.readOnly === true, first.steps ?? null, hintOfToken(first), random, first.joinedAt ?? null, first.endedByDeleteAt ?? null);
     return transport;
   };
 }

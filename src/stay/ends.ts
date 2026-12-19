@@ -22,7 +22,7 @@ export async function resolveReviewEnd(input: {
   if (read === null) return "unknown";
   if (read.ended === "merged") return "published";
   if (read.pr !== null) {
-    if (reviewIsOpen(read)) return read.pr.emptyDiff === true ? "removed-on-branch" : "open";
+    if (reviewIsOpen(read)) return "open";
     if (read.pr.state === "closed") {
       const got = await input.details?.(input.doc.repo, [read.pr.number]);
       const detail = got instanceof Map ? got.get(read.pr.number) : undefined;
@@ -35,7 +35,7 @@ export async function resolveReviewEnd(input: {
     const got = await input.details(input.doc.repo, [input.knownPr!]);
     const detail = got instanceof Map ? got.get(input.knownPr!) : undefined;
     if (detail) {
-      if (reviewIsOpen({ reviewBranch: null, pr: detail })) return detail.emptyDiff === true ? "removed-on-branch" : "open";
+      if (reviewIsOpen({ reviewBranch: null, pr: detail })) return "open";
       return endOf(detail, input.login, input.group === true || detail.group !== undefined);
     }
   }
@@ -91,7 +91,7 @@ export async function readReviewEnds(
       }
       for (const [number, pr] of read) {
         const isOpen = reviewIsOpen({ reviewBranch: null, pr });
-        ends.set(number, isOpen ? (pr.emptyDiff === true ? "removed-on-branch" : "open") : endOf(pr, login(), groups.has(pr.number)));
+        ends.set(number, isOpen ? "open" : endOf(pr, login(), groups.has(pr.number)));
       }
     }
   }

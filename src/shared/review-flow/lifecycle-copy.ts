@@ -11,6 +11,7 @@ interface CountedWords {
 }
 
 const REVIEWERS_CLAUSE = ", and its reviewers will no longer see it";
+const REVIEWERS_CLAUSE_MANY = ", and their reviewers will no longer see them";
 const SENTENCE_MAX = 140;
 const TARGET_NAME_MAX = 60;
 
@@ -33,10 +34,10 @@ function including(riffChanges: number, waitingOptions: number): string {
   return named.length === 0 ? "" : `, including ${named.join(" and ")},`;
 }
 
-function discardBody(file: string, inReview: boolean, riffChanges: number, waitingOptions: number): string {
+function discardBody(what: string, inReview: boolean, riffChanges: number, waitingOptions: number, clause: string = REVIEWERS_CLAUSE): string {
   const named = including(riffChanges, waitingOptions);
-  const plain = `Your unpublished edits to ${file}${named} will be deleted`;
-  const withReviewers = `${plain}${REVIEWERS_CLAUSE}.`;
+  const plain = `Your unpublished edits to ${what}${named} will be deleted`;
+  const withReviewers = `${plain}${clause}.`;
   return inReview && (named === "" || withReviewers.length <= SENTENCE_MAX) ? withReviewers : `${plain}.`;
 }
 
@@ -46,7 +47,7 @@ export const DISCARD_DRAFT = {
   title: "Discard this draft?",
   body: (file: string, inReview: boolean, riffChanges = 0, waitingOptions = 0): string => discardBody(file, inReview, riffChanges, waitingOptions),
   bodyGroup: (group: string, riffChanges = 0, waitingOptions = 0): string => `Your unpublished edits in ${group}${including(riffChanges, waitingOptions)} will be deleted.`,
-  bodyMany: (count: number, riffChanges = 0, waitingOptions = 0): string => `Your unpublished edits to these ${count} files${including(riffChanges, waitingOptions)} will be deleted.`,
+  bodyMany: (count: number, riffChanges = 0, waitingOptions = 0, inReview = false): string => discardBody(`these ${count} files`, inReview, riffChanges, waitingOptions, REVIEWERS_CLAUSE_MANY),
   confirm: "Discard draft",
   busy: "Discarding…",
   done: "Draft discarded",
@@ -106,7 +107,9 @@ export const SUBMIT_STEP = {
   addAnother: "Add",
 } as const;
 
-export function openCommentsWarning(openComments: number, noun: Noun = "document"): string | null {
+type CopyNoun = Noun | "board" | "base";
+
+export function openCommentsWarning(openComments: number, noun: CopyNoun = "document"): string | null {
   return openComments > 0 ? `${openComments} open ${openComments === 1 ? "comment" : "comments"} on this ${noun}.` : null;
 }
 
@@ -138,7 +141,7 @@ export const VIEW_ON_GITHUB_LINK = "View the review on GitHub";
 export const VIEW_DRAFT_ON_GITHUB_LINK = "View the draft on GitHub";
 export const viewOnGithubLink = (draft: boolean): string => (draft ? VIEW_DRAFT_ON_GITHUB_LINK : VIEW_ON_GITHUB_LINK);
 
-export const upToDateWords = (branch: string): string => `Up to date with ${branch}. Your next edit starts a draft.`;
+export const upToDateWords = (_branch: string): string => "Matches the version everyone sees. Your next edit starts a draft.";
 
 export const VIEW_ON_GITHUB_ITEM = "View on GitHub";
 
@@ -147,6 +150,8 @@ export const IDLE_WORDS = { nothing: "Nothing to do for these yet" } as const;
 export const stepTitle = (label: string, count: number): string => (count > 1 ? `${label}, each in its own review` : label);
 export const PUBLISH_FAILED = "Couldn't publish";
 export const COULD_NOT_PUBLISH = "Could not publish";
+export const PUBLISH_TRANSIENT_GITHUB_FAILED = "GitHub is having a temporary problem right now. Try again in a moment.";
+export const PUBLISH_EMPTY_FALLBACK = "Try again in a moment.";
 
 export const AUTO_PUBLISH_ON: Words = {
   title: "Automatic publish is on",
@@ -164,7 +169,7 @@ export const STILL_CANT_PUBLISH = "Still can't publish";
 const CANT_PUBLISH_YET = "Can't publish yet";
 const ARM_OFFER = { confirm: "Publish when approved", cancel: "Not now", question: "Want it published automatically as soon as that happens?" } as const;
 
-export const approveConfirm = (count: number, noun: Noun = "document", autoMerge = false, name?: string) => {
+export const approveConfirm = (count: number, noun: CopyNoun = "document", autoMerge = false, name?: string) => {
   const target = count === 1 ? clipTargetName(name) : "";
   return {
     title: count === 1 ? (target ? `Approve ${target}?` : `Approve this ${noun}?`) : `Approve ${count} ${noun}s?`,
@@ -193,6 +198,96 @@ export const ASK_CHANGES_PROMPT = {
 } as const;
 export const ASK_CHANGES_SENT: Words = { title: "Sent to the author", description: "Publishing is paused until you approve an updated version." };
 export const ASK_CHANGES_FAILED = "Couldn't send that";
+
+export function askChangesPrompt(enforced: boolean | null = true) {
+  return {
+    ...ASK_CHANGES_PROMPT,
+    description:
+      enforced === true
+        ? ASK_CHANGES_PROMPT.description
+        : enforced === false
+          ? "Tell the author what needs another pass. Publishing isn't blocked on GitHub here, though specgit asks them to review your note first."
+          : "Tell the author what needs another pass.",
+  } as const;
+}
+
+export function askChangesSent(enforced: boolean | null = true): Words {
+  if (enforced === true) return ASK_CHANGES_SENT;
+  if (enforced === false) {
+    return {
+      title: ASK_CHANGES_SENT.title,
+      description: "Your note is on GitHub. This repo doesn't block publishing, so specgit will confirm your note before anyone publishes.",
+    };
+  }
+  return {
+    title: ASK_CHANGES_SENT.title,
+    description: "Your note is posted on the review on GitHub.",
+  };
+}
+
+export interface ChangesRequestedConfirmNote {
+  login: string;
+  body?: string;
+  file?: string;
+}
+
+const NOTE_QUOTE_MAX = 280;
+const NOTES_IN_MODAL_MAX = 3;
+
+const clipNoteQuote = (raw: string): string => {
+  const clean = raw.replace(/\s+/g, " ").trim();
+  if (clean.length <= NOTE_QUOTE_MAX) return clean;
+  return `${clean.slice(0, NOTE_QUOTE_MAX - 1).trimEnd()}…`;
+};
+
+export function changesRequestedPublishConfirm(
+  notes: readonly ChangesRequestedConfirmNote[],
+  options?: { quota?: PublishQuota | null; needed?: number; repoLabel?: string; withBoard?: boolean; deleted?: boolean; noun?: Noun; count?: number },
+): { title: string; quote?: string; lines: string[]; description: string; confirm: string } {
+  const count = options?.count ?? 1;
+  const noun = options?.noun ?? "document";
+  const whoLogins = [...new Set(notes.map((one) => one.login))];
+  const title =
+    whoLogins.length === 1
+      ? `${whoLogins[0]} asked for changes`
+      : whoLogins.length === 2
+        ? `${whoLogins[0]} and ${whoLogins[1]} asked for changes`
+        : `${whoLogins.length} reviewers asked for changes`;
+  const multiFile = new Set(notes.map((one) => one.file).filter(Boolean)).size > 1;
+  const formattedLines = notes
+    .slice(0, NOTES_IN_MODAL_MAX)
+    .map((one) => {
+      const quoted = one.body ? `"${clipNoteQuote(one.body)}"` : null;
+      if (multiFile && one.file) {
+        return quoted ? `${one.login} on ${one.file}: ${quoted}` : `${one.login} asked for changes on ${one.file}.`;
+      }
+      if (whoLogins.length > 1) {
+        return quoted ? `${one.login}: ${quoted}` : `${one.login} asked for changes.`;
+      }
+      return quoted ?? "";
+    })
+    .filter(Boolean);
+  if (notes.length > NOTES_IN_MODAL_MAX) {
+    const extra = notes.length - NOTES_IN_MODAL_MAX;
+    formattedLines.push(`${extra} more ${extra === 1 ? "note" : "notes"} requesting changes.`);
+  }
+  const quote = formattedLines.length > 0 ? formattedLines.join("\n") : undefined;
+  const deletedLine = options?.deleted ? `This removes the ${noun} from the official version.` : "";
+  const boardLine = count > 1 && options?.withBoard ? "Notes publish first and the board last, so its cards never point at unpublished notes." : "";
+  const quotaLine = options?.needed && options.needed > 0
+    ? publishQuotaSentence(options.needed, options.quota, undefined, options.repoLabel)
+    : "";
+  const question = "This repository doesn't require approval on GitHub. Publish anyway?";
+  const tail = [question, deletedLine, boardLine, quotaLine].filter(Boolean).join(" ");
+  const description = quote ? `${quote}\n\n${tail}` : tail;
+  return {
+    title,
+    ...(quote ? { quote } : {}),
+    lines: formattedLines,
+    description,
+    confirm: "Publish anyway",
+  };
+}
 export interface BlockedPublish {
   mergeableState?: PrMergeableState | null;
   canMerge?: boolean;
@@ -238,11 +333,12 @@ export function outcomesDescription(groups: number, files: number): string {
   return [groups && countOf(groups, "group"), files && countOf(files, "file")].filter(Boolean).join(" and ");
 }
 
-export function deletedWords(noun: Noun | "board", path: string, branch: string | null, deletedAssets: number): { title: string; description: string } {
+export function deletedWords(noun: CopyNoun, path: string, branch: string | null, deletedAssets: number): { title: string; description: string } {
   const assetNote = deletedAssets ? ` ${deletedAssets} unused image${deletedAssets === 1 ? "" : "s"} cleaned up.` : "";
-  return { title: noun === "board" ? "Board deleted" : noun === "note" ? "Note deleted" : "Document deleted", description: `${path} was removed${branch ? ` from ${branch}` : ""}.${assetNote}` };
+  const title = noun === "board" ? "Board deleted" : noun === "base" ? "Base deleted" : noun === "note" ? "Note deleted" : "Document deleted";
+  return { title, description: `${path} was removed${branch ? ` from ${branch}` : ""}.${assetNote}` };
 }
-export const couldntDeleteTitle = (noun: Noun | "board"): string => `Couldn't delete the ${noun}`;
+export const couldntDeleteTitle = (noun: CopyNoun): string => `Couldn't delete the ${noun}`;
 
 export const COULDNT_FINISH = "Couldn't finish that";
 export const TRY_AGAIN = "Please try again.";

@@ -2,11 +2,12 @@ import { gitBlobShaOfText, type HashAlgorithm } from "../changes/blob-sha";
 import { agreedOf, type CacheEntry } from "../changes/cache";
 import type { ChangeRow, Looked } from "../changes/model";
 import type { GuardedVault } from "../disk/guarded-vault";
-import { CasePathIndex, type DocumentRef, noteName } from "../mapping";
+import { CasePathIndex, type DocumentRef, lookedNoticeName } from "../mapping";
 import type { Activity } from "./activity";
 import { type Draft, draftKey } from "./draft-state";
 import { changeKey, hasOwnOrAgreedRow, isEdit } from "./outbound";
 import type { StayData, StayState } from "./state";
+import { STATUS_HELD_REASONS } from "../shared/review-flow";
 import { DRAFT_SAID, STAY_HELD } from "./words";
 
 export type HoldReason = NonNullable<StayData["heldWhy"]>[string];
@@ -29,8 +30,21 @@ export interface HoldPorts {
   now(): number;
   documentFor(path: string): DocumentRef | null;
   disconnected(doc: DocumentRef): boolean;
+  nameHeld?(path: string): boolean;
   holdsChanged?(): void;
   hashAlgorithm?(): HashAlgorithm;
+}
+
+export function keepRemovedOnBranchHold(
+  path: string,
+  entry: CacheEntry | undefined,
+  draft: Draft | undefined,
+  repoSha: string | undefined,
+  hasRebasedSent?: (path: string, entry: Pick<CacheEntry, "sha" | "sent" | "base">) => boolean,
+): boolean {
+  if (entry === undefined) return false;
+  if (hasRebasedSent?.(path, entry) === true) return false;
+  return draft === undefined ? entry.sha !== repoSha : draft.blob === null;
 }
 
 const heldKeyForPath = (key: string, path: string): boolean => key.startsWith(`new|${path}|`) || key.startsWith(`renamed|${path}|`);
@@ -55,6 +69,7 @@ export class StayHolds {
     private readonly state: StayState,
     private readonly activity: Activity,
     private readonly ports: HoldPorts,
+    private readonly hasRebasedSent?: (path: string, entry: Pick<CacheEntry, "sha" | "sent" | "base">) => boolean,
   ) {}
 
   private rowsIndex(looked: Looked): { newOrRenamed: ReadonlyMap<string, ChangeRow>; edited: ReadonlySet<string> } {
@@ -197,6 +212,12 @@ export class StayHolds {
     return false;
   }
 
+  isPausedRenameTarget(path: string): boolean {
+    if (this.pendingRenameTargets.get(path)?.paused === true) return true;
+    for (const target of this.pausedRenames.values()) if (target === path) return true;
+    return false;
+  }
+
   setPendingRenameTargets(targets: ReadonlyMap<string, { from: string; paused: boolean }>): void {
     let changed = this.pendingRenameTargets.size !== targets.size;
     if (!changed) {
@@ -220,7 +241,8 @@ export class StayHolds {
     const quiet: string[] = [];
     for (const [from, move] of this.pendingMoves) if (move.landedAt !== null || now - move.since < MOVE_QUIET_MS) quiet.push(from, move.to);
     for (const [to, move] of this.verdictMoves) if (now - move.since < MOVE_QUIET_MS) quiet.push(to, ...(move.from === null ? [] : [move.from]));
-    return quiet.sort().join("|");
+    const pairs = [...this.verdictMoves].flatMap(([to, move]) => (move.from === null ? [] : [`${move.from}>${to}`]));
+    return [...quiet.sort(), ...pairs.sort()].join("|");
   }
 
   setVerdictMoves(moves: ReadonlyArray<{ from: string | null; to: string }>): number | null {
@@ -265,6 +287,10 @@ export class StayHolds {
 
   isPendingMovePair(from: string, to: string): boolean {
     return this.pendingMoves.get(from)?.to === to;
+  }
+
+  isDraftMovePair(from: string, to: string): boolean {
+    return this.verdictMoves.get(to)?.from === from;
   }
 
   isPendingMovePath(path: string): boolean {
@@ -553,6 +579,14 @@ export class StayHolds {
       data.baseline = data.baseline.filter((key) => !heldKeyForPath(key, path));
       if (data.baseline.length !== prevBase) changed = true;
     }
+    if (data.foreignOrigins) {
+      const nextOrigins = data.foreignOrigins.filter((one) => one !== path);
+      if (nextOrigins.length !== data.foreignOrigins.length) {
+        if (nextOrigins.length === 0) delete data.foreignOrigins;
+        else data.foreignOrigins = nextOrigins;
+        changed = true;
+      }
+    }
     if (data.heldShas) {
       for (const key of Object.keys(data.heldShas)) {
         if (heldKeyForPath(key, path)) {
@@ -592,8 +626,8 @@ export class StayHolds {
         data.editsHeld![path] = entry.sha;
         continue;
       }
-      if (why === "removedOnBranch" && entry !== undefined && (draft === undefined ? entry.sha !== looked.repo.get(path) : draft.blob === null)) {
-        data.editsHeld![path] = entry.sha;
+      if (why === "removedOnBranch" && keepRemovedOnBranchHold(path, entry, draft, looked.repo.get(path), this.hasRebasedSent)) {
+        data.editsHeld![path] = entry!.sha;
         continue;
       }
       const suspect = this.activity.isSuspect(path);
@@ -650,7 +684,7 @@ export class StayHolds {
       const sticky =
         (why === "deleted" && data.deletedAt?.[path] !== undefined && !looked.repo.has(path)) ||
         (why === "closedElsewhere" && entry !== undefined && entry.sha !== looked.repo.get(path) && !reopened) ||
-        (why === "removedOnBranch" && entry !== undefined && (draft === undefined ? entry.sha !== looked.repo.get(path) : draft.blob === null));
+        (why === "removedOnBranch" && keepRemovedOnBranchHold(path, entry, draft, looked.repo.get(path), this.hasRebasedSent));
       const suspect = this.activity.isSuspect(path);
       if (!sticky && (hasOwnOrAgreedRow(row, looked, login) || (row.review?.pr?.number ?? 0) > 0 || this.hasSyncedOpenDraft(entry, draft))) {
         delete data.heldShas?.[key];
@@ -779,6 +813,7 @@ export class StayHolds {
   }
 
   whyWhileOff(looked: Looked | null, path: string): string | null {
+    if (this.ports.nameHeld?.(path) === true) return STATUS_HELD_REASONS.needsNewName;
     const { data } = this.state;
     const entry = looked?.files.get(path);
     const draft = looked?.drafts?.byPath.get(path);
@@ -806,16 +841,17 @@ export class StayHolds {
     const doc = this.ports.documentFor(path);
     if (doc !== null && this.ports.disconnected(doc)) {
       const renamedTo = this.pausedRenames.get(path);
-      const base = renamedTo !== undefined ? DRAFT_SAID.renamedWhileOffline(noteName(renamedTo)) : STAY_HELD.offline;
+      const base = renamedTo !== undefined ? DRAFT_SAID.renamedWhileOffline(lookedNoticeName(looked, renamedTo, [path, renamedTo])) : STAY_HELD.offline;
       return attachmentNote !== null ? `${base} ${attachmentNote}` : base;
     }
+    if (this.ports.nameHeld?.(path) === true) return STATUS_HELD_REASONS.needsNewName;
     const { data } = this.state;
     if (data.heldWhy?.[path] === "reopenedAfterDelete" && !looked?.files.has(path) && looked?.drafts?.byPath.has(path) === true) {
       return attachmentNote !== null ? `${STAY_HELD.reopenedAfterDelete} ${attachmentNote}` : STAY_HELD.reopenedAfterDelete;
     }
     const pendingTarget = !looked?.files.has(path) ? this.pendingRenameTargets.get(path) : undefined;
     if (pendingTarget !== undefined) {
-      const words = DRAFT_SAID.renamePendingTarget(noteName(pendingTarget.from), pendingTarget.paused);
+      const words = DRAFT_SAID.renamePendingTarget(lookedNoticeName(looked, pendingTarget.from, [pendingTarget.from, path]), pendingTarget.paused);
       return attachmentNote !== null ? `${words} ${attachmentNote}` : words;
     }
     const entry = looked?.files.get(path);

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { pinnedCheck, type Checkable } from "./logic";
-import type { PanelAction, StatusChipKey, StatusPinned } from "./types";
+import type { PanelAction, StatusChipKey, StatusPanelModel, StatusPinned } from "./types";
 
 export const OPENING_TIMEOUT_MS = 10_000;
 const NAV_ROW_ACTIONS = new Set<string>(["open", "review", "show-changes", "catch-up", "choose"]);
@@ -99,6 +99,23 @@ export function pinnedSubmitStep(pinned: StatusPinned | null, button: "submit" |
   };
 }
 
+export function initialSubmitStep(
+  start: StatusPanelModel["start"],
+  checked: readonly string[],
+  pinned: StatusPinned | null,
+  cardOnly: boolean,
+): SubmitStepState | null {
+  if (!start?.step) return null;
+  if (
+    start.step === "submit" &&
+    pinned &&
+    (cardOnly || (checked.length === 1 && checked[0] === pinned.id))
+  ) {
+    return pinnedSubmitStep(pinned, "submit");
+  }
+  return { ids: [...checked], documents: checked.length };
+}
+
 export function useControlledChipAndStep(input: {
   controlledChip: StatusChipKey | undefined;
   checkedRaw: ReadonlySet<string>;
@@ -133,7 +150,7 @@ export function useControlledChipAndStep(input: {
       const matchesPinned = id === pinned.id || (Boolean(step.fromPinned) && id === pinned.groupId);
       if (!matchesPinned) return false;
       if (pinnedCheck(pinned) === "submit") return true;
-      return Boolean(step.beforeLook) && (Boolean(pinned.leftOut) || pinned.state === "published");
+      return Boolean(step.beforeLook) && (Boolean(pinned.leftOut) || Boolean(pinned.remoteDeleted) || pinned.state === "published");
     });
     if (step.pendingGroup) {
       if (allVisible) setStep({ ids: step.ids, documents: step.documents, ...(step.groupName ? { groupName: step.groupName } : {}) });

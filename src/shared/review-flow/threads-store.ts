@@ -47,7 +47,15 @@ export interface NewThread {
   lineEnd: number | null;
   body: string;
   quotedText: string;
+  exactCopy?: number;
   block?: string;
+  key?: string;
+  again?: boolean;
+}
+
+export interface ReplySend {
+  key: string;
+  again: boolean;
 }
 
 export interface ThreadsIo {
@@ -83,7 +91,15 @@ export interface ThreadsStoreDeps {
   now?: () => number;
   settle?: SettleDeps;
   later?: (run: () => void, ms: number) => () => void;
+  failed?: (failure: { title: string; message: string }) => void;
 }
+
+const RESOLVE_ASKS_AGAIN = 3;
+const RESOLVE_ASK_AGAIN_MS = 3_000;
+
+const GITHUB_NOT_READY = "not_ready";
+
+const notReadyYet = (error: unknown): boolean => typeof error === "object" && error !== null && (error as { code?: unknown }).code === GITHUB_NOT_READY;
 
 interface SentReply {
   comment: ThreadComment;
@@ -139,6 +155,7 @@ export class ThreadsStore {
   private reads = 0;
   private applied = 0;
   private replySeq = 0;
+  private createSeq = 0;
   private readonly flights = new Map<string, Flight>();
 
   private reaction: EventReload | null = null;
@@ -401,16 +418,22 @@ export class ThreadsStore {
     placed?: (tempId: string) => void,
   ): Promise<AnchoredThreadView> => {
     const { block, ...input } = asked;
-    const tempId = `temp:${this.now()}`;
+    const tempId = `temp:${this.now()}:${++this.createSeq}`;
     placed?.(tempId);
     const hasLines = input.lineStart != null && input.lineEnd != null;
     const optimistic: AnchoredThreadView = {
       id: tempId,
       resolved: false,
       subjectType: hasLines ? "line" : "file",
-      reanchorStatus: hasLines ? "exact" : "outdated",
+      reanchorStatus: "exact",
       anchor: hasLines
-        ? { lineStart: input.lineStart!, lineEnd: input.lineEnd!, quotedText: block || input.quotedText, exactText: input.quotedText }
+        ? {
+            lineStart: input.lineStart!,
+            lineEnd: input.lineEnd!,
+            quotedText: block || input.quotedText,
+            exactText: input.quotedText,
+            ...(input.exactCopy !== undefined ? { exactCopy: input.exactCopy } : {}),
+          }
         : null,
       displayComments: [
         {
@@ -458,7 +481,7 @@ export class ThreadsStore {
     }
   };
 
-  reply = async (threadId: string, body: string): Promise<void> => {
+  reply = async (threadId: string, body: string, send?: ReplySend): Promise<void> => {
     const comment: ThreadComment = {
       id: `temp:${this.now()}:reply:${++this.replySeq}`,
       body,
@@ -466,6 +489,7 @@ export class ThreadsStore {
       createdAt: new Date(this.now()).toISOString(),
       isBot: false,
       pending: true,
+      ...(send ? { sendId: send.key } : {}),
     };
     const group = this.groupFor(this.current(threadId), body);
     const sent: SentReply = { comment };
@@ -477,7 +501,7 @@ export class ThreadsStore {
       if (group.out.size === 0) group.idleAt = this.now();
     };
     try {
-      const data = await this.write(threadId, "comments", { body });
+      const data = await this.write(threadId, "comments", { body, ...(send ? { sendId: send.key, again: send.again } : {}) });
       if (data.comment) {
         accountFor(group, data.comment);
         left();
@@ -586,15 +610,27 @@ export class ThreadsStore {
     flight.running = true;
     const run = (async (): Promise<boolean> => {
       try {
+        let asked: boolean | undefined;
+        let asksLeft = RESOLVE_ASKS_AGAIN;
         while (flight.dirty) {
           flight.dirty = false;
           const intent = flight.intent;
+          if (asked !== intent) {
+            asked = intent;
+            asksLeft = RESOLVE_ASKS_AGAIN;
+          }
           const since = this.began();
           let confirmed: AnchoredThreadView | undefined;
           try {
             confirmed = (await this.write(flight.id, "resolve", { resolved: intent })).thread;
-          } catch {
+          } catch (error) {
             if (flight.intent !== intent) continue;
+            if (notReadyYet(error) && asksLeft > 0) {
+              asksLeft -= 1;
+              await new Promise<void>((done) => this.later(done, RESOLVE_ASK_AGAIN_MS));
+              flight.dirty = true;
+              continue;
+            }
             this.forgetIntent(flight.id);
             if (!flight.dirty) {
               const reverted = flight.confirmed ?? { resolved: !intent, status: (!intent ? "resolved_current" : "open") as ThreadStatus };
@@ -606,6 +642,7 @@ export class ThreadsStore {
                     : thread,
                 );
               });
+              this.deps.failed?.({ title: intent ? COMMENT_WORDS.resolveFailedTitle : COMMENT_WORDS.reopenFailedTitle, message: failureWords(error) });
             }
             void this.reload();
             return false;

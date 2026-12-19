@@ -13,13 +13,24 @@ export interface OpenMenu {
 
 const ITEM_HEIGHT = 36;
 
+function isInlineEmbed(anchor: HTMLElement): boolean {
+  if (anchor.ownerDocument.documentElement?.dataset.inlineEmbed === "1") return true;
+  for (let node: HTMLElement | null = anchor; node !== null; node = node.parentElement) {
+    if (node.getAttribute("data-testid") === "embed-root") {
+      return node.getAttribute("data-mode") !== "fullscreen";
+    }
+  }
+  return false;
+}
+
 export function placeMenu(root: HTMLElement | null, anchor: HTMLElement, count: number, flush = false): Pick<OpenMenu, "right" | "top" | "bottom"> {
   const box = root ? root.getBoundingClientRect() : { left: 0, top: 0, right: 0, width: 0, height: 4000 };
   const rect = anchor.getBoundingClientRect();
   const right = flush ? 8 : Math.max(4, box.width - (rect.right - box.left));
   const below = rect.bottom - box.top + 2;
+  const inlineEmbed = isInlineEmbed(anchor);
   const view = anchor.ownerDocument.defaultView?.innerHeight ?? box.top + box.height;
-  if (rect.bottom + 2 + count * ITEM_HEIGHT + 8 > view && rect.top > count * ITEM_HEIGHT) return { right, bottom: box.height - (rect.top - box.top) + 2 };
+  if (!inlineEmbed && rect.bottom + 2 + count * ITEM_HEIGHT + 8 > view && rect.top > count * ITEM_HEIGHT) return { right, bottom: box.height - (rect.top - box.top) + 2 };
   return { right, top: below };
 }
 

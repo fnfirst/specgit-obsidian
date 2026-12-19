@@ -68,7 +68,7 @@ If your vault isn't on GitHub yet, choose **Put this vault on GitHub** from the 
 2. Open **Settings → specgit** and select **Sign in**. Your browser opens specgit to confirm with GitHub and returns you to Obsidian.
 3. Select **Choose repository** to pick an existing GitHub repository and confirm the matching vault folder, or select **Put this vault on GitHub** to create a new one. Notes outside the linked folder are never touched.
 4. If the repository has notes missing from your vault, select **Copy them in** (existing files are never overwritten).
-5. Open a note and select **Connect Live** in the specgit panel (open it from the ribbon icon or the **Open specgit** command).
+5. Open a note and select **Connect Live** in the specgit panel (open it from the ribbon icon or the **Open specgit panel** command).
 
 To try specgit in a browser without an account first, open the playgrounds at [specgit.com/try](https://specgit.com/try) (Markdown editor) or [specgit.com/try/canvas](https://specgit.com/try/canvas) (Canvas board). You can also swap `github.com` for `specgit.com` in a GitHub file URL (`specgit.com/<owner>/<repo>/blob/...`) to open a Markdown note, Canvas board, or Bases file in specgit.
 

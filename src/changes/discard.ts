@@ -24,6 +24,7 @@ export interface DiscardHost {
   inReviewOfSomeoneElse(row: ChangeRow): boolean;
   closeReviews(rows: readonly ChangeRow[], step?: string, expectPr?: number | null): Promise<{ closed: ChangeRow[]; failed: { row: ChangeRow; result: Extract<StepResult, { ok: false }> } | null }>;
   suppressLocalDelete?<T>(path: string, run: () => Promise<T>, trashed: (result: T) => boolean): Promise<T>;
+  stayOn?(): boolean;
 }
 
 type Plan = Doing | { kind: "skip"; row: ChangeRow; why: SkipReason };
@@ -76,7 +77,7 @@ export class Discard {
 
   constructor(private readonly host: DiscardHost) {}
 
-  async run(asked: readonly ChangeRow[]): Promise<void> {
+  async run(asked: readonly ChangeRow[], options?: { excludedOpen?: boolean }): Promise<void> {
     const { deps, model } = this.host;
     const files = discardFiles(asked);
     const paths = files.map((file) => file.change.path);
@@ -89,7 +90,7 @@ export class Discard {
     const plans = await Promise.all(rows.map((row) => this.plan(row)));
     const left: LeftAlone[] = plans.flatMap((plan) => (plan.kind === "skip" ? [{ name: withName(plan), why: plan.why }] : []));
     const todo = plans.filter((plan): plan is Doing => plan.kind !== "skip");
-    const world: DiscardWorld = { deletesForGood: deps.deletesForGood() };
+    const world: DiscardWorld = { deletesForGood: deps.deletesForGood(), stayConnected: this.host.stayOn?.() !== false };
     if (todo.length === 0) return this.say(this.result(left), world);
     const place = model.placeNow();
     const todoPaths = todo.map((plan) => plan.row.change.path);
@@ -99,7 +100,7 @@ export class Discard {
       () =>
         deps.dialogs.confirm({
           title: discardTitle(todo.length, noteName(todo[0]!.row.change.path)),
-          ...discardAsk(this.count(todo), world, left),
+          ...discardAsk(this.count(todo), world, left, options?.excludedOpen),
           confirmLabel: DISCARD.confirm,
           destructive: true,
         }),
@@ -120,12 +121,18 @@ export class Discard {
     return { restored: 0, trashed: 0, broughtBack: 0, reviewsClosed: 0, skipped: [...skipped] };
   }
 
+  private isLockedDeleted(path: string): boolean {
+    const { deps } = this.host;
+    return deps.isRemoteDeleted?.(path) === true || (deps.phaseOf(path) === "locked" && deps.statusOf?.(path)?.why === "deleted");
+  }
+
   private async allowed(path: string): Promise<SkipReason | null> {
     const { deps } = this.host;
     const phase = deps.phaseOf(path);
     if (phase === "joining") return "connecting";
-    if (phase === "blocked" || phase === "locked") return "stuck";
-    return (await deps.vault.hasUnsavedText(path)) ? "held" : null;
+    const lockedDeleted = this.isLockedDeleted(path);
+    if (phase === "blocked" || (phase === "locked" && !lockedDeleted)) return "stuck";
+    return !lockedDeleted && (await deps.vault.hasUnsavedText(path)) ? "held" : null;
   }
 
   private collidesCase(target: string, excludeFrom?: string): boolean {
@@ -142,7 +149,8 @@ export class Discard {
     if (!original) return { kind: "skip", row, why: "unmapped" };
     if (row.unread) return { kind: "skip", row, why: "unchecked" };
     if (this.host.inReviewOfSomeoneElse(row)) return { kind: "skip", row, why: "theirs" };
-    const roomed = isRoomed(deps, change.path);
+    const lockedDeleted = this.isLockedDeleted(change.path);
+    const roomed = lockedDeleted ? false : isRoomed(deps, change.path);
     if (roomed && row.theirs) return { kind: "skip", row, why: "theirs" };
     if (roomed && this.host.model.offline()) return { kind: "skip", row, why: "unreachable" };
     if (change.kind === "deleted") {
@@ -153,6 +161,9 @@ export class Discard {
     if (why !== null) return { kind: "skip", row, why };
     const mine = await deps.readText(change.path);
     if (mine === null) return { kind: "skip", row, why: "gone" };
+    if (lockedDeleted) {
+      return { kind: "trash", row, original, mine, roomed: false };
+    }
     switch (change.kind) {
       case "new":
         return { kind: "trash", row, original, mine, roomed };
@@ -258,6 +269,7 @@ export class Discard {
         if (task.kind === "trash" || task.kind === "rename") {
           model.settledDelete(path);
           model.clearLocallyDeleted(path);
+          this.host.deps.clearRemoteDeleted?.(path);
         }
         this.forget(path);
         void model.refresh({ fresh: true });
@@ -302,8 +314,9 @@ export class Discard {
       const why = await this.allowed(change.path);
       if (why !== null) return why;
     }
-    const roomed = plan.roomed || isRoomed(deps, change.path);
-    let own: number | null = row.entry?.prNumber ?? null;
+    const lockedDeleted = this.isLockedDeleted(change.path);
+    const roomed = lockedDeleted ? false : plan.roomed || isRoomed(deps, change.path);
+    let own: number | null = lockedDeleted ? null : (row.entry?.prNumber ?? null);
     if (own !== null && own > 0) {
       const checked = await this.checkOwn(row);
       if (typeof checked === "string") return checked;
@@ -335,7 +348,10 @@ export class Discard {
       if (own !== null) {
         const { failed } = await this.host.closeReviews([row], undefined, own > 0 ? own : undefined);
         if (!failed) {
-          if (plan.kind === "trash" || plan.kind === "rename") this.host.model.settledDelete(change.path);
+          if (plan.kind === "trash" || plan.kind === "rename") {
+            this.host.model.settledDelete(change.path);
+            this.host.deps.clearRemoteDeleted?.(change.path);
+          }
           this.forget(change.path);
           result.reviewsClosed++;
           return null;
@@ -428,6 +444,7 @@ export class Discard {
         result.trashed++;
         if (!keepUntilClosed) {
           this.host.model.settledDelete(change.path);
+          this.host.deps.clearRemoteDeleted?.(change.path);
           this.forget(change.path);
         }
         return { skip: null };
@@ -445,6 +462,7 @@ export class Discard {
         if (moved !== "renamed") return { skip: moved === "exists" ? "exists" : moved === "gone" ? "gone" : "failed" };
         if (!keepUntilClosed) {
           this.host.model.settledDelete(change.path);
+          this.host.deps.clearRemoteDeleted?.(change.path);
           this.forget(change.path);
         }
         const rewritten = await this.rewrite(back, plan.mine, github!.text);

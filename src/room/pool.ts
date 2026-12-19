@@ -253,6 +253,29 @@ export class RoomPool {
     for (const [key, entry] of [...this.entries]) this.replace(key, entry, entry.room);
   }
 
+  dropRepo(repo: string): void {
+    for (const [key, entry] of [...this.entries]) {
+      if (entry.room.ref.repo !== repo) continue;
+      if (entry.closing !== null) window.clearTimeout(entry.closing);
+      this.entries.delete(key);
+      entry.room.destroy();
+      this.closed(entry.room.ref);
+    }
+    for (const old of [...this.retired]) {
+      if (old.room.ref.repo !== repo) continue;
+      if (old.closing !== null) window.clearTimeout(old.closing);
+      this.retired.delete(old);
+      old.room.destroy();
+    }
+    for (const key of [...this.retiredPaths.keys()]) {
+      if (key.startsWith(`${repo}\0`)) this.retiredPaths.delete(key);
+    }
+    for (const key of [...this.keptPaths.keys()]) {
+      if (key.startsWith(`${repo}\0`)) this.keptPaths.delete(key);
+    }
+    this.notifyRooms();
+  }
+
   retryFailed(gap = RETRY_AFTER_MS): void {
     const now = this.now();
     for (const [key, entry] of [...this.entries]) {
@@ -262,7 +285,7 @@ export class RoomPool {
         this.replace(key, entry, entry.room);
         continue;
       }
-      if (entry.room.state === "joining") {
+      if (entry.room.state === "joining" || (entry.room.state === "ready" && !entry.room.bridgeHere)) {
         entry.lastTried = now;
         entry.room.nudgeBridge(gap === 0);
         continue;

@@ -73,6 +73,7 @@ export function buildPlanInput(env: PlanEnv, looked: Looked, use: PlanUse): Outb
         allowsOutbound(ports, row.change.path) &&
         !env.isLiveDeleted(row.change.path) &&
         !ports.disconnected(row.doc) &&
+        ports.nameHeld?.(row.change.path) !== true &&
         ports.isMoving?.(row.change.path) !== true &&
         (row.change.from === undefined || ports.isMoving?.(row.change.from) !== true) &&
         !isBlankLocalNew(row.change.path, entry) &&

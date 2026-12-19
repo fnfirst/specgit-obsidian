@@ -1,6 +1,6 @@
 import { sameLogin } from "./people";
-import type { InFlightMergeableState, PrInfo, PrMergeableState } from "./pr-info";
-import { describePublishBlock, type PublishBlock } from "./publish-policy";
+import type { InFlightMergeableState, PrInfo, PrMergeableState, PrReviewPolicy, PrReviewer } from "./pr-info";
+import { changesRequestedReviewersOf, describePublishBlock, type PublishBlock } from "./publish-policy";
 
 export const REVIEW_STAGES = ["conflicts", "in_progress", "waiting", "auto_publish", "in_review"] as const;
 export type ReviewStage = (typeof REVIEW_STAGES)[number];
@@ -34,6 +34,8 @@ export interface ChangeSetEntry {
   next: "submit" | "publish" | null;
   existsOnBase: boolean;
   requestedReviewers: string[];
+  reviewPolicy?: PrReviewPolicy | null;
+  reviewers?: PrReviewer[];
   openComments: number;
   group?: GroupRef;
   ownerUnknown?: true;
@@ -74,6 +76,8 @@ export interface ChangeSetCardStatus {
       authorLogin: string | null;
       autoMergeEnabled: boolean;
       requestedReviewers?: string[];
+      reviewPolicy?: PrReviewPolicy | null;
+      reviewers?: PrReviewer[];
     } | null;
     openThreads: number;
   } | null;
@@ -105,6 +109,8 @@ export function buildChangeSet(boardPath: string, boardPr: PrInfo | null, status
       next: nextStep(pr.isDraft, stage),
       existsOnBase: card.state !== "draft_only",
       requestedReviewers: pr.requestedReviewers ?? [],
+      ...(pr.reviewPolicy !== undefined ? { reviewPolicy: pr.reviewPolicy } : {}),
+      ...(pr.reviewers ? { reviewers: pr.reviewers } : {}),
       openComments: card.review?.openThreads ?? 0,
     });
   }
@@ -123,6 +129,8 @@ export function buildChangeSet(boardPath: string, boardPr: PrInfo | null, status
       next: nextStep(boardPr.isDraft, stage),
       existsOnBase: status?.boardOnBase ?? true,
       requestedReviewers: boardPr.requestedReviewers ?? [],
+      ...(boardPr.reviewPolicy !== undefined ? { reviewPolicy: boardPr.reviewPolicy } : {}),
+      ...(boardPr.reviewers ? { reviewers: boardPr.reviewers } : {}),
       openComments: boardComments,
     });
   }
@@ -140,16 +148,28 @@ export function viewerRequestedOn(requestedReviewers: readonly string[] | undefi
 }
 
 export function waitsOnViewer(
-  e: { stage: ReviewStage; authorLogin: string | null; block: PublishBlock | null; requestedReviewers?: readonly string[] },
+  e: {
+    stage: ReviewStage;
+    authorLogin: string | null;
+    block: PublishBlock | null;
+    requestedReviewers?: readonly string[];
+    changesRequestedBy?: readonly string[];
+    reviewPolicy?: PrReviewPolicy | null;
+    reviewers?: readonly PrReviewer[];
+  },
   viewerLogin: string,
 ): boolean {
-  if (e.stage !== "waiting" && e.stage !== "auto_publish") return false;
   if (e.authorLogin === null || sameLogin(e.authorLogin, viewerLogin)) return false;
+  const requesters = e.changesRequestedBy ?? changesRequestedReviewersOf(e).map((one) => one.login);
+  if (requesters.some((r) => sameLogin(r, viewerLogin))) {
+    return e.stage !== "conflicts" && e.stage !== "in_progress";
+  }
+  if (e.stage !== "waiting" && e.stage !== "auto_publish") return false;
   if (e.requestedReviewers && e.requestedReviewers.length > 0) {
     if (!viewerRequestedOn(e.requestedReviewers, viewerLogin)) return false;
     return e.block === null || e.block.kind === "reviews" || e.block.kind === "changes_requested";
   }
-  if (e.block?.kind === "changes_requested") return false;
+  if (e.block?.kind === "changes_requested" || requesters.length > 0) return false;
   return e.block === null || e.block.kind === "reviews";
 }
 
@@ -218,4 +238,47 @@ export function countStages(stages: readonly ReviewStage[]): string {
     .filter(([, n]) => n > 0)
     .map(([s, n]) => `${n} ${STAGE_LABEL[s].toLowerCase()}`)
     .join(" · ");
+}
+
+function joinNatural(parts: readonly string[]): string {
+  if (parts.length <= 1) return parts[0] ?? "";
+  if (parts.length === 2) return `${parts[0]} and ${parts[1]}`;
+  return `${parts.slice(0, -1).join(", ")}, and ${parts[parts.length - 1]}`;
+}
+
+function stagePhrase(stage: ReviewStage, n: number): string {
+  switch (stage) {
+    case "conflicts":
+      return `${n} with conflicts`;
+    case "in_progress":
+      return `${n} ${n === 1 ? "draft" : "drafts"}`;
+    case "waiting":
+      return `${n} waiting on review`;
+    case "auto_publish":
+      return `${n} publishing when approved`;
+    case "in_review":
+      return `${n} in review`;
+  }
+}
+
+export function changeSetSummary(set: ChangeSet, container: "board" | "base" = "board"): string | null {
+  const { entries } = set;
+  if (entries.length === 0) return null;
+  const notes = entries.filter((e) => e.kind === "note").length;
+  const board = entries.some((e) => e.kind === "board");
+  const counted = `${notes} ${notes === 1 ? "note" : "notes"}`;
+  const subject = board
+    ? notes > 0
+      ? `This ${container} and ${counted}`
+      : `This ${container}`
+    : `${counted} on this ${container}`;
+  const verb = !board && notes === 1 ? "has" : board && notes === 0 ? "has" : "have";
+  if (entries.length > 1 && entries.every((e) => e.stage === "in_progress")) {
+    return `${subject} ${verb} drafts in progress.`;
+  }
+  const stages = entries.map((e) => e.stage);
+  const parts = REVIEW_STAGES.map((s) => [s, stages.filter((stage) => stage === s).length] as const)
+    .filter(([, n]) => n > 0)
+    .map(([s, n]) => stagePhrase(s, n));
+  return `${subject} ${verb} unpublished changes: ${joinNatural(parts)}.`;
 }

@@ -7,6 +7,7 @@ import { withHandleModalConfirm } from "../status/op-wiring";
 import { CATCH_UP_HERE } from "../review/words";
 import { chooseBlockedWords } from "../stay/settle-choice";
 import type { Dialogs, FlowDeps } from "./flow-deps";
+import { gitBlobShaOfText, hashAlgorithmOfOid } from "./blob-sha";
 import { failure, UNREADABLE, type Sent } from "./flow-helpers";
 import { matchedBase } from "./merge-base";
 import { lineMergeConflicts, mergedWith } from "./note-merge";
@@ -104,7 +105,7 @@ export class CatchUpFlows {
         return false;
       }
       this.host.model.resolved(row.change.path, { ...(sent.commit === undefined ? {} : { head: sent.commit }), ...(sent.expectMain === null ? {} : { mainBlob: sent.expectMain }) });
-      this.deps.conflictResolved?.(row.change.path, sent.commit);
+      this.deps.conflictResolved?.(row.change.path, sent.commit, { clear: true });
       const said = sent.inVault === false ? CATCH_UP_HERE.doneInReview : CATCH_UP_HERE.done;
       this.deps.dialogs.toast(said.title, said.description);
       return true;
@@ -125,7 +126,7 @@ export class CatchUpFlows {
       return false;
     }
     this.host.model.offerChoice(row.change.path, null);
-    this.deps.conflictResolved?.(row.change.path);
+    this.deps.conflictResolved?.(row.change.path, undefined, { clear: true });
     this.deps.dialogs.toast(CATCH_UP_HERE.done.title, CATCH_UP_HERE.done.description);
     return true;
   }
@@ -175,9 +176,13 @@ export class CatchUpFlows {
 
   private async land(row: ChangeRow, mainBlob: string, mine: string, merged: { text: string; summary: string; commit?: string }, options: CatchUpAsked): Promise<boolean> {
     const live = this.deps.phaseOf(row.change.path) === "live";
+    const algo = hashAlgorithmOfOid(mainBlob);
+    const resolvedSha = gitBlobShaOfText(merged.text, algo);
     let took: boolean;
+    let preSha: string | undefined;
     if (live) {
       const now = await this.deps.readText(row.change.path);
+      if (now !== null) preSha = gitBlobShaOfText(stripBom(toLf(now)), algo);
       if (now !== null && stripBom(toLf(now)) === stripBom(toLf(merged.text))) {
         await this.host.memory.remember(row.change.path, merged.text, undefined, now, merged.commit);
       }
@@ -185,9 +190,10 @@ export class CatchUpFlows {
       took = true;
     } else {
       took = await this.host.memory.writeAndRemember(row.change.path, mine, merged.text, merged.text, mainBlob, undefined, merged.commit);
+      preSha = resolvedSha;
     }
     this.host.model.resolved(row.change.path, { ...(merged.commit === undefined ? {} : { head: merged.commit }), mainBlob });
-    if (took) this.deps.conflictResolved?.(row.change.path, merged.commit);
+    if (took) this.deps.conflictResolved?.(row.change.path, merged.commit, { mainBlob, resolvedSha, ...(preSha !== undefined ? { preSha } : {}), resolvedText: merged.text });
     options.landed?.(took);
     if (!options.quiet) {
       const said = took ? CATCH_UP_HERE.done : CATCH_UP_HERE.doneInReview;

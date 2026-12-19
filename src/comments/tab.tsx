@@ -6,7 +6,7 @@ import { Face } from "../people/face";
 import { keepAboveKeyboard } from "../phone/above-keyboard";
 import { OFFLINE_WHY } from "../review/words";
 import { plainQuote } from "../shared/anchoring/anchor";
-import { ACCESS_LOST_WORDS } from "../shared/review-flow";
+import { ACCESS_LOST_WORDS, STATUS_PILL_WORDS } from "../shared/review-flow";
 import {
   agentPrefixShown,
   anchorWords,
@@ -115,7 +115,7 @@ function NoteThreads({ env, note }: { env: CommentsTabEnv; note: NoteComments })
         </div>
         {offline && <p class="specgit-hint" role="status" data-testid="comments-off">{why}</p>}
         <div class="specgit-thread-list" ref={listRef}>
-          <Card key={opened.id} env={env} note={note} thread={opened} filter={filter} selected={ui.selectedId === opened.id} applying={ui.applyingId === opened.id} offline={offline} revisions={revisions} compact={false} screen />
+          <Card key={opened.id} env={env} note={note} thread={opened} filter={filter} selected={ui.selectedId === opened.id} applying={ui.applyingId === opened.id} waiting={ui.waitingIds.includes(opened.id)} offline={offline} revisions={revisions} compact={false} screen />
         </div>
       </div>
     );
@@ -161,8 +161,6 @@ function NoteThreads({ env, note }: { env: CommentsTabEnv; note: NoteComments })
             note={note}
             quote={ui.draft.quote}
             body={ui.draftBody}
-            posting={ui.posting}
-            waiting={ui.waiting}
             offline={offline}
             focusRequests={ui.focusRequests}
             onEditorSelection={env.onEditorSelection}
@@ -175,7 +173,7 @@ function NoteThreads({ env, note }: { env: CommentsTabEnv; note: NoteComments })
           <section key={group.key} data-group={group.key}>
             {group.label && <h3 class="specgit-group-heading">{group.label}</h3>}
             {group.threads.map((thread) => (
-              <Card key={thread.id} env={env} note={note} thread={thread} filter={filter} selected={ui.selectedId === thread.id} applying={ui.applyingId === thread.id} offline={offline} revisions={revisions} compact={env.phone} screen={false} />
+              <Card key={thread.id} env={env} note={note} thread={thread} filter={filter} selected={ui.selectedId === thread.id} applying={ui.applyingId === thread.id} waiting={ui.waitingIds.includes(thread.id)} offline={offline} revisions={revisions} compact={env.phone} screen={false} />
             ))}
           </section>
         ))}
@@ -194,6 +192,7 @@ function AgentSuggestionsSection({ env, note, suggestions }: { env: CommentsTabE
           <div class="specgit-comment-head">
             <span class="specgit-comment-author">{item.agentName}</span>
             <span class="specgit-chip">{PLUGIN_COMMENT_WORDS.agentTag}</span>
+            {note.suggestionOutOfDate(item.id) && <span class="specgit-chip is-warning">{STATUS_PILL_WORDS["out-of-date"]}</span>}
             {item.onBehalfOf && <span class="specgit-comment-when">{PLUGIN_COMMENT_WORDS.onBehalfOf(item.onBehalfOf)}</span>}
           </div>
           {item.summary && <p class="specgit-agent-summary">{item.summary}</p>}
@@ -215,7 +214,7 @@ function AgentSuggestionsSection({ env, note, suggestions }: { env: CommentsTabE
 }
 
 function EmptyList({ env, note, filter, threadsExist }: { env: CommentsTabEnv; note: NoteComments; filter: ThreadFilter; threadsExist: boolean }) {
-  const view = emptyListView(filter, true, threadsExist);
+  const view = emptyListView(filter, true, threadsExist, "note");
   const showAll = (
     <button type="button" class="specgit-button" onClick={() => note.store.setFilter("all")}>
       {COMMENT_WORDS.showAll}
@@ -272,8 +271,6 @@ function Composer({
   note,
   quote,
   body,
-  posting,
-  waiting,
   offline,
   focusRequests,
   onEditorSelection,
@@ -281,8 +278,6 @@ function Composer({
   note: NoteComments;
   quote: string;
   body: string;
-  posting: boolean;
-  waiting: boolean;
   offline: boolean;
   focusRequests: number;
   onEditorSelection: CommentsTabEnv["onEditorSelection"];
@@ -328,7 +323,6 @@ function Composer({
         rows={3}
         value={body}
         placeholder={COMMENT_WORDS.composerPlaceholder}
-        disabled={posting}
         onInput={(event) => note.setDraftBody((event.target as HTMLTextAreaElement).value)}
         onFocus={(event) => {
           releaseKeyboard.current = keepAboveKeyboard(event.currentTarget, {
@@ -340,8 +334,8 @@ function Composer({
         <button type="button" class="specgit-button" onClick={() => note.cancelDraft()}>
           {COMMENT_WORDS.cancel}
         </button>
-        <button type="button" class="specgit-button is-primary" data-send disabled={!canPost(body, posting, offline)} onClick={send}>
-          {waiting ? COMMENT_WORDS.waitingForSave : posting ? COMMENT_WORDS.posting : COMMENT_WORDS.comment}
+        <button type="button" class="specgit-button is-primary" data-send disabled={!canPost(body, false, offline)} onClick={send}>
+          {COMMENT_WORDS.comment}
         </button>
       </div>
     </div>
@@ -355,13 +349,14 @@ interface CardProps {
   filter: ThreadFilter;
   selected: boolean;
   applying: boolean;
+  waiting: boolean;
   offline: boolean;
   revisions: readonly RevisionView[];
   compact: boolean;
   screen: boolean;
 }
 
-function Card({ env, note, thread, filter, selected, applying, offline, revisions, compact, screen }: CardProps) {
+function Card({ env, note, thread, filter, selected, applying, waiting, offline, revisions, compact, screen }: CardProps) {
   const [reply, setReply] = useState(() => note.replyDraft(thread.id));
   const [replying, setReplying] = useState(false);
   const [confirming, setConfirming] = useState<null | "resolve" | "reopen">(null);
@@ -411,7 +406,7 @@ function Card({ env, note, thread, filter, selected, applying, offline, revision
     note.clearReplyDraft(thread.id);
     setReplying(true);
     try {
-      await note.store.reply(thread.id, body);
+      await note.postReply(thread.id, body);
     } catch (error) {
       setReply(body);
       note.setReplyDraft(thread.id, body);
@@ -448,6 +443,24 @@ function Card({ env, note, thread, filter, selected, applying, offline, revision
         >
           {PLUGIN_COMMENT_WORDS.showInNote}
         </button>
+      )}
+      {waiting && (
+        <div class="specgit-thread-note specgit-waiting">
+          <span role="status" data-testid="waiting-for-save">
+            {COMMENT_WORDS.waitingForSave}
+          </span>
+          <button
+            type="button"
+            class="specgit-button is-link"
+            data-testid="cancel-waiting"
+            onClick={(event) => {
+              event.stopPropagation();
+              note.cancelWaiting(thread.id);
+            }}
+          >
+            {COMMENT_WORDS.cancel}
+          </button>
+        </div>
       )}
       {thread.reopenedEarlier && <p class="specgit-thread-note">{COMMENT_WORDS.reopenedEarlierNote}</p>}
 

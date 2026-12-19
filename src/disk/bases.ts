@@ -9,6 +9,7 @@ export interface LocalState {
 export interface Base {
   room: string | null;
   doc?: string;
+  repo?: string;
   text: string;
   hash: string;
   eol: Eol;
@@ -39,11 +40,23 @@ const isObject = (value: unknown): value is Record<string, unknown> => typeof va
 
 function readRecord(value: unknown, path: string): Base | null {
   if (!isObject(value) || value.path !== path) return null;
-  const { room, text, hash, eol, lineage, at, doc } = value;
+  const { room, text, hash, eol, lineage, at, doc, repo } = value;
   if ((room !== null && typeof room !== "string") || typeof text !== "string" || typeof hash !== "string" || typeof at !== "number") return null;
   if ((eol !== "lf" && eol !== "crlf") || !Array.isArray(lineage) || !lineage.every((client) => typeof client === "number")) return null;
   if (room === null ? typeof doc !== "string" : doc !== undefined) return null;
-  return hashText(text) === hash ? { room, ...(typeof doc === "string" ? { doc } : {}), text, hash, eol, lineage, at } : null;
+  if (repo !== undefined && typeof repo !== "string") return null;
+  return hashText(text) === hash
+    ? { room, ...(typeof doc === "string" ? { doc } : {}), ...(typeof repo === "string" ? { repo } : {}), text, hash, eol, lineage, at }
+    : null;
+}
+
+export function baseBelongsToRepo(base: Pick<Base, "doc" | "repo">, repo: string): boolean {
+  if (typeof base.doc === "string") {
+    const split = base.doc.indexOf("\0");
+    if (split > 0) return base.doc.slice(0, split) === repo;
+  }
+  if (typeof base.repo === "string") return base.repo === repo;
+  return true;
 }
 
 export class BaseStore {
@@ -89,10 +102,11 @@ export class BaseStore {
     return { status: "unreadable" };
   }
 
-  write(path: string, base: Pick<Base, "room" | "doc" | "text" | "eol" | "lineage">): void {
+  write(path: string, base: Pick<Base, "room" | "doc" | "repo" | "text" | "eol" | "lineage">): void {
     this.pendingForgets.delete(path);
     if (base.text.length > this.limits.note) return this.forget(path);
-    const record = { path, ...base, hash: hashText(base.text), at: this.now() };
+    const { repo, ...rest } = base;
+    const record = { path, ...rest, ...(typeof repo === "string" ? { repo } : {}), hash: hashText(base.text), at: this.now() };
     const entries = this.entries().filter((entry) => entry.path !== path);
     entries.push({ path, size: base.text.length, ...(base.room === null ? { git: true as const } : {}) });
     const total = (): number => entries.reduce((sum, entry) => sum + entry.size, 0);

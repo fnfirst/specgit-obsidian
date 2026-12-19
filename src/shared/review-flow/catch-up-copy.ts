@@ -13,6 +13,8 @@ export const CATCH_UP = {
   choose: "Choose what to keep…",
   inSpecgit: "Resolve in specgit",
   checking: "Checking the published version…",
+  unread: "Couldn't read the published version.",
+  elsewhere: "The published version hasn't changed this file since your review began, but it conflicts with your review in another file.",
   moreLines: (n: number) => `and ${n} more`,
   line: (line: ChangeLine): string => {
     switch (line.kind) {
@@ -39,6 +41,7 @@ export const CATCH_UP = {
     confirmLabel: "Catch up",
   },
   notShown: { title: "Caught up, but this page didn't update", description: "Reload this page to see the published changes." },
+  noAnswer: { title: "Catch up is taking too long", description: "It may still go through. Your edits are safe. Reload this page to see where it stands." },
   failed: "Couldn't catch up with the published version",
   failedBody: "Please try again in a moment.",
 } as const;

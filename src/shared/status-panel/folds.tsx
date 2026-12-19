@@ -15,6 +15,10 @@ export const foldOpenId = (fold: StatusFold["id"]): string => `fold:${fold}`;
 export function FoldRow({ fold, ctx }: { fold: StatusFold; ctx: Ctx }) {
   const words = FOLD_WORDS[fold.id];
   const [open, setOpen] = useState(ctx.openGroups.has(foldOpenId(fold.id)));
+  const toggleOpen = () => {
+    ctx.setGroupOpen(foldOpenId(fold.id), !open);
+    setOpen(!open);
+  };
   const [all, setAll] = useState(false);
   const heading = statusFoldRow(words.label, fold.count);
   const items = fold.items && fold.items.length > 0 ? fold.items : null;
@@ -41,7 +45,7 @@ export function FoldRow({ fold, ctx }: { fold: StatusFold; ctx: Ctx }) {
     <div>
       <div className="sp-fold-line">
         {items ? (
-          <button type="button" className={cx("sp-twisty", open && "sp-twisty-open")} aria-expanded={open} aria-controls={listId} aria-label={heading} onClick={() => setOpen(!open)}>
+          <button type="button" className={cx("sp-twisty", open && "sp-twisty-open")} aria-expanded={open} aria-controls={listId} aria-label={heading} onClick={toggleOpen}>
             <ChevronIcon />
           </button>
         ) : null}

@@ -218,6 +218,45 @@ export function pruneLiveDeleted(liveDeleted: Map<string, number>, now: number, 
   for (const [path, at] of [...liveDeleted]) if (now - at >= ttlMs) liveDeleted.delete(path);
 }
 
+export function syncForeignOriginHolds(looked: Looked, data: StayData, login: string, onHold?: () => void): boolean {
+  const known = new Set(data.foreignOrigins ?? []);
+  let changed = false;
+  if (looked.foreign) {
+    for (const path of looked.foreign) {
+      if (!known.has(path)) {
+        known.add(path);
+        changed = true;
+      }
+    }
+  }
+  for (const path of [...known]) {
+    if (looked.repo.has(path) || hasOwnOrAgreedDraft(looked.files.get(path), looked.drafts?.byPath.get(path), login)) {
+      known.delete(path);
+      changed = true;
+    }
+  }
+  if (changed) {
+    if (known.size === 0) delete data.foreignOrigins;
+    else data.foreignOrigins = [...known];
+  }
+  let addedHold = false;
+  if (data.baseline !== null && known.size > 0) {
+    const baseline = new Set(data.baseline);
+    for (const row of looked.rows) {
+      if (row.change.kind !== "new" || !known.has(row.change.path)) continue;
+      if (hasOwnOrAgreedDraft(looked.files.get(row.change.path), looked.drafts?.byPath.get(row.change.path), login)) continue;
+      const key = changeKey(row.change);
+      if (!baseline.has(key) && !data.committed.includes(key) && !data.held.includes(key)) {
+        data.baseline.push(key);
+        baseline.add(key);
+        addedHold = true;
+      }
+    }
+  }
+  if (addedHold) onHold?.();
+  return addedHold;
+}
+
 export async function runFirstLookBaseline(input: {
   looked: Looked;
   generation: number;

@@ -8,7 +8,7 @@ import type { OnboardState } from "../onboard/flow";
 import { ChooseRepository, CopyInProgress, OnboardProgress, type OnboardActions, Welcome } from "./states";
 import { StayControl } from "./stay-control";
 import { cameInWords } from "../disk/regions";
-import { CHANGED_IN_BOTH_WORD, isNotLive, type NoteWord, phaseOf, statusTip, wordFor } from "../status";
+import { CHANGED_IN_BOTH_WORD, isNotLive, type NoteWord, phaseOf, statusTip, UPDATE_WAITING, wordFor } from "../status";
 import { FILE_WORDS, outsideFolderWords } from "../pick/words";
 import { type PanelModel, type PanelState, REMOTE_DELETED_STATUS, type TabId } from "./model";
 import type { NoteHint } from "./note-hint";
@@ -139,12 +139,12 @@ function RateLimitBanner({ notice, coldStart }: { notice: RateLimitNotice; coldS
     return () => window.clearInterval(timer);
   }, [notice.until, notice.retryAfterMs, notice.by, notice.checkedAt]);
   return (
-    <>
-      <p class="specgit-said" role="status" data-testid="rate-limit-banner">
+    <div class="specgit-said">
+      <span role="status" data-testid="rate-limit-banner">
         {rateLimitWords(notice, now)}
-      </p>
+      </span>
       {coldStart && notice.tryAgain && (
-        <div class="specgit-said-actions">
+        <span class="specgit-said-actions">
           <button
             type="button"
             class="specgit-button"
@@ -156,15 +156,15 @@ function RateLimitBanner({ notice, coldStart }: { notice: RateLimitNotice; coldS
           >
             Try again
           </button>
-        </div>
+        </span>
       )}
-    </>
+    </div>
   );
 }
 
 export function Panel({ model, actions, badges = NO_BADGES, comments }: { model: PanelModel; actions: PanelActions; badges?: TabBadges; comments: PanelComments }) {
   const state = useModel(model);
-  const { note, cameIn } = state;
+  const { note, cameIn, cameInSaid } = state;
   const tab = useWatch(model.subscribe, model.tab);
   const ids = useId();
   const open = useWatch(comments.env.hub.subscribe, () => comments.env.hub.openCount(note?.path ?? null));
@@ -181,7 +181,7 @@ export function Panel({ model, actions, badges = NO_BADGES, comments }: { model:
   useEffect(() => {
     hint?.observe(state);
   }, [hint, state]);
-  if (!state.signedIn || !state.mapped) {
+  if (!state.signedIn || !state.mapped || Boolean(state.copyingIn)) {
     return (
       <div class="specgit-panel">
         <Top repo={state.signedIn ? (state.copyingIn?.repo || state.repo) : ""}>{note && <p class="specgit-state-note" title={note.name}>{note.name}</p>}</Top>
@@ -207,12 +207,12 @@ export function Panel({ model, actions, badges = NO_BADGES, comments }: { model:
     <div class={`specgit-panel${onPhoneComments && typingNow ? " is-typing" : ""}`}>
       <Header state={state} actions={actions} cardShowsPeople={tab === "status" && statusTab != null} stayBlocked={stayBlocked} folded={onPhoneComments} />
       <Tabs ids={ids} tab={tab} tabs={ALL_TABS} select={model.selectTab} badges={shown} />
-      <div class={`specgit-panel-body${statusTab ? " specgit-panel-body-status" : ""}${said ? " specgit-panel-body-has-said" : ""}`} role="tabpanel" id={`${ids}-panel`} aria-labelledby={`${ids}-tab-${tab}`}>
+      <div class={`specgit-panel-body${statusTab || said ? " specgit-panel-body-status" : ""}${said ? " specgit-panel-body-has-said" : ""}`} role="tabpanel" id={`${ids}-panel`} aria-labelledby={`${ids}-tab-${tab}`}>
         {tab === "comments" ? <CommentsTab env={comments.env} path={note?.path ?? null} file={state.file?.kind} /> : statusTab}
         {tab === "status" && limited !== null && <RateLimitBanner notice={limited} coldStart={statusTab == null} />}
         {showCameIn && (
           <p class="specgit-said" role="status">
-            <span>{cameInWords(cameIn)}</span>
+            <span>{cameInSaid ?? cameInWords(cameIn)}</span>
             <span class="specgit-said-actions">
               <button
                 type="button"
@@ -404,7 +404,7 @@ function Header({ state, actions, cardShowsPeople, stayBlocked, folded }: { stat
       tools={folded ? undefined : <StayControl on={state.stay} set={actions.setStayConnected} disabled={stayBlocked} />}
       bar={note && <StatePill word={word} status={effectiveStatus} />}
     >
-      {note ? noteLines(state, actions, outdated, cardShowsPeople || folded) : state.file ? <FileBlock file={state.file} actions={actions} /> : <NoNote elsewhere={state.elsewhere} repo={state.repo} folder={state.folder} />}
+      {note ? noteLines(state, actions, outdated, cardShowsPeople || folded) : state.file ? <FileBlock file={state.file} actions={actions} /> : <NoNote elsewhere={state.elsewhere} elsewhereOwner={state.elsewhereOwner} repo={state.repo} folder={state.folder} />}
     </Top>
   );
 }
@@ -452,10 +452,10 @@ function Links({ path, actions }: { path: string; actions: PanelActions }) {
   );
 }
 
-function NoNote({ elsewhere, repo, folder }: { elsewhere: PanelState["elsewhere"]; repo: string; folder: string }) {
+function NoNote({ elsewhere, elsewhereOwner, repo, folder }: { elsewhere: PanelState["elsewhere"]; elsewhereOwner?: PanelState["elsewhereOwner"]; repo: string; folder: string }) {
   return (
     <EmptyState icon={elsewhere ? "folder-x" : "file-text"} compact>
-      {elsewhere ? outsideFolderWords(folder, repo, elsewhere) : "Open a note to connect it."}
+      {elsewhere ? outsideFolderWords(folder, repo, elsewhere, elsewhereOwner) : "Open a note to connect it."}
     </EmptyState>
   );
 }
@@ -465,11 +465,12 @@ function noteLines(state: PanelState, actions: PanelActions, outdated: string | 
   const phase = phaseOf(effectiveStatus);
   const choosingBehind = effectiveStatus?.choosing === true && effectiveStatus?.why === "behind";
   const readOnly = phase === "live" && effectiveStatus?.readOnly === true;
+  const updateWaiting = phase === "live" && !readOnly && effectiveStatus?.updateWaiting === true;
   const teammates =
     phase === "live" && !cardShowsPeople
       ? (effectiveStatus?.here ?? []).map((one) => shownIn(one) || one.login).filter((name): name is string => Boolean(name && name.trim() !== ""))
       : [];
-  if (!isNotLive(phase) && !choosingBehind && !readOnly && teammates.length === 0) return null;
+  if (!isNotLive(phase) && !choosingBehind && !readOnly && !updateWaiting && teammates.length === 0) return null;
   return (
     <>
       {teammates.length > 0 && (
@@ -480,6 +481,7 @@ function noteLines(state: PanelState, actions: PanelActions, outdated: string | 
       {choosingBehind && <p class="specgit-hint" data-testid="not-live-why">{NOT_LIVE.behind}</p>}
       {isNotLive(phase) && <NotLiveWhy status={effectiveStatus} actions={actions} outdated={outdated} />}
       {readOnly && <p class="specgit-hint">You can read this note live but not change it.</p>}
+      {updateWaiting && <p class="specgit-hint" data-testid="update-waiting">{UPDATE_WAITING}</p>}
     </>
   );
 }

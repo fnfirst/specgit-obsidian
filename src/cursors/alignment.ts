@@ -402,8 +402,8 @@ export class Alignment {
     }
   }
 
-  toText(node: Y.XmlText | Y.XmlElement, index: number, assoc = 0): number | null {
-    if (node instanceof Y.XmlElement) return this.betweenChildren(node, index);
+  toText(node: Y.XmlText | Y.XmlElement | Y.XmlFragment, index: number, assoc = 0): number | null {
+    if (node instanceof Y.XmlFragment) return this.betweenChildren(node, index, assoc);
     const placement = this.byNode.get(node);
     if (!placement || isAtom(placement.run)) return null;
     const at = valueIndex(placement.run, index);
@@ -461,10 +461,33 @@ export class Alignment {
     return after ? { node: run.parent, index: at + 1, assoc: -1 } : { node: run.parent, index: at, assoc: 0 };
   }
 
-  private betweenChildren(parent: Y.XmlElement, index: number): number | null {
+  private childBound(node: unknown, edge: "from" | "to"): number | null {
+    if (node instanceof Y.XmlText || node instanceof Y.XmlElement) {
+      const placed = this.byNode.get(node);
+      if (placed) return placed[edge];
+    }
+    if (node instanceof Y.XmlFragment) {
+      const children = node.toArray();
+      const step = edge === "from" ? 1 : -1;
+      for (let i = edge === "from" ? 0 : children.length - 1; i >= 0 && i < children.length; i += step) {
+        const at = this.childBound(children[i], edge);
+        if (at !== null) return at;
+      }
+    }
+    return null;
+  }
+
+  private betweenChildren(parent: Y.XmlFragment, index: number, assoc = 0): number | null {
     const children = parent.toArray();
-    const placeOf = (child: unknown): Placement | undefined => (child instanceof Y.XmlText || child instanceof Y.XmlElement ? this.byNode.get(child) : undefined);
-    return placeOf(children[index])?.from ?? placeOf(children[index - 1])?.to ?? null;
+    const bound = (edge: "from" | "to"): number | null => {
+      const step = edge === "from" ? 1 : -1;
+      for (let i = edge === "from" ? Math.max(0, index) : Math.min(index - 1, children.length - 1); i >= 0 && i < children.length; i += step) {
+        const at = this.childBound(children[i], edge);
+        if (at !== null) return at;
+      }
+      return null;
+    };
+    return assoc < 0 ? (bound("to") ?? bound("from")) : (bound("from") ?? bound("to"));
   }
 
   private offsetOf(placement: Placement, target: number): number {

@@ -120,7 +120,7 @@
 }
 .sp-quota-strip-low .sp-quota-count,
 .sp-quota-strip-low .sp-link.sp-quota-link {
-  color: color-mix(in srgb, var(--sp-warning) 78%, var(--sp-fg));
+  color: color-mix(in srgb, var(--sp-warning) 55%, var(--sp-fg));
   font-weight: 600;
 }
 .sp-quota-trigger {
@@ -190,5 +190,20 @@
   .sp-quota-strip {
     gap: 3px 6px;
     font-size: 0.84em;
+  }
+}
+@media (max-height: 499px) {
+  .sp-root > .sp-list {
+    min-height: 96px;
+  }
+  .sp-band.sp-quota-band {
+    flex: 0 1 auto;
+    min-height: 0;
+    max-height: 45%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .sp-band.sp-quota-band .sp-quota-band-compact {
+    flex: none;
   }
 }

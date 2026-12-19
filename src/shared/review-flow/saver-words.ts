@@ -8,7 +8,8 @@ export type SaverReason =
   | "uncompared"
   | "ended"
   | "unavailable"
-  | "unsupported";
+  | "unsupported"
+  | "bad_name";
 
 export interface SaverWaiting {
   state: "waiting";
@@ -26,22 +27,26 @@ export interface SaverStatus {
 
 export const SAVER_PAUSED_LABEL = "Saving paused";
 
-export function saverWaitingLine(reason: string | null | undefined, noun: "document" | "note" = "document"): string {
+export function saverWaitingLine(reason: string | null | undefined, noun: "document" | "note" | "board" | "base" = "document"): string {
   switch (reason) {
     case "no_credential":
-      return "Paused saving to GitHub. Reconnect GitHub to resume.";
+      return "Your GitHub connection expired. Reconnect GitHub so specgit can save again.";
     case "no_access":
-      return "Paused saving to GitHub. Your account no longer has write access.";
+      return "Your GitHub account doesn't have permission to edit here anymore, so specgit can't save your changes.";
     case "plan_limit":
-      return "Paused saving to GitHub. This account reached its plan limit.";
+      return "This account reached its plan limit.";
     case "behind":
-      return "Paused saving to GitHub. Catch up with newer changes first.";
+      return "Newer changes landed on GitHub first. Catch up before saving again.";
     case "no_lineage":
     case "uncompared":
-      return `Paused saving to GitHub. Reload this ${noun === "note" ? "note" : "document"} to resync.`;
+      return `specgit needs a fresh copy from GitHub before saving. Reload this ${noun} to reconnect.`;
+    case "bad_name":
+      return `Some devices can't open a file with this name. Rename this ${noun} to save it to GitHub.`;
     case "ended":
-      return "This review was closed on GitHub. Your changes stay in this vault.";
+      return noun === "note"
+        ? "This review was closed on GitHub. Your changes stay in this vault."
+        : "This review was closed on GitHub. Your changes stay here until you close this tab.";
     default:
-      return "Paused saving to GitHub. Retrying automatically.";
+      return "specgit couldn't save to GitHub just now. Your changes are safe here, and it will try again in a moment.";
   }
 }

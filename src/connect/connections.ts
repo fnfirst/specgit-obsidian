@@ -10,6 +10,7 @@ export class Connections {
   private readonly chosen = new Map<string, boolean>();
   private readonly off: Set<string>;
   private readonly resumed = new Set<string>();
+  private readonly retries = new Set<string>();
   private readonly settledChoice = new Map<string, { text: string; base: string | null }>();
   private readonly seamlessMoved = new Set<string>();
   private readonly pressed = new Map<string, PressClaim>();
@@ -26,6 +27,10 @@ export class Connections {
   wants(doc: DocumentRef, parked = false): boolean {
     const key = keyOf(doc);
     return this.chosen.get(key) ?? (this.off.has(key) ? false : this.byDefault(doc, parked));
+  }
+
+  hasExplicitConnect(doc: DocumentRef): boolean {
+    return this.chosen.get(keyOf(doc)) === true;
   }
 
   isDisconnected(doc: DocumentRef): boolean {
@@ -59,6 +64,10 @@ export class Connections {
 
   consumeResuming(doc: DocumentRef): boolean {
     return this.resumed.delete(keyOf(doc));
+  }
+
+  consumeRetry(doc: DocumentRef): boolean {
+    return this.retries.delete(keyOf(doc));
   }
 
   consumeSettledChoice(doc: DocumentRef): { text: string; base: string | null } | null {
@@ -108,6 +117,8 @@ export class Connections {
       this.settledChoice.delete(key);
       this.seamlessMoved.delete(key);
     }
+    if (on) this.retries.add(key);
+    else this.retries.delete(key);
     const offChanged = on ? this.off.delete(key) : lasting && !this.off.has(key) && (this.off.add(key), true);
     if (offChanged) this.keepOff();
     this.notifyChoices();
@@ -127,10 +138,12 @@ export class Connections {
   }
 
   move(from: DocumentRef, to: DocumentRef | null, options?: { preserveLive?: boolean }): void {
+    if (to !== null && to.repo !== from.repo) return;
     const key = keyOf(from);
     const choice = this.chosen.get(key);
     const wasOff = this.off.delete(key);
     this.resumed.delete(key);
+    this.retries.delete(key);
     this.settledChoice.delete(key);
     this.seamlessMoved.delete(key);
     this.release(key);
@@ -158,6 +171,7 @@ export class Connections {
     const key = keyOf(doc);
     this.chosen.delete(key);
     this.resumed.delete(key);
+    this.retries.delete(key);
     this.settledChoice.delete(key);
     this.seamlessMoved.delete(key);
     this.release(key);
@@ -205,6 +219,7 @@ export class Connections {
   reset(): void {
     this.chosen.clear();
     this.resumed.clear();
+    this.retries.clear();
     this.settledChoice.clear();
     this.seamlessMoved.clear();
     this.pressed.forEach((claim) => claim.drop());

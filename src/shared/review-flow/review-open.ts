@@ -1,6 +1,8 @@
 import { COMMENT_WORDS } from "./comment-copy";
 
 export const REVIEW_VISIBLE_RETRY_MS = 1500;
+const REVIEW_VISIBLE_RETRY_DELAYS_MS: readonly number[] = [REVIEW_VISIBLE_RETRY_MS, 2000, 3000];
+const REVIEW_VISIBLE_WINDOW_MS = REVIEW_VISIBLE_RETRY_DELAYS_MS.reduce((sum, ms) => sum + ms, 0);
 
 export type ReviewStart<Pr> = { ok: true; pr?: Pr } | { ok: false; message: string | null };
 
@@ -23,7 +25,7 @@ export class ReviewOpener<Pr = unknown> {
     };
     this.starts.set(key, start);
     start.then(
-      (answer) => (answer.ok ? this.deps.later(forget, REVIEW_VISIBLE_RETRY_MS) : forget()),
+      (answer) => (answer.ok ? this.deps.later(forget, REVIEW_VISIBLE_WINDOW_MS) : forget()),
       forget,
     );
     return start;
@@ -46,12 +48,13 @@ export class ReviewOpener<Pr = unknown> {
     const revision = await this.startOnce(key, options.start);
     if (!revision.ok) throw new Error(revision.message ?? COMMENT_WORDS.needsReview);
     if (revision.pr !== undefined) options.onPr?.(revision.pr);
-    try {
-      return await write();
-    } catch (error) {
-      if (!options.isNotOpen(error)) throw error;
-      await this.deps.wait(REVIEW_VISIBLE_RETRY_MS);
-      return write();
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await write();
+      } catch (error) {
+        if (!options.isNotOpen(error) || attempt >= REVIEW_VISIBLE_RETRY_DELAYS_MS.length) throw error;
+        await this.deps.wait(REVIEW_VISIBLE_RETRY_DELAYS_MS[attempt]!);
+      }
     }
   }
 }

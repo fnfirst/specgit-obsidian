@@ -1,5 +1,5 @@
 import type { PrInfo } from "./pr-info";
-import { CLOSE_REVIEW_LABEL, isEmptyOpenPr, viewerCanApprove } from "./review-state";
+import { CLOSE_REVIEW_LABEL, isCommentOnlyPr, isEmptyOpenPr, viewerCanApprove } from "./review-state";
 
 export type PrimaryKind = "submit" | "publish" | "approve" | "published" | "propose" | "resolve" | "discard";
 
@@ -14,7 +14,7 @@ export function resolvePrimary(
   if (liveBranch || active?.state === "merged") {
     return { kind: "published", label: "Published" };
   }
-  if (isEmptyOpenPr(active)) {
+  if (isEmptyOpenPr(active) || isCommentOnlyPr(active)) {
     return { kind: "discard", label: `${CLOSE_REVIEW_LABEL}…` };
   }
   if (upstream) {

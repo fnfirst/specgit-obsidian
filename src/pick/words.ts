@@ -43,8 +43,17 @@ export const holdsFiles = (folder: string): string => `Your '${folder}' folder h
 export const matchCount = (matched: number, total: number): string => `${matched} of ${total} files are there.`;
 export const outsideStays = (folder: string): string => `Notes outside '${folder}' stay in this vault only.`;
 export const THING_WORDS: Record<PathKind, string> = { note: "note", board: "board", base: "Bases file", other: "file" };
-export const outsideFolderWords = (folder: string, repo: string, file: PathKind): string =>
-  `This ${THING_WORDS[file]} is outside ${folder}, so it stays in this vault only.`;
+export const outsideFolderWords = (folder: string, repo: string, file: PathKind, owner?: { repo: string; folder: string }): string => {
+  if (owner) {
+    return owner.folder === ""
+      ? `This ${THING_WORDS[file]} belongs to ${owner.repo}, so it stays out of ${repo}.`
+      : `This ${THING_WORDS[file]} is in '${owner.folder}' for ${owner.repo}, so it stays out of ${repo}.`;
+  }
+  const cleanFolder = folder.trim().replace(/^\/+|\/+$/g, "");
+  return cleanFolder === ""
+    ? `This ${THING_WORDS[file]} stays in this vault only and isn't sent to ${repo}.`
+    : `This ${THING_WORDS[file]} is outside ${cleanFolder}, so it stays in this vault only.`;
+};
 
 export const NO_REPOSITORY_WORDS = "Choose the GitHub repository your notes belong to. specgit sends your changes there for review.";
 
@@ -57,7 +66,7 @@ export const FILE_WORDS: Record<FileKind, string> = {
 export function placeWords(place: Exclude<Place, NoteFile>, linked: { repo: string; folder: string }): string {
   switch (place.kind) {
     case "outside":
-      return outsideFolderWords(linked.folder, linked.repo, place.file);
+      return outsideFolderWords(linked.folder, linked.repo, place.file, place.owner);
     case "unlinked":
       return NO_REPOSITORY_WORDS;
     default:

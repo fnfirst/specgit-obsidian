@@ -4,14 +4,20 @@ import { type Bearer } from "../auth/bearer";
 import { obsidianTransport } from "../auth/obsidian-transport";
 import type { Dialogs } from "../changes/flow-deps";
 import { coalesceDuringUntitled, deferDuringUntitled, isPluginLocalOnlyNew, onLocalNewUpdate, trackFreshLocalNotes, untitledCreateRemainingMs } from "../changes/local-new";
+import { Alignment } from "../cursors/alignment";
+import { resolveInFragment } from "../cursors/yjs-reanchor";
 import { openExternalUrl } from "../links";
 import type { DocumentRef } from "../mapping";
+import { TREE_ROOT, type AgentSuggestion } from "../protocol";
 import type { RoomPool } from "../room/pool";
+import type { Room } from "../room/room";
+import { looseText, plainQuote } from "../shared/anchoring/anchor";
 import { ACCESS_LOST_WORDS, type PollSignals, type ThreadsStoreDeps } from "../shared/review-flow";
 import type { StatusBoard } from "../status";
 import { CommentsApi } from "./api";
-import { CommentsHub } from "./hub";
-import { CommentMarks } from "./marks";
+import { CommentsHub, type CommentsHost } from "./hub";
+import { KeptComments } from "./kept";
+import { CommentMarks, type SuggestionPlacement } from "./marks";
 import { commentableIn, startCommentOn } from "./commentable";
 import type { Span } from "./place";
 import { renderCommentBody } from "./render-body";
@@ -27,6 +33,7 @@ export interface CommentsSetup {
   documentFor: (path: string) => DocumentRef | null;
   status: StatusBoard;
   signedIn: () => boolean;
+  stayConnected?: () => boolean;
   me: ThreadsStoreDeps["me"];
   showPanel: () => void | Promise<void>;
   openInSpecgit: (path: string) => void;
@@ -89,6 +96,93 @@ export function pageSignals(plugin: Plugin, live?: () => boolean): PollSignals {
   };
 }
 
+function bindRoomSuggestions(room: Room | null, listener: () => void): (() => void) | null {
+  if (!room) return null;
+  const stopAgent = room.onSuggestions(listener);
+  const stopTree = room.tree.subscribe(() => {
+    if (room.pendingSuggestions().length > 0) listener();
+  });
+  return () => {
+    stopAgent();
+    stopTree();
+  };
+}
+
+function resolveSuggestionSpan(
+  room: Room,
+  suggestion: AgentSuggestion,
+  docText: string,
+  alignmentFor: (room: Room, docText: string) => Alignment,
+): SuggestionPlacement | null {
+  const resolved = resolveInFragment(room.doc, suggestion);
+  if (!resolved) return null;
+  if (resolved.kind === "none") return { status: "out_of_date", span: null };
+
+  const alignment = alignmentFor(room, docText);
+  if (resolved.kind === "inline") {
+    const from = alignment.toText(resolved.text, resolved.from, resolved.from === resolved.to ? -1 : 0);
+    const to = alignment.toText(resolved.text, resolved.to, -1);
+    if (from === null || to === null || to <= from) {
+      if (suggestion.before === "") return { status: resolved.status, span: { from: 0, to: 0 } };
+      return { status: "out_of_date", span: null };
+    }
+    const slice = docText.slice(from, to);
+    const docMatches = slice === suggestion.before || looseText(slice) === looseText(plainQuote(suggestion.before));
+    const status = resolved.status === "current" && docMatches ? "current" : "out_of_date";
+    return { status, span: { from, to } };
+  }
+
+  const fragment = room.doc.getXmlFragment(TREE_ROOT);
+  const from = alignment.toText(fragment, resolved.from, 0);
+  const to = alignment.toText(fragment, resolved.to, -1);
+  if (from === null || to === null || to <= from) return { status: "out_of_date", span: null };
+  return { status: resolved.status, span: { from, to } };
+}
+
+function roomAgentSuggestions(rooms: Pick<RoomPool, "roomFor" | "onRoomsChanged">): NonNullable<CommentsHost["agentSuggestions"]> {
+  const alignments = new WeakMap<Room, { text: string; version: number; alignment: Alignment }>();
+  const alignmentFor = (room: Room, docText: string): Alignment => {
+    const cached = alignments.get(room);
+    if (cached && cached.text === docText && cached.version === room.tree.version) return cached.alignment;
+    const alignment = new Alignment(room.tree.runs(), docText);
+    alignments.set(room, { text: docText, version: room.tree.version, alignment });
+    return alignment;
+  };
+  return {
+    list: (doc) => rooms.roomFor(doc)?.pendingSuggestions() ?? [],
+    subscribe: (doc, listener) => {
+      let currentRoom = rooms.roomFor(doc);
+      let stopRoom = bindRoomSuggestions(currentRoom, listener);
+      const stopPool = rooms.onRoomsChanged(() => {
+        const nextRoom = rooms.roomFor(doc);
+        if (nextRoom === currentRoom) return;
+        stopRoom?.();
+        currentRoom = nextRoom;
+        stopRoom = bindRoomSuggestions(currentRoom, listener);
+        listener();
+      });
+      return () => {
+        stopRoom?.();
+        stopPool();
+      };
+    },
+    resolve: (doc, suggestion, docText) => {
+      const room = rooms.roomFor(doc);
+      return room ? resolveSuggestionSpan(room, suggestion, docText, alignmentFor) : null;
+    },
+    status: (doc, suggestion, docText) => {
+      const room = rooms.roomFor(doc);
+      if (!room) return "current";
+      if (docText !== null) {
+        const placed = resolveSuggestionSpan(room, suggestion, docText, alignmentFor);
+        return placed?.status ?? "current";
+      }
+      const resolved = resolveInFragment(room.doc, suggestion);
+      return resolved?.status ?? "current";
+    },
+  };
+}
+
 export function setUpComments(plugin: Plugin, deps: CommentsSetup): CommentsParts {
   const { app } = plugin;
   const { workspace, vault } = app;
@@ -116,6 +210,7 @@ export function setUpComments(plugin: Plugin, deps: CommentsSetup): CommentsPart
     api,
     documentFor: deps.documentFor,
     signedIn: deps.signedIn,
+    ...(deps.stayConnected ? { stayConnected: deps.stayConnected } : {}),
     me: deps.me,
     isLive: (path) => deps.status.phaseOf(path) === "live",
     phone: onPhone,
@@ -155,29 +250,8 @@ export function setUpComments(plugin: Plugin, deps: CommentsSetup): CommentsPart
     },
     wait: (ms) => new Promise((resolve) => window.setTimeout(resolve, ms)),
     later: (run, ms) => void window.setTimeout(run, ms),
-    ...(deps.rooms
-      ? {
-          agentSuggestions: {
-            list: (doc) => deps.rooms!.roomFor(doc)?.pendingSuggestions() ?? [],
-            subscribe: (doc, listener) => {
-              let currentRoom = deps.rooms!.roomFor(doc);
-              let stopRoom: (() => void) | null = currentRoom?.onSuggestions(listener) ?? null;
-              const stopPool = deps.rooms!.onRoomsChanged(() => {
-                const nextRoom = deps.rooms!.roomFor(doc);
-                if (nextRoom === currentRoom) return;
-                stopRoom?.();
-                currentRoom = nextRoom;
-                stopRoom = currentRoom?.onSuggestions(listener) ?? null;
-                listener();
-              });
-              return () => {
-                stopRoom?.();
-                stopPool();
-              };
-            },
-          },
-        }
-      : {}),
+    kept: new KeptComments({ load: (key) => app.loadLocalStorage(key) as unknown, save: (key, value) => app.saveLocalStorage(key, value) }, () => deps.me().login),
+    ...(deps.rooms ? { agentSuggestions: roomAgentSuggestions(deps.rooms) } : {}),
   });
 
   const selectionListeners = new Set<() => void>();
@@ -197,6 +271,9 @@ export function setUpComments(plugin: Plugin, deps: CommentsSetup): CommentsPart
         if (threadId === null) note.deselect();
         else note.select(threadId, "mark");
       },
+      docChanged: (path) => {
+        hub.forNote(path)?.refreshSuggestionStatus();
+      },
     }),
   );
 
@@ -213,13 +290,14 @@ export function setUpComments(plugin: Plugin, deps: CommentsSetup): CommentsPart
   plugin.registerEvent(workspace.on("active-leaf-change", scheduleFollow));
   plugin.registerEvent(workspace.on("file-open", scheduleFollow));
   plugin.registerEvent(
-    vault.on("rename", (_file, oldPath) => {
+    vault.on("rename", (file, oldPath) => {
+      hub.moveKept(oldPath, file.path);
       if (untitledCreateRemainingMs(plugin) > 0) pendingForget.add(oldPath);
       else hub.forget(oldPath);
       scheduleFollow();
     }),
   );
-  plugin.registerEvent(vault.on("delete", (file) => hub.forget(file.path)));
+  plugin.registerEvent(vault.on("delete", (file) => hub.deleted(file.path)));
   plugin.register(onLocalNewUpdate(plugin, scheduleWake));
   workspace.onLayoutReady(follow);
 

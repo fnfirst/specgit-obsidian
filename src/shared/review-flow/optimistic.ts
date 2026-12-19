@@ -1,5 +1,5 @@
 import { GROUP_BRANCH_PREFIX, isGroupBranch, type GroupOverview } from "./groups";
-import { isViewersBranch, openedBy, type InFlightBranch, type InFlightMap, type InFlightResponse } from "./in-flight";
+import { isViewersBranch, mergedInFlightMap, openedBy, type InFlightBranch, type InFlightMap, type InFlightResponse } from "./in-flight";
 import { sameLogin } from "./people";
 import { branchNamespace, isSaveBranchFor, SHARED_NAMESPACE, userNamespace, type SavesTo } from "./review-branch-names";
 
@@ -101,8 +101,17 @@ function scopesOverlap(
   return true;
 }
 
-function withPaths(response: InFlightResponse, paths: InFlightMap, groups: Record<string, GroupOverview> | undefined): InFlightResponse {
-  return { ...response, paths, ...(groups ? { groups } : {}) };
+function withPaths(
+  response: InFlightResponse,
+  paths: InFlightMap,
+  groups: Record<string, GroupOverview> | undefined,
+  commentPrs: InFlightMap | undefined = response.commentPrs,
+): InFlightResponse {
+  const hasComments = commentPrs !== undefined && Object.keys(commentPrs).length > 0;
+  const base: InFlightResponse = { ...response, paths, ...(groups ? { groups } : {}) };
+  if (hasComments) base.commentPrs = commentPrs;
+  else delete base.commentPrs;
+  return base;
 }
 
 function withoutEntries(paths: InFlightMap, drop: (entry: InFlightBranch, path: string) => boolean): InFlightMap {
@@ -231,18 +240,21 @@ export function applyChange(response: InFlightResponse, change: InFlightChange):
     case "draft": {
       const branches = new Set(change.groupIds.map(branchOf));
       const files = new Set(change.paths);
-      const paths: InFlightMap = Object.fromEntries(
-        Object.entries(response.paths).map(([path, entries]) => [
-          path,
-          entries.map((entry) =>
-            isReview(entry) && (branches.has(entry.branch) || (files.has(path) && !isGroupBranch(entry.branch) && matchesDraftEntry(entry, change, response.saves)))
-              ? { ...entry, prIsDraft: change.isDraft }
-              : entry,
-          ),
-        ] as const),
-      );
+      const applyDraft = (map: InFlightMap): InFlightMap =>
+        Object.fromEntries(
+          Object.entries(map).map(([path, entries]) => [
+            path,
+            entries.map((entry) =>
+              isReview(entry) && (branches.has(entry.branch) || (files.has(path) && !isGroupBranch(entry.branch) && matchesDraftEntry(entry, change, response.saves)))
+                ? { ...entry, prIsDraft: change.isDraft }
+                : entry,
+            ),
+          ] as const),
+        );
+      const paths = applyDraft(response.paths);
+      const commentPrs = response.commentPrs ? applyDraft(response.commentPrs) : undefined;
       if (groups) for (const branch of branches) if (groups[branch]) groups[branch] = { ...groups[branch], isDraft: change.isDraft };
-      return withPaths(response, paths, groups);
+      return withPaths(response, paths, groups, commentPrs);
     }
     case "gone": {
       const numbers = new Set(change.prNumbers);
@@ -253,10 +265,12 @@ export function applyChange(response: InFlightResponse, change: InFlightChange):
           if (matchesGoneGroup(branch, overview.prNumber, numbers, groupBranches)) delete groups[branch];
         }
       }
+      const drop = (entry: InFlightBranch, path: string) => matchesGoneEntry(entry, path, numbers, files, groupBranches, change, response.saves);
       return withPaths(
         response,
-        withoutEntries(response.paths, (entry, path) => matchesGoneEntry(entry, path, numbers, files, groupBranches, change, response.saves)),
+        withoutEntries(response.paths, drop),
         groups,
+        response.commentPrs ? withoutEntries(response.commentPrs, drop) : undefined,
       );
     }
     default: {
@@ -294,8 +308,9 @@ export function agrees(response: InFlightResponse, change: InFlightChange): bool
         const overview = response.groups?.[branchOf(id)];
         return overview !== undefined && overview.isDraft === change.isDraft;
       });
+      const merged = mergedInFlightMap(response);
       const filesDone = change.paths.every((path) => {
-        const matching = (response.paths[path] ?? []).filter(
+        const matching = (merged[path] ?? []).filter(
           (entry) => isReview(entry) && !isGroupBranch(entry.branch) && matchesDraftEntry(entry, change, response.saves),
         );
         return matching.length > 0 && matching.every((entry) => entry.prIsDraft === change.isDraft);
@@ -311,7 +326,8 @@ export function agrees(response: InFlightResponse, change: InFlightChange): bool
       const groupBranches = new Set((change.groupIds ?? []).map(branchOf));
       const stands = Object.entries(response.groups ?? {}).some(([branch, overview]) => matchesGoneGroup(branch, overview.prNumber, numbers, groupBranches));
       const filePaths = new Set(change.paths);
-      const listed = Object.entries(response.paths).some(([path, entries]) =>
+      const merged = mergedInFlightMap(response);
+      const listed = Object.entries(merged).some(([path, entries]) =>
         entries.some((entry) => matchesGoneEntry(entry, path, numbers, filePaths, groupBranches, change, response.saves)),
       );
       return !stands && !listed;
@@ -494,10 +510,11 @@ function draftOutcome(
     const overview = response.groups?.[branchOf(id)];
     return overview !== undefined && overview.isDraft === change.isDraft;
   });
+  const merged = mergedInFlightMap(response);
   const filesDone = change.paths.every((path) => {
     if (undonePaths.has(path)) return true;
     if (!filesKnown) return false;
-    const matching = (response.paths[path] ?? []).filter(
+    const matching = (merged[path] ?? []).filter(
       (entry) => isReview(entry) && !isGroupBranch(entry.branch) && matchesDraftEntry(entry, change, response.saves),
     );
     return matching.length > 0 && matching.every((entry) => entry.prIsDraft === change.isDraft);
@@ -607,8 +624,9 @@ export function draftFlagsPending(shown: InFlightResponse, pending: readonly Pen
         for (const entry of entries) if (entry.branch === branch && isReview(entry) && entry.prNumber && entry.prNumber > 0) moved.set(entry.prNumber, change.isDraft);
       }
     }
+    const merged = mergedInFlightMap(shown);
     for (const path of change.paths) {
-      for (const entry of shown.paths[path] ?? []) {
+      for (const entry of merged[path] ?? []) {
         if (isReview(entry) && !isGroupBranch(entry.branch) && matchesDraftEntry(entry, change, shown.saves) && entry.prNumber && entry.prNumber > 0) {
           moved.set(entry.prNumber, change.isDraft);
         }

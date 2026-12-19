@@ -2,14 +2,16 @@ import type { EditorView, ViewUpdate } from "@codemirror/view";
 import { fileAttachmentLinks } from "../changes/attachment-links";
 import type { PressClaim } from "../connect/press";
 import { DELETED_WORDS } from "../deleted-words";
+import { baseBelongsToRepo } from "../disk/bases";
 import { Budget } from "../disk/diff";
 import { eolOf, toLf } from "../disk/line-endings";
 import { changesBetween, mergeRegions, unpublishedPlaces } from "../disk/merge";
 import { cameInNow, changesIn, conflictsIn, joinedWords, resolved, theirsStanding } from "../disk/regions";
 import { type DocumentRef, noteName } from "../mapping";
 import { within } from "../patience";
-import { anotherMayLeadSaves } from "../presence";
+import { leadingTab } from "../presence";
 import { lineageOf } from "../room/lineage";
+import { mergeLedgerOf } from "../room/merge-claims";
 import type { Room } from "../room/room";
 import { joinFailedWords, type NoteStatus } from "../status";
 import { addedAttachmentLinks, fromRoom, type LocalLinkSink } from "./binding";
@@ -48,8 +50,13 @@ export function notifyDeletedOnSpecgit(services: EditorServices, told: NoteNotic
   told.deletedRaised(path, services.notifyActions(words, typed ? [copy, close] : [close], path, typed));
 }
 
-export function typesWhileJoining(services: Pick<EditorServices, "canTypeWhileJoining" | "isLocalOnlyNew" | "bases">, path: string): boolean {
-  return (services.canTypeWhileJoining?.(path) ?? services.isLocalOnlyNew?.(path)) === true || services.bases.intact(path);
+export function typesWhileJoining(services: Pick<EditorServices, "canTypeWhileJoining" | "isLocalOnlyNew" | "bases"> & Partial<Pick<EditorServices, "documentFor">>, path: string): boolean {
+  if ((services.canTypeWhileJoining?.(path) ?? services.isLocalOnlyNew?.(path)) === true) return true;
+  if (!services.bases.intact(path)) return false;
+  const doc = services.documentFor?.(path);
+  if (!doc) return true;
+  const read = services.bases.read(path);
+  return read.status === "found" && baseBelongsToRepo(read.base, doc.repo);
 }
 
 export function typingWords(input: { phase: Phase; deleted: boolean; editable: boolean; readerOnly: boolean; copyKept: () => boolean }): string | null {
@@ -82,7 +89,7 @@ export function announceCameIn(
   ]).then(([by, gitText]) => {
     if (!isCurrent()) return;
     const split = unpublishedPlaces(shown, gitText, room);
-    if (split !== null) update(joinedWords(split, by, kept));
+    if (split !== null) update(joinedWords(split, by, kept), split.unpublished === 0 ? null : by);
   });
 }
 
@@ -96,7 +103,12 @@ export function seedAuthoredLinks(services: EditorServices, path: string, before
   if (base !== null) for (const link of fileAttachmentLinks(path, base)) known.add(link);
   if (git !== undefined && git !== null) for (const link of fileAttachmentLinks(path, git)) known.add(link);
   const stored = services.bases.read(path);
-  if (stored.status === "found") for (const link of fileAttachmentLinks(path, stored.base.text)) known.add(link);
+  if (stored.status === "found") {
+    const doc = services.documentFor(path);
+    if (!doc || baseBelongsToRepo(stored.base, doc.repo)) {
+      for (const link of fileAttachmentLinks(path, stored.base.text)) known.add(link);
+    }
+  }
   const authored = local.filter((link) => inKept.has(link) && !known.has(link));
   if (authored.length > 0) ownLinks.added(path, authored);
 }
@@ -144,6 +156,7 @@ export class LiveRemoteController {
   private abort: AbortController | null = null;
   private checking = false;
   private turn: { key: string; since: number; timer: number | null } | null = null;
+  private watching: { room: Room; run: () => void } | null = null;
 
   constructor(
     private readonly services: EditorServices,
@@ -157,13 +170,42 @@ export class LiveRemoteController {
     this.endTurn();
   }
 
+  private stopWatching(): void {
+    if (!this.watching) return;
+    const { room, run } = this.watching;
+    this.watching = null;
+    room.awareness.off("change", run);
+    room.waitOnReview(false);
+  }
+
   private endTurn(): void {
     if (this.turn?.timer != null) window.clearTimeout(this.turn.timer);
     this.turn = null;
+    this.stopWatching();
+  }
+
+  private waitsOnReview(room: Room): void {
+    if (this.watching?.room === room) return;
+    this.endTurn();
+    const { awareness } = room;
+    const run = (): void => {
+      if (leadingTab(awareness)?.hold === "review") return;
+      this.endTurn();
+      void this.check();
+    };
+    awareness.on("change", run);
+    this.watching = { room, run };
+    room.waitOnReview(true);
   }
 
   private leavesItToATab(room: Room, remote: RemoteBranchState): boolean {
-    if (!anotherMayLeadSaves(room.awareness)) return false;
+    const tab = leadingTab(room.awareness);
+    if (tab === null) return false;
+    if (tab.hold === "review") {
+      this.waitsOnReview(room);
+      return true;
+    }
+    this.stopWatching();
     const key = remote.fileSha ?? "";
     if (this.turn?.key !== key) {
       this.endTurn();
@@ -185,6 +227,15 @@ export class LiveRemoteController {
     if (!cur) return;
     if (event.path !== undefined && event.path !== cur.path && event.path !== cur.ref.path) return;
     void this.check();
+  }
+
+  private writing(room: Room, sha: string | null, write: () => void): void {
+    const claim = mergeLedgerOf(room).begin(sha);
+    try {
+      write();
+    } finally {
+      claim.end();
+    }
   }
 
   async check(): Promise<void> {
@@ -219,11 +270,11 @@ export class LiveRemoteController {
       if (choiceUsedUp(effectiveRemote, roomText, outcome)) this.services.forgetRemoteChoice?.(after.ref);
       if (outcome.kind === "take-remote") {
         if (effectiveRemote.rewritten || effectiveRemote.chose !== undefined) this.services.clearRemoteRewritten?.(after.ref);
-        this.host.takeRemote(after.room, outcome.text, null);
+        this.writing(after.room, effectiveRemote.fileSha, () => this.host.takeRemote(after.room, outcome.text, null));
         if (outcome.notifyUpdated) this.services.notify(SAID.updatedOnGithub(noteName(after.path)), after.path);
       } else if (outcome.kind === "merged") {
         if (effectiveRemote.rewritten) this.services.clearRemoteRewritten?.(after.ref);
-        this.host.applyMerged(after.room, after.path, after.ref, outcome.text, outcome.base);
+        this.writing(after.room, effectiveRemote.fileSha, () => this.host.applyMerged(after.room, after.path, after.ref, outcome.text, outcome.base));
       } else if (outcome.kind === "review") {
         this.host.review({ kind: "review", regions: outcome.regions, fromBase: outcome.fromBase, snapshot: outcome.snapshot, base: outcome.base, other: outcome.other });
       } else if (outcome.kind === "behind") this.host.markBehind();
@@ -346,7 +397,7 @@ export async function recordEditorBase(input: {
     const text = currentText();
     if (file === null || room.name === null || toLf(file) !== text || room.state !== "ready" || !room.online || !room.acknowledged) return;
     if (endsSoon()) return;
-    services.bases.write(path, { room: room.name, text, eol: eolOf(file), lineage: lineageOf(room.doc) });
+    services.bases.write(path, { room: room.name, repo: room.ref.repo, text, eol: eolOf(file), lineage: lineageOf(room.doc) });
     services.roomAcked?.(path, text);
     if (session) session.recorded = text;
   } catch {
@@ -479,9 +530,12 @@ export function classifyDocUpdate(
   return { sawLocal, sawSet, sawRoom };
 }
 
-export function storedEditorBase(services: EditorServices, path: string): string | null {
+export function storedEditorBase(services: Pick<EditorServices, "bases"> & Partial<Pick<EditorServices, "documentFor">>, path: string): string | null {
   const stored = services.bases.read(path);
-  return stored.status === "found" ? toLf(stored.base.text) : null;
+  if (stored.status !== "found") return null;
+  const doc = services.documentFor?.(path);
+  if (doc && !baseBelongsToRepo(stored.base, doc.repo)) return null;
+  return toLf(stored.base.text);
 }
 
 export function detachLiveUi(
@@ -556,6 +610,7 @@ export function buildNoteStatus(input: {
     ...(room && room.otherPeople.length ? { here: room.otherPeople } : {}),
     ...(paused ? { paused: true } : {}),
     ...(choosing === true ? { choosing: true } : {}),
+    ...(reportedPhase === "live" && room?.updateWaits === true ? { updateWaiting: true as const } : {}),
     ...(statusWhy !== undefined ? { why: statusWhy } : {}),
     ...(reportedPhase === "offline" && room?.retryAt != null ? { retryAt: room.retryAt } : {}),
     ...(reportedPhase === "offline" && room?.bridgeRetryAt != null ? { bridgeRetryAt: room.bridgeRetryAt } : {}),

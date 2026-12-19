@@ -1,7 +1,7 @@
 import type { Attachment } from "./attachment-memory";
 import type { BlobsAnswer } from "../auth/git-copy";
 import type { GuardedVault } from "../disk/guarded-vault";
-import type { NotePhase } from "../status";
+import type { NotePhase, NoteStatus } from "../status";
 import type { Budget } from "../disk/diff";
 import type { Shown } from "../disk/regions";
 import type { ReviewRequest } from "../editor/services";
@@ -57,6 +57,12 @@ export interface FlowDeps {
   writeText(path: string, text: string, expected: string): Promise<boolean | string>;
   vault: GuardedVault;
   phaseOf(path: string): NotePhase;
+  statusOf?(path: string): NoteStatus | null;
+  isRemoteDeleted?(path: string): boolean;
+  clearRemoteDeleted?(path: string, options?: { keepCreateOver?: boolean }): void;
+  noteDeletedAt?(path: string, at: number): void;
+  wasDeleted?(doc: DocumentRef): Promise<{ deletedAt: number } | null | "unknown">;
+  stayOn?(): boolean;
   hasRoomBase(path: string): boolean;
   othersHere(path: string): number;
   ownRestarts: Pick<OwnRestarts, "expect" | "sent" | "done">;
@@ -88,8 +94,9 @@ export interface FlowDeps {
   stopped?(path: string): void;
   deleted?(path: string, at: number): void;
   deletedAt?(path: string): number | null;
+  approvedCreateOver?(path: string): number | null;
   restored?(path: string): void;
-  conflictResolved?(path: string, head?: string): void;
+  conflictResolved?(path: string, head?: string, settled?: { mainBlob?: string; resolvedSha?: string; preSha?: string; clear?: boolean; resolvedText?: string }): void;
   chose?(doc: DocumentRef, mine: string, resolved: string): () => void;
   publishedBranch: string;
   budget?: () => Budget;

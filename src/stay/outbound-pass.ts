@@ -3,13 +3,13 @@ import { agreedOf, type CacheEntry } from "../changes/cache";
 import type { ChangeRow, Looked } from "../changes/model";
 import { unchangedHere } from "../changes/unchanged-here";
 import { hasBom, stripBom, toLf, withBomAndEol } from "../disk/line-endings";
-import { type DocumentRef, noteName, pathKind } from "../mapping";
+import { type DocumentRef, lookedNoticeName, pathKind } from "../mapping";
 import type { Activity } from "./activity";
-import { allowsOutbound, BLANK_CANVAS_MAX_BYTES, BLANK_CANVAS_SHAS, isBlankLocalNew, isBlankLocalUntitled, isBlankUntitledCanvasText, isFreshLocalUntitled, UNTITLED_CANVAS, UNTITLED_NOTE } from "./draft-batch";
+import { allowsOutbound, BLANK_BASE_SHAS, BLANK_CANVAS_MAX_BYTES, BLANK_CANVAS_SHAS, isBlankLocalNew, isBlankLocalUntitled, isBlankUntitledCanvasText, isFreshLocalUntitled, UNTITLED_CANVAS, UNTITLED_NOTE } from "./draft-batch";
 import { type Case, draftCase, draftKey, type Draft, type Ended, type FileFacts, follows, isClean, type LeftAlone, type StayDrafts } from "./draft-state";
 import type { End } from "./ends";
 import { type GitObservation, sameGitMark } from "./git-watch";
-import type { StayHolds } from "./holds";
+import { keepRemovedOnBranchHold, type StayHolds } from "./holds";
 import { TEXTS_PER_PASS as MAIN_TEXTS_PER_PASS } from "./inbound";
 import type { Pace, WriteBudget } from "./limits";
 import { type BlockedNew, changeKey, hasOwnOrAgreedDraft, hasOwnOrAgreedRow, isEdit, type OutboundInput } from "./outbound";
@@ -45,7 +45,7 @@ export const fallbackHeardDraft = (looked: Looked, path: string, login: string):
   return { branch: row.review.reviewBranch, blob: "", by: row.review.pr?.authorLogin ?? login, prNumber: row.review.pr?.number ?? null };
 };
 
-export { BLANK_CANVAS_MAX_BYTES, BLANK_CANVAS_SHAS, isBlankLocalNew, isBlankLocalUntitled, isBlankUntitledCanvasText, isFreshLocalUntitled, UNTITLED_CANVAS, UNTITLED_NOTE };
+export { BLANK_BASE_SHAS, BLANK_CANVAS_MAX_BYTES, BLANK_CANVAS_SHAS, isBlankLocalNew, isBlankLocalUntitled, isBlankUntitledCanvasText, isFreshLocalUntitled, UNTITLED_CANVAS, UNTITLED_NOTE };
 
 export const inboundActivePaths = (looked: Looked, seen: Readonly<Record<string, string>> | null): Set<string> => {
   const active = new Set<string>();
@@ -237,6 +237,8 @@ export interface AdmitDraftReadsEnv {
   factsOf: (path: string) => FileFacts;
   policyFor: (path: string, draft: Pick<Draft, "blob">) => StayDrafts;
   hasCollision: (path: string) => boolean;
+  isFailedCreate?: (path: string, draft: Draft) => boolean;
+  onCollision?: (path: string, draft: Draft) => void;
   isHeldMeet: (kind: Case["kind"], path: string, entry: Pick<CacheEntry, "sha" | "base"> | undefined) => boolean;
   isReady: (path: string) => boolean;
   isTold: (path: string, blob: string | null) => boolean;
@@ -258,13 +260,10 @@ export const admitDraftReads = async (
     const draft = drafts.byPath.get(path);
     const doc = ports.documentFor(path);
     if (!draft || !draft.blob || !doc || (ports.inGroup(path) && draft.inGroup !== true)) continue;
-    if (admitted >= env.draftsPerPass) {
-      deferred.add(path);
-      continue;
-    }
     const entry = looked.files.get(path);
-    if (isFreshLocalUntitled(path, entry)) continue;
-    if (!entry && env.hasCollision(path)) continue;
+    if (isFreshLocalUntitled(path, entry) || env.isFailedCreate?.(path, draft)) continue;
+    if (!entry && env.hasCollision(path)) { env.onCollision?.(path, draft); continue; }
+    if (admitted >= env.draftsPerPass) { deferred.add(path); continue; }
     if (entry?.sent !== undefined && !(drafts.level && drafts.asOf !== undefined && drafts.asOf > (entry.sentAt ?? 0) + env.transitMs)) continue;
     const kind = draftCase({ file: env.factsOf(path), draft, login: ports.login(), policy: env.policyFor(path, draft), leftAlone: null, ended: null }).kind;
     const readsDraft = kind === "take" || kind === "create" || kind === "merge" || env.isHeldMeet(kind, path, entry);
@@ -608,6 +607,8 @@ export interface EditRulesEnv {
   beganAt: number;
   isSuspect: (path: string) => boolean;
   isRemoteRoom: (path: string, sha: string) => boolean;
+  hasRebasedSent?: (path: string, entry: Pick<CacheEntry, "sha" | "sent" | "base">) => boolean;
+  isOwnEmptyDiff?: (path: string, entry: Pick<CacheEntry, "sha" | "sent" | "base">) => boolean;
   isDraftPending: (path: string) => boolean;
   conflicts: Map<string, string>;
   conflictKey: (looked: Looked, path: string) => string;
@@ -624,6 +625,7 @@ export const buildEditRules = (env: EditRulesEnv): NonNullable<OutboundInput["ed
     own: (row) => {
       const entry = looked.files.get(row.change.path);
       if (entry === undefined || env.isRemoteRoom(row.change.path, entry.sha)) return false;
+      if (env.hasRebasedSent?.(row.change.path, entry) === true) return false;
       if (agreedOf(entry) !== undefined && entry.sha === agreedOf(entry)) return false;
       const draft = looked.drafts?.byPath.get(row.change.path);
       if (draft !== undefined && draft.blob !== null && (entry.sha === draft.blob || entry.same === draft.blob)) return false;
@@ -649,7 +651,7 @@ export const buildEditRules = (env: EditRulesEnv): NonNullable<OutboundInput["ed
         const freshOpen = looked.drafts?.level === true && !staleClosed;
         const reopened = freshOpen && draft !== undefined && draft.blob !== null && ((draft.by ?? "").toLowerCase() === loginLower || agreedOf(entry) !== undefined);
         if (why === "closedElsewhere" && entry.sha !== looked.repo.get(path) && !reopened) return true;
-        if (why === "removedOnBranch" && (draft === undefined ? entry.sha !== looked.repo.get(path) : draft.blob === null)) return true;
+        if (why === "removedOnBranch" && keepRemovedOnBranchHold(path, entry, draft, looked.repo.get(path), env.isOwnEmptyDiff ?? env.hasRebasedSent)) return true;
         if (env.isSuspect(path)) return true;
       }
       const conflict = env.conflicts.get(path);
@@ -682,7 +684,7 @@ export const writeDraftText = async (
   mine: string,
   target: string,
   onWait: (path: string) => void,
-  options: { confirmed?: boolean; notifyOnFail?: boolean } = {},
+  options: { confirmed?: boolean; notifyOnFail?: boolean; looked?: Looked | null } = {},
 ): Promise<{ ok: true; text: string; changed: boolean } | { ok: false }> => {
   const targetLf = toLf(target);
   const text = withBomAndEol(targetLf, mine);
@@ -694,7 +696,7 @@ export const writeDraftText = async (
   );
   if (written !== "written") {
     activity.notWritten(path);
-    if (options.notifyOnFail) ports.notify(DRAFT_SAID.notApplied(noteName(path)));
+    if (options.notifyOnFail) ports.notify(DRAFT_SAID.notApplied(lookedNoticeName(options.looked, path)));
     else onWait(path);
     return { ok: false };
   }

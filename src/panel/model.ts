@@ -3,6 +3,7 @@ import { cameInWords, changesIn, type Shown } from "../disk/regions";
 import { type DocumentRef, docKey, type FileKind, noteName, type PathKind, type Place } from "../mapping";
 import type { CopyInProgressState } from "../pick/flow";
 import { IDLE_AFTER_MS, IDLE_FOCUSED_AFTER_MS, type PollSignals } from "../shared/review-flow";
+import type { ChangesContext } from "../review/words";
 import { type NotePhase, type NoteStatus, phaseOf, type StatusBoard } from "../status";
 
 export type TabId = "status" | "comments";
@@ -11,10 +12,18 @@ export const PEOPLE_FRESH_MS = 25_000;
 
 export const REMOTE_DELETED_STATUS: NoteStatus = { phase: "locked", online: false, readOnly: false, others: 0, why: "deleted" };
 
+const saidAbout = new WeakMap<Shown[], { words: string; draftBy: string | null }>();
+
+export const cameInContext = (shown: Shown[]): ChangesContext => {
+  const draftBy = saidAbout.get(shown)?.draftBy ?? null;
+  return draftBy === null ? { kind: "came-in" } : { kind: "came-in", draftBy };
+};
+
 export interface PanelState {
   note: { path: string; name: string } | null;
   file: { path: string; name: string; kind: FileKind } | null;
   elsewhere: PathKind | null;
+  elsewhereOwner?: { repo: string; folder: string };
   signedIn: boolean;
   mapped: boolean;
   unkeptSessionEnded?: boolean;
@@ -26,6 +35,7 @@ export interface PanelState {
   remoteDeleted?: boolean;
   people: number | null;
   cameIn: number | null;
+  cameInSaid?: string;
 }
 
 export interface PanelDeps {
@@ -67,6 +77,7 @@ function samePanelState(a: PanelState, b: PanelState): boolean {
     a.remoteDeleted === b.remoteDeleted &&
     a.people === b.people &&
     a.cameIn === b.cameIn &&
+    a.cameInSaid === b.cameInSaid &&
     (a.note === b.note || (a.note !== null && b.note !== null && a.note.path === b.note.path && a.note.name === b.note.name)) &&
     (a.file === b.file || (a.file !== null && b.file !== null && a.file.path === b.file.path && a.file.name === b.file.name && a.file.kind === b.file.kind))
   );
@@ -230,7 +241,7 @@ export class PanelModel {
       case "unlinked":
         return vault;
       case "outside":
-        return { ...vault, elsewhere: place.file };
+        return { ...vault, elsewhere: place.file, ...(place.owner ? { elsewhereOwner: place.owner } : {}) };
       case "board":
       case "base":
       case "other":
@@ -242,7 +253,8 @@ export class PanelModel {
         const status = remoteDeleted ? (rawStatus?.phase === "locked" && rawStatus.why === "deleted" ? rawStatus : REMOTE_DELETED_STATUS) : joining ? { online: false, readOnly: false, others: 0, here: [], ...rawStatus, phase: "joining" as const } : rawStatus;
         const shown = this.deps.cameIn.get(path);
         const people = status && status.phase !== "local" ? status.others : (this.asked.get(docKey(place.doc))?.people ?? null);
-        return { ...vault, note: { path, name: noteName(path) }, status, people, cameIn: shown ? changesIn(shown) : null, ...(remoteDeleted ? { remoteDeleted: true } : {}) };
+        const said = shown ? saidAbout.get(shown)?.words : undefined;
+        return { ...vault, note: { path, name: noteName(path) }, status, people, cameIn: shown ? changesIn(shown) : null, ...(said !== undefined ? { cameInSaid: said } : {}), ...(remoteDeleted ? { remoteDeleted: true } : {}) };
       }
     }
   }
@@ -253,16 +265,28 @@ export function reportCameIn(
     board: Board<Shown[]>;
     isStatusVisible: (path: string) => boolean;
     notify: (words: string, onSee: () => void) => ((words: string) => void) | void;
-    showChanges: (shown: Shown[]) => void;
+    showChanges: (shown: Shown[], context: ChangesContext) => void;
   },
   path: string,
   shown: Shown[] | null,
   words?: string,
-): ((words: string) => void) | void {
+): ((words: string, draftBy?: string | null) => void) | void {
+  if (shown === null) {
+    host.board.set(path, null);
+    return;
+  }
+  const first = words ?? cameInWords(changesIn(shown));
+  saidAbout.set(shown, { words: first, draftBy: null });
   host.board.set(path, shown);
-  if (shown === null || host.isStatusVisible(path)) return;
-  return host.notify(words ?? cameInWords(changesIn(shown)), () => {
-    if (host.board.get(path) === shown) host.board.set(path, null);
-    host.showChanges(shown);
-  });
+  const notice = host.isStatusVisible(path)
+    ? undefined
+    : host.notify(first, () => {
+        if (host.board.get(path) === shown) host.board.set(path, null);
+        host.showChanges(shown, cameInContext(shown));
+      });
+  return (later, draftBy = null) => {
+    saidAbout.set(shown, { words: later, draftBy });
+    if (host.board.get(path) === shown) host.board.set(path, shown);
+    if (notice) notice(later);
+  };
 }

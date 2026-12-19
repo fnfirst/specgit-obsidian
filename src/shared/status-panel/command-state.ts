@@ -99,6 +99,7 @@ function kindFromToken(token: string, words: string | undefined): OperationKind 
     case "choose":
       return "choose";
     case "resolve":
+    case "keep-copy":
       return "resolve";
     case "save-now":
     case "save-held":
@@ -170,6 +171,9 @@ function parseDoingTarget(
     kind = "submit";
     entities = expandEntities(checked.length > 0 ? checked : pinnedId ? [pinnedId] : [], groupMembers);
   } else if (target === "footer") {
+    entities = expandEntities(checked, groupMembers);
+  } else if (target === "footer:discard") {
+    kind = "discard";
     entities = expandEntities(checked, groupMembers);
   } else if (target === "reviewers") {
     kind = "add-reviewer";
@@ -276,6 +280,7 @@ export function actionToOperationSpec(
         case "ask-changes":
         case "discard":
         case "move-to-trash":
+        case "keep-copy":
         case "catch-up":
         case "choose":
         case "add-reviewer":
@@ -397,7 +402,7 @@ export function entityBlocked(operations: readonly ActiveOperation[], entities: 
 
 export function entityLabelOf(operations: readonly ActiveOperation[], entities: readonly string[]): string | undefined {
   if (entities.length === 0) return undefined;
-  const scoped = operations.filter((op) => op.target !== "bar" && op.target !== "footer" && op.target !== "step" && op.target !== "reviewers");
+  const scoped = operations.filter((op) => op.target !== "bar" && op.target !== "footer" && op.target !== "footer:discard" && op.target !== "step" && op.target !== "reviewers");
   return entityDoingOf(scoped, entities)?.label;
 }
 

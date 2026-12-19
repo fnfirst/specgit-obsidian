@@ -1,6 +1,9 @@
 import { Platform, type Plugin, type TAbstractFile } from "obsidian";
 import type { GroupsRead } from "../review/review-api";
 import { watchWindows } from "../windows";
+import { bindNameHold } from "./name-hold";
+
+export { isNameHeldFor } from "./name-hold";
 import {
   UNTITLED_PRE_TITLE_MAX_MS,
   cmContentElementOf,
@@ -46,6 +49,7 @@ export interface LocalNewInput {
 
 export interface LocalNewModel {
   isLocalOnlyNew(path: string): boolean;
+  nameHold?(path: string): unknown;
   placeNow(): string;
   onLooked(listener: (looked: unknown) => void): () => void;
   isOwnWrite?(path: string): boolean;
@@ -682,6 +686,7 @@ export function trackFreshLocalNotes(plugin: Plugin): void {
 }
 
 export function bindLocalNewModel(plugin: Plugin, model: LocalNewModel): void {
+  bindNameHold(plugin, model);
   trackFreshLocalNotes(plugin);
   const tracker = trackersByPlugin.get(plugin);
   if (!tracker) return;

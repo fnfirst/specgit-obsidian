@@ -1,5 +1,5 @@
 import type { Dialogs } from "../changes/flow-deps";
-import { ACCESS_LOST_WORDS } from "../shared/review-flow";
+import { ACCESS_LOST_WORDS, STATUS_CARD } from "../shared/review-flow";
 import { type DocumentRef, isRepoFile, noteName, type Place } from "../mapping";
 import { placeWords } from "../pick/words";
 import { NOT_LIVE } from "../review/words";
@@ -30,7 +30,8 @@ export const NOT_STARTED_MS = 15_000;
 
 export const OPEN_ASKS = {
   title: (name: string): string => `Open ${name} in specgit?`,
-  description: "specgit.com shows the GitHub version. Connect Live first to see your latest changes there.",
+  description: (stayConnected = true): string =>
+    `specgit.com shows the GitHub version. ${stayConnected ? STATUS_CARD.resumeSync : STATUS_CARD.connect} first to see your latest changes there.`,
   connect: "Connect and open",
   github: "Open GitHub's version",
 } as const;
@@ -115,7 +116,7 @@ export class NoteFlows {
       return;
     }
     if (place.kind === "note" && this.deps.status.phaseOf(path) === "local" && this.deps.hasUnsentEdits(path)) {
-      const connect = await this.deps.choose({ title: OPEN_ASKS.title(noteName(path)), description: OPEN_ASKS.description, confirmLabel: OPEN_ASKS.connect, cancelLabel: OPEN_ASKS.github });
+      const connect = await this.deps.choose({ title: OPEN_ASKS.title(noteName(path)), description: OPEN_ASKS.description(this.deps.stayConnected ? this.deps.stayConnected() : true), confirmLabel: OPEN_ASKS.connect, cancelLabel: OPEN_ASKS.github });
       if (connect === null) return;
       if (connect) {
         const ended = await this.connect(path);

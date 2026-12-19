@@ -43,6 +43,9 @@ export interface PickerDeps {
   unsent(): Promise<number | null>;
   copyIn(files: readonly CopyInFile[], skipped?: readonly string[]): Promise<void>;
   onCopyProgress?(progress: CopyInProgressState | null): void;
+  switchFence?(active: boolean, applied?: boolean): void;
+  onLinked?(): void;
+  isPathOwnedElsewhere?(repo: string, folder: string, vaultPath: string): boolean;
   signedIn(): boolean;
   signIn(): Promise<void>;
   notify(message: string): void;
@@ -65,13 +68,17 @@ export class RepoPicker {
     await this.alone(async () => {
       const { repo } = this.deps.settings();
       if (!isRepoName(repo)) return this.deps.notify(CHOOSE_A_REPOSITORY_FIRST);
-      const settled = await this.folderFor(repo, this.deps.repoInfo(repo));
-      if (settled === null) return;
+      let applied = false;
+      this.deps.switchFence?.(true);
       try {
-        await this.offerCopy(repo, settled);
+        const settled = await this.folderFor(repo, this.deps.repoInfo(repo));
+        if (settled === null) return;
         await this.deps.apply({ repo, folder: settled.folder });
+        applied = true;
+        await this.offerCopy(repo, settled);
       } finally {
         this.deps.onCopyProgress?.(null);
+        this.deps.switchFence?.(false, applied);
       }
     });
   }
@@ -114,16 +121,22 @@ export class RepoPicker {
     const from = this.deps.settings().repo;
     const unsent = from !== repo && isRepoName(from) ? await this.deps.unsent() : 0;
     if ((unsent === null || unsent > 0) && !(await this.deps.ui.confirmSwitch({ from, to: repo, unsent }))) return;
-    const settled = await this.folderFor(repo, prefetched ?? this.deps.repoInfo(repo));
-    if (settled === null) return;
-    if (!confirmedPublic && settled.isPrivate === false && !(await this.deps.ui.confirmPublic(repo))) return;
+    let applied = false;
+    this.deps.switchFence?.(true);
     try {
-      await this.offerCopy(repo, settled);
+      const settled = await this.folderFor(repo, prefetched ?? this.deps.repoInfo(repo));
+      if (settled === null) return;
+      if (!confirmedPublic && settled.isPrivate === false && !(await this.deps.ui.confirmPublic(repo))) return;
       if (options?.fromLink) await this.deps.apply({ repo, folder: settled.folder }, { fromLink: true });
       else await this.deps.apply({ repo, folder: settled.folder });
+      applied = true;
+      await this.offerCopy(repo, settled);
     } finally {
       this.deps.onCopyProgress?.(null);
+      this.deps.switchFence?.(false, applied);
     }
+    if (!applied) return;
+    this.deps.onLinked?.();
     this.deps.notify(linked(repo));
   }
 
@@ -150,14 +163,17 @@ export class RepoPicker {
 
   private async offerCopy(repo: string, settled: { folder: string; files: string[] | null }): Promise<void> {
     if (settled.files === null) return;
-    const { copy: missing, skipped } = missingNotes(settled.files, this.deps.vaultPaths(), [], settled.folder);
-    const hidden = settled.files.filter((path) => LISTED_FILE.test(path) && isHiddenPath(path)).length;
+    const targetPath = (path: string): string => (settled.folder === "" ? path : `${settled.folder}/${path}`);
+    const ownedElsewhere = (path: string): boolean => this.deps.isPathOwnedElsewhere?.(repo, settled.folder, targetPath(path)) === true;
+    const eligibleFiles = settled.files.filter((path) => !ownedElsewhere(path));
+    const { copy: missing, skipped } = missingNotes(eligibleFiles, this.deps.vaultPaths(), [], settled.folder);
+    const hidden = eligibleFiles.filter((path) => LISTED_FILE.test(path) && isHiddenPath(path)).length;
     const held = new Set(this.deps.vaultPaths().map((path) => path.toLowerCase()));
-    const every = (await this.deps.listing?.(repo).catch(() => null))?.files.keys() ?? settled.files;
-    const leftOut = leftOutKinds([...every].filter((path) => !held.has((settled.folder === "" ? path : `${settled.folder}/${path}`).toLowerCase())));
+    const every = (await this.deps.listing?.(repo).catch(() => null))?.files.keys() ?? eligibleFiles;
+    const leftOut = leftOutKinds([...every].filter((path) => !ownedElsewhere(path) && !held.has(targetPath(path).toLowerCase())));
     if (missing.length === 0 || !(await this.deps.ui.confirmCopyIn({ repo, count: missing.length, hidden, leftOut }))) return;
     this.deps.onCopyProgress?.({ repo, done: 0, total: missing.length });
-    await this.deps.copyIn(missing.map((path) => ({ path: settled.folder === "" ? path : `${settled.folder}/${path}`, doc: { repo, path } })), skipped);
+    await this.deps.copyIn(missing.map((path) => ({ path: targetPath(path), doc: { repo, path } })), skipped);
     this.deps.onCopyProgress?.({ repo, done: missing.length, total: missing.length });
   }
 }

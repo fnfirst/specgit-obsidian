@@ -150,6 +150,10 @@ export class EventReload {
     return this.signals.hidden() || this.signals.idle?.() === true;
   }
 
+  get pending(): boolean {
+    return this.settled.pending || this.pushes.pending || this.stopSecond !== null;
+  }
+
   owes(): boolean {
     return this.owed !== null;
   }

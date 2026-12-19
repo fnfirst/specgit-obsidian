@@ -1,5 +1,7 @@
 import {
+  COMMENT_ONLY_DETAIL,
   EMPTY_REVIEW_DETAIL,
+  canOverrideChangesRequested,
   draftWorkItems,
   groupEntry,
   groupHeld,
@@ -9,6 +11,7 @@ import {
   heldWords,
   inFlightEntries,
   isSomeoneElses,
+  mergedInFlightMap,
   openedBy,
   renameLinks,
   reviewStage,
@@ -22,6 +25,7 @@ import {
   type InFlightBranch,
   type InFlightMap,
   type InFlightResponse,
+  type PrInfo,
   type PrMergeableState,
   type PrReviewDecision,
 } from "../review-flow";
@@ -36,6 +40,7 @@ export interface ReviewFacts {
   behind?: boolean;
   behindFiles?: readonly string[];
   emptyDiff?: boolean;
+  openThreads?: number;
   reviewDecision: PrReviewDecision | null;
   requestedReviewers: readonly string[];
   authorLogin: string | null;
@@ -53,6 +58,7 @@ export interface ReviewDetail {
   behind?: boolean;
   behindFiles?: readonly string[] | null;
   emptyDiff?: boolean;
+  openThreads?: number;
   reviewPolicy?: { reviewDecision?: PrReviewDecision | null } | null;
   requestedReviewers?: readonly string[] | null;
   authorLogin?: string | null;
@@ -71,6 +77,7 @@ export function factsFromDetail(detail: ReviewDetail): ReviewFacts {
     behind: detail.behind === true,
     ...(detail.behindFiles ? { behindFiles: [...detail.behindFiles] } : {}),
     ...(detail.emptyDiff === true ? { emptyDiff: true } : {}),
+    ...(detail.openThreads === undefined ? {} : { openThreads: detail.openThreads }),
     reviewDecision: detail.reviewPolicy?.reviewDecision ?? null,
     requestedReviewers: [...(detail.requestedReviewers ?? reviewers.filter((one) => one.state === "requested").map((one) => one.login))],
     authorLogin: detail.authorLogin ?? null,
@@ -87,11 +94,30 @@ export function factsFromDetail(detail: ReviewDetail): ReviewFacts {
   };
 }
 
+export function factsFromPr(pr: PrInfo | null | undefined): ReviewFacts | null {
+  if (!pr) return null;
+  const existing = pr.reviewers ?? pr.reviewPolicy?.reviewers ?? [];
+  const seen = new Set(existing.map((one) => one.login.toLowerCase()));
+  const extra = (pr.requestedReviewers ?? [])
+    .filter((login) => !seen.has(login.toLowerCase()))
+    .map((login) => ({ login, state: "requested" as const }));
+  return factsFromDetail({ ...pr, reviewers: [...existing, ...extra] });
+}
+
+export const hasChangesRequestedFacts = (
+  facts: Pick<ReviewFacts, "reviewDecision" | "reviewers"> | null | undefined,
+): boolean =>
+  Boolean(
+    facts &&
+      (facts.reviewDecision === "changes_requested" ||
+        facts.reviewers.some((one) => one.state === "changes_requested")),
+  );
+
 export const isApprovedFacts = (facts: Pick<ReviewFacts, "reviewDecision" | "reviewers"> | null | undefined): boolean =>
   Boolean(
     facts &&
       (facts.reviewDecision === "approved" ||
-        (facts.reviewDecision !== "changes_requested" && facts.reviewers.some((one) => one.state === "approved"))),
+        (!hasChangesRequestedFacts(facts) && facts.reviewers.some((one) => one.state === "approved"))),
   );
 
 export function changesRequestedNotesOf(
@@ -119,6 +145,11 @@ export interface PillInput {
   fileBehind?: boolean;
   facts?: ReviewFacts | null;
   without?: "draft" | "in-review" | "published";
+  policyLoading?: boolean;
+}
+
+function isCommentOnlyFacts(facts: ReviewFacts | null): boolean {
+  return Boolean(facts && facts.emptyDiff === true && facts.state === "open" && (facts.openThreads ?? 0) > 0);
 }
 
 export function pillOf(input: PillInput): StatusPillState {
@@ -131,10 +162,11 @@ export function pillOf(input: PillInput): StatusPillState {
   if (input.fileBehind === undefined ? facts?.behind || input.behind : input.behind || input.fileBehind) return "out-of-date";
   if (!facts || facts.state === "closed") return input.without ?? "draft";
   if (facts.state === "merged") return "published";
+  if (isCommentOnlyFacts(facts)) return "comments";
   if (facts.isDraft) return "draft";
-  if (facts.reviewDecision === "changes_requested") return "changes-requested";
+  if (hasChangesRequestedFacts(facts)) return "changes-requested";
   const stage = reviewStage({ isDraft: false, mergeableState: facts.mergeableState, autoMergeEnabled: facts.autoMergeEnabled });
-  return stage === "in_review" && facts.requestedReviewers.length === 0 ? "ready" : "in-review";
+  return stage === "in_review" && facts.requestedReviewers.length === 0 && !input.policyLoading ? "ready" : "in-review";
 }
 
 const basename = (path: string): string => path.split("/").pop() ?? path;
@@ -150,7 +182,7 @@ export function asksYouOf(entry: ChangeSetEntry, facts: ReviewFacts | null | und
   if (author !== null && sameLogin(author, viewer)) return false;
   if (facts.requestedReviewers.some((login) => sameLogin(login, viewer))) return true;
   if (facts.requestedReviewers.length > 0) return false;
-  if (facts.reviewDecision === "changes_requested") {
+  if (hasChangesRequestedFacts(facts)) {
     return facts.reviewers.some((one) => one.state === "changes_requested" && sameLogin(one.login, viewer));
   }
   return waitsOnViewer(withReviewFacts(entry, facts), viewer);
@@ -205,11 +237,12 @@ export function docItemOf({ entry, branch = null, facts = null, here, viewer, no
   const known = facts ?? null;
   const enriched = known ? withReviewFacts(entry, known) : entry;
   const isDraft = known ? known.isDraft : entry.isDraft;
-  const nothingToPublish = known !== null && known.emptyDiff === true && known.state === "open" && !known.isDraft && !extra.deleted && !extra.offline;
+  const nothingToPublish = known !== null && known.emptyDiff === true && known.state === "open" && !known.isDraft && !(known.openThreads !== undefined && known.openThreads > 0) && !extra.deleted && !extra.offline;
+  const commentOnly = !extra.deleted && !extra.offline && isCommentOnlyFacts(known);
   const author = enriched.authorLogin;
   const writers = branch?.writers && branch.writers.length > 0 ? branch.writers : author ? [author] : [];
   const coWroteDraft = isDraft && viewer !== "" && writers.some((login) => sameLogin(login, viewer));
-  const asksYou = !nothingToPublish && asksYouOf(entry, known, viewer);
+  const asksYou = !nothingToPublish && !commentOnly && asksYouOf(entry, known, viewer);
   const unassignedReview =
     asksYou &&
     known !== null &&
@@ -227,29 +260,35 @@ export function docItemOf({ entry, branch = null, facts = null, here, viewer, no
   const fileBehind = extra.fileBehind ?? (known?.behindFiles ? known.behindFiles.includes(entry.path) : undefined);
   const state: StatusPillState = nothingToPublish
     ? "held"
-    : pillOf({
-        deleted: extra.deleted,
-        offline: extra.offline,
-        edited: extra.edited,
-        changedInBoth: extra.changedInBoth || known?.mergeable === false || (mergeabilityUncomputed && branch?.prMergeableState === "dirty"),
-        held: extra.held,
-        behind:
-          extra.behind ||
-          (fileBehind === undefined &&
-            (known === null || draftBehindFallback || (known.behind === undefined && known.mergeableState !== "dirty" && known.mergeable !== false)) &&
-            branch?.prMergeableState === "behind"),
-        fileBehind,
-        facts: known,
-        without,
-      });
+    : commentOnly
+      ? "comments"
+      : pillOf({
+          deleted: extra.deleted,
+          offline: extra.offline,
+          edited: extra.edited,
+          changedInBoth: extra.changedInBoth || known?.mergeable === false || (mergeabilityUncomputed && branch?.prMergeableState === "dirty"),
+          held: extra.held,
+          behind:
+            extra.behind ||
+            (fileBehind === undefined &&
+              (known === null || draftBehindFallback || (known.behind === undefined && known.mergeableState !== "dirty" && known.mergeable !== false)) &&
+              branch?.prMergeableState === "behind"),
+          fileBehind,
+          facts: known,
+          without,
+        });
   const people = asksYou && author ? [author] : writers;
+  const canPublishAfterChanges =
+    known !== null &&
+    state === "changes-requested" &&
+    canOverrideChangesRequested({ ...known, isDraft: known.isDraft, state: known.state });
   const check: CheckKind | undefined = teammate
     ? undefined
     : asksYou
       ? "approve"
       : state === "draft" || state === "edited"
         ? "submit"
-        : state === "ready" || state === "deleted"
+        : state === "ready" || state === "deleted" || canPublishAfterChanges
           ? "publish"
           : undefined;
   const changesRequesters = (known?.reviewers ?? [])
@@ -297,13 +336,21 @@ export function docItemOf({ entry, branch = null, facts = null, here, viewer, no
     ...(state === "out-of-date" ? { button: "catch-up" as const } : state === "changed-in-both" ? { button: "choose" as const } : {}),
     hasReview: entry.prNumber > 0,
     ...(coWroteTeammateDraft ? { noStopReview: true } : {}),
-    ...(isDraft ? { draft: true } : {}),
+    ...(isDraft && !commentOnly ? { draft: true } : {}),
     ...(known?.autoMergeEnabled === true ? { autoPublish: true } : {}),
-    ...(isApprovedFacts(known) && !nothingToPublish ? { approved: true } : {}),
+    ...(isApprovedFacts(known) && !nothingToPublish && !commentOnly ? { approved: true } : {}),
     ...(extra.hasChanges ? { hasChanges: true } : {}),
     ...(extra.bringIn ? { bringIn: true } : {}),
     ...(tipPeople ? { tipPeople } : {}),
-    ...(extra.reason ? { reason: extra.reason } : nothingToPublish ? { reason: EMPTY_REVIEW_DETAIL } : state === "held" && extra.held ? { reason: extra.held } : {}),
+    ...(extra.reason
+      ? { reason: extra.reason }
+      : nothingToPublish
+        ? { reason: EMPTY_REVIEW_DETAIL }
+        : commentOnly
+          ? { reason: COMMENT_ONLY_DETAIL }
+          : state === "held" && extra.held
+            ? { reason: extra.held }
+            : {}),
     ...(extra.folder ? { folder: extra.folder } : {}),
   };
 }
@@ -359,7 +406,19 @@ export function groupItemOf({ overview, entries, facts = null, rooms, viewer, no
   const people = asksYou && merged?.authorLogin ? [merged.authorLogin] : writers;
   const here = new Map<string, StatusPerson>();
   for (const path of overview.paths) for (const one of rooms?.get(path) ?? []) if (!here.has(one.login.toLowerCase())) here.set(one.login.toLowerCase(), one);
-  const check: CheckKind | undefined = teammate ? undefined : asksYou ? "approve" : state === "draft" ? "submit" : state === "ready" ? "publish" : undefined;
+  const canPublishAfterChanges =
+    merged !== null &&
+    state === "changes-requested" &&
+    canOverrideChangesRequested(merged);
+  const check: CheckKind | undefined = teammate
+    ? undefined
+    : asksYou
+      ? "approve"
+      : state === "draft"
+        ? "submit"
+        : state === "ready" || canPublishAfterChanges
+          ? "publish"
+          : undefined;
   const ownedByViewer = viewer !== "" && owners.some((login) => sameLogin(login, viewer));
   const unresolvedGroupCold =
     overview.mergeableState === "dirty" ||
@@ -422,7 +481,7 @@ export function itemsFromInFlight({ inFlight, facts, rooms, viewer, now, exclude
   const skip = exclude ?? new Set<string>();
   const entries = inFlightEntries(inFlight, viewer, inFlight.base);
   const branches = new Map<string, InFlightBranch>();
-  for (const { path, entry } of draftWorkItems(inFlight.paths, viewer, inFlight.base)) if (!branches.has(path)) branches.set(path, entry);
+  for (const { path, entry } of draftWorkItems(mergedInFlightMap(inFlight), viewer, inFlight.base)) if (!branches.has(path)) branches.set(path, entry);
   const overviews = Object.entries(inFlight.groups ?? {}).filter(([, overview]) => overview.paths.length > 0 || overview.prNumber > 0);
   const grouped = new Set(overviews.flatMap(([, overview]) => overview.paths));
   const items: StatusItem[] = [];

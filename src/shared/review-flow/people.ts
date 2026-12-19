@@ -211,6 +211,15 @@ export function actorMayLeadSaves(actor: unknown): boolean {
   return actor === undefined || actor === null || (read(actor, "kind") === "person" && !actorInObsidian(actor));
 }
 
+export const LEADER_HOLD_FIELD = "saveHold";
+
+export type LeaderHold = "review" | "behind";
+
+export function leaderHoldOf(state: unknown): LeaderHold | null {
+  const hold = read(state, LEADER_HOLD_FIELD);
+  return hold === undefined || hold === null ? null : hold === "review" ? "review" : "behind";
+}
+
 export interface RoomPerson {
   name: string;
   label: string;

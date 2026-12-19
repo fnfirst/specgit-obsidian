@@ -6,6 +6,8 @@ export interface RoomToken {
   token: string;
   readOnly?: boolean;
   steps?: RoomSteps;
+  joinedAt?: number;
+  endedByDeleteAt?: number;
 }
 
 export type StepSent = "out" | "ok" | "unsure";

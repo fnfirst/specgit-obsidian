@@ -9,7 +9,9 @@ import {
   STATUS_DRAFT_END,
   STATUS_GROUP_MEMBER_DELETED,
   STATUS_GROUP_MENU,
+  STATUS_HELD_REASONS,
   STATUS_LABELS,
+  STATUS_NO_STEP,
   STATUS_ROW_BUTTONS,
   STATUS_PILL_WORDS,
   STATUS_ROW_MENU,
@@ -35,8 +37,8 @@ import { controlFor, entityBlocked, entityLabelOf } from "./command-state";
 import { ChevronIcon } from "./icons";
 import { inNote } from "./doing";
 import { ActionBtn, authorOf, boxesWait, Check, cx, Edge, Faces, LiveWho, MoreButton, noteDoing, Pill, pillTip, savingNow, StepPill, stepMenu, type Ctx, type PillStep } from "./shared";
-import { DRAW_LIMIT, loginsOf, pillRepeatsChip, type Entry } from "./logic";
-import type { CheckKind, GroupAction, Lane, PanelAction, StatusDoc, StatusGroup, StatusGroupMember, StatusRowButton } from "./types";
+import { DRAW_LIMIT, loginsOf, pillRepeatsChip, type Entry, type Layout, type Selection } from "./logic";
+import type { CheckKind, GroupAction, Lane, PanelAction, StatusDoc, StatusGroup, StatusGroupMember, StatusItem, StatusPanelModel, StatusRowButton } from "./types";
 
 const ROW_MENU_ORDER: readonly StatusRowMenuItem[] = ["open", "show-changes", "see-github", "see-difference", "submit-only", "publish-only", "add-reviewer", "move-back", "discard", "stop-review", "view-on-github", "bring-in"];
 const VIEW_ONLY_MENU: readonly StatusRowMenuItem[] = ["open", "show-changes", "see-github", "see-difference", "view-on-github"];
@@ -138,6 +140,29 @@ export function groupMenuItems(group: Pick<StatusGroup, "state" | "hasReview" | 
       wanted.push(...withReview);
   }
   return (Object.keys(STATUS_GROUP_MENU) as StatusGroupMenuItem[]).filter((item) => wanted.includes(item));
+}
+function canDiscardDraft(item: StatusItem | undefined): boolean {
+  if (!item) return false;
+  return item.kind === "group" ? groupMenuItems(item, { readOnly: false }).includes("stop-review") : rowMenuItems(item, { noun: "document", readOnly: false }).includes("stop-review");
+}
+export function discardsOf(
+  noun: Ctx["noun"],
+  offered: boolean,
+  selection: Selection,
+  entries: ReadonlyMap<string, Entry>,
+): { ids: string[]; count: number; hasExcludedOpen: boolean } {
+  const eligible =
+    noun === "note"
+      ? selection.discardable
+      : offered
+        ? selection.checked.filter((one) => canDiscardDraft(entries.get(one.id)?.item))
+        : [];
+  const picked = eligible.filter((one) => !one.isOpen);
+  return {
+    ids: picked.map((one) => one.id),
+    count: picked.reduce((sum, one) => sum + one.documents, 0),
+    hasExcludedOpen: eligible.some((one) => one.isOpen),
+  };
 }
 export const memberMenuId = (member: string): string => `member:${member}`;
 export const groupMenuLabel = (item: StatusGroupMenuItem, name?: string, draftEnd: StatusDraftEnd = STATUS_DRAFT_END.web, state?: StatusPillState): string =>
@@ -243,7 +268,29 @@ function Name({ doc, ctx, opening }: { doc: StatusDoc; ctx: Ctx; opening: boolea
   );
 }
 
-const FIX_BUTTONS: readonly StatusRowButton[] = ["join", "catch-up", "choose", "open-web", "resolve", "save-now", "resume-sync"];
+const FIX_BUTTONS: readonly StatusRowButton[] = ["join", "catch-up", "choose", "open-web", "resolve", "save-now", "resume-sync", "rename"];
+
+function docRowShowsReason(doc: Pick<StatusDoc, "button" | "state" | "reason" | "renamedTo">, readOnly: boolean): boolean {
+  if (doc.renamedTo) return true;
+  const hasStep = !readOnly && doc.button !== "rename" && Boolean(doc.button && FIX_BUTTONS.includes(doc.button) && doc.state);
+  return !hasStep && Boolean(doc.reason);
+}
+
+export function shouldShowCardReason(
+  layout: Pick<Layout, "pinned" | "all">,
+  hideList: boolean,
+  model: Pick<StatusPanelModel, "loading" | "loadFailed" | "readOnly">,
+): boolean {
+  const openDocEntry =
+    !hideList && !model.loading && !model.loadFailed
+      ? layout.all.find((entry): entry is Entry & { item: StatusDoc } => entry.open && entry.item.kind === "doc")
+      : undefined;
+  const openRowShowsReason = openDocEntry !== undefined && openDocEntry.item.button !== "rename" && docRowShowsReason(openDocEntry.item, Boolean(model.readOnly));
+  const routineOfflineReason =
+    layout.pinned?.state === "offline" &&
+    (layout.pinned.reason === STATUS_NO_STEP.offline.line || layout.pinned.reason === STATUS_HELD_REASONS.workingOffline);
+  return !openRowShowsReason && !routineOfflineReason;
+}
 
 interface RowProps {
   entry: Entry;
@@ -274,7 +321,7 @@ export const Row = memo(function Row({ entry, ctx, lane, isChecked, otherKind, d
   const opening = ctx.openingId === doc.id;
   const classes = cx("sp-row", entry.open && "sp-row-open", entry.needs && "sp-row-needs", opening && "sp-row-opening", flashClass(flashing, ctx.flashHeld));
   const conflict = doc.state === "changed-in-both";
-  const hasNote = !step && Boolean(doc.reason);
+  const hasNote = (!step || doc.button === "rename") && Boolean(doc.reason);
   const boxed = ctx.boxes || (!ctx.readOnly && ctx.checkables.has(doc.id));
   const middle = entry.live ? (
     <LiveWho people={doc.here ?? []} id={doc.id} ctx={ctx} />
@@ -502,6 +549,10 @@ export const GroupCard = memo(function GroupCard({ entry, ctx, lane, isChecked, 
   const group = entry.item as StatusGroup;
   const hasMembers = group.members.length > 0;
   const [open, setOpen] = useState(ctx.openGroups.has(group.id));
+  const toggleOpen = () => {
+    ctx.setGroupOpen(group.id, !open);
+    setOpen(!open);
+  };
   const [all, setAll] = useState(false);
   const shown = all ? group.members.length : DRAW_LIMIT;
   const rest = group.members.length - shown;
@@ -550,7 +601,7 @@ export const GroupCard = memo(function GroupCard({ entry, ctx, lane, isChecked, 
         <div className={cx("sp-line", group.editing && "sp-row-editing", showPill && "sp-group-has-pill", doing !== undefined && "sp-line-doing", !boxed && "sp-line-flush")}>
           <Check item={group} ctx={ctx} checked={isChecked} otherKind={otherKind} dimCount={dimCount} wait={groupCheckWait} />
           {hasMembers ? (
-            <button type="button" className={cx("sp-twisty", open && "sp-twisty-open")} aria-expanded={open} aria-controls={listId} aria-label={count} onClick={() => setOpen(!open)}>
+            <button type="button" className={cx("sp-twisty", open && "sp-twisty-open")} aria-expanded={open} aria-controls={listId} aria-label={count} onClick={toggleOpen}>
               <ChevronIcon />
             </button>
           ) : null}

@@ -1,4 +1,5 @@
 import type { FileKind } from "../mapping";
+import { STATUS_CARD } from "../shared/review-flow";
 
 export const MARK_TIP = "specgit comment. Click to read it in the panel.";
 export const AGENT_SUGGESTION_TIP = "Agent suggestion. Review in specgit.";
@@ -39,7 +40,8 @@ export const PLUGIN_COMMENT_WORDS = {
   menuItem: "Comment with specgit",
   menuWordsChanged: "Those words changed while the menu was open. Select them again to comment.",
   notSavedYet: "This note is still saving. Try the comment again in a minute.",
-  onlyHere: "That text is only in your vault so far. Click Connect Live in the Status tab, then comment on it.",
+  onlyHere: (stayConnected = true): string =>
+    `That text is only in your vault so far. Click ${stayConnected ? STATUS_CARD.resumeSync : STATUS_CARD.connect} in the Status tab, then comment on it.`,
   unsent: {
     title: "Keep your unsent comment?",
     description: (quote: string): string => `You started a comment on “${quote.length > 60 ? `${quote.slice(0, 59).trimEnd()}…` : quote}” and haven't sent it.`,
@@ -51,5 +53,6 @@ export const PLUGIN_COMMENT_WORDS = {
   reviewInSpecgit: "Review in specgit",
   agentTag: "agent",
   onBehalfOf: (who: string): string => `for ${who}`,
+  notKept: { title: "Couldn't keep your comment", description: "This device wouldn't store your words. Post the comment before you close Obsidian." },
   notReachable: "Can't reach the live note, so your change isn't saved yet. Try again when you're back online.",
 } as const;

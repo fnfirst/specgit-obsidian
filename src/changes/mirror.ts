@@ -1,4 +1,4 @@
-import { ACCESS_LOST_CODE, pauseCauseOfReason, type PauseCause } from "../shared/review-flow";
+import { ACCESS_LOST_CODE, pauseCauseOfReason, type PauseCause, READ_DEADLINE_MS } from "../shared/review-flow";
 import type { LocalState } from "../disk/bases";
 import { hashText } from "../hash";
 import { splitRepo, type SpecgitApi } from "../api";
@@ -240,7 +240,7 @@ export class MirrorClient {
     return state.kind === "files" && state.version !== before;
   }
 
-  async read(options: { fresh?: boolean } = {}): Promise<MirrorState> {
+  async read(options: { fresh?: boolean; signal?: AbortSignal } = {}): Promise<MirrorState> {
     const named = splitRepo(this.repo);
     if (!named) return { kind: "unknown", status: null };
     const started = this.now();
@@ -256,6 +256,8 @@ export class MirrorClient {
         query,
         ...(this.version !== null && this.etag !== null ? { etag: this.etag } : {}),
         maxRetryAfterMs: MAX_MIRROR_RETRY_AFTER_MS,
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+        timeoutMs: READ_DEADLINE_MS,
       });
     } catch (error) {
       const retryAfterMs = retryAfterFromError(error, MAX_MIRROR_RETRY_AFTER_MS);

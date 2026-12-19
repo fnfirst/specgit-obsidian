@@ -1,4 +1,4 @@
-import type { PrChecks, PrMergeableState, PrReviewPolicy } from "./pr-info";
+import type { PrChecks, PrMergeableState, PrReviewDecision, PrReviewPolicy, PrReviewer } from "./pr-info";
 
 export interface PublishBlock {
   kind: "reviews" | "changes_requested" | "checks" | "check_failed" | "unknown";
@@ -7,7 +7,7 @@ export interface PublishBlock {
   detail: string;
 }
 
-export const CHECKS_WAIT = "GitHub is running this repo's required checks. Publishing unlocks when they pass.";
+export const CHECKS_WAIT = "GitHub is running automated checks on these changes. You can publish as soon as they pass.";
 
 export const PUBLISH_BLOCK_LABEL = {
   auto: "Publishes when approved",
@@ -18,12 +18,13 @@ export const PUBLISH_BLOCK_LABEL = {
   unknown: "Blocked on GitHub",
 } as const;
 
-export const RULE_BLOCKS = "A rule on this repository blocks publishing. Open the review on GitHub to see which one.";
-export const AUTO_WAITS_ON_GITHUB = "Automatic publish is on. This is published as soon as GitHub allows it.";
+export const RULE_BLOCKS = "A rule on GitHub won't let this publish yet. View the review on GitHub to see why.";
+
+export const AUTO_WAITS_ON_GITHUB = "specgit will publish these changes as soon as GitHub allows it.";
 
 const NAME_MOST = 40;
 const SENTENCE_MOST = 140;
-const SEE_WHY = "Open the review on GitHub to see why.";
+const SEE_WHY = "View the review on GitHub to see what failed.";
 
 const cut = (name: string): string => {
   const letters = [...name];
@@ -32,16 +33,23 @@ const cut = (name: string): string => {
 
 export function failedChecksSentence(failed: readonly string[]): string {
   const [first = "", second = ""] = failed.map(cut);
-  const more = (n: number): string => `The ${first} check and ${n} more failed on GitHub. ${SEE_WHY}`;
-  if (failed.length === 1) return `The ${first} check failed on GitHub. ${SEE_WHY}`;
+  const more = (n: number): string => `GitHub's ${first} check and ${n} more didn't pass. ${SEE_WHY}`;
+  if (failed.length === 1) return `GitHub's ${first} check didn't pass. ${SEE_WHY}`;
   if (failed.length === 2) {
-    const both = `The ${first} and ${second} checks failed on GitHub. ${SEE_WHY}`;
+    const both = `GitHub's ${first} and ${second} checks didn't pass. ${SEE_WHY}`;
     return both.length <= SENTENCE_MOST ? both : more(1);
   }
   return more(failed.length - 1);
 }
 
-const UNKNOWN_BLOCK: PublishBlock = { kind: "unknown", label: PUBLISH_BLOCK_LABEL.unknown, title: "Can't publish yet", detail: "GitHub is waiting on a required review or check before this can be published." };
+const UNKNOWN_BLOCK: PublishBlock = {
+  kind: "unknown",
+  label: PUBLISH_BLOCK_LABEL.unknown,
+  title: "Can't publish yet",
+  detail: "GitHub is waiting on an approval or check before these changes can go live. View the review on GitHub to see why.",
+};
+
+export const UNKNOWN_PUBLISH_BLOCK_DETAIL = UNKNOWN_BLOCK.detail;
 
 function describeChecksBlock(checks: PrChecks | null | undefined): PublishBlock {
   if (!checks) return UNKNOWN_BLOCK;
@@ -62,7 +70,7 @@ export function describePublishBlock(
       kind: onChecks ? "checks" : "reviews",
       label: PUBLISH_BLOCK_LABEL.auto,
       title: "Publishes when approved",
-      detail: onChecks ? AUTO_WAITS_ON_GITHUB : "Automatic publish is on. This is published as soon as a teammate approves.",
+      detail: onChecks ? AUTO_WAITS_ON_GITHUB : "specgit will publish these changes as soon as a teammate approves them.",
     };
   }
   switch (policy?.reviewDecision) {
@@ -71,7 +79,7 @@ export function describePublishBlock(
         kind: "reviews",
         label: PUBLISH_BLOCK_LABEL.review,
         title: "Waiting on review approval",
-        detail: `${requiredApprovalsSentence(policy)} Ask a teammate to approve it, then publish.`,
+        detail: requiredApprovalsSentence(policy),
       };
     case "changes_requested":
       return {
@@ -85,18 +93,98 @@ export function describePublishBlock(
     case null:
       return describeChecksBlock(policy.checks);
     default:
-      return {
-        kind: "unknown",
-        label: PUBLISH_BLOCK_LABEL.unknown,
-        title: "Can't publish yet",
-        detail: "GitHub is waiting on a required review or check before this can be published.",
-      };
+      return UNKNOWN_BLOCK;
   }
 }
 
 function requiredApprovalsSentence(policy: PrReviewPolicy): string {
   const n = policy.requiredApprovals;
-  if (n === null) return "This repo requires an approving review before this can be published.";
-  const codeOwner = policy.requiresCodeOwnerReview ? " (including a code owner)" : "";
-  return `Publishing needs ${n} approving review${n === 1 ? "" : "s"}${codeOwner}: ${policy.approvals} so far.`;
+  if (policy.requiresCodeOwnerReview) {
+    if (n === null || n <= 1) {
+      return "An owner of this file needs to approve these changes before you can publish.";
+    }
+    return policy.approvals > 0
+      ? `These changes need ${n} approvals, including an owner of this file (${policy.approvals} so far).`
+      : `These changes need ${n} approvals, including an owner of this file.`;
+  }
+  if (n === null || n <= 0) return "A teammate needs to approve these changes before you can publish.";
+  if (n === 1) return "One teammate needs to approve these changes before you can publish.";
+  return policy.approvals > 0
+    ? `These changes need ${n} approvals before you can publish (${policy.approvals} so far).`
+    : `These changes need ${n} approvals before you can publish.`;
+}
+
+type ChangesRequestedSource = {
+  reviewPolicy?: PrReviewPolicy | null;
+  reviewers?: readonly Pick<PrReviewer, "login" | "state" | "body">[] | null;
+};
+
+export function hasActiveChangesRequested(source: ChangesRequestedSource | null | undefined): boolean {
+  if (!source) return false;
+  if (source.reviewPolicy?.reviewDecision === "changes_requested") return true;
+  const reviewers = source.reviewers ?? source.reviewPolicy?.reviewers ?? [];
+  return reviewers.some((one) => one.state === "changes_requested");
+}
+
+export function changesRequestedReviewersOf(
+  source: ChangesRequestedSource | null | undefined,
+): { login: string; body?: string }[] {
+  if (!source) return [];
+  const byLogin = new Map<string, { login: string; body?: string }>();
+  for (const list of [source.reviewPolicy?.reviewers ?? [], source.reviewers ?? []]) {
+    for (const one of list) {
+      if (one.state !== "changes_requested") continue;
+      const body = typeof one.body === "string" ? one.body.trim() : "";
+      const key = one.login.toLowerCase();
+      const prev = byLogin.get(key);
+      if (!prev || (!prev.body && body)) {
+        byLogin.set(key, { login: one.login, ...(body ? { body } : {}) });
+      }
+    }
+  }
+  return [...byLogin.values()];
+}
+
+type ReviewEnforcedSource = {
+  reviewPolicy?: PrReviewPolicy | null;
+  reviewDecision?: PrReviewDecision | null;
+};
+
+export function reviewRulesEnforced(source: ReviewEnforcedSource | null | undefined): boolean | null {
+  if (!source) return null;
+  if ("reviewPolicy" in source && source.reviewPolicy !== undefined) {
+    const policy = source.reviewPolicy;
+    if (!policy) return null;
+    if (policy.reviewDecision !== null) return true;
+    return (policy.requiredApprovals ?? 0) > 0 || policy.requiresCodeOwnerReview;
+  }
+  if ("reviewDecision" in source && source.reviewDecision !== undefined) {
+    return source.reviewDecision !== null;
+  }
+  return null;
+}
+
+export function combineReviewEnforced(sources: readonly (ReviewEnforcedSource | null | undefined)[]): boolean | null {
+  const values = sources.map(reviewRulesEnforced);
+  if (values.some((v) => v === true)) return true;
+  if (values.length > 0 && values.every((v) => v === false)) return false;
+  return null;
+}
+
+interface OverrideEligibilitySource extends ReviewEnforcedSource {
+  isDraft?: boolean | null;
+  state?: string | null;
+  mergeableState?: PrMergeableState | null;
+  autoMergeEnabled?: boolean | null;
+}
+
+export function canOverrideChangesRequested(source: OverrideEligibilitySource | null | undefined): boolean {
+  if (!source) return false;
+  if (source.isDraft === true || source.state === "draft") return false;
+  if (source.state !== undefined && source.state !== null && source.state !== "open") return false;
+  if (source.autoMergeEnabled === true) return false;
+  if (source.mergeableState === "blocked" || source.mergeableState === "dirty") return false;
+  if (source.reviewDecision === "changes_requested" || source.reviewDecision === "review_required") return false;
+  if (source.reviewPolicy?.reviewDecision === "changes_requested" || source.reviewPolicy?.reviewDecision === "review_required") return false;
+  return reviewRulesEnforced(source) !== true;
 }

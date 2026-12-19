@@ -40,12 +40,129 @@ export function groupThreads(threads: readonly AnchoredThreadView[], revisions: 
   return groups;
 }
 
-export function carriedChip(thread: AnchoredThreadView): string | null {
+interface CarriedFromSummary {
+  prNumber: number;
+  date: string | null;
+  label: string;
+}
+
+type CarriedThreadLike = Pick<AnchoredThreadView, "prNumber" | "status"> & {
+  segments?: ReadonlyArray<{ prNumber: number; date?: string | null }>;
+  origin?: { prNumber: number; createdAt?: string | null } | null;
+};
+
+export function carriedFromLabel(prNumber: number, date?: string | null): string {
+  return `carried from #${prNumber}${date ? ` · ${date}` : ""}`;
+}
+
+export function carriedFromSummary(thread: CarriedThreadLike): CarriedFromSummary | null {
   const segments = thread.segments ?? [];
   if (segments.length < 2 || thread.status === "resolved_earlier") return null;
   const first = segments[0]!;
-  const when = shortDate(thread.origin?.createdAt ?? first.date);
-  return `carried from #${thread.origin?.prNumber ?? first.prNumber}${when ? ` · ${when}` : ""}`;
+  const prNumber = thread.origin?.prNumber ?? first.prNumber;
+  if (thread.prNumber != null && prNumber === thread.prNumber) return null;
+  const date = shortDate(thread.origin?.createdAt ?? first.date);
+  return {
+    prNumber,
+    date,
+    label: carriedFromLabel(prNumber, date),
+  };
+}
+
+export function carriedChip(thread: AnchoredThreadView): string | null {
+  return carriedFromSummary(thread)?.label ?? null;
+}
+
+const MAX_EXCERPT_CHARS = 240;
+
+function stripLinksAndImages(raw: string): string {
+  return raw.replace(/\\.|(!?)\[([^\]]*)\]\(((?:[^()\s]|\([^()\s]*\))+(?:\s+"[^"]*")?)\)/g, (match, bang: string, label: string) => {
+    if (match[0] === "\\") return match;
+    if (!bang && label === "") return match;
+    return label;
+  });
+}
+
+function stripDelim(text: string, marker: string, wordGuard: boolean): string {
+  const len = marker.length;
+  const ch = marker[0]!;
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === "\\" && i + 1 < text.length) {
+      out += text.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (text.startsWith(marker, i)) {
+      const prev = i > 0 ? text[i - 1]! : "";
+      const after = i + len < text.length ? text[i + len]! : "";
+      const canOpen = after !== "" && !/\s/.test(after) && (!wordGuard || (after !== ch && !/\w/.test(prev) && prev !== ch));
+      if (canOpen) {
+        let j = i + len;
+        let closeAt = -1;
+        while (j < text.length) {
+          if (text[j] === "\\" && j + 1 < text.length) {
+            j += 2;
+            continue;
+          }
+          if (len === 1 && text[j] === "\n") break;
+          if (len === 2 && text[j] === ch && text[j + 1] !== ch) {
+            j += 1;
+            continue;
+          }
+          if (text.startsWith(marker, j)) {
+            const innerPrev = text[j - 1]!;
+            const nextAfter = j + len < text.length ? text[j + len]! : "";
+            const canClose = !/\s/.test(innerPrev) && (!wordGuard || (nextAfter !== ch && !/\w/.test(nextAfter)));
+            if (canClose && j > i + len) {
+              closeAt = j;
+              break;
+            }
+          }
+          j++;
+        }
+        if (closeAt !== -1) {
+          out += text.slice(i + len, closeAt);
+          i = closeAt + len;
+          continue;
+        }
+      }
+    }
+    out += text[i]!;
+    i++;
+  }
+  return out;
+}
+
+export function plainMarkdownExcerpt(raw: string, maxChars = MAX_EXCERPT_CHARS): string {
+  const withoutBlocks = stripLinksAndImages(raw.replace(/^ {0,3}(?:`{3,}|~{3,})[^\n]*$/gm, ""))
+    .replace(/<(https?:\/\/[^>\s]+)>/g, "$1")
+    .replace(/`([^`\n]+)`/g, "$1")
+    .replace(/^ {0,3}#{1,6}[ \t]+/gm, "")
+    .replace(/^ {0,3}>+[ \t]?/gm, "");
+  const stripped = stripDelim(
+    stripDelim(
+      stripDelim(
+        stripDelim(
+          stripDelim(stripDelim(stripDelim(withoutBlocks, "***", false), "___", false), "**", false),
+          "__",
+          false,
+        ),
+        "~~",
+        false,
+      ),
+      "*",
+      true,
+    ),
+    "_",
+    true,
+  );
+  return stripped
+    .replace(/\\([\\`*_[\]<>#|~()-])/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxChars);
 }
 
 export function revisionDivider(comments: readonly ThreadComment[], index: number): number | null {

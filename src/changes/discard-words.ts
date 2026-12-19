@@ -1,4 +1,4 @@
-import { CLOSE_DRAFT, type PauseCause, slowedBy, STATUS_DOING } from "../shared/review-flow";
+import { CLOSE_DRAFT, type PauseCause, slowedBy, STATUS_CARD, STATUS_DOING, statusDiscardExcludedOpen } from "../shared/review-flow";
 import type { DialogWords, Point } from "./flow-deps";
 import type { ChangesPhase } from "./model";
 
@@ -48,6 +48,7 @@ export interface LeftAlone {
 
 export interface DiscardWorld {
   deletesForGood: boolean;
+  stayConnected?: boolean;
 }
 
 const plural = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
@@ -57,12 +58,13 @@ const listed = (parts: readonly string[]): string => (parts.length <= 1 ? parts.
 const ICON = { back: "undo-2", trash: "trash-2", people: "users", review: "git-pull-request-closed", group: "ungroup", left: "circle-slash" } as const;
 
 export const CANT_UNDO = "This operation cannot be undone.";
+const DISCARD_EXCLUDED_OPEN = statusDiscardExcludedOpen("note");
 
 export function discardTitle(files: number, name: string): string {
   return files === 1 ? `Discard your changes to ${name}?` : `Discard changes to ${files} notes?`;
 }
 
-export function discardAsk(counts: DiscardCounts, world: DiscardWorld, left: readonly LeftAlone[] = []): DialogWords {
+export function discardAsk(counts: DiscardCounts, world: DiscardWorld, left: readonly LeftAlone[] = [], excludedOpen = false): DialogWords {
   const one = counts.edited + counts.renamed + counts.added + counts.deleted === 1;
   const points: Point[] = one ? [] : restOfMany(counts, world);
   if (counts.roomed > 0 && counts.others > 0) points.push({ icon: ICON.people, text: peopleLine(counts, one) });
@@ -70,6 +72,7 @@ export function discardAsk(counts: DiscardCounts, world: DiscardWorld, left: rea
   if (closing > 0) points.push({ icon: ICON.review, text: one ? "Its review on GitHub will be closed" : `${plural(closing, "review", "reviews")} on GitHub will be closed` });
   if (counts.grouped > 0) points.push({ icon: ICON.group, text: one ? "It will be removed from its group" : `${plural(counts.grouped, "note", "notes")} will be removed from ${counts.grouped === 1 ? "its group" : "their groups"}` });
   points.push(...leftPoints(left));
+  if (excludedOpen) points.push({ icon: ICON.left, text: DISCARD_EXCLUDED_OPEN });
   const lost = counts.edited + counts.renamed > 0 || (counts.added > 0 && world.deletesForGood);
   return { description: one ? oneNote(counts, world) : manyNotes(counts), points, ...(lost ? { note: CANT_UNDO } : {}) };
 }
@@ -137,7 +140,7 @@ export const SKIPPED: Record<SkipReason, { why: string; next?: string }> = {
   changed: { why: "it was edited after you were asked", next: "Discard again if you still want to." },
   held: { why: "Obsidian hasn't saved the latest typing in it yet", next: "Try again in a moment." },
   connecting: { why: "it is still connecting", next: "Try again in a moment." },
-  stuck: { why: "live editing is paused for it", next: "Click Disconnect, then try again." },
+  stuck: { why: "live editing is paused for it", next: `Click ${STATUS_CARD.workOffline}, then try again.` },
   unreachable: { why: "specgit can't be reached right now", next: "Try again when you're back online." },
   theirs: { why: "it is in a review that someone else started" },
   failed: { why: "Obsidian couldn't change the file", next: "Try again." },
@@ -183,7 +186,7 @@ export function discardedWords(result: DiscardResult, world: DiscardWorld): { ti
   const did = result.restored + result.trashed + result.broughtBack > 0;
   const unchanged = result.skipped.some((one) => !replaced(one.why));
   const title = !unchanged ? "Discarded your changes" : did ? "Discarded some of your changes" : "Nothing was discarded";
-  return { title, description, points: result.skipped.map((one) => ({ icon: replaced(one.why) ? ICON.review : ICON.left, text: sentence(one) })) };
+  return { title, description, points: result.skipped.map((one) => ({ icon: replaced(one.why) ? ICON.review : ICON.left, text: sentence(one, world.stayConnected !== false) })) };
 }
 
 const stillGrouped = (elsewhere: boolean): string =>
@@ -192,8 +195,9 @@ const lowerFirst = (text: string): string => text.charAt(0).toLowerCase() + text
 
 const replaced = (why: SkipReason): boolean => why === "review" || why === "reviewChanged" || why === "reviewUnsure" || why === "keptTyping";
 
-function sentence(one: Skipped): string {
-  const { why, next } = SKIPPED[one.why];
+function sentence(one: Skipped, stayConnected = true): string {
+  const { why } = SKIPPED[one.why];
+  const next = one.why === "stuck" ? `Click ${stayConnected ? STATUS_CARD.workOffline : STATUS_CARD.disconnect}, then try again.` : SKIPPED[one.why].next;
   if (one.why === "reviewChanged") return `${one.name}: ${why}.`;
   if (one.why === "keptTyping") return `${one.name} was replaced with the version in GitHub. ${next}`;
   if (replaced(one.why) && one.grouped) {

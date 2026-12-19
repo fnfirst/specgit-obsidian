@@ -10,7 +10,7 @@ export interface EventsSetup {
   wakePromptly?: (delayMs?: number) => void;
 }
 
-export function setUpEvents(plugin: Plugin, deps: EventsSetup): LiveEvents {
+export function setUpEvents(plugin: Plugin & { liveEventsOpen?: () => boolean }, deps: EventsSetup): LiveEvents {
   const events = new LiveEvents({
     api: deps.api,
     repo: deps.repo,
@@ -29,6 +29,7 @@ export function setUpEvents(plugin: Plugin, deps: EventsSetup): LiveEvents {
       return () => window.clearTimeout(id);
     },
   });
+  plugin.liveEventsOpen = () => events.listening();
   plugin.register(events.start());
   return events;
 }

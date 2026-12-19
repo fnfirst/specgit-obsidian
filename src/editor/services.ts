@@ -65,12 +65,13 @@ export interface EditorServices {
   isModalBusy?(path: string): boolean;
   isPathSettling?(path: string): boolean;
   onOperationsChange?(listener: () => void): () => void;
-  cameIn(path: string, shown: Shown[] | null, words?: string): ((words: string) => void) | void;
+  cameIn(path: string, shown: Shown[] | null, words?: string): ((words: string, draftBy?: string | null) => void) | void;
   draftBy?(path: string): Promise<string | null>;
   vault: VaultPort;
   bases: BaseStore;
   gitBases: Pick<GitBases, "opened" | "underway">;
   isLocalOnlyNew?(path: string): boolean;
+  isNameHeld?(path: string): boolean;
   canTypeWhileJoining?(path: string): boolean;
   onLayout?(listener: () => void): () => void;
   mainMoved?(path: string): boolean;
@@ -84,6 +85,8 @@ export interface EditorServices {
   gitCopy(doc: DocumentRef, signal?: AbortSignal): Promise<string | null>;
   gitFile?(doc: DocumentRef, signal?: AbortSignal): Promise<MainFile>;
   stayOn?(): boolean;
+  isPickerFenced?(): boolean;
+  isSwitchFenced?(): boolean;
   signedIn?(): boolean;
   isVisible?(path: string): boolean | null;
   onVisibilityChange?(listener: () => void): () => void;
@@ -96,8 +99,10 @@ export interface EditorServices {
   writeResolved?(path: string, text: string): Promise<void> | void;
   hasConflictChoice?(path: string): boolean;
   onConflictChoice?(listener: () => void): () => void;
-  onDeleted?(path: string, text: string): void;
+  onConflictResolved?(listener: (path: string, text?: string, base?: string | null) => void): () => void;
+  onDeleted?(path: string, text: string, info?: { typed?: boolean; edited?: boolean; deletedAt?: number }): void;
   isRemoteDeleted?(path: string, text: string): boolean;
+  onDeletedCleared?(listener: (path: string) => void): () => void;
   isRetiredPublished?(path: string): boolean;
   isKnownPublished?(path: string): boolean;
   renameOutcome?(from: string): Promise<boolean> | null;

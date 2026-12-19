@@ -4,7 +4,7 @@ import { GIT_PROVIDER } from "../auth/config";
 import type { Dialogs } from "../changes/flow-deps";
 import { MARK_ICON } from "../brand/mark";
 import { giveAccessUrl, openExternalUrl } from "../links";
-import { isRepoName } from "../mapping";
+import { isRepoName, type MappingSettings, otherRepoFolderOwner } from "../mapping";
 import { showNotice, showNoticeWithAction } from "../notices";
 import { bringForward, openDialogs } from "../brand/modal";
 import { PublicRepoConfirmModal } from "../brand/public-repo-modal";
@@ -24,11 +24,13 @@ export interface PickDeps {
   server: () => string;
   signedIn: () => boolean;
   signIn: () => Promise<void>;
-  settings: () => { repo: string; folder: string };
+  settings: () => MappingSettings;
   apply: (mapping: { repo: string; folder: string }, options?: { fromLink?: boolean }) => Promise<void>;
   unsent: () => Promise<number | null>;
   copyIn: (files: readonly CopyInFile[], skipped?: readonly string[]) => Promise<void>;
   onCopyProgress?: (progress: CopyInProgressState | null) => void;
+  switchFence?: (active: boolean, applied?: boolean) => void;
+  onLinked?: () => void;
   listing?: (repo: string) => Promise<{ commit: string | null; files: ReadonlyMap<string, string> } | null>;
   onboard?: () => void;
 }
@@ -121,6 +123,12 @@ export function setUpPick(plugin: Plugin, deps: PickDeps): RepoPicker {
     unsent: deps.unsent,
     copyIn: deps.copyIn,
     ...(deps.onCopyProgress ? { onCopyProgress: deps.onCopyProgress } : {}),
+    ...(deps.switchFence ? { switchFence: deps.switchFence } : {}),
+    ...(deps.onLinked ? { onLinked: deps.onLinked } : {}),
+    isPathOwnedElsewhere: (repo, folder, vaultPath) => {
+      const current = deps.settings();
+      return otherRepoFolderOwner({ ...current, repo, folder }, vaultPath) !== null;
+    },
     ...(deps.listing ? { listing: deps.listing } : {}),
     signedIn: deps.signedIn,
     signIn: deps.signIn,

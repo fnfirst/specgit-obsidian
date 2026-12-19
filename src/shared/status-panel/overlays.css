@@ -9,6 +9,7 @@
   transition: opacity 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)), scale 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
   pointer-events: none;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .sp-tip.sp-tip-interactive {
   pointer-events: auto;
@@ -47,7 +48,7 @@
   color: var(--sp-muted);
 }
 .sp-tip-reason {
-  color: var(--sp-warning);
+  color: color-mix(in srgb, var(--sp-warning) 55%, var(--sp-fg));
 }
 .sp-tip-link {
   display: inline-flex;

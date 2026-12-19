@@ -58,6 +58,28 @@ const KEY_PREFIX = "specgit-file-cache";
 export const SLICE_MS = 12;
 export const SCAN_CONCURRENCY = 4;
 export const RACY_MS = 2_000;
+
+export interface ForeignSwitchHint {
+  leftMtime: number;
+  leftSize: number;
+  leftAt: number;
+  dirty: boolean;
+  switchMtime?: number;
+  switchSize?: number;
+}
+
+function shouldAdoptPendingForeign(
+  scanned: Pick<CacheEntry, "mtime" | "size" | "sha">,
+  pending: ForeignSwitchHint,
+  foreignSha: string,
+): boolean {
+  if (scanned.sha === foreignSha) return false;
+  if (pending.switchMtime === undefined || pending.switchSize === undefined) return false;
+  if (scanned.mtime !== pending.switchMtime || scanned.size !== pending.switchSize) return false;
+  const changedBeforeSwitch = pending.switchMtime !== pending.leftMtime || pending.switchSize !== pending.leftSize;
+  const racyBeforeSwitch = pending.leftAt - pending.leftMtime <= RACY_MS;
+  return changedBeforeSwitch || racyBeforeSwitch || pending.dirty;
+}
 export const COPIED_KEPT_MS = 10 * 60_000;
 export const CACHE_SAVE_DEBOUNCE_MS = 30_000;
 export const MAX_FOREIGN = 5_000;
@@ -147,6 +169,8 @@ export class FileCache {
   private removed = new Map<string, Gone>();
   private foreign = new Map<string, string>();
   private foreignFrom = new Map<string, string>();
+  private foreignPast = new Set<string>();
+  private pendingForeign = new Map<string, ForeignSwitchHint>();
   readonly lifecycle: DraftLifecycleStore;
   readonly snapshots = new DraftTextSnapshots();
   private readonly copied = new Map<string, { sha: string; at: number }>();
@@ -218,7 +242,7 @@ export class FileCache {
       const stored = this.state.load(this.key);
       const record =
         typeof stored === "object" && stored !== null
-          ? (stored as { hashAlgorithm?: unknown; files?: unknown; removed?: unknown; foreign?: unknown; foreignFrom?: unknown; copied?: unknown; draftLifecycle?: unknown; draftRenames?: unknown; retiredDraftSources?: unknown; recentlyAbandonedDrafts?: unknown })
+          ? (stored as { hashAlgorithm?: unknown; files?: unknown; removed?: unknown; foreign?: unknown; foreignFrom?: unknown; foreignPast?: unknown; copied?: unknown; draftLifecycle?: unknown; draftRenames?: unknown; retiredDraftSources?: unknown; recentlyAbandonedDrafts?: unknown })
           : {};
       const storedAlgo = parseHashAlgorithm(record.hashAlgorithm);
       if (explicitAlgo === undefined) {
@@ -250,6 +274,9 @@ export class FileCache {
         }
         for (const [path, repo] of Object.entries((typeof record.foreignFrom === "object" && record.foreignFrom !== null ? record.foreignFrom : {}) as Record<string, unknown>)) {
           if (typeof repo === "string" && repo !== "" && this.foreign.has(path)) this.foreignFrom.set(path, repo);
+        }
+        if (Array.isArray(record.foreignPast)) {
+          for (const path of record.foreignPast) if (typeof path === "string" && path !== "") this.foreignPast.add(path);
         }
       }
       this.lifecycle.load(record.draftLifecycle, record, new Set(this.entries.keys()));
@@ -299,6 +326,7 @@ export class FileCache {
         removed: [...this.removed.values()],
         ...(this.foreign.size > 0 ? { foreign: Object.fromEntries(this.foreign) } : {}),
         ...(this.foreign.size > 0 && this.foreignFrom.size > 0 ? { foreignFrom: Object.fromEntries([...this.foreignFrom].filter(([path]) => this.foreign.has(path))) } : {}),
+        ...(this.foreignPast.size > 0 ? { foreignPast: [...this.foreignPast] } : {}),
         ...(this.copied.size > 0 ? { copied: Object.fromEntries([...this.copied].map(([path, one]) => [path, [one.sha, one.at]])) } : {}),
         ...(draftLifecycle ? { draftLifecycle } : {}),
       });
@@ -330,11 +358,68 @@ export class FileCache {
     return new Map([...this.entries].filter(([, entry]) => entry.base !== null).map(([path, entry]) => [path, entry.sha]));
   }
 
+  matchedOrSentFiles(): Map<string, string> {
+    return new Map([...this.entries].filter(([, entry]) => entry.base !== null || entry.sent !== undefined).map(([path, entry]) => [path, entry.sha]));
+  }
+
+  matchedOrSentSnapshots(): Map<string, { sha: string; mtime: number; size: number; at: number }> {
+    return new Map(
+      [...this.entries]
+        .filter(([, entry]) => entry.base !== null || entry.sent !== undefined)
+        .map(([path, entry]) => [path, { sha: entry.sha, mtime: entry.mtime, size: entry.size, at: entry.at }]),
+    );
+  }
+
+  pendingForeignHints(): ReadonlyMap<string, ForeignSwitchHint> {
+    return this.pendingForeign;
+  }
+
+  markPendingForeign(hints: ReadonlyMap<string, ForeignSwitchHint>): void {
+    for (const [path, hint] of hints) {
+      if (this.foreign.has(path)) this.pendingForeign.set(path, hint);
+    }
+  }
+
+  async refreshMatchedOrSent(
+    listed: ReadonlyArray<{ path: string; mtime: number; size: number }>,
+    readBytes: (path: string) => Promise<ArrayBuffer | null>,
+    dirtyPaths?: ReadonlySet<string>,
+  ): Promise<void> {
+    const byPath = new Map(listed.map((file) => [file.path, file]));
+    let updated = false;
+    for (const [path, before] of [...this.entries]) {
+      if (before.base === null && before.sent === undefined) continue;
+      const file = byPath.get(path);
+      if (!file) continue;
+      if (!dirtyPaths?.has(path) && file.mtime === before.mtime && file.size === before.size && before.at - before.mtime > RACY_MS) continue;
+      const bytes = await readBytes(path).catch(() => null);
+      if (bytes === null) continue;
+      const sha = await gitBlobSha(bytes, this.algo);
+      const lfSha = normalizedLfSha(bytes, sha, this.algo);
+      const next = withMeta({ mtime: file.mtime, size: file.size, sha, ...(lfSha !== undefined ? { lfSha } : {}), at: this.now() }, before.base, before);
+      if (this.activeScans.size > 0) {
+        this.restoreGen += 1;
+        this.restoredAtGen.set(path, this.restoreGen);
+      }
+      this.entries.set(path, next);
+      updated = true;
+    }
+    if (updated) {
+      this.dirty = true;
+      this.save();
+    }
+  }
+
+  foreignOrigins(): Set<string> {
+    return new Set([...this.foreign.keys(), ...this.foreignPast]);
+  }
+
   inherit(files: ReadonlyMap<string, string>, from: (path: string) => string = () => ""): void {
     if (files.size === 0) return;
     for (const [path, sha] of files) {
       this.foreign.delete(path);
       this.foreign.set(path, sha);
+      this.foreignPast.add(path);
       const origin = from(path);
       if (origin === "") this.foreignFrom.delete(path);
       else this.foreignFrom.set(path, origin);
@@ -352,10 +437,12 @@ export class FileCache {
     return this.foreign;
   }
 
-  clearForeign(paths: Iterable<string>): void {
+  clearForeign(paths: Iterable<string>, options?: { preservePast?: boolean }): void {
     for (const path of paths) {
       this.foreignFrom.delete(path);
+      this.pendingForeign.delete(path);
       this.dirty = this.foreign.delete(path) || this.dirty;
+      if (!options?.preservePast && this.foreignPast.delete(path)) this.dirty = true;
     }
   }
 
@@ -426,7 +513,9 @@ export class FileCache {
         const entry = next.get(file.path);
         if (!entry) continue;
         const live = this.entries.get(file.path);
-        if (live && (live.base !== entry.base || live.sent !== entry.sent || live.sentTo !== entry.sentTo || live.agreed !== entry.agreed || live.sentCommit !== entry.sentCommit || live.sentAt !== entry.sentAt || live.localOnly !== entry.localOnly || (live.sha === entry.sha && (live.same !== entry.same || live.sameBy !== entry.sameBy || live.differs !== entry.differs)))) {
+        if ((this.restoredAtGen.get(file.path) ?? 0) > startGen && live) {
+          files.set(file.path, live);
+        } else if (live && (live.base !== entry.base || live.sent !== entry.sent || live.sentTo !== entry.sentTo || live.agreed !== entry.agreed || live.sentCommit !== entry.sentCommit || live.sentAt !== entry.sentAt || live.localOnly !== entry.localOnly || (live.sha === entry.sha && (live.same !== entry.same || live.sameBy !== entry.sameBy || live.differs !== entry.differs)))) {
           files.set(file.path, withMeta({ mtime: entry.mtime, size: entry.size, sha: entry.sha, ...(entry.lfSha !== undefined ? { lfSha: entry.lfSha } : {}), at: entry.at }, live.base, live));
         } else files.set(file.path, entry);
       }
@@ -456,11 +545,23 @@ export class FileCache {
       capMap(this.removed, MAX_REMOVED);
       this.entries = files;
       for (const [path, sha] of [...this.foreign]) {
-        if (files.get(path)?.sha !== sha) {
+        const scanned = files.get(path);
+        const pending = this.pendingForeign.get(path);
+        if (scanned && pending && shouldAdoptPendingForeign(scanned, pending, sha)) {
+          if (scanned.sha !== sha) {
+            this.foreign.set(path, scanned.sha);
+            this.dirty = true;
+          }
+          continue;
+        }
+        if (scanned?.sha !== sha) {
           this.foreign.delete(path);
+          this.foreignFrom.delete(path);
+          this.foreignPast.add(path);
           this.dirty = true;
         }
       }
+      this.pendingForeign.clear();
       for (const [path, one] of this.copied) {
         if (!present.has(path) && this.now() - one.at > COPIED_KEPT_MS) {
           this.copied.delete(path);
