@@ -37,7 +37,8 @@ export interface AnchoredThreadView {
   resolved: boolean;
   subjectType: "line" | "file" | "issue";
   reanchorStatus: "exact" | "fuzzy" | "outdated" | "unknown";
-  anchor: { lineStart: number; lineEnd: number; quotedText: string; exactText?: string; exactCopy?: number; prefix?: string; suffix?: string; path?: string; commitSha?: string } | null;
+  nowReads?: string | null;
+  anchor: { lineStart: number; lineEnd: number; quotedText: string; exactText?: string; exactCopy?: number; repeats?: { line?: readonly [nth: number, of: number]; words?: readonly [nth: number, of: number] }; prefix?: string; suffix?: string; path?: string; commitSha?: string } | null;
   displayComments: ThreadComment[];
   pending?: boolean;
   prNumber?: number;

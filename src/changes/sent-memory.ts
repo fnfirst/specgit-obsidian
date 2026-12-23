@@ -273,14 +273,14 @@ export class SentMemory {
     this.host.model.learn(path, { reviewBranch: branch ?? fallbackBranch, pr });
   }
 
-  async accepted(path: string, text: string, body: string, base: string | null = null, answer?: Record<string, unknown> | null): Promise<boolean> {
+  async accepted(path: string, text: string, body: string, base: string | null = null, answer?: Record<string, unknown> | null, unpatched?: string): Promise<boolean> {
     const held = heldBy(answer);
     const returned = returnedBy(answer);
-    const merged = returned !== null && stripBom(toLf(returned)) !== stripBom(toLf(body)) ? withBomAndEol(toLf(returned), text) : body;
+    const merged = returned !== null && stripBom(toLf(returned)) !== stripBom(toLf(body)) ? withBomAndEol(toLf(returned), text) : (unpatched ?? body);
     const remembered = held !== null ? ("text" in held ? held.text : null) : (returned ?? body);
     const commit = typeof answer?.commitSha === "string" && answer.commitSha !== "" ? answer.commitSha : undefined;
     const to = reviewKey(answer?.pr as { number?: unknown; group?: unknown } | null | undefined) ?? this.host.model.reviewOf(path);
-    if (await this.writeAndRemember(path, text, merged, remembered, base, to, commit, held !== null)) {
+    if (await this.writeAndRemember(path, text, merged, remembered, base, to, commit, unpatched !== undefined || held !== null)) {
       if (held !== null && "sha" in held) {
         this.forget(path);
         this.host.model.learnSent(path, held.sha, to);

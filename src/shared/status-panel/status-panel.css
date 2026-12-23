@@ -3,6 +3,7 @@
 @import "./bands.css";
 @import "./row-narrow.css";
 @import "./pinned-extras.css";
+@import "./folds.css";
 
 .sp-root {
   container-type: inline-size;
@@ -148,6 +149,13 @@
 .sp-more {
   position: relative;
 }
+@media (pointer: coarse) {
+  .sp-more::after {
+    content: "";
+    position: absolute;
+    inset: -8px;
+  }
+}
 .sp-more:hover,
 .sp-icon-button:hover {
   color: var(--sp-fg);
@@ -174,6 +182,7 @@
   contain-intrinsic-size: auto 44px;
 }
 .sp-rows > li.sp-group { content-visibility: visible; }
+.sp-group-opens { cursor: pointer; }
 .sp-rows > li:not(.sp-more-row):hover {
   background: var(--sp-hover, color-mix(in srgb, var(--sp-muted) 10%, transparent));
   color: var(--sp-row-fg-hover, var(--sp-fg));
@@ -523,7 +532,7 @@ button.sp-pill.sp-pill-step { display: inline-flex; align-items: center; gap: 4p
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 8px;
+  gap: 4px 6px;
   margin-top: 6px;
   padding: 4px 0;
 }
@@ -531,7 +540,7 @@ button.sp-pill.sp-pill-step { display: inline-flex; align-items: center; gap: 4p
   flex: 1 0 auto;
   max-width: 100%;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
   cursor: pointer;
 }
@@ -547,7 +556,7 @@ button.sp-pill.sp-pill-step { display: inline-flex; align-items: center; gap: 4p
 .sp-bar .sp-btn {
   max-width: 100%;
   margin-left: auto;
-  min-height: 26px;
+  min-height: 26px; padding: 2px 8px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -664,9 +673,8 @@ img.sp-face {
   background: var(--sp-bg);
 }
 .sp-face-letter {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid color-mix(in srgb, var(--sp-muted) 28%, var(--sp-bg));
   background: var(--sp-subtle, color-mix(in srgb, var(--sp-muted) 18%, var(--sp-bg)));
   color: var(--sp-fg);
   font-size: 11px;
@@ -808,10 +816,18 @@ img.sp-face {
 .sp-chip-row {
   position: relative;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
   gap: 6px;
   margin: 10px 0 4px;
-  padding: 0 0 2px;
+  padding: 0 16px 2px 0;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
+}
+.sp-chip-row:dir(rtl) {
+  -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 16px), transparent);
+  mask-image: linear-gradient(to left, #000 calc(100% - 16px), transparent);
 }
 .sp-chip-btn {
   display: inline-flex;
@@ -858,24 +874,6 @@ img.sp-face {
 }
 .sp-state p {
   margin: 0;
-}
-.sp-folds { margin-top: 12px; border-top: 1px solid var(--sp-border); }
-.sp-fold-line {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 8px;
-  padding: var(--sp-row-gap) 0;
-}
-.sp-fold-line > .sp-pill {
-  margin-inline-start: auto;
-}
-.sp-fold-text {
-  display: flex;
-  flex-direction: column;
-  flex: 1 1 0;
-  min-width: min-content;
-  gap: 1px;
 }
 .sp-skeleton {
   height: 44px;

@@ -7,6 +7,7 @@ export interface Conflict {
   kind: "conflict";
   mine: string;
   theirs: string;
+  property?: string;
 }
 
 export type Region = Same | Conflict;

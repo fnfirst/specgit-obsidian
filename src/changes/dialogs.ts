@@ -22,7 +22,9 @@ function ignoreEarlyBackdropPresses(containerEl: HTMLElement): void {
   const openedAt = Date.now();
   const early = (event: Event): void => {
     const { target } = event;
-    const onBackdrop = target === containerEl || (target instanceof HTMLElement && target.classList.contains("modal-bg"));
+    const onBackdrop =
+      target === containerEl ||
+      (target !== null && typeof target === "object" && "classList" in target && (target as { classList?: DOMTokenList }).classList?.contains("modal-bg") === true);
     if (!onBackdrop || Date.now() - openedAt >= PANEL_ARRIVE_MS) return;
     event.stopImmediatePropagation();
     event.preventDefault();
@@ -609,6 +611,7 @@ export function obsidianDialogs(
       }),
     publishLimit: (options) => new Promise((resolve) => new PublishLimitModal(app, options, currentServer(), onUpgradeOpened, resolve).open()),
     planLimit: (options) => new Promise((resolve) => new PlanLimitModal(app, options, currentServer(), onUpgradeOpened, resolve).open()),
+    choices: (question) => askChoices(app, question),
     toast: (title, description) => showNotice(noticeText(title, description)),
     toastWithAction: (title, description, label, run) => void showNoticeWithAction(noticeText(title, description), label, run, true),
     askNote: (options) =>

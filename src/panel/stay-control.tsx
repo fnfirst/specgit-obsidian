@@ -22,13 +22,13 @@ function StayArt() {
 }
 
 export function StayControl({ on, set, disabled = false }: { on: boolean; set: (on: boolean) => void | Promise<unknown>; disabled?: boolean }) {
-  const [open, setOpen] = useTipOpen();
+  const button = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useTipOpen(button);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const alive = useRef(true);
   useEffect(() => () => void (alive.current = false), []);
   const touch = useTipTouch(setOpen);
-  const button = useRef<HTMLButtonElement>(null);
   const off = disabled || busy;
   const toggle = (): void => {
     if (disabled || busyRef.current) return;

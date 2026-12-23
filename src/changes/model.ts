@@ -23,14 +23,14 @@ import { isAttachmentPath, type NameProblem, pauseCauseOf, type PauseCause } fro
 import { isLeftOutKind, leftOutKinds, NOTHING_LEFT_OUT } from "./left-out";
 import { settleSameness } from "./same-text";
 import { writesOffWords } from "../review/words";
-import { rebasedOnto, type TheirReview, type VaultStates, vaultStates } from "./vault-state";
+import { broughtIn, type Landed, rebasedOnto, type TheirReview, type VaultStates, vaultStates, withLanded } from "./vault-state";
 import type { PrInfo, SaverStatus } from "../shared/review-flow";
 import { type ReviewKey, reviewKey } from "./review-key";
 import { isAnotherAuthor } from "./review-owner";
 import { nameHoldOf, RenamedFromGithub } from "./name-hold";
 import { isBlankUntitledContent, isLocalOnlyNew as checkLocalOnlyNew, isUntitledPath, repoLowerSet } from "./local-new";
 import { RoomPool } from "../room/pool";
-import { bindLookedInboundRename, filterDoomedFlightEntries, hasOtherWriterEntry, hasSoleViewerDraftEntry, inboundRetiredRef, isSoleViewerDraftEntry, sanitizeDoomedReviewStatus, type LateRetiredClose } from "./draft-lifecycle";
+import { bindLookedInboundRename, filterDoomedFlightEntries, hasOtherWriterEntry, hasSoleViewerDraftEntry, inboundRetiredRef, isOpenDraftEntry, isSoleViewerDraftEntry, sanitizeDoomedReviewStatus, type LateRetiredClose } from "./draft-lifecycle";
 
 const utf8Decoder = new TextDecoder("utf-8");
 
@@ -188,8 +188,9 @@ export class ChangesModel {
   private pending: PendingChange[] = [];
   private denied = false;
   private lost = false;
+  private cutOff = false;
   catchUpOff(repo: string, hasReview: boolean): string | null {
-    return writesOffWords(this.offline(), this.denied && hasReview, repo, this.accessLost());
+    return writesOffWords(this.offline(), this.denied && hasReview, repo, this.accessLost(), this.githubLost());
   }
 
   private quota: PublishQuota | null = null;
@@ -218,6 +219,7 @@ export class ChangesModel {
   private groupsLimitedBy: PauseCause = "github";
   private detailsLimitedBy: PauseCause = "github";
   private refreshing: Promise<void> | null = null;
+  private readonly landedWhileLooking = new Map<string, Landed>();
   private again: { scheduled: boolean; fresh: boolean } | null = null;
   private reading: AbortController | null = null;
   private readonly lookListeners = new Set<(looked: Looked | null) => void>();
@@ -688,7 +690,7 @@ export class ChangesModel {
   private syncOperations(): void {
     if (this.disposed) return;
     const ops = this.operations.snapshot();
-    const busy = ops.some((op) => op.scope !== "action" && op.phase !== "confirming");
+    const busy = ops.some((op) => op.scope !== "action" && op.phase !== "confirming" && op.source !== "system");
     const activeDoing = ops.find((op) => op.phase !== "confirming" && op.label !== undefined);
     const kind = activeDoing ? this.runningKindOf(activeDoing.kind) : undefined;
     const doing: Doing | null = activeDoing
@@ -918,6 +920,7 @@ export class ChangesModel {
   }
 
   private async look(scheduled: boolean, fresh = false): Promise<void> {
+    this.landedWhileLooking.clear();
     const place = this.deps.place?.() ?? "";
     if (this.disposed) return;
     if (!scheduled) {
@@ -942,6 +945,7 @@ export class ChangesModel {
       this.levelAt = null;
       this.denied = false;
       this.lost = false;
+      this.cutOff = false;
       this.quota = null;
       this.pending = [];
       this.memory = freshSelectionMemory();
@@ -1035,6 +1039,7 @@ export class ChangesModel {
       }
     }
     this.lost = repo.kind === "access_lost";
+    this.cutOff = repo.kind === "github_lost";
     this.awareness.scanned(scanned.files);
     if (groups.kind !== "unknown" && groups.kind !== "rate_limited") {
       this.denied = groups.canPush === false;
@@ -1089,7 +1094,7 @@ export class ChangesModel {
       const retry = RETRY_AFTER_FAILED_MS[Math.min(this.failedLooks, RETRY_AFTER_FAILED_MS.length - 1)] ?? 0;
       this.failedLooks += 1;
       this.lookLater(this.jitterRetry(retry));
-      return this.set({ phase: "offline", retryAfterMs: null, rateLimitedUntil: null });
+      return this.set({ phase: "offline", notSeen: repo.kind === "not_seen" && groups.kind === "unknown" && groups.notFound === true, retryAfterMs: null, rateLimitedUntil: null });
     }
     this.failedLooks = 0;
     const hidden = [...repo.files.keys()].filter((path) => LISTED_FILE.test(path) && isHiddenPath(path)).length;
@@ -1283,8 +1288,11 @@ export class ChangesModel {
       return value;
     };
     const stateFacts = { files: scanned.files, repo: repoFiles, added: repo.added, deleted: visibleDeleted, foreign: cache.foreignFiles(), keptFromMain: (path: string) => this.deps.deletedOnMain?.(path) === true, theirs, overlapping, ...(leftOut ? { leftOut } : {}), ...(renamed.size > 0 ? { renamed } : {}) };
-    let states = vaultStates(stateFacts);
-    this.notHere = states.missing.copy.flatMap((path) => {
+    let states = withLanded(vaultStates(stateFacts), this.landedWhileLooking);
+    const arrived = [...(repo.added ?? [])];
+    const newestFirst = new Set([...arrived.reverse(), ...states.missing.copy]);
+    const missingCopy = new Set(states.missing.copy);
+    this.notHere = [...newestFirst].filter((path) => missingCopy.has(path)).flatMap((path) => {
       const doc = this.deps.documentFor(path);
       return doc ? [{ path, doc, sha: repoFiles.get(path) ?? null }] : [];
     });
@@ -1292,13 +1300,16 @@ export class ChangesModel {
     const blankUntitled = new Set<string>();
     for (const [path, entry] of scanned.files) {
       if (entry.base !== null || entry.sent !== undefined || repoFiles.has(path) || this.deps.deletedOnMain?.(path) === true) continue;
-      if (!isBlankUntitledContent(path, entry.size)) continue;
-      if (entry.size === 0) {
+      if (isBlankUntitledContent(path, entry.size)) {
+        if (entry.size === 0) {
+          blankUntitled.add(path);
+          continue;
+        }
+        const rawBytes = await this.deps.readBytes(path).catch(() => null);
+        if (rawBytes !== null && isBlankUntitledContent(path, utf8Decoder.decode(rawBytes))) blankUntitled.add(path);
+      } else if (this.deps.isDefaultTemplateUntitled && (await this.deps.isDefaultTemplateUntitled(path, entry.size, entry.sha))) {
         blankUntitled.add(path);
-        continue;
       }
-      const rawBytes = await this.deps.readBytes(path).catch(() => null);
-      if (rawBytes !== null && isBlankUntitledContent(path, utf8Decoder.decode(rawBytes))) blankUntitled.add(path);
     }
     if (this.movedFrom(place)) return;
     const plannedChanges = blankUntitled.size > 0 ? localChanges(states).filter((change) => !blankUntitled.has(change.path)) : localChanges(states);
@@ -1314,7 +1325,7 @@ export class ChangesModel {
     if (overlapChanged) {
       states = vaultStates({ ...stateFacts, overlapping: (path) => this.overlappingOf(path, repoFiles.get(path) ?? null) });
     }
-    this.states = states;
+    this.states = withLanded(states, this.landedWhileLooking);
     this.repoFiles = repoFiles;
     if (limited !== null || repo.retryAfterMs !== undefined) {
       this.lookListeners.forEach((listener) => listener(null));
@@ -1385,6 +1396,7 @@ export class ChangesModel {
       draft.removes = removals.size > 0 ? (removals.get(draft.branch) ?? EMPTY_REMOVALS) : EMPTY_REMOVALS;
       const rawMatch = entries?.find((one) => one.branch === draft.branch && typeof one.renamedFrom === "string" && one.renamedFrom !== "");
       if (rawMatch?.renamedFrom) draft.renamedFrom = vaultPath(rawMatch.renamedFrom);
+      if (entries.some((one) => one.branch === draft.branch && one.changedStatus === "added")) draft.added = true;
       byPath.set(here, draft);
     }
     return { drafts: { byPath, level: !flight.stale, ...(flight.asOf === undefined ? {} : { asOf: flight.asOf }) } };
@@ -1678,6 +1690,7 @@ export class ChangesModel {
       !cachedOld.sentTo?.startsWith("group:") &&
       (flightEntries === undefined || flightEntries.length === 0) &&
       knownReview === undefined;
+    const followsSharedDraft = cachedOld?.sent !== undefined && (rawEntries ?? flightEntries ?? []).some(isOpenDraftEntry);
     const wasActiveOrSaving =
       this.deps.isLive?.(oldPath) === true ||
       oldWasLiveSeen ||
@@ -1690,7 +1703,7 @@ export class ChangesModel {
       (knownReview?.reviewBranch != null && isGroupBranch(knownReview.reviewBranch)) ||
       Boolean(knownPr?.group);
     if (this.deps.signedIn() && !this.readOnly() && !grouped) {
-      this.onLocalMoveListener?.(oldPath, newPath, { live: wasActiveOrSaving, draft: hasOwnFlightDraft || hasOwnKnownDraft || hasUnlistedOwnSent });
+      this.onLocalMoveListener?.(oldPath, newPath, { live: wasActiveOrSaving, draft: hasOwnFlightDraft || hasOwnKnownDraft || hasUnlistedOwnSent || followsSharedDraft });
     }
     const isFreshUntitledRecreate =
       isUntitledPath(oldPath) &&
@@ -1805,6 +1818,12 @@ export class ChangesModel {
 
   restoreCacheEntry(path: string, entry: CacheEntry): void {
     this.deps.cache.restoreEntry(path, entry);
+  }
+
+  followedRename(from: string, to: string, entry: CacheEntry): void {
+    this.restoreCacheEntry(to, entry);
+    this.cachedVisibleFlight = null;
+    this.set({ rows: this.current.rows.filter((row) => row.change.path !== from) });
   }
 
   noteRestoredFromUndo(path: string): void {
@@ -2090,6 +2109,18 @@ export class ChangesModel {
 
   wasKeptOpen(path: string, prNumber: number | null): boolean {
     return this.deps.cache.wasKeptOpen(path, prNumber);
+  }
+
+  private unseenEdits = new Set<string>();
+
+  noteGone(path: string, stat: { mtime: number; size: number }): void {
+    const known = this.deps.cache.get(path);
+    if (known && (known.mtime !== stat.mtime || known.size !== stat.size)) this.unseenEdits.add(path);
+    else this.unseenEdits.delete(path);
+  }
+
+  editedUnseen(path: string): boolean {
+    return this.unseenEdits.has(path);
   }
 
   wasDeletedLocally(path: string): boolean {
@@ -2835,15 +2866,25 @@ export class ChangesModel {
     return fresh;
   }
 
-  rebased(path: string, sha: string): void {
+  rebased(path: string, sha: string | null): void {
     this.deps.cache.rebased(path, sha);
     this.deps.cache.save();
+    if (sha === null) return;
     const file = this.states?.files.get(path);
     const now = file && rebasedOnto(file, sha);
     if (!this.states || !now || now === file) return;
     this.states = { ...this.states, files: new Map(this.states.files).set(path, now) };
     const change = changeOf(now);
     if (change) this.set({ rows: this.current.rows.map((one) => (one.change.path === path ? { ...one, change } : one)) });
+  }
+
+  landed(path: string): void {
+    const file = this.states?.files.get(path);
+    if (!this.states || !file) return;
+    const now = broughtIn(file);
+    this.states = { ...this.states, files: new Map(this.states.files).set(path, now) };
+    if (this.refreshing) this.landedWhileLooking.set(path, { over: file.sha, sha: now.sha });
+    this.redraw();
   }
 
   readOnly(): boolean {
@@ -2854,12 +2895,16 @@ export class ChangesModel {
     return this.current.phase === "offline";
   }
 
+  githubLost(): boolean {
+    return this.cutOff && this.current.phase === "offline";
+  }
+
   accessLost(): boolean {
     return this.lost && this.current.phase === "offline";
   }
 
   writesOff(repo: string): string | null {
-    return writesOffWords(this.offline(), this.denied, repo, this.accessLost());
+    return writesOffWords(this.offline(), this.denied, repo, this.accessLost(), this.githubLost());
   }
 
   publishQuota(): PublishQuota | null {

@@ -5,3 +5,4 @@ export { doingOf, inNote, notesOf, pinnedDoing, PANEL_ARRIVE_MS, targetOf, words
 export { ActionTrack, type Acting } from "./track";
 export { asksBeforeSubmit, laneOf, layoutOf, offeredFoldDrawn, selectionOf } from "./logic";
 export type * from "./types";
+export { SayContext, useSay } from "./say";

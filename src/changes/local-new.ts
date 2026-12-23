@@ -2,6 +2,7 @@ import { Platform, type Plugin, type TAbstractFile } from "obsidian";
 import type { GroupsRead } from "../review/review-api";
 import { watchWindows } from "../windows";
 import { bindNameHold } from "./name-hold";
+import { matchesDefaultTemplateSize, readDefaultTemplate } from "./default-template";
 
 export { isNameHeldFor } from "./name-hold";
 import {
@@ -567,19 +568,30 @@ export function trackFreshLocalNotes(plugin: Plugin): void {
       if (disposed || !ready || !file || typeof file.path !== "string" || "children" in file) return;
       tracker.model?.noteLocalCreate?.(file.path);
       const blankUntitled = isEmptyUntitledFile(file);
+      const templatedUntitled = !blankUntitled && matchesDefaultTemplateSize(plugin.app, file);
+      const freshUntitled = blankUntitled || templatedUntitled;
       if (
         !isOwnWritePath(file.path) &&
         tracker.model?.hasRepoFile?.(file.path) !== true &&
         tracker.model?.hasForeignDraft?.(file.path) !== true &&
-        (blankUntitled || tracker.model?.hasUnagreedRemoteDraft?.(file.path) !== true)
+        (freshUntitled || tracker.model?.hasUnagreedRemoteDraft?.(file.path) !== true)
       ) {
         recordLocallyCreated(tracker, file.path);
       }
-      if (!blankUntitled) return;
+      if (!freshUntitled) return;
       tracker.titleFocusStartedAt = 0;
       armCreateQuiet(Date.now());
       recordFresh(tracker, file.path);
-      if (CANVAS_EXT.test(file.path) && ((file as { stat?: { size?: number } }).stat?.size ?? 0) > 0 && typeof (vault as { read?: unknown }).read === "function") {
+      if (templatedUntitled && typeof (vault as { read?: unknown }).read === "function") {
+        void Promise.all([
+          (vault as { read: (target: unknown) => Promise<string> }).read(file),
+          readDefaultTemplate(plugin.app),
+        ])
+          .then(([text, tmpl]) => {
+            if (!disposed && (tmpl === null || text !== tmpl.text)) tracker.fresh.delete(file.path.toLowerCase());
+          })
+          .catch(() => undefined);
+      } else if (CANVAS_EXT.test(file.path) && ((file as { stat?: { size?: number } }).stat?.size ?? 0) > 0 && typeof (vault as { read?: unknown }).read === "function") {
         void (vault as { read: (target: unknown) => Promise<string> })
           .read(file)
           .then((text) => {

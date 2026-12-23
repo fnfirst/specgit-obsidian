@@ -33,6 +33,11 @@ interface Deleted {
   right: string;
   ackedAt: number | null;
 }
+interface Cut {
+  client: number;
+  clock: number;
+  words: string;
+}
 interface Waiting {
   range: RefusalRange | null;
   landed: Landed | null;
@@ -52,6 +57,8 @@ export class OwnChanges {
   private readonly selfDeleted: Array<[number, number]> = [];
   private readonly waiting: Waiting[] = [];
   private shadow: string;
+  private unconfirmedFrom: number | null = null;
+  private readonly unconfirmedCuts: Cut[] = [];
   private readonly now: () => number;
   private readonly acknowledged: () => boolean;
 
@@ -64,6 +71,39 @@ export class OwnChanges {
     this.shadow = text.toJSON();
     text.observe(this.onChange);
     text.doc?.on("afterTransaction", this.onTransaction);
+  }
+
+  get acknowledgedText(): string {
+    const from = this.unconfirmedFrom;
+    const own = this.doc?.clientID;
+    if (from === null || this.acknowledged()) return this.text.toJSON();
+    const cuts = [...this.unconfirmedCuts].sort((a, b) => a.clock - b.clock);
+    let text = "";
+    for (let item = this.text._start; item !== null; item = item.right) {
+      const { client, clock } = item.id;
+      const confirmed = client === own ? Math.max(0, Math.min(item.length, from - clock)) : item.length;
+      if (!item.deleted) text += item.content instanceof Y.ContentString ? item.content.str.slice(0, confirmed) : "";
+      else for (const cut of cuts) if (cut.client === client) text += cut.words.slice(Math.max(0, clock - cut.clock), Math.max(0, clock + confirmed - cut.clock));
+    }
+    return text;
+  }
+
+  private noteCuts(transaction: Y.Transaction, doc: Y.Doc): void {
+    for (const [client, ranges] of transaction.deleteSet.clients) {
+      const known = transaction.beforeState.get(client) ?? 0;
+      for (const { clock: from, len } of ranges) {
+        for (let clock = from; clock < Math.min(from + len, known); ) {
+          const item = Y.getItem(doc.store, Y.createID(client, clock));
+          if (item instanceof Y.Item && item.parent === this.text && item.content instanceof Y.ContentString) this.unconfirmedCuts.push({ client, clock: item.id.clock, words: item.content.str });
+          clock = item.id.clock + item.length;
+        }
+      }
+    }
+  }
+
+  private confirm(clock: number): void {
+    this.unconfirmedFrom = clock;
+    this.unconfirmedCuts.length = 0;
   }
 
   get size(): number {
@@ -88,6 +128,8 @@ export class OwnChanges {
     const doc = this.doc;
     if (!doc) return;
     if (transaction.local) {
+      if (this.unconfirmedFrom === null || this.acknowledged()) this.confirm(transaction.beforeState.get(doc.clientID) ?? 0);
+      this.noteCuts(transaction, doc);
       this.noteOwn(event, transaction, doc);
       this.forget(false);
     }
@@ -119,6 +161,7 @@ export class OwnChanges {
   };
 
   sweep(): void {
+    if (this.doc && this.acknowledged()) this.confirm(Y.getState(this.doc.store, this.doc.clientID));
     this.forget(true);
   }
 

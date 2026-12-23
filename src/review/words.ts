@@ -1,4 +1,5 @@
-import { ACCESS_LOST_WORDS, CLOSE_DRAFT, STATUS_ROW_MENU } from "../shared/review-flow";
+import { GITHUB_RECONNECT_MESSAGE } from "../auth/errors";
+import { ACCESS_LOST_WORDS, CLOSE_DRAFT, STATUS_GITHUB_LOST, STATUS_ROW_MENU } from "../shared/review-flow";
 
 export const noticeText = (title: string, description?: string | null): string => (description ? `${title.replace(/[.!?…]+$/, "")}. ${description}` : title);
 
@@ -51,8 +52,8 @@ export const DELETE_CONFIRM = {
 
 export const readOnlyRepo = (repo: string): string => `You can read ${repo} but not change it. Ask an owner for write access.`;
 
-export const writesOffWords = (offline: boolean, readOnly: boolean, repo: string, accessLost = false): string | null =>
-  accessLost ? ACCESS_LOST_WORDS : offline ? OFFLINE_WHY : readOnly ? readOnlyRepo(repo) : null;
+export const writesOffWords = (offline: boolean, readOnly: boolean, repo: string, accessLost = false, githubLost = false): string | null =>
+  accessLost ? ACCESS_LOST_WORDS : githubLost ? STATUS_GITHUB_LOST : offline ? OFFLINE_WHY : readOnly ? readOnlyRepo(repo) : null;
 
 export const CATCH_UP_HERE = {
   title: "The published version changed",
@@ -192,7 +193,7 @@ export type NotLiveWhy = "read-only" | "revoked" | "github-reconnect" | "unreach
 export const NOT_LIVE = {
   readOnly: (repo: string): string => `You can read ${repo} but not change it, so your edits stay in this vault. Ask an owner of the repository for write access.`,
   revoked: "specgit's sign-in to GitHub has stopped working. Sign in again to fix it.",
-  githubReconnect: "GitHub access needs to be reconnected in specgit Settings, then try again.",
+  githubReconnect: GITHUB_RECONNECT_MESSAGE,
   unreachable: "specgit can't connect to the live note right now. Your edits stay in this vault.",
   full: "Too many live notes are open. Close another note to connect this one.",
   timeout: "Taking longer to connect live. Stay connected is still saving your edits.",
@@ -202,7 +203,8 @@ export const NOT_LIVE = {
   tryNow: "Try now",
   retryWaiting: "Waiting before trying again.",
   signIn: "Sign in",
-  deleted: "This note was deleted on specgit.com.",
+  deleted: "This note was deleted.",
+  reconnecting: "Reconnecting.",
 } as const;
 
 export const OFFLINE_WHY = "specgit can't be reached.";

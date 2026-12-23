@@ -1,5 +1,6 @@
 import { Fragment, useLayoutEffect, useState, type ReactNode } from "react";
 import { GITHUB_STATUS_COPY, GITHUB_STATUS_PAGE_URL, STATUS_RETRY, STATUS_SLOW, githubStatusHeadline, statusCopying, githubStatusTone, type GithubStatusSnapshot } from "../review-flow";
+import { useSay } from "./say";
 import { ActionBtn, cx } from "./shared";
 import { safeTipHref } from "./tips";
 import type { PanelHost, StatusPanelModel } from "./types";
@@ -25,6 +26,7 @@ export interface Retry {
 }
 
 export function SkeletonRows({ slow, retry }: { slow: boolean; retry: Retry }) {
+  const say = useSay();
   return (
     <>
       {[0, 1, 2, 3].map((n) => (
@@ -33,10 +35,10 @@ export function SkeletonRows({ slow, retry }: { slow: boolean; retry: Retry }) {
       {slow ? (
         <div className="sp-state">
           <p role="status" data-testid="sp-slow">
-            {STATUS_SLOW}
+            {say(STATUS_SLOW)}
           </p>
           <ActionBtn className="sp-btn" off={retry.off} onPress={() => retry.press()}>
-            {STATUS_RETRY}
+            {say(STATUS_RETRY)}
           </ActionBtn>
         </div>
       ) : null}
@@ -62,12 +64,13 @@ export function bandsInOrder<K extends string>(list: ReadonlyArray<Band<K>>, fol
 }
 
 function GithubStatusBand({ status, host, last = false }: { status: GithubStatusSnapshot; host: PanelHost; last?: boolean }) {
+  const say = useSay();
   const headline = githubStatusHeadline(status, surfaceOf(host));
   const tone = githubStatusTone(status);
   const href = safeTipHref(status.statusUrl) ?? GITHUB_STATUS_PAGE_URL;
   return (
     <div className={cx("sp-band", "sp-github-status", `sp-github-status-${tone}`, last && "sp-band-last")} role="status" aria-live="polite" data-testid="sp-github-status" data-tone={tone}>
-      <span className="sp-github-status-text">{headline}</span>
+      <span className="sp-github-status-text">{headline ? say(headline) : headline}</span>
       <a
         className="sp-github-status-link"
         href={href}
@@ -82,7 +85,7 @@ function GithubStatusBand({ status, host, last = false }: { status: GithubStatus
             : undefined
         }
       >
-        {GITHUB_STATUS_COPY.statusLinkLabel}
+        {say(GITHUB_STATUS_COPY.statusLinkLabel)}
       </a>
     </div>
   );
@@ -93,17 +96,22 @@ export const githubBand = (model: StatusPanelModel, host: PanelHost): Band<"gith
   return { key: "github", shown: status !== null, draw: (last) => (status ? <GithubStatusBand status={status} host={host} last={last} /> : null) };
 };
 
+function CopyingBand({ done, total, noun, last }: { done: number; total: number; noun: PanelHost["noun"]; last: boolean }) {
+  const say = useSay();
+  return (
+    <div className={cx("sp-band sp-hydrating", last && "sp-band-last")} role="status" aria-live="polite" data-testid="sp-hydrating">
+      {say(statusCopying(done, total, noun))}
+    </div>
+  );
+}
+
 export const copyingBand = (model: StatusPanelModel, host: PanelHost): Band<"copying"> => {
   const copying = model.copying ?? null;
   return {
     key: "copying",
     shown: copying !== null,
     draw: (last) =>
-      copying ? (
-        <div className={cx("sp-band sp-hydrating", last && "sp-band-last")} role="status" aria-live="polite" data-testid="sp-hydrating">
-          {statusCopying(copying.done, copying.total, host.noun)}
-        </div>
-      ) : null,
+      copying ? <CopyingBand done={copying.done} total={copying.total} noun={host.noun} last={last} /> : null,
   };
 };
 

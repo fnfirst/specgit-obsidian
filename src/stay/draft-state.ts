@@ -10,6 +10,7 @@ export interface Draft {
   prNumber: number | null;
   inGroup?: true;
   viaGroup?: true;
+  added?: true;
   renamedFrom?: string;
   removes?: ReadonlyMap<string, string | null>;
 }
@@ -17,6 +18,12 @@ export interface Draft {
 export const draftWriter = (draft: Pick<Draft, "by" | "lastBy">): string | null => (draft.lastBy !== undefined ? draft.lastBy : draft.by);
 
 export const draftKey = (draft: Pick<Draft, "prNumber" | "inGroup">): string | null => (draft.prNumber === null ? null : draft.inGroup === true ? `group:${draft.prNumber}` : `pr:${draft.prNumber}`);
+
+export const matchesDraftIdentity = (entry: Pick<FileFacts, "sentTo">, draft: Pick<Draft, "prNumber" | "inGroup" | "branch">): boolean => {
+  if (entry.sentTo === undefined) return false;
+  const key = draftKey(draft);
+  return (key !== null && entry.sentTo === key) || (draft.branch !== "" && entry.sentTo === `branch:${draft.branch}`);
+};
 
 export type DraftAgreement = Pick<FileFacts, "sent" | "sentTo">;
 

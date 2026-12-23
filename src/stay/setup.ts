@@ -1,3 +1,4 @@
+import { noteBarOnScreen } from "../changes/note-bar-setup";
 import { isHydrationUnknown } from "./hydration-unknown";
 import type { Plugin } from "obsidian";
 import { gitBlobSha, gitBlobShaOfText, type HashAlgorithm, hashAlgorithmOfOid } from "../changes/blob-sha";
@@ -16,10 +17,11 @@ import { showChanges } from "../review/modals";
 import { type DocumentRef, fileFor, isHiddenPath, normalizeFolder, underMappingFolder } from "../mapping";
 import { bringInDraft, bringInNewer, type BroughtDraft, type BroughtNewer } from "../changes/bring-in";
 import { copiedWords, copyIn, FILES_PER_BATCH, type CopyInFile, type CopyInOptions, type CopyInPorts, type CopyInResult } from "../changes/copy-in";
+import { defaultTemplateBoilerplate } from "../changes/default-template";
 import { deferDuringUntitled, untitledCreateRemainingMs } from "../changes/local-new";
 import { registerPluginOwnWrites } from "../changes/setup";
 
-import { fetchDraftBlobBatchResult, fetchDraftTextBatches } from "./draft-batch";
+import { fetchDraftBlobBatchResult, fetchDraftTextBatches, NOTE_PHASE_POLICY } from "./draft-batch";
 import { readReviewEnds, resolveReviewEnd } from "./ends";
 import { StayHolds } from "./holds";
 import { fileAttachmentLinks } from "../changes/attachment-links";
@@ -41,6 +43,7 @@ import type { ChangeRow, Looked } from "../changes/model";
 import type { Dialogs } from "../changes/flow-deps";
 import type { ReviewRequest } from "../editor/services";
 import { recordMainBase } from "../changes/main-base";
+import { isUnchangedCopy } from "../changes/unchanged-here";
 import { Activity, ACTIVITY } from "./activity";
 import { locateGit } from "./git-desktop";
 import { tiedTo } from "./tie";
@@ -56,6 +59,7 @@ import type { AutoCommitOutcome, DraftBase, StayPorts } from "./types";
 import { OFFER } from "./words";
 import { appHidden, watchWindows } from "../windows";
 import { RoomPool } from "../room/pool";
+import type { ConflictResolvedMeta } from "./own-blobs";
 
 export interface StayDeps {
   settings: () => Settings;
@@ -86,6 +90,7 @@ export interface StayDeps {
   dialogs: Dialogs;
   wakePromptly?: (delayMs?: number) => void;
   isRemoteDeleted?: (path: string) => boolean;
+  markOpenDeleted?: (path: string) => boolean;
   switchFenced?: () => boolean;
 }
 
@@ -100,13 +105,15 @@ export interface StayHandle {
   deletedOnGithub(path: string, at: number): void;
   deletedAt(path: string): number | null;
   restored(path: string): void;
-  conflictResolved(path: string, head?: string, settled?: { mainBlob?: string; resolvedSha?: string; preSha?: string; clear?: boolean }): void;
+  conflictResolved(path: string, head?: string, settled?: ConflictResolvedMeta): void;
   heldWhy(path: string): string | null;
   isLaunchHeld(path: string): boolean;
   hydratingDraftsCount(): number;
+  looked(): boolean;
   copyProgress(): CopyProgress | null;
   isRetiredRenameSource(path: string): boolean;
   renameOutcome(from: string): Promise<boolean> | null;
+  renameOwn(from: string, to: string): Promise<"renamed" | "exists" | "gone" | "failed">;
   isPendingInboundRenameTarget(path: string): boolean;
   isPendingInboundMove(path: string): boolean;
   isInboundMovePair(from: string, to: string): boolean;
@@ -119,6 +126,7 @@ export interface StayHandle {
   roomWrote(path: string, text: string | null): void;
   roomAcked(path: string, text: string, pin?: boolean): void;
   hasLocalEdit(path: string, text: string): boolean;
+  unchangedCopy(path: string, text: string): boolean;
   heardDraft(repoPath: string, sha?: string): void;
   addToMyNote(path: string): void;
   offered(): readonly string[];
@@ -126,7 +134,7 @@ export interface StayHandle {
   addOffered(): void;
   heardReview(branch: string): void;
   bringFor(path: string, text: string): Promise<void>;
-  bringInNewer(): Promise<BroughtNewer>;
+  bringInNewer(only?: string): Promise<BroughtNewer>;
   bringInDraft(path: string): Promise<BroughtDraft>;
   copyIn(files: readonly CopyInFile[], skipped?: readonly string[]): Promise<CopyInResult>;
 }
@@ -250,16 +258,21 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
 
   interface CopyJob {
     key: string;
+    paths: ReadonlySet<string>;
     active: boolean;
     wanted: Array<() => boolean>;
     result: Promise<CopyInResult>;
   }
   let job: CopyJob | null = null;
+  const draftsComingIn = new Set<Promise<BroughtDraft>>();
   const tally = new CopyTally();
   let toastSet: ((text: string) => void) | null = null;
   const sampleCopy = (): CopyProgress | null => {
     const pending = engine ? engine.hydratingDraftPaths() : new Set<string>();
-    if (!isHydrationUnknown(pending)) tally.drafts(pending, engine?.skippedHydratingDraftPaths());
+    if (!isHydrationUnknown(pending)) {
+      const waiting = engine?.deferredHydratingDraftPaths(pending) ?? new Set<string>();
+      tally.drafts(new Set([...pending].filter((path) => !waiting.has(path))), new Set([...(engine?.skippedHydratingDraftPaths() ?? []), ...waiting]));
+    }
     return tally.progress();
   };
   const registerOp = (spec: OperationSpec): OperationHandle | undefined => deps.model.operations?.registerExternal(spec);
@@ -270,25 +283,38 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     const prefix = files[0] ? files[0].path.slice(0, files[0].path.length - files[0].doc.path.length) : "";
     const key = `${repo}\0${prefix}\0${identity()}`;
     const top = normalizeFolder(deps.settings().folder);
-    while (job !== null) {
-      if (job.active && job.key === key && job.wanted.some((wanted) => wanted())) {
-        job.wanted.push(isCurrent);
-        return job.result;
+    const paths = new Set(files.map((file) => file.path.toLowerCase()));
+    let waited = false;
+    while (job !== null || draftsComingIn.size > 0) {
+      const running = job;
+      if (running === null) {
+        waited = true;
+        await Promise.allSettled(draftsComingIn);
+        continue;
       }
-      await job.result.catch(() => undefined);
+      if (running.active && running.key === key && running.wanted.some((wanted) => wanted()) && [...paths].every((path) => running.paths.has(path))) {
+        running.wanted.push(isCurrent);
+        return running.result;
+      }
+      waited = true;
+      await running.result.catch(() => undefined);
     }
     if (!isCurrent()) return { ...nothing(), left: files.length, stopped: "unloaded" };
-    const mine: CopyJob = { key, active: true, wanted: [isCurrent], result: Promise.resolve(nothing()) };
+    const inVault = waited ? new Set(app.vault.getFiles().map((file) => file.path.toLowerCase())) : null;
+    const lacking = inVault ? files.filter((file) => !inVault.has(file.path.toLowerCase())) : files;
+    if (lacking.length === 0 && skipped.length === 0) return { ...nothing(), existed: files.length };
+    const mine: CopyJob = { key, paths, active: true, wanted: [isCurrent], result: Promise.resolve(nothing()) };
     mine.result = (async (): Promise<CopyInResult> => {
-      const op = registerOp({ kind: "copy-in", scope: "repo", entities: [], label: STATUS_DOING.copying, source: "stay", phase: "executing" });
+      const one = lacking.length === 1 ? lacking[0]!.path : null;
+      const op = registerOp({ ...(one === null ? { kind: "copy-in" as const, scope: "repo" as const, entities: [] } : { kind: "bring-in" as const, scope: "note" as const, entities: [one] }), label: STATUS_DOING.copying, source: "stay", phase: "executing" });
       let copiedNow = 0;
-      tally.main(0, files.length);
-      const first = sampleCopy() ?? { done: 0, total: files.length };
+      tally.main(0, lacking.length);
+      const first = sampleCopy() ?? { done: 0, total: lacking.length };
       deps.model.copying(first);
       const shown = showProgress(copyingWords(first.done, first.total));
       toastSet = (text) => shown.set(text);
       try {
-        const plan = await planFor(files);
+        const plan = await planFor(lacking);
         const copying: CopyInPorts = {
           gitFile: (doc, at) => deps.gitFile(doc, at ?? undefined),
           ...(deps.gitBlobs ? { gitBlobs: deps.gitBlobs } : {}),
@@ -296,6 +322,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
           create: (path, text) => (engine ? engine.createNew(path, text) : vault.create(path, text)),
           createBinary: guardedBinaryCreate(app),
           createBinaryStream: guardedBinaryCreateStream(app, () => deps.model.hashAlgorithm?.() ?? "sha1"),
+          folderAt: (path) => "children" in (app.vault.getAbstractFileByPath(path) ?? {}),
           agreed: (repoPath, sha) => deps.attachmentMemory?.().agree(repoPath, sha),
           recordBase: (file, _text, sha) => deps.model.copiedFrom(file.path, sha),
           checkpoint: () => (quietWaitMs() > 0 && !unloaded ? deferredCheckpoint() : deps.model.checkpoint()),
@@ -450,11 +477,13 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     phaseOf: (path) => deps.status.phaseOf(path),
     statusOf: (path) => deps.status.get?.(path),
     ...(deps.isRemoteDeleted ? { isRemoteDeleted: deps.isRemoteDeleted } : {}),
+    ...(deps.markOpenDeleted ? { markOpenDeleted: deps.markOpenDeleted } : {}),
     disconnected: (doc) => deps.connections.isDisconnected(doc),
     ...(typeof deps.model.wasDeletedLocally === "function" ? { wasDeletedLocally: (path: string) => deps.model.wasDeletedLocally(path) } : {}),
     ...(typeof deps.model.hasDoomedDraft === "function" ? { isDoomedDraft: (path: string) => deps.model.hasDoomedDraft(path) } : {}),
     ...(typeof deps.model.nameHold === "function" ? { nameHeld: (path: string) => deps.model.nameHold(path) !== null } : {}),
     ...(typeof deps.flows.isMovingRename === "function" ? { isMoving: (path: string) => deps.flows.isMovingRename(path) } : {}),
+    ...(typeof deps.flows.isMovedTo === "function" ? { movedTo: (path: string) => deps.flows.isMovedTo(path) } : {}),
     ...(typeof deps.flows.isMovedAway === "function" ? { movedAway: (path: string) => deps.flows.isMovedAway(path) } : {}),
     ...(typeof deps.model.wasKeptOpen === "function" ? { keptOpenAfterDelete: (path: string, prNumber: number | null) => deps.model.wasKeptOpen(path, prNumber) } : {}),
     deletesForGood: () => deletesForGood(app),
@@ -482,7 +511,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
       return gitBlobShaOfText(withEol(read.base.text, read.base.eol), algo) === sha || gitBlobShaOfText(read.base.text, algo) === sha ? read.base.text : null;
     },
     recordBase: (path, doc, _text, raw) => recordMainBase(deps.bases, path, doc, raw),
-    rebase: (path, sha) => deps.model.rebased(path, sha),
+    rebase: (path, sha) => deps.model.rebased(path, sha), landed: (path) => deps.model.landed(path),
     chooseWhatToKeep: (request) => withNestedModal(deps.model.operations, { kind: "choose", scope: "note", entities: request.path ? [request.path] : [] }, () => deps.chooseWhatToKeep(request), null),
     commit: async (row: ChangeRow, isCurrent, hooks): Promise<AutoCommitOutcome> => {
       const op = registerOp({ kind: "save", scope: "note", entities: [row.change.path], label: STATUS_DOING.saving, source: "stay", phase: "executing" });
@@ -549,6 +578,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     },
     seeChanges: (shown) => showChanges(app, shown, { kind: "from-github" }),
     openStatus: () => void deps.openStatus?.(),
+    bannerShows: (path) => noteBarOnScreen(app.workspace, path),
     pauseLiveForChoice: (path, doc) => pauseLiveInApp(app, deps.connections, () => deps.settings().stayConnected, path, doc),
     settleReview: (path) => {
       const row = deps.model.row(path) ?? deps.model.unchangedRow(path);
@@ -568,6 +598,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
         ...(made.ok ? {} : limitOf(made)),
       };
     },
+    ...defaultTemplateBoilerplate(app),
     diagnose: (what) => console.debug(`specgit: stay connected: ${what}`),
     later: (fn, ms) => {
       const id = window.setTimeout(fn, ms);
@@ -669,7 +700,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     });
   }
   app.workspace.onLayoutReady(() => {
-    plugin.registerEvent(app.vault.on("create", (file) => (isTrackedFile(file) ? touched(file.path, true) : undefined)));
+    plugin.registerEvent(app.vault.on("create", (file) => (isTrackedFile(file) ? (engine?.pathMade(file.path), touched(file.path, true)) : undefined)));
     plugin.registerEvent(
       app.vault.on("modify", (file) => {
         if (!isTrackedFile(file)) return;
@@ -714,6 +745,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
         if ("children" in file) return;
         const delDoc = mapped(file.path);
         if (delDoc) RoomPool.dropFor(delDoc);
+        engine?.pathLeft(file.path);
         if (!isHiddenPath(file.path) && !activity.isOwnWrite(file.path)) {
           deps.flows.noteLocalDelete?.(file.path);
           engine?.noteLocalDelete(file.path);
@@ -726,6 +758,8 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
         if ("children" in file) return;
         const fromDoc = mapped(from);
         if (fromDoc) RoomPool.dropFor(fromDoc);
+        engine?.pathLeft(from);
+        engine?.pathMade(file.path);
         if (isTrackedPath(file.path)) activity.renamed(from, file.path);
         else if (isTrackedPath(from)) {
           engine?.noteLocalRename(from, file.path);
@@ -797,6 +831,8 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
   plugin.addCommand({
     id: "group-held",
     name: "Group the files that arrived at once",
+    icon: "layers",
+    aliases: ["batch", "bundle", "group together", "review group"],
     checkCallback: (checking) => {
       if (engine?.canGroupHeld() !== true) return false;
       if (!checking) void engine.groupHeld();
@@ -830,12 +866,14 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
     isLaunchHeld: (path) =>
       engine ? engine.isLaunchHeld(path) : new StayHolds(new StayState(place(), localState, undefined, undefined, quietWaitMs), activity, ports).isLaunchHeld(lastLooked, path),
     hydratingDraftsCount: () => engine?.hydratingDraftsCount() ?? 0,
+    looked: () => !deps.settings().stayConnected || !deps.signedIn() || engine?.passed() === true,
     copyProgress: () => {
       const now = sampleCopy();
       if (now !== null) toastSet?.(copyingWords(now.done, now.total));
       return now;
     },
     isRetiredRenameSource: (path) => engine?.isRetiredRenameSource(path) === true,
+    renameOwn: (from, to) => activity.during([from, to], () => vault.rename(from, to), (result) => (result === "renamed" ? {} : null)),
     renameOutcome: (from) => (typeof deps.flows.renameOutcome === "function" ? deps.flows.renameOutcome(from) : null),
     isPendingInboundRenameTarget: (path) => engine?.isPendingInboundRenameTarget(path) === true,
     isPendingInboundMove: (path) => engine?.pendingMoves?.isPendingMovePath(path) === true,
@@ -886,8 +924,9 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
         });
     },
     heardReview: (branch) => engine?.heardReview(branch),
-    bringInNewer: async () => {
-      const op = registerOp({ kind: "bring-in-newer", scope: "repo", entities: [], label: STATUS_DOING.bringingIn, source: "user", phase: "executing" });
+    bringInNewer: async (only) => {
+      const what = only === undefined ? { kind: "bring-in-newer" as const, scope: "repo" as const, entities: [] } : { kind: "bring-in" as const, scope: "note" as const, entities: [only] };
+      const op = registerOp({ ...what, label: STATUS_DOING.bringingIn, source: "user", phase: "executing" });
       const box: { current: StayConnected | null } = { current: null };
       try {
         return await bringInNewer({
@@ -897,6 +936,7 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
             const doc = mapped(path);
             return doc !== null && deps.connections.isDisconnected(doc);
           },
+          inLiveRoom: (path) => NOTE_PHASE_POLICY[deps.status.phaseOf(path)].blocksInbound,
           read: (path) => vault.read(path),
           bringIn: async (path) => {
             if (engine) return engine.bringIn(path);
@@ -908,15 +948,15 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
             }
             return box.current.bringIn(path);
           },
-        });
+        }, only);
       } finally {
         if (box.current && oneShots.delete(box.current)) box.current.stop();
         op?.finish();
       }
     },
-    bringInDraft: async (path) => {
+    bringInDraft: (path) => {
       const op = registerOp({ kind: "bring-in", scope: "note", entities: [path], label: STATUS_DOING.copying, source: "user", phase: "executing" });
-      try {
+      const coming = (async () => {
         const brought = await bringInDraft(
           {
             draftOf: (one) => {
@@ -934,15 +974,19 @@ export function setUpStay(plugin: Plugin, deps: StayDeps): StayHandle {
         );
         if (brought.kind === "brought") engine?.clearHoldFor(path);
         return brought;
-      } finally {
+      })().finally(() => {
+        draftsComingIn.delete(coming);
         op?.finish();
-      }
+      });
+      draftsComingIn.add(coming);
+      return coming;
     },
     bringFor,
     touched: (path) => touched(path),
     roomWrote: (path, text) => engine?.roomWrote(path, text),
     roomAcked: (path, text, pin) => engine?.roomAcked(path, text, pin),
     hasLocalEdit: (path, text) => engine?.hasLocalEdit(path, text) === true,
+    unchangedCopy: (path, text) => isUnchangedCopy(deps.model.cacheEntry(path), app.vault.getFileByPath(path)?.stat, text),
     copyIn: (files, skipped) => {
       const at = identity();
       let alive = true;

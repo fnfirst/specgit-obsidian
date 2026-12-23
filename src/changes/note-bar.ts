@@ -2,6 +2,7 @@ import { StateEffect, StateField } from "@codemirror/state";
 import { EditorView, type Panel, showPanel } from "@codemirror/view";
 import { ADD_TO_MY_NOTE, JOIN, noteBarDraft, noteBarLive } from "./aware-words";
 import type { AwareRow } from "./aware";
+import { pressedHere, shieldWhereLeft } from "./tap-shield";
 
 export interface BarLine {
   kind: "choice" | "live" | "draft";
@@ -58,11 +59,12 @@ function drawBar(lines: readonly BarLine[]): Panel {
       button.addEventListener("click", (event) => {
         event.preventDefault();
         if (button.getAttribute("aria-disabled") === "true") return;
+        if (event.detail > 0) pressedHere(dom);
         line.action.run();
       }),
     );
   }
-  return { dom, top: true };
+  return { dom, top: true, destroy: () => shieldWhereLeft(dom) };
 }
 
 export const noteBar = StateField.define<readonly BarLine[]>({

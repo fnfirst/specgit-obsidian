@@ -1,7 +1,7 @@
 import { BUSY_WORDS, CATCH_UP, GROUP_BUSY_WORDS, STATUS_CARD, STATUS_DOING, STATUS_RUNNING, type StatusRunning } from "../review-flow";
 import type { PanelAction, StatusDoing, StatusTarget } from "./types";
 
-export const PANEL_ARRIVE_MS = 300;
+export const PANEL_ARRIVE_MS = 500;
 
 export const inNote = (target: StatusTarget, base: string): boolean => target === base || target.startsWith(`${base}:`);
 
@@ -21,7 +21,7 @@ export function targetOf(action: PanelAction): StatusTarget {
     case "fold":
       return `fold:${action.id}`;
     case "fold-item":
-      return `fold:${action.fold}`;
+      return action.action === "bring-in" ? `row:${action.id}` : `fold:${action.fold}`;
     case "group-together":
     case "add-to-group":
       return "bar";
@@ -93,6 +93,8 @@ function wordsOf(action: PanelAction): ActionWords {
       switch (action.action) {
         case "connect-live":
           return { now: STATUS_CARD.connecting };
+        case "bring-in":
+          return { now: STATUS_DOING.bringingIn };
         case "ask-changes":
           return { later: BUSY_WORDS["ask-changes"] };
         case "discard":
@@ -108,6 +110,8 @@ function wordsOf(action: PanelAction): ActionWords {
       }
     case "fold":
       return action.id === "not-here" ? { now: STATUS_DOING.copying } : action.id === "newer" ? { now: STATUS_DOING.bringingIn } : {};
+    case "fold-item":
+      return action.action === "bring-in" ? { now: STATUS_DOING.copying } : {};
     case "submit":
       return { now: BUSY_WORDS.submit };
     case "take-out":
@@ -142,6 +146,8 @@ export function notesOf(action: PanelAction): readonly string[] | undefined {
     case "group":
     case "rename-group":
       return [action.id];
+    case "fold-item":
+      return action.action === "bring-in" ? [action.id] : undefined;
     case "take-out":
       return [action.group];
     case "approve":

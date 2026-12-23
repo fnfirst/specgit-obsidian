@@ -1,4 +1,4 @@
-import { type App, type Plugin, PluginSettingTab, requireApiVersion, Setting, type SettingDefinitionItem } from "obsidian";
+import { type App, type Plugin, PluginSettingTab, requireApiVersion, Setting, type SettingControl, type SettingDefinition, type SettingDefinitionItem } from "obsidian";
 import { drawLogo, TAGLINE } from "./brand/mark";
 import { supportPageUrl } from "./report/report";
 import { DEFAULT_SERVER, isDefaultServer, isServerAddress, normalizeServer, serverHost } from "./auth/config";
@@ -10,6 +10,8 @@ import type { Identity } from "./presence";
 import { SOMEONE } from "./shared/review-flow";
 import type { StayDrafts } from "./stay/draft-state";
 import { STAY, STAY_DRAFTS_WORDS } from "./stay/words";
+import { takenViewsLine } from "./bases/registry";
+import { TAKEN_HEADING } from "./bases/words";
 
 export interface Settings extends MappingSettings {
   server: string;
@@ -226,8 +228,10 @@ const SERVER_DESC = "For specgit's own development. Restart Obsidian after chang
 interface SpecgitRow {
   name: string;
   desc?: string;
+  aliases?: string[];
   searchable?: boolean;
   visible?: boolean | (() => boolean);
+  control?: SettingControl;
   render: (setting: Setting) => void | (() => void);
 }
 
@@ -270,25 +274,71 @@ export class SpecgitSettingTab extends PluginSettingTab {
     this.host = plugin;
   }
 
+  override getControlValue(key: string): unknown {
+    if (key === "keepSignedIn") return this.keeping()?.kept() ?? false;
+    if (key === "color") return this.host.config.color;
+    if (key === "stayConnected") return this.account.signedIn() && this.host.config.stayConnected;
+    if (key === "stayDrafts") return this.host.config.stayDrafts;
+    return undefined;
+  }
+
+  override setControlValue(key: string, value: unknown): void | Promise<void> {
+    if (requireApiVersion("1.13.0")) this.declarative = true;
+    if (key === "keepSignedIn") {
+      const keeping = this.keeping();
+      if (keeping === null) return;
+      this.togglingKeeping = true;
+      try {
+        keeping.keep(Boolean(value));
+      } finally {
+        this.togglingKeeping = false;
+      }
+      this.redraw();
+      return;
+    }
+    if (key === "color") {
+      this.host.config.color = typeof value === "string" ? value.trim() : "";
+      return this.saveTyped();
+    }
+    if (key === "stayConnected") {
+      return this.host.setStayConnected(Boolean(value)).then(() => this.redraw());
+    }
+    if (key === "stayDrafts") {
+      this.host.config.stayDrafts = value === "mine" ? "mine" : "everyone";
+      return this.host.saveConfig();
+    }
+  }
+
   override getSettingDefinitions(): SettingDefinitionItem[] {
-    const mount = (row: SpecgitRow): SpecgitRow => ({
-      ...row,
-      render: (setting) => {
-        this.declarative = true;
-        this.mounted++;
-        this.attach();
-        const teardown = row.render(setting);
-        let cleaned = false;
-        return () => {
-          if (cleaned) return;
-          cleaned = true;
-          teardown?.();
-          this.mounted = Math.max(0, this.mounted - 1);
-          if (this.mounted === 0 && !this.updating) this.detach();
-        };
-      },
-    });
-    const brandRow: SpecgitRow = mount({
+    if (requireApiVersion("1.13.0")) this.declarative = true;
+    const toDef = (row: SpecgitRow): SettingDefinition => {
+      const base = {
+        name: row.name,
+        ...(row.desc !== undefined ? { desc: row.desc } : {}),
+        ...(row.aliases !== undefined ? { aliases: row.aliases } : {}),
+        ...(row.searchable !== undefined ? { searchable: row.searchable } : {}),
+        ...(row.visible !== undefined ? { visible: row.visible } : {}),
+      };
+      if (row.control) return { ...base, control: row.control };
+      return {
+        ...base,
+        render: (setting) => {
+          this.declarative = true;
+          this.mounted++;
+          this.attach();
+          const teardown = row.render(setting);
+          let cleaned = false;
+          return () => {
+            if (cleaned) return;
+            cleaned = true;
+            teardown?.();
+            this.mounted = Math.max(0, this.mounted - 1);
+            if (this.mounted === 0 && !this.updating) this.detach();
+          };
+        },
+      };
+    };
+    const brandRow = toDef({
       name: "",
       searchable: false,
       render: (setting) => {
@@ -297,7 +347,7 @@ export class SpecgitSettingTab extends PluginSettingTab {
         this.drawBrand(setting.settingEl);
       },
     });
-    const mounted = this.buildSections().map((item): SpecgitItem => ("type" in item ? { ...item, items: item.items.map(mount) } : mount(item)));
+    const mounted = this.buildSections().map((item): SettingDefinitionItem => ("type" in item ? { type: "group", heading: item.heading, items: item.items.map(toDef) } : toDef(item)));
     return [brandRow, ...mounted];
   }
 
@@ -447,6 +497,7 @@ export class SpecgitSettingTab extends PluginSettingTab {
       {
         name: "Account",
         desc: this.accountDesc(),
+        aliases: ["github", "sign in", "sign out", "login", "logout"],
         render: (setting) => {
           const signedIn = this.account.signedIn();
           setting.setDesc(this.accountDesc());
@@ -458,7 +509,9 @@ export class SpecgitSettingTab extends PluginSettingTab {
       },
       {
         name: KEEP_SIGNED_IN,
+        aliases: ["remember", "session", "token", "keyring"],
         visible: () => this.keeping() !== null,
+        control: { type: "toggle", key: "keepSignedIn", defaultValue: false },
         render: (setting) => {
           const keeping = this.keeping();
           if (keeping === null) return;
@@ -475,6 +528,12 @@ export class SpecgitSettingTab extends PluginSettingTab {
           );
         },
       },
+      {
+        name: TAKEN_HEADING,
+        desc: takenViewsLine(this.app) ?? "",
+        visible: () => takenViewsLine(this.app) !== null,
+        render: () => undefined,
+      },
     ];
 
     const liveNotes: SpecgitGroup = {
@@ -484,6 +543,7 @@ export class SpecgitSettingTab extends PluginSettingTab {
         {
           name: "Repository",
           desc: this.repoDesc(),
+          aliases: ["github", "repo", "link repository", "remote"],
           render: (setting) => {
             const { repo } = this.host.config;
             setting.setDesc(this.repoDesc());
@@ -496,6 +556,7 @@ export class SpecgitSettingTab extends PluginSettingTab {
         {
           name: "Vault folder",
           desc: this.folderDesc(),
+          aliases: ["directory", "subfolder", "mapping", "sync folder"],
           render: (setting) => {
             const { repo } = this.host.config;
             setting.setDesc(this.folderDesc());
@@ -505,11 +566,20 @@ export class SpecgitSettingTab extends PluginSettingTab {
         {
           name: "Cursor color",
           desc: CURSOR_COLOR_DESC,
+          aliases: ["caret", "presence", "avatar", "hex", "colour"],
+          control: { type: "text", key: "color", placeholder: "#958DF1", defaultValue: "" },
           render: (setting) => this.bindText("color", setting, "#958DF1"),
         },
         {
           name: STAY.name,
           desc: this.stayDesc(),
+          aliases: ["sync", "auto sync", "live", "collaborate", "multiplayer"],
+          control: {
+            type: "toggle",
+            key: "stayConnected",
+            defaultValue: false,
+            disabled: () => !this.account.signedIn() || (!this.host.config.stayConnected && !isRepoName(this.host.config.repo)),
+          },
           render: (setting) => {
             const signedIn = this.account.signedIn();
             const stayReady = signedIn && isRepoName(this.host.config.repo);
@@ -529,7 +599,14 @@ export class SpecgitSettingTab extends PluginSettingTab {
         {
           name: STAY_DRAFTS_WORDS.name,
           desc: STAY_DRAFTS_WORDS.description,
+          aliases: ["drafts", "teammates", "review", "sync drafts"],
           visible: () => this.account.signedIn() && this.host.config.stayConnected,
+          control: {
+            type: "dropdown",
+            key: "stayDrafts",
+            defaultValue: "everyone",
+            options: { everyone: STAY_DRAFTS_WORDS.everyone, mine: STAY_DRAFTS_WORDS.mine },
+          },
           render: (setting) => {
             setting.addDropdown((dropdown) =>
               dropdown
@@ -553,6 +630,7 @@ export class SpecgitSettingTab extends PluginSettingTab {
         {
           name: "Report a problem",
           desc: REPORT_DESC,
+          aliases: ["bug", "feedback", "support", "issue", "diagnostics"],
           render: (setting) => {
             setting.addButton((button) => button.setButtonText("Report a problem").onClick(() => this.reportProblem()));
           },
@@ -567,6 +645,7 @@ export class SpecgitSettingTab extends PluginSettingTab {
         {
           name: "Server",
           desc: SERVER_DESC,
+          aliases: ["host", "url", "endpoint", "self-host", "staging"],
           render: (setting) =>
             this.bindText(
               "server",

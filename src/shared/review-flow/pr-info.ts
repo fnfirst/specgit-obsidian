@@ -14,6 +14,7 @@ export interface PrReviewer {
 
 export interface PrReviewPolicy {
   checks?: PrChecks;
+  optionalFailed?: string[];
   reviewDecision: PrReviewDecision | null;
   approvals: number;
   requiredApprovals: number | null;

@@ -9,6 +9,7 @@ export interface ConflictRegion {
   ours: string[];
   theirs: string[];
   base: string[];
+  property?: string;
 }
 
 export type MergeRegion = CleanRegion | ConflictRegion;
@@ -64,3 +65,7 @@ export function buildResolvedText(
   }
   return lines.join("\n");
 }
+
+const PROPERTIES_FENCE = /^(?:---|\+\+\+)$/;
+
+export const linesBetweenConflicts = (lines: readonly string[]): string[] => lines.filter((line) => line.trim() !== "" && !PROPERTIES_FENCE.test(line.trimEnd()));

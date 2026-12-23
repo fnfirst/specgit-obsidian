@@ -6,6 +6,7 @@ export interface AnchorWords {
   quotedText: string;
   exactText?: string;
   exactCopy?: number;
+  repeats?: { line?: readonly [nth: number, of: number]; words?: readonly [nth: number, of: number] };
   prefix?: string;
   suffix?: string;
 }
@@ -73,6 +74,25 @@ export function findWords(text: string, words: string, within: Span = { from: 0,
   return best && best.span;
 }
 
+export function lineBlock(text: string, span: Span): { lines: string; offset: number; lineStart: number; lineEnd: number } {
+  const from = text.lastIndexOf("\n", span.from - 1) + 1;
+  const newline = text.indexOf("\n", span.to);
+  const lines = text.slice(span.from === 0 ? 0 : from, newline === -1 ? text.length : newline);
+  const lineStart = text.slice(0, span.from).split("\n").length;
+  return { lines, offset: span.from - (span.from === 0 ? 0 : from), lineStart, lineEnd: lineStart + lines.split("\n").length - 1 };
+}
+
+export function findLines(text: string, block: string, near: number): { lineStart: number; lineEnd: number } | null {
+  const lines = text.split("\n").map(withoutCarriageReturn);
+  const wanted = block.split("\n").map(withoutCarriageReturn);
+  let best: number | null = null;
+  for (let start = 0; start + wanted.length <= lines.length; start++) {
+    if (!wanted.every((line, offset) => lines[start + offset] === line)) continue;
+    if (best === null || Math.abs(start + 1 - near) < Math.abs(best + 1 - near)) best = start;
+  }
+  return best === null ? null : { lineStart: best + 1, lineEnd: best + wanted.length };
+}
+
 export function copyOfWords(text: string, lines: { lineStart: number; lineEnd: number }, words: string, at: number): number | undefined {
   const spans = lineSpans(text);
   if (lines.lineStart < 1 || lines.lineEnd < lines.lineStart || lines.lineEnd > spans.length) return undefined;
@@ -124,13 +144,15 @@ export function locateLines(text: string, anchor: AnchorWords): { lineStart: num
         commitSha: "",
         exactText: anchor.exactText,
         exactCopy: anchor.exactCopy,
+        repeats: anchor.repeats,
       },
       text,
       { allowExactTextFallback: false },
     );
     if (result.status !== "outdated") return { lineStart: result.lineStart, lineEnd: result.lineEnd };
     if (hasExactLines(text, anchor.quotedText)) return null;
-    return locateQuote(text, anchor.quotedText, { lineStart: anchor.lineStart, lineEnd: anchor.lineEnd });
+    const loosely = reanchor({ path: "", commitSha: "", ...anchor, prefix: anchor.prefix ?? "", suffix: anchor.suffix ?? "" }, text);
+    return loosely.status === "outdated" ? null : { lineStart: loosely.lineStart, lineEnd: loosely.lineEnd };
   }
   let best: { lineStart: number; gap: number } | null = null;
   for (let start = 0; start + quoted.length <= lines.length; start++) {
@@ -166,7 +188,7 @@ export function placeMark(text: string, anchor: AnchorWords): Span | null {
     const region = regionOf(lineSpans(text), lines);
     return (words && findWords(text, words, region, undefined, anchor.exactCopy)) || trimmed(text, region);
   }
-  if ((anchor.prefix || anchor.suffix) && hasExactLines(text, anchor.quotedText)) return null;
+  if (anchor.prefix || anchor.suffix) return null;
   const near = lineSpans(text)[Math.min(anchor.lineStart, text.split("\n").length) - 1]?.from;
   const quote = words ?? anchor.quotedText;
   for (const needle of quoteNeedles(quote)) {
@@ -176,10 +198,7 @@ export function placeMark(text: string, anchor: AnchorWords): Span | null {
   return null;
 }
 
-export function placeEdit(text: string, anchor: AnchorWords): Span | null {
-  const lines = locateLines(text, anchor);
-  if (!lines) return null;
-  const region = regionOf(lineSpans(text), lines);
-  const words = narrowWords(anchor);
-  return words ? findWords(text, words, region, undefined, anchor.exactCopy) : region;
+export function linesNow(text: string, anchor: AnchorWords): { lineStart: number; lineEnd: number } | null {
+  const result = reanchor({ path: "", commitSha: "", ...anchor, prefix: anchor.prefix ?? "", suffix: anchor.suffix ?? "" }, text, { allowExactTextFallback: false });
+  return result.status === "outdated" ? null : result;
 }

@@ -14,6 +14,7 @@ import { rewriteCanvasFileRefsOnRename } from "./canvas-rename";
 import type { DraftDeletes } from "./draft-deletes";
 import type { DraftRenames } from "./draft-renames";
 import type { End } from "./ends";
+import type { DraftTaken } from "./draft-start";
 import { type Case, draftCase, type Draft, draftKey, draftWriter, type Ended, isClean } from "./draft-state";
 import type { StayHolds } from "./holds";
 import { NOTE_PHASE_POLICY } from "./inbound";
@@ -22,7 +23,7 @@ import { changeKey } from "./outbound";
 import { type DraftMergeBase, isFreshLocalUntitled, RETRY_WAITS_MS, stepBackoff } from "./outbound-pass";
 import { CHOOSE_MATCHED, CHOOSE_UNREADABLE, chooseBlockedWords, type LivePauseGuard, pauseLiveForSettle, type ResolvedChoice } from "./settle-choice";
 import type { StayState } from "./state";
-import type { StayPorts } from "./types";
+import type { Agreement, StayPorts } from "./types";
 import { CHOICE_WORDS, DRAFT_SAID } from "./words";
 
 export function isRebasedDraftToMain(
@@ -253,6 +254,7 @@ export function notifyChoiceWithDedupe(input: {
     return;
   }
   ports.choice?.(path, { words, label, run });
+  if ((words === CHOICE_WORDS.main || words === CHOICE_WORDS.draft) && ports.bannerShows?.(path) === true) return notices?.hide(path, kind);
   if (input.quiet === true) return;
   show(notice, { label: CHOICE_WORDS.show, run: () => ports.openStatus?.() });
 }
@@ -269,7 +271,8 @@ export async function runSettleDraftNow(input: {
   endOwn: (path: string, doc: DocumentRef, looked: Looked) => Promise<boolean>;
   readBase: (path: string, doc: DocumentRef, entry: Pick<CacheEntry, "sent" | "base"> | undefined, draft: Draft) => Promise<string | null>;
   writeText: (path: string, mine: string, target: string) => Promise<{ ok: true; text: string; changed: boolean } | { ok: false }>;
-  agreeDraft: (path: string, entry: Pick<CacheEntry, "sent" | "base"> | undefined, agreement: { sent: string; to: string | null; agreed?: string }) => void;
+  baseFor: (taken: DraftTaken) => Promise<() => void>;
+  agreeDraft: (path: string, entry: Pick<CacheEntry, "sent" | "base"> | undefined, agreement: Agreement) => void;
   clearConflict: (path: string) => void;
   onResolved?: (path: string) => void;
 }): Promise<void> {
@@ -317,6 +320,7 @@ export async function runSettleDraftNow(input: {
     const algo = hashAlgorithmOfOid(there.sha);
     if (stripBom(toLf(mine)) === stripBom(toLf(there.text))) {
       resolvedChoice = { text: mine, base: there.text };
+      (await input.baseFor({ path, doc, draft, entry, samePublished: looked.repo.get(path) === there.sha }))();
       input.agreeDraft(path, entry, { sent: there.sha, to: draftKey(draft), agreed: gitBlobShaOfText(mine, algo) });
       input.clearConflict(path);
       input.onResolved?.(path);
@@ -338,11 +342,14 @@ export async function runSettleDraftNow(input: {
       chosen = await ports.chooseWhatToKeep(buildReviewRequest(path, merged.review, { other, signal: input.signal }));
     }
     if (chosen === null || !input.isCurrent()) return;
+    const holdsDraft = stripBom(toLf(chosen)) === stripBom(toLf(there.text));
+    const rebase = holdsDraft ? await input.baseFor({ path, doc, draft, entry, samePublished: looked.repo.get(path) === there.sha }) : null;
+    if (!input.isCurrent()) return;
     const wrote = await input.writeText(path, mine, chosen);
     if (!wrote.ok) return;
-    const holdsDraft = stripBom(toLf(wrote.text)) === stripBom(toLf(there.text));
+    rebase?.();
     resolvedChoice = { text: wrote.text, base: holdsDraft ? wrote.text : base };
-    input.agreeDraft(path, entry, { sent: there.sha, to: draftKey(draft), ...(holdsDraft ? { agreed: gitBlobShaOfText(wrote.text, algo) } : {}) });
+    input.agreeDraft(path, entry, { sent: there.sha, to: draftKey(draft), ...(rebase ? { agreed: gitBlobShaOfText(wrote.text, algo) } : {}) });
     input.clearConflict(path);
     input.onResolved?.(path);
     ports.lookAgain();
@@ -363,7 +370,8 @@ export async function runDraftTake(input: {
   ports: StayPorts;
   readDraft: (path: string, doc: DocumentRef, draft: Draft) => Promise<Extract<BranchFile, { kind: "file" }> | null>;
   writeText: (path: string, mine: string, target: string) => Promise<{ ok: true; text: string; changed: boolean } | { ok: false }>;
-  agreeDraft: (path: string, entry: Pick<CacheEntry, "sent" | "base"> | undefined, agreement: { sent: string; to: string | null; agreed?: string }) => void;
+  baseFor: (taken: DraftTaken) => Promise<() => void>;
+  agreeDraft: (path: string, entry: Pick<CacheEntry, "sent" | "base"> | undefined, agreement: Agreement) => void;
   settled: (path: string) => void;
   clearConflict: (path: string) => void;
   onResolved?: (path: string) => void;
@@ -375,8 +383,10 @@ export async function runDraftTake(input: {
   if (there === null) return false;
   const mine = input.knownMine ?? (await ports.vault.read(path));
   if (mine === null || gitBlobShaOfText(mine, hashAlgorithmOfOid(entry.sha)) !== entry.sha) return false;
+  const rebase = await input.baseFor({ path, doc, draft, entry, samePublished: looked.repo.get(path) === there.sha });
   const wrote = await input.writeText(path, mine, there.text);
   if (!wrote.ok) return false;
+  rebase();
   input.agreeDraft(path, entry, { sent: there.sha, to: draftKey(draft), agreed: gitBlobShaOfText(wrote.text, hashAlgorithmOfOid(there.sha)) });
   input.settled(path);
   input.clearConflict(path);
@@ -446,7 +456,7 @@ export async function runDraftMergeOrClassify(input: {
   readDraft: (path: string, doc: DocumentRef, draft: Draft) => Promise<Extract<BranchFile, { kind: "file" }> | null>;
   resolveBase: (path: string, doc: DocumentRef, entry: Pick<CacheEntry, "sent" | "base"> | undefined, draft: Draft, countRead: boolean) => Promise<DraftMergeBase>;
   writeText: (path: string, mine: string, target: string) => Promise<{ ok: true; text: string; changed: boolean } | { ok: false }>;
-  agreeDraft: (path: string, entry: Pick<CacheEntry, "sent" | "base"> | undefined, agreement: { sent: string; to: string | null; agreed?: string }) => void;
+  agreeDraft: (path: string, entry: Pick<CacheEntry, "sent" | "base"> | undefined, agreement: Agreement) => void;
   tellConflict: (path: string, blob: string | null) => void;
   clearConflict: (path: string) => void;
   wait: (path: string, ms?: number) => void;
@@ -818,13 +828,21 @@ export function notifyRemovedOnBranch(input: {
   notices?: StayNoticeDedupe;
   settled: () => void;
 }): void {
-  if (input.holds.holdRemovedOnBranch(input.looked, input.path)) {
+  const wasQuiet = input.holds.endQuiet(input.path);
+  if (input.holds.holdRemovedOnBranch(input.looked, input.path) || wasQuiet) {
     const msg = DRAFT_SAID.removedOnBranch(lookedNoticeName(input.looked, input.path));
     const action = { label: DRAFT_SAID.closedElsewhereButton, run: () => input.ports.openStatus?.() };
     if (input.notices) input.notices.show(input.ports, input.path, "removed-on-branch", msg, action, { lasting: true });
     else input.ports.notify(msg, action, { lasting: true });
   }
   input.settled();
+}
+
+const RENAME_SETTLE_MS = 3 * 60_000;
+
+function renameMayExplain(input: { path: string; draft: Draft; ports: Pick<StayPorts, "isMoving" | "movedTo" | "now">; holds: StayHolds }): boolean {
+  if (input.ports.isMoving?.(input.path) === true || input.ports.movedTo?.(input.path) === true) return true;
+  return input.draft.renamedFrom !== undefined && input.ports.now() - (input.holds.quietSince(input.path) ?? input.ports.now()) < RENAME_SETTLE_MS;
 }
 
 export async function handleRemovedOnBranchCheck(input: {
@@ -855,6 +873,13 @@ export async function handleRemovedOnBranchCheck(input: {
     return false;
   }
   if (removedState !== "removed") return false;
+  if (renameMayExplain(input)) {
+    input.checked.delete(input.path);
+    input.notices?.hide(input.path, "removed-on-branch");
+    input.holds.holdRemovedQuietly(input.looked, input.path, input.ports.now());
+    input.wait();
+    return true;
+  }
   notifyRemovedOnBranch(input);
   return true;
 }

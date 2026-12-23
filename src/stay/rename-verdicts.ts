@@ -1,6 +1,6 @@
 import type { CacheEntry } from "../changes/cache";
 import type { Looked } from "../changes/model";
-import { type Draft, draftKey } from "./draft-state";
+import { type Draft, matchesDraftIdentity } from "./draft-state";
 
 export type Verdict = { kind: "new" } | { kind: "move"; from: string } | { kind: "wait" } | { kind: "conflict"; from: string };
 
@@ -28,12 +28,6 @@ export interface VerdictEnv {
 
 const NEW: Verdict = { kind: "new" };
 const WAIT: Verdict = { kind: "wait" };
-
-const tiedTo = (entry: Pick<CacheEntry, "sentTo">, draft: Pick<Draft, "prNumber" | "inGroup" | "branch">): boolean => {
-  if (entry.sentTo === undefined) return false;
-  const key = draftKey(draft);
-  return (key !== null && entry.sentTo === key) || (draft.branch !== "" && entry.sentTo === `branch:${draft.branch}`);
-};
 
 const sameDraft = (a: Pick<Draft, "branch" | "prNumber">, b: Pick<Draft, "branch" | "prNumber">): boolean =>
   (a.branch !== "" && b.branch !== "" && a.branch === b.branch) || (a.prNumber !== null && b.prNumber !== null && a.prNumber === b.prNumber);
@@ -82,7 +76,7 @@ export class RenameVerdicts {
     const orphans: Array<[string, CacheEntry]> = [];
     const twins: string[] = [];
     for (const [from, entry] of this.tiedFiles(looked)) {
-      if (from === to || !tiedTo(entry, draft) || this.env.inGroup(from) || !this.env.hasDocument(from) || !this.env.vaultHas(from)) continue;
+      if (from === to || !matchesDraftIdentity(entry, draft) || this.env.inGroup(from) || !this.env.hasDocument(from) || !this.env.vaultHas(from)) continue;
       if (draft.renamedFrom !== undefined && draft.renamedFrom !== from) continue;
       const listed = byPath.get(from);
       if (listed !== undefined && !sameDraft(listed, draft)) continue;

@@ -36,6 +36,16 @@ function offsetsOf(tokens: readonly string[]): number[] {
   return offsets;
 }
 
+export class WorkBudget extends Budget {
+  constructor(private rounds: number) {
+    super(Infinity);
+  }
+
+  override get over(): boolean {
+    return this.rounds-- <= 0;
+  }
+}
+
 export function diffTokens(a: readonly string[], b: readonly string[], budget: Budget, gap = 0): Hunk[] {
   let start = 0;
   const shortest = Math.min(a.length, b.length);

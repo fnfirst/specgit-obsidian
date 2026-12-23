@@ -45,6 +45,7 @@ export type CatchUpResult =
       commitSha: string;
       changes: MainChanges;
     }
+  | { kind: "kept"; path: string; reviewBranch: string; source: string; contentSha: string; commitSha: string }
   | { kind: "conflicts"; base: string; conflicts: number; changes: MainChanges }
   | { kind: "main_moved"; preview: Extract<CatchUpPreview, { kind: "behind" }> }
   | { kind: "unsupported"; reason: UnsupportedReason; message: string };

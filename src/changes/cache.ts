@@ -834,7 +834,7 @@ export class FileCache {
     this.dirty = true;
   }
 
-  rebased(path: string, sha: string): void {
+  rebased(path: string, sha: string | null): void {
     const entry = this.entries.get(path);
     if (!entry || (entry.base === sha && !entry.localOnly)) return;
     const { localOnly: _local, ...rest } = entry;

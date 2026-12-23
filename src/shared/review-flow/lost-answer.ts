@@ -11,6 +11,16 @@ export const LOST_ANSWER_NOT_DONE_TITLE_DRAFT = MOVE_BACK_FAILED;
 export const LOST_ANSWER_NOT_DONE_DESCRIPTION = "Your changes are kept.";
 export const LOST_ANSWER_RETRY = "Try again";
 
+export function lostAnswerKeptWords(names: readonly string[], several = names.length > 1): string {
+  if (!several || names.length === 0) return LOST_ANSWER_NOT_DONE_DESCRIPTION;
+  if (names.length === 1) return `Your changes to ${names[0]} are kept.`;
+  return `Your changes to ${names.slice(0, -1).join(", ")} and ${names[names.length - 1]} are kept.`;
+}
+
+export function lostAnswerUnclearWords(names: readonly string[]): string {
+  return names.length === 1 ? `The Status panel shows where ${names[0]} is now.` : "The Status panel shows where these notes are now.";
+}
+
 const LOST_NAMES = new Set(["AbortError", "TimeoutError", "NetworkError"]);
 
 const NETWORK_WORDS = /failed to fetch|networkerror|load failed|fetch failed|network (error|request failed|connection)|connection (reset|closed|lost)|terminated|ERR_[A-Z_]+/i;

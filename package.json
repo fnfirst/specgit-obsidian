@@ -1,6 +1,6 @@
 {
   "name": "specgit-obsidian",
-  "version": "0.3.42",
+  "version": "0.3.43",
   "private": true,
   "description": "Real-time multiplayer collaboration and GitHub sync for notes, Canvas boards, and Bases. Co-edit live with cursors, comment inline, auto-sync your vault, resolve conflicts visually, and review or publish changes to GitHub.",
   "license": "MIT",
@@ -9,7 +9,7 @@
   "scripts": {
     "build": "tsc --noEmit && node esbuild.config.mjs production",
     "dev": "node esbuild.config.mjs",
-    "lint": "eslint --max-warnings=0 .",
+    "lint": "node --max-old-space-size=4096 node_modules/eslint/bin/eslint.js --max-warnings=0 .",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
@@ -30,9 +30,9 @@
     "eslint-plugin-obsidianmd": "0.6.0",
     "fast-check": "4.11.0",
     "jsdom": "29.1.1",
-    "obsidian": "1.14.4",
+    "obsidian": "1.16.0",
     "typescript": "5.9.3",
     "typescript-eslint": "8.72.1",
-    "vitest": "4.1.12"
+    "vitest": "5.1.2"
   }
 }

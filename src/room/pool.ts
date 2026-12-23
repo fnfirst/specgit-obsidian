@@ -23,6 +23,7 @@ interface Entry {
 type PoolTokens = Pick<TokenSource, "askForBridge"> & {
   retire?(doc: DocumentRef): void;
   unretire?(doc: DocumentRef): void;
+  keeps?(doc: DocumentRef): unknown;
 };
 
 export class RoomPool {
@@ -32,6 +33,7 @@ export class RoomPool {
   private readonly retiredPaths = new Map<string, number>();
   private readonly keptPaths = new Map<string, number>();
   private readonly roomListeners = new Set<() => void>();
+  private readonly carried = new Map<string, { update: Uint8Array; at: number }>();
 
   constructor(
     private readonly open: OpenTransport,
@@ -61,6 +63,17 @@ export class RoomPool {
 
   hasRoom(ref: DocumentRef): boolean {
     return this.entries.has(keyOf(ref));
+  }
+
+  carry(ref: DocumentRef, update: Uint8Array): void {
+    const key = keyOf(ref);
+    const room = this.entries.get(key)?.room;
+    if (room) room.carry(update);
+    else this.carried.set(key, { update, at: this.now() });
+  }
+
+  uncarry(ref: DocumentRef): void {
+    this.carried.delete(keyOf(ref));
   }
 
   roomFor(ref: DocumentRef): Room | null {
@@ -233,15 +246,19 @@ export class RoomPool {
 
   private newRoom(ref: DocumentRef): Room {
     const key = keyOf(ref);
-    const create = this.draftHooks?.hasOpenDraft?.(ref) !== true && (this.isRetired(key) || this.wasRecentlyClosed?.(ref) === true);
+    const create = !this.tokens.keeps?.(ref) && this.draftHooks?.hasOpenDraft?.(ref) !== true && (this.isRetired(key) || this.wasRecentlyClosed?.(ref) === true);
     const ask = this.tokens.askForBridge as (doc: DocumentRef, options?: { session?: string | null; active?: boolean }) => Promise<unknown>;
-    return new Room(
+    const room = new Room(
       ref,
       this.open,
       this.identity(),
       (session) => ask.call(this.tokens, ref, { session, ...(this.isActive?.(ref) ? { active: true } : {}) }),
       create ? { create: true, onCreated: () => { this.retiredPaths.delete(key); this.draftHooks?.onCreatedClosed?.(ref); } } : {},
     );
+    const carried = this.carried.get(key);
+    if (carried && this.now() - carried.at <= KEPT_ENDED_MS) room.carry(carried.update);
+    this.carried.delete(key);
+    return room;
   }
 
   identityChanged(): void {

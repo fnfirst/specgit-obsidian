@@ -1,3 +1,4 @@
+import { RENAMING_WORDS } from "../changes/words";
 import { STATUS_HELD_REASONS, STATUS_NO_STEP, type StatusRowButton } from "../shared/review-flow";
 import { STAY_HELD } from "../stay/words";
 
@@ -112,7 +113,7 @@ export function classifyLocalHold(rawHold: string | null): HeldDecoration | null
   if (rawHold === STATUS_HELD_REASONS.needsNewName) {
     return { reason: rawHold, button: "rename", stripCheck: true };
   }
-  if (rawHold === STAY_HELD.group) {
+  if (rawHold === STAY_HELD.group || rawHold === RENAMING_WORDS) {
     return { reason: rawHold };
   }
   return { reason: rawHold, button: "save-now" };

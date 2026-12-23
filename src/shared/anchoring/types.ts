@@ -1,3 +1,10 @@
+export type Copy = readonly [nth: number, of: number];
+
+export interface Repeats {
+  line?: Copy;
+  words?: Copy;
+}
+
 export interface Anchor {
   path: string;
   lineStart: number;
@@ -8,6 +15,7 @@ export interface Anchor {
   commitSha: string;
   exactText?: string;
   exactCopy?: number;
+  repeats?: Repeats;
   outdated?: boolean;
 }
 

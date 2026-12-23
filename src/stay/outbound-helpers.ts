@@ -214,9 +214,7 @@ export function pruneDeletedLocally(looked: Looked, data: StayData): boolean {
   return changed;
 }
 
-export function pruneLiveDeleted(liveDeleted: Map<string, number>, now: number, ttlMs = 5 * 60_000): void {
-  for (const [path, at] of [...liveDeleted]) if (now - at >= ttlMs) liveDeleted.delete(path);
-}
+export { LiveDeletes } from "./live-deletes";
 
 export function syncForeignOriginHolds(looked: Looked, data: StayData, login: string, onHold?: () => void): boolean {
   const known = new Set(data.foreignOrigins ?? []);

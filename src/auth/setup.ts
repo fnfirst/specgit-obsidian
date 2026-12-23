@@ -276,6 +276,8 @@ export function addAuthCommands(plugin: Plugin, setup: Pick<AuthSetup, "auth" | 
   plugin.addCommand({
     id: "sign-in",
     name: "Sign in",
+    icon: "log-in",
+    aliases: ["login", "connect github", "authenticate"],
     checkCallback: (checking) => {
       if (setup.auth.isSignedIn()) return false;
       if (!checking) void setup.signIn();
@@ -285,6 +287,8 @@ export function addAuthCommands(plugin: Plugin, setup: Pick<AuthSetup, "auth" | 
   plugin.addCommand({
     id: "sign-out",
     name: "Sign out",
+    icon: "log-out",
+    aliases: ["logout", "disconnect account"],
     checkCallback: (checking) => {
       if (!setup.auth.isSignedIn()) return false;
       if (!checking) void setup.auth.signOut();

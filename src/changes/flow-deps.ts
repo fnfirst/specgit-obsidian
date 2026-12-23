@@ -12,8 +12,10 @@ import type { Reviewer, ReviewApi } from "../review/review-api";
 import type { ChangesContext } from "../review/words";
 import type { PlanLimitDetail, PublishLimitDetail } from "../shared/review-flow";
 import type { OwnRestarts } from "../room/own-restarts";
+import type { ConfirmQuestion } from "../shared/status-panel";
 import type { ChangesModel } from "./model";
 import type { SentRecord } from "./sent-memory";
+import type { ConflictResolvedMeta } from "../stay/own-blobs";
 
 export interface Point {
   icon: string;
@@ -38,6 +40,7 @@ export interface Dialogs {
   publishLimit?(options: { detail: PublishLimitDetail; waitingReviews?: number }): Promise<void>;
   planLimit?(options: { detail: PlanLimitDetail }): Promise<void>;
   toast(title: string, description?: string): void;
+  choices?(question: ConfirmQuestion): Promise<string>;
   toastWithAction?(title: string, description: string | undefined, label: string, run: () => void): void;
   askNote(options: { title: string; description: string; label: string; placeholder: string; confirmLabel: string; required: string; signal?: AbortSignal }): Promise<string | null>;
   pickReviewer(candidates: readonly Reviewer[], description: string, options?: { title?: string; actionLabel?: string }): Promise<Reviewer | null>;
@@ -56,6 +59,7 @@ export interface FlowDeps {
   readText(path: string): Promise<string | null>;
   writeText(path: string, text: string, expected: string): Promise<boolean | string>;
   vault: GuardedVault;
+  fileAt?(path: string): object | null;
   phaseOf(path: string): NotePhase;
   statusOf?(path: string): NoteStatus | null;
   isRemoteDeleted?(path: string): boolean;
@@ -87,6 +91,7 @@ export interface FlowDeps {
   attachmentTold?(path: string, words: readonly string[]): void;
   attachmentProblems?(path: string, problems: ReadonlyArray<{ name: string; why: string }>): void;
   documentFor(path: string): DocumentRef | null;
+  signedIn?(): boolean;
   viewerLogin(): string;
   candidates(doc: DocumentRef): Promise<Reviewer[]>;
   openComments?(path: string): number;
@@ -96,7 +101,7 @@ export interface FlowDeps {
   deletedAt?(path: string): number | null;
   approvedCreateOver?(path: string): number | null;
   restored?(path: string): void;
-  conflictResolved?(path: string, head?: string, settled?: { mainBlob?: string; resolvedSha?: string; preSha?: string; clear?: boolean; resolvedText?: string }): void;
+  conflictResolved?(path: string, head?: string, settled?: ConflictResolvedMeta & { resolvedText?: string }): void;
   chose?(doc: DocumentRef, mine: string, resolved: string): () => void;
   publishedBranch: string;
   budget?: () => Budget;

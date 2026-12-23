@@ -4,7 +4,7 @@ export const DELETED_WORDS = {
   copy: "Copy text",
   close: "Close",
   copyFailed: "Couldn't copy",
-  typing: "This note was deleted on specgit.com, so it can't be edited.",
+  typing: "This note was deleted, so it can't be edited.",
 } as const;
 
 export const DOCUMENT_DELETED_CODE = "document_deleted";

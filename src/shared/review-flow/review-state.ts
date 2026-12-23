@@ -1,4 +1,4 @@
-import { changeSetSummary, reviewStage, viewerRequestedOn, waitsOnViewer, type ChangeSet, type ChangeSetEntry, type ReviewStage } from "./change-set";
+import { changeSetSummary, redConflict, REVIEW_STAGES, reviewStage, viewerRequestedOn, waitsOnViewer, type ChangeSet, type ChangeSetEntry, type ReviewStage } from "./change-set";
 import { sameLogin } from "./people";
 import type { PrInfo } from "./pr-info";
 import { CONFLICTS_NAME } from "./merge-copy";
@@ -133,8 +133,8 @@ function stageState(
       if (requestedPeople.length > 0) {
         return {
           kind: stage,
-          label: "In review",
-          short: "In review",
+          label: IN_REVIEW_LABEL,
+          short: IN_REVIEW_LABEL,
           icon: "git-pull-request",
           tone: "muted",
           title: `This is with ${formatStatusWho(requestedPeople)} for review. You can publish whenever you're ready.`,
@@ -143,8 +143,8 @@ function stageState(
       if (policyLoading && !approved) {
         return {
           kind: stage,
-          label: "In review",
-          short: "In review",
+          label: IN_REVIEW_LABEL,
+          short: IN_REVIEW_LABEL,
           icon: "git-pull-request",
           tone: "muted",
           title: "This is in review while specgit checks review rules.",
@@ -153,7 +153,7 @@ function stageState(
       return {
         kind: stage,
         label: "Ready to publish",
-        short: "Ready",
+        short: approved ? APPROVED_SHORT_LABEL : READY_SHORT_LABEL,
         icon: "rocket",
         tone: "info",
         title: approved
@@ -179,6 +179,9 @@ export function publishedState(_branch: string | null): ReviewState {
   };
 }
 
+export const IN_REVIEW_LABEL = "In review";
+export const READY_SHORT_LABEL = "Ready";
+export const APPROVED_SHORT_LABEL = "Approved";
 export const PENDING_REVIEW_LABEL = "Saved, not in review yet";
 export type NewFileNoun = "document" | "board" | "base";
 const NEW_FILE_ACTION: Record<NewFileNoun, string> = {
@@ -188,8 +191,10 @@ const NEW_FILE_ACTION: Record<NewFileNoun, string> = {
 };
 export const newFileUnsavedDetail = (noun: NewFileNoun = "document"): string =>
   `This is a new ${noun}. specgit saves it to GitHub as soon as you ${NEW_FILE_ACTION[noun]}.`;
+export const NO_CHANGES_LABEL = "No changes";
 export const EMPTY_REVIEW_LABEL = "No changes to publish";
 export const EMPTY_REVIEW_DETAIL = "These changes match the version everyone sees right now. You can keep editing or close this review.";
+export const EMPTY_DRAFT_DETAIL = "No changes to submit yet.";
 export const COMMENT_ONLY_LABEL = "Comments";
 export const COMMENT_ONLY_DETAIL = "Open comments, no edits yet.";
 export const UP_TO_DATE_DETAIL = "This document matches the version everyone sees. Nothing is waiting for review.";
@@ -249,6 +254,14 @@ export function isCommentOnlyPr(pr: PrInfo | null | undefined): boolean {
   return Boolean(pr?.emptyDiff && (pr.state === "open" || pr.state === "draft") && (pr.openThreads ?? 0) > 0);
 }
 
+export function isEmptyDraftPr(pr: PrInfo | null | undefined): boolean {
+  return Boolean(
+    pr?.emptyDiff &&
+      (pr.state === "draft" || (pr.state === "open" && pr.isDraft)) &&
+      !(pr.openThreads !== undefined && pr.openThreads > 0),
+  );
+}
+
 export function viewerCanApprove(pr: PrInfo | null, viewerLogin: string): boolean {
   return pr !== null && pr.state === "open" && !isEmptyOpenPr(pr) && !isCommentOnlyPr(pr) && waitsOnViewer(docStage(pr), viewerLogin);
 }
@@ -266,7 +279,7 @@ export function fileReviewState(
     return {
       kind: doc.stage,
       label: EMPTY_REVIEW_LABEL,
-      short: "No changes",
+      short: NO_CHANGES_LABEL,
       icon: "circle-dashed",
       tone: "muted",
       title: EMPTY_REVIEW_DETAIL,
@@ -280,6 +293,16 @@ export function fileReviewState(
       icon: "circle-dashed",
       tone: "muted",
       title: COMMENT_ONLY_DETAIL,
+    };
+  }
+  if (isEmptyDraftPr(pr)) {
+    return {
+      kind: "in_progress",
+      label: "Draft",
+      short: "Draft",
+      icon: "git-pull-request",
+      tone: "muted",
+      title: EMPTY_DRAFT_DETAIL,
     };
   }
   if (behind && doc.stage !== "conflicts") {
@@ -302,7 +325,7 @@ export function fileReviewState(
     requested: pr.requestedReviewers ?? [],
     changesRequestedBy: doc.changesRequestedBy,
     viewerLogin,
-    approved: !hasChangesReq && pr.reviewPolicy?.reviewDecision === "approved",
+    approved: !hasChangesReq && (pr.reviewPolicy?.reviewDecision === "approved" || Boolean(pr.reviewers?.some((one) => one.state === "approved"))),
     policyLoading: policyLoading && isPolicyUnresolved(pr.reviewPolicy),
     ...options,
   });
@@ -324,7 +347,19 @@ export function entryReviewState(entry: ChangeSetEntry, viewerLogin: string): Re
   });
 }
 
-export function changeSetReviewState(set: ChangeSet, viewerLogin: string, container: "board" | "base" = "board"): ReviewState | null {
+const conflictOfAnother = (entry: ChangeSetEntry, viewerLogin: string): boolean =>
+  entry.stage === "conflicts" && !redConflict({ ...entry, lookingAt: entry.kind === "board" }, viewerLogin);
+
+function onlyYourConflicts(set: ChangeSet, viewerLogin: string): ChangeSet {
+  if (!set.entries.some((entry) => conflictOfAnother(entry, viewerLogin))) return set;
+  const entries = set.entries.map((entry): ChangeSetEntry =>
+    conflictOfAnother(entry, viewerLogin) ? { ...entry, stage: reviewStage({ isDraft: entry.isDraft }) } : entry,
+  );
+  return { ...set, entries, stage: REVIEW_STAGES.find((stage) => entries.some((entry) => entry.stage === stage)) ?? null };
+}
+
+export function changeSetReviewState(listed: ChangeSet, viewerLogin: string, container: "board" | "base" = "board"): ReviewState | null {
+  const set = onlyYourConflicts(listed, viewerLogin);
   if (set.entries.length === 0 || !set.stage) return null;
   const pick =
     set.entries.find((e) => e.stage === "conflicts") ??
@@ -370,8 +405,11 @@ export function changeSetBadge(
   publishedBranch: string,
   notOnGithub?: NewFileNoun,
   container: "board" | "base" = "board",
+  loading = false,
 ): StatusBadge {
-  const state = changeSetReviewState(set, viewerLogin, container) ?? (publishedCount ? publishedState(publishedBranch) : notOnGithub ? newFileState(notOnGithub) : null);
+  const state =
+    changeSetReviewState(set, viewerLogin, container) ??
+    (publishedCount ? publishedState(publishedBranch) : notOnGithub ? newFileState(notOnGithub) : loading ? CHECKING : null);
   return statusBadge(state, { publishedHere: true, count: set.entries.length });
 }
 

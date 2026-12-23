@@ -1,6 +1,6 @@
 import type { StatusGroupMenuItem } from "../review-flow";
 import type { Layout } from "./logic";
-import { PINNED_MENU_LABEL, cardButtons } from "./pinned";
+import { PINNED_MENU_LABEL, cardButtons, showsDiscardDraft } from "./pinned";
 import { groupMenuItems, groupMenuLabel, isViewOnlyGroupMenuItem, isViewOnlyRowMenuItem, menuInOrder, rowMenuItems, rowMenuLabel } from "./rows";
 import type { PanelMenuItem, PinnedMenuItem, StatusDraftEnd, StatusNoun, StatusRowMenuItem } from "./types";
 
@@ -8,7 +8,7 @@ const GROUP_CARD_ITEMS: readonly StatusGroupMenuItem[] = ["add-reviewer", "move-
 
 export function cardMenuItemsFor(
   layout: Pick<Layout, "pinned" | "entries">,
-  options: { noun: StatusNoun; readOnly: boolean; cardOnly: boolean; singleOpen: boolean; busy?: boolean; draftEnd?: StatusDraftEnd },
+  options: { noun: StatusNoun; readOnly: boolean; cardOnly: boolean; singleOpen: boolean; busy?: boolean; quiet?: boolean; draftEnd?: StatusDraftEnd },
   callbacks: {
     onPinned: (action: PinnedMenuItem) => void;
     onRow: (id: string, action: StatusRowMenuItem) => void;
@@ -43,10 +43,11 @@ export function cardMenuItemsFor(
     item === "open" ||
     item === "show-changes" ||
     (item === "submit-only" && (open.local === true || buttons.includes("submit"))) ||
-    (item === "publish-only" && (open.local === true || buttons.includes("publish")));
+    (item === "publish-only" && (open.local === true || buttons.includes("publish"))) ||
+    (item === "stop-review" && showsDiscardDraft(open, { readOnly: options.readOnly, quiet: options.quiet, buttonCount: buttons.length }));
   const openEntry = layout.entries.find((entry) => entry.open);
   let derived: PanelMenuItem[] = [];
-  if (openEntry?.item.kind === "doc") {
+  if (openEntry?.item.kind === "doc" && open.step !== "bring-in") {
     const row = openEntry.item;
     derived = rowMenuItems(row, { noun: options.noun, readOnly: options.readOnly })
       .filter((item) => !ownStep(item) && !ownNames.has(item))

@@ -1,7 +1,8 @@
 import type { BlobsAnswer, BranchFile } from "../auth/git-copy";
 import { type DocumentRef, isHiddenPath } from "../mapping";
 import { gitBlobShaOfText, hashAlgorithmOfOid } from "./blob-sha";
-import { comparedOf, type VaultFile } from "./vault-state";
+import type { CopyInFile } from "./copy-in";
+import { canBringIn, type VaultFile } from "./vault-state";
 
 export interface BroughtNewer {
   brought: number;
@@ -11,23 +12,29 @@ export interface BroughtNewer {
 export interface BringInNewerPorts {
   files(): ReadonlyMap<string, VaultFile> | null;
   isPaused?(path: string): boolean;
+  inLiveRoom?(path: string): boolean;
   read(path: string): Promise<string | null>;
   bringIn(path: string): Promise<boolean>;
 }
 
-export async function bringInNewer(ports: BringInNewerPorts): Promise<BroughtNewer> {
+export async function bringInNewer(ports: BringInNewerPorts, only?: string): Promise<BroughtNewer> {
   const files = ports.files();
   const result: BroughtNewer = { brought: 0, skipped: 0 };
   if (files === null) return result;
   for (const file of [...files.values()]) {
-    if (ports.isPaused?.(file.path)) continue;
-    const state = comparedOf(file.state);
-    if (!state || state.kind !== "github" || state.change !== "updated" || file.sha === null) continue;
-    const text = await ports.read(file.path);
-    if (text === null || gitBlobShaOfText(text, hashAlgorithmOfOid(file.sha)) !== file.sha || !(await ports.bringIn(file.path))) result.skipped++;
-    else result.brought++;
+    if ((only !== undefined && file.path !== only) || ports.isPaused?.(file.path) || ports.inLiveRoom?.(file.path) || !canBringIn(file)) continue;
+    const here = await shaHere(ports, file.path, file.sha);
+    if (here !== null && here === file.repoSha) continue;
+    if (here !== file.sha) result.skipped++;
+    else if ((await ports.bringIn(file.path)) || (await shaHere(ports, file.path, file.sha)) === file.repoSha) result.brought++;
+    else result.skipped++;
   }
   return result;
+}
+
+async function shaHere(ports: Pick<BringInNewerPorts, "read">, path: string, like: string): Promise<string | null> {
+  const text = await ports.read(path);
+  return text === null ? null : gitBlobShaOfText(text, hashAlgorithmOfOid(like));
 }
 
 export interface DraftSource {
@@ -77,4 +84,10 @@ async function draftText(ports: BringInDraftPorts, draft: DraftSource): Promise<
   }
   const file = await ports.branchFile(draft.doc, draft.branch);
   return file.kind === "file" ? file.text : null;
+}
+
+export async function copyListed(model: { missingFiles(): readonly CopyInFile[] }, ports: { copyIn?: (files: readonly CopyInFile[], skipped?: readonly string[]) => Promise<unknown> }, paths?: readonly string[], skipped?: readonly string[]): Promise<void> {
+  const listed = paths && new Set(paths);
+  const files = model.missingFiles().filter((one) => listed?.has(one.path) ?? true);
+  if (files.length > 0 || skipped !== undefined) await ports.copyIn?.(files, skipped);
 }

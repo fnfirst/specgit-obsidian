@@ -281,6 +281,7 @@ export function actionToOperationSpec(
         case "discard":
         case "move-to-trash":
         case "keep-copy":
+        case "bring-in":
         case "catch-up":
         case "choose":
         case "add-reviewer":
@@ -329,9 +330,10 @@ export function actionToOperationSpec(
       return { kind: "retry", scope: "action", entities: ["panel:retry"], label: undefined, target, source: "user", phase: "preflight" };
     case "show-changes":
       return action.on ? { kind: "show-changes", scope: "action", entities: ["panel:show-changes"], label: undefined, target, source: "user", phase: "preflight" } : null;
+    case "fold-item":
+      return action.action === "bring-in" ? { kind: "bring-in", scope: "note", entities: [action.id], label, target, source: "user", phase } : null;
     case "rename-group":
     case "remove-reviewer":
-    case "fold-item":
       return null;
   }
 }

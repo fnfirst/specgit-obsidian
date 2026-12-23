@@ -1,6 +1,6 @@
 import type { Awareness } from "y-protocols/awareness";
 import { ACTOR_FIELD, BRIDGE_FIELD, LOGIN_FIELD, OBSIDIAN_ACTOR } from "./protocol";
-import { actorInObsidian, actorMayLeadSaves, agentPresenceOf, drawableAvatar, faceInitials, type LeaderHold, leaderHoldOf, nameInObsidian, type OwnPlaces, ownPlaces, type RoomPerson, roomPerson } from "./shared/review-flow";
+import { actorInObsidian, agentPresenceOf, drawableAvatar, electedSaver, faceInitials, type LeaderHold, leaderHoldOf, nameInObsidian, type OwnPlaces, ownPlaces, type RoomPerson, roomPerson } from "./shared/review-flow";
 
 export interface Identity {
   name: string;
@@ -35,11 +35,7 @@ const fieldOf = (state: unknown, field: string): unknown => (typeof state === "o
 export const isAgentState = (state: unknown): boolean => fieldOf(fieldOf(state, ACTOR_FIELD), "kind") === "agent";
 
 export function leadingTab(awareness: Awareness): { hold: LeaderHold | null } | null {
-  let elected: number | null = null;
-  for (const [client, state] of awareness.getStates()) {
-    if (client === awareness.clientID || fieldOf(state, BRIDGE_FIELD) !== undefined) continue;
-    if (actorMayLeadSaves(fieldOf(state, ACTOR_FIELD)) && (elected === null || client < elected)) elected = client;
-  }
+  const elected = electedSaver([...awareness.getStates()].filter(([client, state]) => client !== awareness.clientID && fieldOf(state, BRIDGE_FIELD) === undefined));
   return elected === null ? null : { hold: leaderHoldOf(awareness.getStates().get(elected)) };
 }
 
@@ -86,6 +82,8 @@ export function otherPeople(awareness: Awareness): Here[] {
   }
   return [...people, ...agents.values()];
 }
+
+export const whoIsThere = (awareness: Awareness): string => JSON.stringify(otherPeople(awareness).map((one) => [one.login, one.name, one.picture]));
 
 const OBSIDIAN_SUFFIX = " in Obsidian";
 

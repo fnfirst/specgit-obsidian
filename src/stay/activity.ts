@@ -22,6 +22,7 @@ export class Activity {
   private gitEnds = 0;
   private history: Array<{ at: number; path: string }> = [];
   private readonly suspect = new Map<string, number>();
+  private readonly trashing = new Map<string, number>();
   private readonly git = new Map<string, number>();
   private readonly own = new Map<string, number>();
   private readonly ownAt = new Map<string, number>();
@@ -104,8 +105,20 @@ export class Activity {
     this.wrote.delete(path);
   }
 
+  ownTrash(path: string): void {
+    this.ownWrite(path);
+    this.trashing.set(path, this.now() + this.options.ownMs);
+  }
+
+  leftByOwnTrash(path: string): boolean {
+    const until = this.trashing.get(path);
+    this.trashing.delete(path);
+    return until !== undefined && this.now() <= until;
+  }
+
   notWritten(...paths: string[]): void {
     for (const path of paths) {
+      this.trashing.delete(path);
       this.own.delete(path);
       this.ownAt.delete(path);
     }

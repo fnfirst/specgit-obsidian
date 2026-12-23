@@ -32,7 +32,7 @@ type Refused = Extract<StepResult, { ok: false }>;
 
 type Went =
   | { kind: "held" }
-  | { kind: "unchanged" }
+  | { kind: "unchanged"; published?: true }
   | { kind: "done"; body: Record<string, unknown> }
   | { kind: "stopped" }
   | { kind: "failed"; message: string }
@@ -43,6 +43,7 @@ type SetPublishResult =
   | ItemOutcome
   | "held"
   | "unchanged"
+  | "published"
   | { kind: "publish-limit"; detail: PublishLimitDetail }
   | { kind: "plan-limit"; detail: PlanLimitDetail };
 
@@ -74,7 +75,7 @@ export class PublishFlows {
       const sent = await this.host.sendUnit(row);
       if ("held" in sent) return { kind: "held" };
       if (!sent.ok) return sent.planLimit ? { kind: "plan-limit", detail: sent.planLimit } : { kind: "failed", message: sent.message };
-      if (sent.unchanged && !row.group) return { kind: "unchanged" };
+      if (sent.unchanged && !row.group) return sent.published ? { kind: "unchanged", published: true } : { kind: "unchanged" };
       if (sent.attachments) return { kind: "failed", message: `${sent.attachments} ${inSet ? "This note was not published." : "Nothing was published."}` };
       if (!row.entry || row.entry.isDraft) {
         const ready = await this.deps.review.share(row.doc);
@@ -97,11 +98,11 @@ export class PublishFlows {
     return { kind: "failed", message: MOVED_AGAIN(noteName(row.change.path)) };
   }
 
-  async single(row: ChangeRow, handle?: OperationHandle): Promise<boolean | "unchanged"> {
+  async single(row: ChangeRow, handle?: OperationHandle): Promise<boolean | "unchanged" | "published"> {
     const went = await this.publishFile(row, COULD_NOT_PUBLISH, (result, expectMain) => this.decide(row, result, expectMain, handle));
     switch (went.kind) {
       case "unchanged":
-        return "unchanged";
+        return went.published ? "published" : "unchanged";
       case "done":
         return this.published(went.body);
       case "plan-limit":
@@ -120,8 +121,9 @@ export class PublishFlows {
     const went = await this.publishFile(row, GITHUB_DID_NOT_ACCEPT, undefined, true, publishedInPass);
     switch (went.kind) {
       case "held":
+        return "held";
       case "unchanged":
-        return went.kind;
+        return went.published ? "published" : "unchanged";
       case "done":
         return { path, status: "done" };
       case "plan-limit":

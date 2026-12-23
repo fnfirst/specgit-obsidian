@@ -1,6 +1,7 @@
 import type { ComponentChildren } from "preact";
 import type { Change, Shown } from "../disk/regions";
 import { type WordPart, wordDiff } from "../disk/word-diff";
+import { linesBetweenConflicts } from "../shared/review-flow/merge-choices";
 import { MERGE } from "../shared/review-flow/merge-copy";
 
 export interface ReviewShellProps {
@@ -74,7 +75,7 @@ export function ReviewShell(props: ReviewShellProps) {
 }
 
 export function Unchanged({ text }: { text: string }) {
-  const lines = text.split("\n").filter((line) => line.trim() !== "");
+  const lines = linesBetweenConflicts(text.split("\n"));
   if (lines.length === 0) return null;
   if (lines.length === 1) return <p class="specgit-unchanged-line">{lines[0]}</p>;
   return (

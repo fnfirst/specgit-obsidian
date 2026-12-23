@@ -8,13 +8,18 @@ const KEY_PREFIX = "specgit-comments-kept-";
 const isText = (value: unknown): value is string => typeof value === "string";
 const isLine = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 1;
 
+function isAround(value: unknown): value is { before: string; after: string } {
+  const around = value as { before?: unknown; after?: unknown } | null;
+  return typeof around === "object" && around !== null && isText(around.before) && isText(around.after);
+}
+
 function readItems(stored: unknown): KeptComment[] {
   if (!Array.isArray(stored)) return [];
   return stored.flatMap((item: unknown) => {
     if (typeof item !== "object" || item === null) return [];
-    const { id, quote, lineStart, lineEnd, body, sendId } = item as Record<string, unknown>;
-    if (!isText(id) || id === "" || !isText(quote) || quote === "" || !isText(body) || body.trim() === "" || !isLine(lineStart) || !isLine(lineEnd)) return [];
-    return [{ id, quote, lineStart, lineEnd, body, ...(isText(sendId) && sendId !== "" ? { sendId } : {}) }];
+    const { id, quote, lineStart, lineEnd, body, sendId, suggest, around } = item as Record<string, unknown>;
+    if (!isText(id) || id === "" || !isText(quote) || quote === "" || !isText(body) || (suggest !== true && body.trim() === "") || !isLine(lineStart) || !isLine(lineEnd)) return [];
+    return [{ id, quote, lineStart, lineEnd, body, ...(suggest === true ? { suggest, ...(isAround(around) ? { around } : {}) } : {}), ...(isText(sendId) && sendId !== "" ? { sendId } : {}) }];
   });
 }
 

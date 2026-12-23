@@ -2,7 +2,8 @@ import { type ChangeDesc, type EditorState, type Extension, StateEffect, StateFi
 import { Decoration, type DecorationSet, EditorView, type PluginValue, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 import { editorInfoField } from "obsidian";
 import { AGENT_SUGGESTION_TIP, MARK_TIP } from "./words";
-import { type AnchorWords, findWords, isBlockAnchor, placeEdit, placeMark, type Span } from "./place";
+import { type AnchorWords, findWords, isBlockAnchor, linesNow, placeMark, type Span } from "./place";
+import { applySuggestionToSource } from "../shared/review-flow";
 
 export interface MarkThread {
   id: string;
@@ -263,7 +264,7 @@ export interface MarkEvents {
   docChanged?(path: string): void;
 }
 
-export type ApplyStatus = "applied" | "not_found" | "failed";
+export type ApplyStatus = "applied" | "not_found" | "property" | "failed";
 
 const pathOf = (view: EditorView): string | null => view.state.field(editorInfoField, false)?.file?.path ?? null;
 
@@ -412,6 +413,10 @@ export class CommentMarks {
     if (view) view.dispatch({ effects: track.of({ key, span }) });
   }
 
+  tracked(path: string, key: string): Span | null {
+    return this.editorOf(path)?.state.field(marks).tracked.get(key) ?? null;
+  }
+
   release(path: string, key: string): Span | null {
     const view = this.editorOf(path);
     if (!view) return null;
@@ -439,9 +444,15 @@ export class CommentMarks {
   applyEdit(path: string, anchor: AnchorWords, replacement: string): ApplyStatus {
     const view = this.editorOf(path);
     if (!view || view.state.readOnly) return "failed";
-    const span = placeEdit(view.state.doc.toString(), anchor);
-    if (!span) return "not_found";
-    view.dispatch({ changes: { from: span.from, to: span.to, insert: replacement } });
+    const source = view.state.doc.toString();
+    const result = applySuggestionToSource(source, linesNow(source, anchor), anchor, replacement);
+    if (result === "moved") return "not_found";
+    if (result === "property") return "property";
+    let from = 0;
+    while (from < source.length && source[from] === result.next[from]) from++;
+    let kept = 0;
+    while (kept < Math.min(source.length, result.next.length) - from && source[source.length - 1 - kept] === result.next[result.next.length - 1 - kept]) kept++;
+    view.dispatch({ changes: { from, to: source.length - kept, insert: result.next.slice(from, result.next.length - kept) } });
     return "applied";
   }
 }

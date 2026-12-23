@@ -1,7 +1,7 @@
 import { Platform, type Plugin, setIcon, setTooltip } from "obsidian";
 import { MARK_ICON } from "./brand/mark";
 import { deferDuringUntitled } from "./changes/local-new";
-import { type NotePhase, phaseOf, type StatusBoard, statusText, statusTip, wordFor } from "./status";
+import { type NotePhase, phaseOf, shownPhaseOf, type StatusBoard, statusText, statusTip, wordFor } from "./status";
 
 export interface StatusBarPorts {
   board: StatusBoard;
@@ -25,7 +25,7 @@ export function showStatusBar(plugin: Plugin, ports: StatusBarPorts): void {
     const status = active && isRemoteDeleted(active) ? { phase: "locked" as const, online: false, readOnly: false, others: 0, why: "deleted" as const } : board.get(active);
     const joins = active !== "" && joinsByItself(active, phaseOf(status));
     const words = statusText(status, joins);
-    const tip = words === "" ? "" : statusTip(joins && phaseOf(status) === "local" ? { phase: "joining" } : (status ?? { phase: "local" }));
+    const tip = words === "" ? "" : statusTip(joins && shownPhaseOf(status) === "local" ? { phase: "joining" } : (status ?? { phase: "local" }));
     const live = !joins && status !== undefined && wordFor(status) === "Live" && !status.readOnly;
     if (joins && expiry === null) expiry = window.setTimeout(() => ((expiry = null), show()), 1_000);
     return { words, tip, live };

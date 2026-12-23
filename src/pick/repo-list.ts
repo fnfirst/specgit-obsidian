@@ -1,6 +1,7 @@
 import type { SpecgitApi } from "../api";
 import { AuthError } from "../auth/errors";
 import { isRepoName } from "../mapping";
+import { GITHUB_RECONNECT_CODE } from "../auth/errors";
 import { FAILED_LIST, LOADING_REPOSITORIES, NO_MATCH, NO_REPOSITORIES, OFFLINE_LIST, SIGNED_OUT_LIST, SLOW_LIST } from "./words";
 
 export type RepoAccess = "writable" | "read_only" | "not_installed" | "plan_locked";
@@ -9,6 +10,7 @@ export interface RepoChoice {
   fullName: string;
   private: boolean;
   access: RepoAccess;
+  installed: boolean;
   activeRepo?: string | null;
   ownerInstallationId: number | null;
   pushedAt: string | null;
@@ -34,6 +36,7 @@ function choiceOf(value: unknown): RepoChoice | null {
     fullName: row.fullName,
     private: row.private === true,
     access,
+    installed,
     ...(activeRepo !== null ? { activeRepo } : {}),
     ownerInstallationId: typeof app?.ownerInstallationId === "number" ? app.ownerInstallationId : null,
     pushedAt: typeof row.pushedAt === "string" ? row.pushedAt : null,
@@ -62,6 +65,7 @@ export async function readRepoList(api: Pick<SpecgitApi, "call">, signedIn: () =
   const asked = api
     .call("GET", "/api/repos")
     .then((answer): RepoList => {
+      if (answer.code === GITHUB_RECONNECT_CODE) return { kind: "failed" };
       if (answer.status === 401 || answer.status === 403) return { kind: "signed_out" };
       if (answer.status !== 200 || answer.body === null) return { kind: "failed" };
       return { kind: "ok", repos: listFrom(answer.body) };
@@ -72,6 +76,13 @@ export async function readRepoList(api: Pick<SpecgitApi, "call">, signedIn: () =
   } finally {
     window.clearTimeout(timer);
   }
+}
+
+export const isOwnAccount = (owner: string, login: string): boolean => login !== "" && owner.toLowerCase() === login.toLowerCase();
+
+export function adminMayApprove(list: RepoList | null, login: string): boolean {
+  if (list?.kind !== "ok" || list.repos.some((repo) => repo.installed)) return false;
+  return list.repos.length === 0 || list.repos.some((repo) => !isOwnAccount(repo.fullName.split("/")[0] ?? "", login));
 }
 
 export type Row = { kind: "repo"; repo: RepoChoice } | { kind: "use"; name: string } | { kind: "retry" } | { kind: "onboard" };

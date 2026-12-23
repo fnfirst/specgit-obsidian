@@ -4,10 +4,11 @@ import { retryAfterFromError } from "../api/retry-after";
 import { TreeIndex } from "../cursors/tree-index";
 import { RoomUndo } from "../editor/undo";
 import type { DocumentRef } from "../mapping";
+import { device } from "../network/device";
 import { AuthError, type AuthErrorCode } from "../auth/errors";
 import { type BridgeReason, RoomTokenError } from "../auth/token-source";
-import { type Here, type Identity, otherPeople, othersIn, ownPlacesIn, publishIdentity } from "../presence";
-import { obsidianAlsoIn, personClientId } from "../shared/review-flow";
+import { type Here, type Identity, otherPeople, othersIn, ownPlacesIn, publishIdentity, whoIsThere } from "../presence";
+import { isBaseFillClient, obsidianAlsoIn, personClientId } from "../shared/review-flow";
 import { AGENT_ROOT, type AgentSuggestion, BRIDGE_FIELD, MARKDOWN_ROOT, readPendingAgentSuggestions, sessionSeedClaim, TREE_ROOT } from "../protocol";
 import type { RoomSteps } from "../token-source";
 import { type BridgeHint, BridgeRequests, isTerminalBridgeError } from "./bridge-requests";
@@ -69,6 +70,8 @@ export class Room {
   private offlineExpired = false;
   private bridgeWentSilent = false;
   private ended = false;
+  private carried: Uint8Array | null = null;
+  private carriedTaken = false;
   private readonly bridgeRequests: BridgeRequests;
   private readonly ask: () => Promise<unknown>;
   private recheckTimer: number | null = null;
@@ -77,6 +80,7 @@ export class Room {
   private failedTries = 0;
   private readonly listeners = new Set<() => void>();
   private readonly stopWatchingFreshness: () => void;
+  private readonly stopWatchingDevice = device.subscribe(() => this.refresh());
   private readonly refusals = new Map<string, number>();
   private readonly own = new OwnChanges(this.text, { acknowledged: () => this.acknowledged });
   private readonly refusedListeners = new Set<(why: "riff" | "schema") => void>();
@@ -188,6 +192,10 @@ export class Room {
     return (this.transport?.online ?? false) && !this.bridgeWentSilent;
   }
 
+  get following(): boolean {
+    return this.transport?.following ?? false;
+  }
+
   get readOnly(): boolean {
     return this.transport?.readOnly ?? false;
   }
@@ -214,6 +222,14 @@ export class Room {
 
   get bindable(): boolean {
     return this.state === "ready" && this.present && !this.stopped;
+  }
+
+  get acknowledgedText(): string {
+    return this.own.acknowledgedText;
+  }
+
+  get tookCarried(): boolean {
+    return this.carriedTaken;
   }
 
   get vouched(): string | null {
@@ -341,6 +357,22 @@ export class Room {
     return this.replacement;
   }
 
+  carry(update: Uint8Array): void {
+    this.carried = update;
+    if (this.ready) this.takeCarried();
+  }
+
+  private takeCarried(): void {
+    const update = this.carried;
+    this.carried = null;
+    if (update === null) return;
+    const was = Y.decodeStateVector(Y.encodeStateVectorFromUpdate(update));
+    const now = Y.decodeStateVector(Y.encodeStateVector(this.doc));
+    if (![...was.keys()].some((client) => client !== this.doc.clientID && !isBaseFillClient(client) && now.has(client))) return;
+    Y.applyUpdate(this.doc, update);
+    this.carriedTaken = true;
+  }
+
   supersede(next: Room): void {
     if (this.wroteLocally) next.markLocalEdit();
     this.replacement = next;
@@ -356,6 +388,7 @@ export class Room {
     this.suggestionListeners.clear();
     this.agentMap.unobserveDeep(this.onAgentChange);
     this.stopWatchingFreshness();
+    this.stopWatchingDevice();
     this.awareness.off("update", this.onAwareness);
     this.stopWaitingForBridge();
     this.stopWaitingOffline();
@@ -540,13 +573,14 @@ export class Room {
     const clearHint = (synced && fresh) || halted;
     this.bridgeRequests.missing(synced && !fresh && !halted, clearHint);
     if (!this.ready && synced && fresh) {
+      this.takeCarried();
       this.ready = true;
       mergeLedgerOf(this);
       this.present = true;
       this.vouchedText = this.text.toJSON();
       this.recheck();
     } else if (this.ready) this.followBridge(synced, fresh);
-    const seen = `${this.state}/${this.online}/${this.readOnly}/${this.present}/${this.startOver}/${this.stopped}/${this.others}/${this.alsoIn}/${this.retryAtMs}/${this.failedWith ?? ""}/${this.bridgeRetryAt ?? ""}/${this.bridgeReason ?? ""}/${this.bridgeBehind}/${this.waitsOnReview}`;
+    const seen = `${this.state}/${this.online}/${this.readOnly}/${this.present}/${this.startOver}/${this.stopped}/${this.others}/${whoIsThere(this.awareness)}/${this.alsoIn}/${this.retryAtMs}/${this.failedWith ?? ""}/${this.bridgeRetryAt ?? ""}/${this.bridgeReason ?? ""}/${this.bridgeBehind}/${this.waitsOnReview}/${this.following}/${device.away}`;
     if (seen === this.lastSeen) return;
     this.lastSeen = seen;
     this.notify();
@@ -554,7 +588,8 @@ export class Room {
 
   private followBridge(synced: boolean, fresh: boolean): void {
     const connected = this.online && synced && !this.transport?.refusal;
-    if (connected) {
+    if (device.away) this.stopWaitingForBridge();
+    if (connected || device.away) {
       this.stopWaitingOffline();
       this.offlineExpired = false;
     } else {
@@ -576,7 +611,7 @@ export class Room {
         this.present = true;
         this.vouchedText = this.text.toJSON();
       }
-    } else if (connected && this.present && this.absence === null) {
+    } else if (connected && !device.away && this.present && this.absence === null) {
       this.absence = window.setTimeout(() => {
         this.absence = null;
         if (!this.destroyed && this.present && this.online && this.transport?.synced && !this.transport?.refusal && !isFresh(this.doc, this.awareness)) {

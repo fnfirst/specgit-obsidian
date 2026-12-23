@@ -20,7 +20,7 @@ export const SAID = {
   diverged: (stayOn = true): string =>
     `Some of your changes couldn't be shared, so this note is read-only. Click ${stayOn ? STATUS_CARD.workOffline : STATUS_CARD.disconnect}, then ${stayOn ? STATUS_CARD.resumeSync : STATUS_CARD.connect} to add them.`,
   declined: (stayOn = true): string =>
-    `Nothing was changed, and you can choose what to keep when you ${stayOn ? STATUS_CARD.resumeSync : STATUS_CARD.connect} again.`,
+    stayOn ? "Nothing was changed. Choose what to keep when you're ready." : `Nothing was changed, and you can choose what to keep when you ${STATUS_CARD.connect} again.`,
   refused: (name: string, why: "riff" | "schema"): string =>
     why === "schema"
       ? `A change to ${name} couldn't be kept because specgit.com can't show it. It was put back.`

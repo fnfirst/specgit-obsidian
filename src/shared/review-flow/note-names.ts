@@ -1,7 +1,15 @@
 const MAX_COORDINATE_LENGTH = 512;
 const UNSAFE_NEW_PATH_CHARS = /[?*"<>|]/;
-const UNSAFE_UNICODE_CONTROL = /[\u202A-\u202E\u2066-\u2069\u{E0000}-\u{E007F}]/u;
+const UNSAFE_UNICODE_CONTROL =
+  /(?:\u034F|[\u00A0\u00AD\u061C\u2000-\u200B\u200E\u200F\u2028\u2029\u202A-\u202E\u205F-\u2064\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}])/u;
 const WINDOWS_RESERVED_STEM = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+const JOINER_CHAR = /[\u200C\u200D]/;
+const ZWNJ_LETTER = /(?=[\p{Script=Arabic}\p{Script=Syriac}\p{Script=Nko}])\p{L}/u;
+const INDIC_VIRAMA = /[\u094D\u09CD\u0A4D\u0ACD\u0B4D\u0BCD\u0C4D\u0CCD\u0D4D\u0DCA]/;
+const INDIC_LETTER =
+  /(?=[\p{Script=Devanagari}\p{Script=Bengali}\p{Script=Gurmukhi}\p{Script=Gujarati}\p{Script=Oriya}\p{Script=Tamil}\p{Script=Telugu}\p{Script=Kannada}\p{Script=Malayalam}\p{Script=Sinhala}])\p{L}/u;
+const MALAYALAM_CHILLU_BASE = /[\u0D15\u0D23\u0D28\u0D30\u0D32\u0D33]/;
+const EMOJI_BASE = /[\p{Extended_Pictographic}\p{Emoji_Modifier}]/u;
 
 const MAX_PERCENT_DECODE_PASSES = 5;
 const PERCENT_RUN = /(?:%[0-9A-Fa-f]{2})+/g;
@@ -13,6 +21,50 @@ const REFUSED_CHARACTERS = new Set(["?", "*", ":", '"', "<", ">", "|", "\\"]);
 export { MAX_COORDINATE_LENGTH, UNSAFE_NEW_PATH_CHARS, UNSAFE_UNICODE_CONTROL, WINDOWS_RESERVED_STEM };
 
 export const isReservedGitSegment = (segment: string): boolean => segment.toLowerCase() === ".git";
+
+export function normalizeUploadPath(path: string): string {
+  return path.replace(/\u202F/g, " ");
+}
+
+function isEmojiJoinerPrev(cps: string[], index: number): boolean {
+  const prev = cps[index - 1];
+  if (prev === undefined) return false;
+  if (EMOJI_BASE.test(prev)) return true;
+  return prev === "\uFE0F" && index >= 2 && EMOJI_BASE.test(cps[index - 2] ?? "");
+}
+
+function prevJoinerBase(cps: string[], index: number): string | undefined {
+  let cursor = index - 1;
+  while (cursor >= 0 && /\p{M}/u.test(cps[cursor]!) && !INDIC_VIRAMA.test(cps[cursor]!)) cursor -= 1;
+  return cursor >= 0 ? cps[cursor] : undefined;
+}
+
+function hasUnsafeJoiner(segment: string): boolean {
+  if (!JOINER_CHAR.test(segment)) return false;
+  const cps = Array.from(segment);
+  for (let i = 0; i < cps.length; i++) {
+    const ch = cps[i];
+    if (ch !== "\u200C" && ch !== "\u200D") continue;
+    const prev = cps[i - 1];
+    const next = cps[i + 1];
+    if (prev === undefined || prev === "\u200C" || prev === "\u200D" || next === "\u200C" || next === "\u200D") return true;
+    const viramaBase = INDIC_VIRAMA.test(prev) ? prevJoinerBase(cps, i - 1) : undefined;
+    const virama = next !== undefined && viramaBase !== undefined && INDIC_LETTER.test(viramaBase) && INDIC_LETTER.test(next);
+    if (ch === "\u200C") {
+      if (next === undefined) return true;
+      const base = prevJoinerBase(cps, i);
+      const cursive = base !== undefined && ZWNJ_LETTER.test(base) && ZWNJ_LETTER.test(next);
+      if (!cursive && !virama) return true;
+      continue;
+    }
+    const chillu = prev === "\u0D4D" && i >= 2 && MALAYALAM_CHILLU_BASE.test(cps[i - 2]!);
+    if (chillu) continue;
+    if (next === undefined) return true;
+    const emoji = isEmojiJoinerPrev(cps, i) && /\p{Extended_Pictographic}/u.test(next);
+    if (!emoji && !virama) return true;
+  }
+  return false;
+}
 
 function decodeSegmentForms(segment: string): string[] | null {
   const forms = [segment];
@@ -33,11 +85,11 @@ function decodeSegmentForms(segment: string): string[] | null {
 
 function isSafeDocSegment(segment: string): boolean {
   if (segment === "" || segment === "." || segment === ".." || isReservedGitSegment(segment)) return false;
-  return !UNSAFE_SEGMENT_CHARS.test(segment) && !UNSAFE_UNICODE_CONTROL.test(segment);
+  return !UNSAFE_SEGMENT_CHARS.test(segment) && !UNSAFE_UNICODE_CONTROL.test(segment) && !hasUnsafeJoiner(segment);
 }
 
 function isSafeNewSegment(part: string, isLast: boolean): boolean {
-  if (UNSAFE_NEW_PATH_CHARS.test(part)) return false;
+  if (UNSAFE_NEW_PATH_CHARS.test(part) || part.includes("\u202F")) return false;
   if (part.endsWith(" ") || part.endsWith(".")) return false;
   const dot = part.indexOf(".");
   const stem = (dot === -1 ? part : part.slice(0, dot)).replace(/ +$/, "");
@@ -54,6 +106,7 @@ export function isSafeDocPath(path: string): boolean {
   if (!path || path.length > MAX_COORDINATE_LENGTH) return false;
   if (path.startsWith("/") || path.includes("\\") || /[:\p{Cc}]/u.test(path) || UNSAFE_UNICODE_CONTROL.test(path)) return false;
   return path.split("/").every((part) => {
+    if (hasUnsafeJoiner(part)) return false;
     const forms = decodeSegmentForms(part);
     return forms !== null && forms.every(isSafeDocSegment);
   });
@@ -169,7 +222,7 @@ function cleanSegment(part: string, isLast: boolean): string | null {
   }
   replaced += part.slice(cursor);
   let swapped = "";
-  for (const char of replaced) swapped += isRefusedCharacter(char) ? " " : char;
+  for (const char of replaced) swapped += isRefusedCharacter(char) || char === "\u202F" ? " " : char;
   if (swapped === part && !/[. ]$/.test(part)) return part;
   const tidy = (text: string) => text.replace(/\s+/g, " ").trim();
   const trimmed = swapped.replace(/[. ]+$/, "");
@@ -208,8 +261,18 @@ export function newPathProblem(path: string, options?: { typing?: boolean }): Na
 
   if (!typing && path.length > MAX_COORDINATE_LENGTH) return { kind: "long", found: null, where: "file", suggestion: null };
 
-  if (CONTROL_CHAR.test(path) || UNSAFE_UNICODE_CONTROL.test(path)) {
+  if (CONTROL_CHAR.test(path) || UNSAFE_UNICODE_CONTROL.test(path) || parts.some(hasUnsafeJoiner)) {
     return { kind: "hidden", found: null, where: "file", suggestion: null };
+  }
+
+  const nnbspAt = path.lastIndexOf("\u202F");
+  if (nnbspAt !== -1) {
+    return {
+      kind: "hidden",
+      found: null,
+      where: whereOf(segmentIndexAt(path, nnbspAt), count),
+      suggestion: suggestionFor(path),
+    };
   }
 
   for (let at = path.length - 1; at >= 0; at--) {
@@ -222,9 +285,7 @@ export function newPathProblem(path: string, options?: { typing?: boolean }): Na
       suggestion: suggestionFor(path),
     };
   }
-  if (typing) return null;
-
-  const percentIndex = parts.findIndex((part, index) => hasPercentProblem(part, index === count - 1));
+  const percentIndex = typing ? -1 : parts.findIndex((part, index) => hasPercentProblem(part, index === count - 1));
   if (percentIndex !== -1) {
     const part = parts[percentIndex] ?? "";
     const found = culpritRuns(part, percentIndex === count - 1)[0] ?? percentRuns(part)[0] ?? "%";
@@ -240,11 +301,12 @@ export function newPathProblem(path: string, options?: { typing?: boolean }): Na
   if (endingIndex !== -1) {
     return { kind: "ending", found: null, where: whereOf(endingIndex, count), suggestion: suggestionFor(path) };
   }
-  return { kind: "shape", found: null, where: "file", suggestion: null };
+  return typing ? null : { kind: "shape", found: null, where: "file", suggestion: null };
 }
 
+export const nameHintWaitMs = (problem: NameProblem): number => (problem.kind === "ending" || problem.kind === "reserved" ? 1000 : 0);
+
 const FIXED_LINES = {
-  ending: (files: string) => `Some devices can't open ${files} whose name ends in a dot or a space.`,
   hidden: () => "This name has a hidden character that some devices can't read.",
   long: () => "This name is too long for some devices.",
   shape: () => "specgit can't save a file at this path.",
@@ -258,7 +320,7 @@ export function nameProblemLine(problem: NameProblem): string {
         ? `Some devices can't open ${files} with a quote mark in the name.`
         : `Some devices can't open ${files} with "${problem.found ?? "?"}" in the name.`;
     case "ending":
-      return FIXED_LINES.ending(files);
+      return `Some devices can't open ${files} whose name ends in a dot or a space.`;
     case "reserved":
       return `Some devices can't open ${files} named ${problem.found ?? "this"}.`;
     case "hidden":

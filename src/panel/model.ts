@@ -4,13 +4,23 @@ import { type DocumentRef, docKey, type FileKind, noteName, type PathKind, type 
 import type { CopyInProgressState } from "../pick/flow";
 import { IDLE_AFTER_MS, IDLE_FOCUSED_AFTER_MS, type PollSignals } from "../shared/review-flow";
 import type { ChangesContext } from "../review/words";
-import { type NotePhase, type NoteStatus, phaseOf, type StatusBoard } from "../status";
+import { type NotePhase, type NoteStatus, phaseOf, type StatusBoard, wordFor } from "../status";
 
 export type TabId = "status" | "comments";
 
 export const PEOPLE_FRESH_MS = 25_000;
 
 export const REMOTE_DELETED_STATUS: NoteStatus = { phase: "locked", online: false, readOnly: false, others: 0, why: "deleted" };
+
+export function effectiveStatusOf(state: PanelState): PanelState["status"] {
+  if (!state.remoteDeleted) return state.status;
+  return state.status?.phase === "locked" && state.status.why === "deleted" ? state.status : REMOTE_DELETED_STATUS;
+}
+
+export function saysReconnecting(state: PanelState): boolean {
+  const status = effectiveStatusOf(state);
+  return state.note !== null && status !== null && wordFor(status) === "Reconnecting…";
+}
 
 const saidAbout = new WeakMap<Shown[], { words: string; draftBy: string | null }>();
 
@@ -270,6 +280,7 @@ export function reportCameIn(
   path: string,
   shown: Shown[] | null,
   words?: string,
+  naming = false,
 ): ((words: string, draftBy?: string | null) => void) | void {
   if (shown === null) {
     host.board.set(path, null);
@@ -278,15 +289,20 @@ export function reportCameIn(
   const first = words ?? cameInWords(changesIn(shown));
   saidAbout.set(shown, { words: first, draftBy: null });
   host.board.set(path, shown);
-  const notice = host.isStatusVisible(path)
-    ? undefined
-    : host.notify(first, () => {
-        if (host.board.get(path) === shown) host.board.set(path, null);
-        host.showChanges(shown, cameInContext(shown));
-      });
+  const unseen = !host.isStatusVisible(path);
+  const raise = (said: string) =>
+    host.notify(said, () => {
+      if (host.board.get(path) === shown) host.board.set(path, null);
+      host.showChanges(shown, cameInContext(shown));
+    });
+  let notice = unseen && !naming ? raise(first) : undefined;
+  let held = unseen && naming;
   return (later, draftBy = null) => {
     saidAbout.set(shown, { words: later, draftBy });
-    if (host.board.get(path) === shown) host.board.set(path, shown);
+    const current = host.board.get(path) === shown;
+    if (current) host.board.set(path, shown);
     if (notice) notice(later);
+    else if (held) notice = raise(later);
+    held = false;
   };
 }

@@ -1,3 +1,4 @@
+import { STATUS_BRING_BACK } from "../shared/review-flow";
 import { FILES_PER_BATCH } from "./copy-in";
 import { isOwnDraft, teammateReview } from "./batch-reviews";
 import { gitBlobShaOfText, hashAlgorithmOfOid } from "./blob-sha";
@@ -77,7 +78,7 @@ export class Discard {
 
   constructor(private readonly host: DiscardHost) {}
 
-  async run(asked: readonly ChangeRow[], options?: { excludedOpen?: boolean }): Promise<void> {
+  async run(asked: readonly ChangeRow[], options?: { excludedOpen?: boolean; bringBack?: boolean }): Promise<void> {
     const { deps, model } = this.host;
     const files = discardFiles(asked);
     const paths = files.map((file) => file.change.path);
@@ -94,7 +95,7 @@ export class Discard {
     if (todo.length === 0) return this.say(this.result(left), world);
     const place = model.placeNow();
     const todoPaths = todo.map((plan) => plan.row.change.path);
-    const ok = await withModalConfirm(
+    const ok = (options?.bringBack === true && todo.every((plan) => plan.kind === "recreate")) || (await withModalConfirm(
       model.operations,
       { kind: "discard", scope: "note", entities: todoPaths },
       () =>
@@ -105,10 +106,14 @@ export class Discard {
           destructive: true,
         }),
       false,
-    );
+    ));
     if (!ok) return;
     const result = await this.host.busy(() => this.carryOut(plans, place), { words: DISCARD.busy, paths: todoPaths });
-    await this.say(result, world);
+    if (options?.bringBack !== true) return this.say(result, world);
+    const name = noteName(todoPaths[0]!);
+    if (result.broughtBack === 0) return this.host.alert({ ...discardedWords(result, world), title: STATUS_BRING_BACK.failed(name) });
+    if (result.skipped.length > 0) return this.host.alert({ ...discardedWords(result, world), title: STATUS_BRING_BACK.done(name) });
+    deps.dialogs.toast(STATUS_BRING_BACK.done(name));
   }
 
   private async say(result: DiscardResult, world: DiscardWorld): Promise<void> {

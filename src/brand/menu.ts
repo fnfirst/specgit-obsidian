@@ -1,4 +1,5 @@
 import { Menu, type MenuItem } from "obsidian";
+import { isHtmlElement } from "./dom";
 
 export interface MenuLine {
   label: string;
@@ -55,7 +56,7 @@ export function menuButton(lines: () => ReadonlyArray<MenuLine | typeof MENU_RUL
       const under = event.currentTarget as Node | null;
       const closing = pressClosedIt;
       pressClosedIt = false;
-      if (!under?.instanceOf(HTMLElement) || closing) return;
+      if (!isHtmlElement(under) || closing) return;
       if (open?.under === under) return void open.menu.hide();
       const menu = openMenu(under, lines(), () => setOpen(false));
       if (open?.menu === menu) setOpen(true);

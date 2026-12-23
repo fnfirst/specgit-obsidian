@@ -1,3 +1,4 @@
+import { isDomNode } from "../brand/dom";
 import { EmptyState, Icon } from "../brand/parts";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { safeExternalUrl } from "../links";
@@ -6,7 +7,7 @@ import { Face } from "../people/face";
 import { keepAboveKeyboard } from "../phone/above-keyboard";
 import { OFFLINE_WHY } from "../review/words";
 import { plainQuote } from "../shared/anchoring/anchor";
-import { ACCESS_LOST_WORDS, STATUS_PILL_WORDS } from "../shared/review-flow";
+import { ACCESS_LOST_WORDS, STATUS_GITHUB_LOST, STATUS_PILL_WORDS } from "../shared/review-flow";
 import {
   agentPrefixShown,
   anchorWords,
@@ -27,6 +28,7 @@ import {
   offersResolveAll,
   offersVersion,
   openListedCount,
+  SUGGEST_WORDS,
   ResolvePause,
   resolvedBadge,
   revisionDivider,
@@ -43,6 +45,8 @@ import type { ToolbarOffer } from "./toolbar";
 import type { FileKind } from "../mapping";
 import { COMMENT_BUTTON, commentEmptyWords, NO_NOTE_OPEN, NOT_A_NOTE, PLUGIN_COMMENT_WORDS, TOOLBAR_OFFER } from "./words";
 
+const NEVER_LOST = { is: () => false, subscribe: () => () => undefined };
+
 export interface CommentsTabEnv {
   hub: CommentsHub;
   renderBody(element: HTMLElement, markdown: string): () => void;
@@ -52,7 +56,7 @@ export interface CommentsTabEnv {
   toolbar: ToolbarOffer | null;
   told(message: string): void;
   canComment(path: string): boolean;
-  startComment(path: string): Promise<void>;
+  startComment(path: string, suggest?: boolean): Promise<void>;
   onSelection(listener: () => void): () => void;
   onEditorSelection: (listener: () => void) => () => void;
   openInSpecgit(path: string): void;
@@ -61,6 +65,7 @@ export interface CommentsTabEnv {
   error(title: string, description: string): void;
   offline: { is: () => boolean; subscribe: (listener: () => void) => () => void };
   accessLost: { is: () => boolean; subscribe: (listener: () => void) => () => void };
+  githubLost?: { is: () => boolean; subscribe: (listener: () => void) => () => void };
   now(): number;
 }
 
@@ -85,7 +90,9 @@ function NoteThreads({ env, note }: { env: CommentsTabEnv; note: NoteComments })
   const groups = groupThreads(visible, revisions);
   const openCount = openListedCount(visible);
   const offline = useWatch(env.offline.subscribe, env.offline.is);
-  const why = useWatch(env.accessLost.subscribe, env.accessLost.is) ? ACCESS_LOST_WORDS : OFFLINE_WHY;
+  const lost = useWatch(env.accessLost.subscribe, env.accessLost.is);
+  const githubLost = env.githubLost ?? NEVER_LOST;
+  const why = useWatch(githubLost.subscribe, githubLost.is) ? STATUS_GITHUB_LOST : lost ? ACCESS_LOST_WORDS : OFFLINE_WHY;
   const opened = env.phone ? visible.find((thread) => thread.id === ui.openId) : undefined;
 
   useEffect(() => () => note.deselect(), [note]);
@@ -160,6 +167,8 @@ function NoteThreads({ env, note }: { env: CommentsTabEnv; note: NoteComments })
           <Composer
             note={note}
             quote={ui.draft.quote}
+            suggest={ui.draft.suggest === true}
+            refused={ui.why}
             body={ui.draftBody}
             offline={offline}
             focusRequests={ui.focusRequests}
@@ -234,10 +243,16 @@ function CommentButton({ env, path, offline, why }: { env: CommentsTabEnv; path:
     check();
     return env.onSelection(check);
   }, [env, path]);
+  const title = offline ? why : can ? undefined : COMMENT_BUTTON.select;
   return (
-    <button type="button" class="specgit-button is-primary" data-testid="comment-button" disabled={!can || offline} title={offline ? why : can ? undefined : COMMENT_BUTTON.select} onClick={() => void env.startComment(path)}>
-      {COMMENT_BUTTON.label}
-    </button>
+    <div class="specgit-comments-start">
+      <button type="button" class="specgit-button" data-testid="suggest-button" disabled={!can || offline} title={title} onClick={() => void env.startComment(path, true)}>
+        {SUGGEST_WORDS.suggest}
+      </button>
+      <button type="button" class="specgit-button is-primary" data-testid="comment-button" disabled={!can || offline} title={title} onClick={() => void env.startComment(path)}>
+        {COMMENT_BUTTON.label}
+      </button>
+    </div>
   );
 }
 
@@ -270,6 +285,8 @@ function ToolbarOfferLine({ env, offer }: { env: CommentsTabEnv; offer: ToolbarO
 function Composer({
   note,
   quote,
+  suggest,
+  refused,
   body,
   offline,
   focusRequests,
@@ -277,6 +294,8 @@ function Composer({
 }: {
   note: NoteComments;
   quote: string;
+  suggest: boolean;
+  refused: string | null;
   body: string;
   offline: boolean;
   focusRequests: number;
@@ -297,7 +316,7 @@ function Composer({
     const stop = (): void => later.forEach((timer) => window.clearTimeout(timer));
     const away = (event: Event): void => {
       const target = event.target as Node | null;
-      if (!(target?.instanceOf(Node) && field.current?.closest("[data-comment-composer]")?.contains(target))) stop();
+      if (!(isDomNode(target) && field.current?.closest("[data-comment-composer]")?.contains(target))) stop();
     };
     doc.addEventListener("pointerdown", away, true);
     doc.addEventListener("keydown", away, true);
@@ -320,9 +339,9 @@ function Composer({
       </div>
       <textarea
         ref={field}
-        rows={3}
+        rows={suggest ? Math.min(10, Math.max(3, quote.split("\n").length + 1)) : 3}
         value={body}
-        placeholder={COMMENT_WORDS.composerPlaceholder}
+        placeholder={suggest ? SUGGEST_WORDS.placeholder : COMMENT_WORDS.composerPlaceholder}
         onInput={(event) => note.setDraftBody((event.target as HTMLTextAreaElement).value)}
         onFocus={(event) => {
           releaseKeyboard.current = keepAboveKeyboard(event.currentTarget, {
@@ -334,10 +353,18 @@ function Composer({
         <button type="button" class="specgit-button" onClick={() => note.cancelDraft()}>
           {COMMENT_WORDS.cancel}
         </button>
-        <button type="button" class="specgit-button is-primary" data-send disabled={!canPost(body, false, offline)} onClick={send}>
-          {COMMENT_WORDS.comment}
+        <button type="button" class="specgit-button is-primary" data-send disabled={suggest ? body === quote || offline : !canPost(body, false, offline)} onClick={send}>
+          {suggest ? SUGGEST_WORDS.suggest : COMMENT_WORDS.comment}
         </button>
       </div>
+      {refused && (
+        <div class="specgit-composer-why" role="status">
+          <span data-testid="suggest-why">{refused}</span>
+          <button type="button" class="specgit-button is-link" onClick={() => note.commentInstead()}>
+            {SUGGEST_WORDS.commentInstead}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -354,6 +381,11 @@ interface CardProps {
   revisions: readonly RevisionView[];
   compact: boolean;
   screen: boolean;
+}
+
+function beforeWords(thread: AnchoredThreadView): string {
+  const suggests = extractSuggestionFromComments(thread.displayComments) !== null;
+  return suggests && thread.anchor?.quotedText ? thread.anchor.quotedText : anchorWords(thread.anchor);
 }
 
 function Card({ env, note, thread, filter, selected, applying, waiting, offline, revisions, compact, screen }: CardProps) {
@@ -376,7 +408,7 @@ function Card({ env, note, thread, filter, selected, applying, waiting, offline,
     [],
   );
 
-  const quote = anchorWords(thread.anchor);
+  const quote = beforeWords(thread);
   const carried = carriedChip(thread);
   const suggests = extractSuggestionFromComments(thread.displayComments) !== null;
   const toggle = (): void => {
@@ -431,6 +463,9 @@ function Card({ env, note, thread, filter, selected, applying, waiting, offline,
       </div>
       {quote && suggests && <p class="specgit-suggestion-label">{PLUGIN_COMMENT_WORDS.before}</p>}
       {quote && <blockquote class="specgit-thread-quote">{quote}</blockquote>}
+      {thread.reanchorStatus === "outdated" && thread.nowReads !== undefined && (
+        <p class="specgit-suggestion-label">{thread.nowReads === null ? COMMENT_WORDS.wordsRemoved : thread.nowReads === "" ? COMMENT_WORDS.wordsChanged : `${COMMENT_WORDS.nowReads} ${thread.nowReads}`}</p>
+      )}
       {screen && quote && (
         <button
           type="button"

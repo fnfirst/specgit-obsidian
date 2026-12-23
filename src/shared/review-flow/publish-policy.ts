@@ -1,3 +1,4 @@
+import { sameLogin } from "./people";
 import type { PrChecks, PrMergeableState, PrReviewDecision, PrReviewPolicy, PrReviewer } from "./pr-info";
 
 export interface PublishBlock {
@@ -40,6 +41,67 @@ export function failedChecksSentence(failed: readonly string[]): string {
     return both.length <= SENTENCE_MOST ? both : more(1);
   }
   return more(failed.length - 1);
+}
+
+export const PUBLISH_ANYWAY = "Publish anyway";
+
+export const publishAnywayQuestion = (warning: string): string => `${warning} ${PUBLISH_ANYWAY}?`;
+
+type CheckResults = {
+  checks?: { failed: readonly string[]; running: boolean } | null;
+  optionalFailed?: readonly string[] | null;
+};
+
+function checksClause({ checks, optionalFailed }: CheckResults): string | null {
+  const [first, ...more] = [...new Set([...(checks?.failed ?? []), ...(optionalFailed ?? [])])];
+  if (first === undefined) return checks?.running ? "GitHub is still checking these changes" : null;
+  return more.length === 0 ? `GitHub's ${cut(first)} check didn't pass` : `GitHub's ${cut(first)} check and ${more.length} more didn't pass`;
+}
+
+export function checksCardLine(results: CheckResults): string | null {
+  const clause = checksClause(results);
+  return clause === null ? null : `${clause}.`;
+}
+
+interface PublishWarningSource extends CheckResults {
+  isDraft?: boolean | null;
+  state?: string | null;
+  mergeableState?: PrMergeableState | null;
+  reviewDecision?: PrReviewDecision | null;
+  requestedReviewers?: readonly string[] | null;
+  reviewers?: readonly Pick<PrReviewer, "login" | "state">[] | null;
+}
+
+const publishable = (source: PublishWarningSource): boolean =>
+  source.isDraft !== true &&
+  (!source.state || source.state === "open") &&
+  source.mergeableState !== "blocked" &&
+  source.mergeableState !== "dirty" &&
+  source.reviewDecision !== "changes_requested" &&
+  source.reviewDecision !== "review_required";
+
+export function publishWarningOf(
+  sources: readonly PublishWarningSource[],
+  viewer: string,
+  except: readonly string[] = [],
+  nameOf: (login: string) => string = (login) => login,
+): string | null {
+  const open = sources.filter(publishable);
+  const asked = open.flatMap((source) => [...(source.requestedReviewers ?? []), ...(source.reviewers ?? []).filter((one) => one.state === "requested").map((one) => one.login)]);
+  const waiting = asked
+    .filter((login, at) => asked.findIndex((one) => sameLogin(one, login)) === at)
+    .filter((login) => !sameLogin(login, viewer) && !except.some((one) => sameLogin(one, login)))
+    .map((login) => cut(nameOf(login)));
+  const checks = checksClause({
+    checks: { failed: open.flatMap((source) => source.checks?.failed ?? []), running: open.some((source) => source.checks?.running === true) },
+    optionalFailed: open.flatMap((source) => source.optionalFailed ?? []),
+  });
+  if (waiting.length === 0) return checks === null ? null : `${checks}.`;
+  const [first, second] = waiting;
+  const counted = waiting.length === 1 ? "1 person hasn't reviewed yet" : `${waiting.length} people haven't reviewed yet`;
+  const named = waiting.length === 1 ? `${first} hasn't reviewed yet` : waiting.length === 2 ? `${first} and ${second} haven't reviewed yet` : counted;
+  const whole = (who: string): string => (checks === null ? `${who}.` : `${checks}, and ${who}.`);
+  return publishAnywayQuestion(whole(named)).length <= SENTENCE_MOST ? whole(named) : whole(counted);
 }
 
 const UNKNOWN_BLOCK: PublishBlock = {

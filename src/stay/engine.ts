@@ -12,13 +12,14 @@ import { type Draft, follows, type StayDrafts } from "./draft-state";
 import { DRAFT_SAID, STAY_SAID as SAID } from "./words";
 import type { GitObservation } from "./git-watch";
 import { StayHolds } from "./holds";
+import { forgetRemembered, LeftPaths, releaseCaughtUp } from "./left-paths";
 import { Inbound, NOTE_PHASE_POLICY } from "./inbound";
 import { WRITES_PER_FILE } from "../changes/burst";
 import { Pace, WriteBudget } from "./limits";
 import { StayNoticeDedupe } from "./notice-dedupe";
 import { type BlockedNew, changeKey, isEdit, type OutboundInput, type OutboundPlan, planOutbound } from "./outbound";
 import { buildPlanInput, LaunchBurstWhy, type PlanEnv, type PlanUse } from "./plan-input";
-import { cancelAndClearMap, clearTimerMap, groupBurstFiles, isUnchangedForFlurry, notifyOutboundRecorded, pruneDeletedLocally, pruneLiveDeleted, reconcileHeardAwaiting, runFirstLookBaseline, syncBurstNoticeHandle, syncForeignOriginHolds } from "./outbound-helpers";
+import { cancelAndClearMap, clearTimerMap, groupBurstFiles, isUnchangedForFlurry, LiveDeletes, notifyOutboundRecorded, pruneDeletedLocally, reconcileHeardAwaiting, runFirstLookBaseline, syncBurstNoticeHandle, syncForeignOriginHolds } from "./outbound-helpers";
 import { buildEditRules, copyBusyPaths, filterRowsForPartial, flushHeardQueue, inboundActivePaths, keepMissingBases, keptPathsReadOnly, LIVE_HEARD_PER_PASS, observeStayGit, pruneSentRecently, pruneStayLists, recordTypedTouch, refreshGithubHolds, RETRY_WAITS_MS, sendPlannedOutbound, stepBackoff, syncKeptPaths, UNSURE_RETRY_MS } from "./outbound-pass";
 import { type ConflictResolvedMeta, OwnBlobs } from "./own-blobs";
 import { RoomWrites } from "./room-writes";
@@ -70,7 +71,8 @@ export class StayConnected {
   private readonly notices = new StayNoticeDedupe();
   private burstNotice: NoticeHandle | null = null;
   private readonly burstPaths = new Set<string>();
-  private readonly liveDeleted = new Map<string, number>();
+  readonly liveDeleted = new LiveDeletes();
+  private readonly leftPaths = new LeftPaths();
   private readonly sentRecently = new Map<string, number>();
   private saving: (() => void) | null = null;
   private readonly typedReads = new Map<string, () => void>();
@@ -86,6 +88,7 @@ export class StayConnected {
   private startedOutbound = false;
   private startedEdits = false;
   private gitChecked = false;
+  private passedOnce = false;
   private gitMovedAtStart = false;
   private pendingGitMark: StayGitMark | null = null;
   private beganAt = 0;
@@ -238,6 +241,7 @@ export class StayConnected {
   }
 
   stop(): void {
+    this.leftPaths.clear();
     this.flush();
     this.on = false;
     this.offers.reset();
@@ -301,7 +305,7 @@ export class StayConnected {
     this.ownBlobs.reconcileRebased(looked);
     const now = this.ports.now();
     pruneSentRecently(this.sentRecently, looked, now);
-    pruneLiveDeleted(this.liveDeleted, now);
+    this.liveDeleted.prune(looked, now);
     if (pruneDeletedLocally(looked, this.state.data)) this.saveSoon();
     this.publishMoving(looked);
     if (looked.drafts && this.ports.signedIn()) reconcileHeardAwaiting({ looked, now, heardAwaitingLook: this.heardAwaitingLook, heardLater: this.heardLater, retries: this.heardAwaitingRetries, stepWait: stepBackoff, onWake: (ms) => this.sooner("drafts", ms, () => this.ports.lookAgain()) });
@@ -434,9 +438,39 @@ export class StayConnected {
 
   forgetSeen(path: string): void { this.draftIn?.forgetSeen(path); }
 
+  pathLeft(path: string): void {
+    this.liveDeleted.left(path);
+    if (!this.on) return;
+    const seen = this.state.data.seen?.[path];
+    this.leftPaths.left(path, this.looked?.files.get(path) ?? (seen === undefined ? null : { sha: seen }), this.ports.now(), this.activity.leftByOwnTrash(path));
+  }
+
+  pathMade(path: string): void {
+    if (this.on) this.leftPaths.made(path, this.ports.now());
+  }
+
+  private async forgetReplaced(looked: Looked, generation: number): Promise<boolean> {
+    const { data } = this.state;
+    const paths = await this.leftPaths.newNotes(looked, {
+      read: (path) => this.ports.vault.read(path),
+      wordOfDelete: (path) => this.liveDeleted.has(path),
+      phase: (path) => this.ports.phaseOf(path),
+      remembered: (path) => data.seen?.[path] !== undefined || data.kept.includes(path) || this.liveDeleted.has(path),
+    });
+    if (!this.current(generation) || paths.length === 0) return false;
+    for (const path of paths) {
+      forgetRemembered(data, [path]);
+      this.liveDeleted.forget(path);
+      this.ports.forgetDelete(path);
+    }
+    this.state.save();
+    this.ports.lookAgain();
+    return true;
+  }
+
   liveDeletedOnSpecgit(path: string): void {
     if (!this.on) return;
-    this.liveDeleted.set(path, this.ports.now());
+    this.liveDeleted.told(path, this.ports.now(), this.looked);
     this.inbound?.release(path);
     this.draftIn?.release(path);
     this.ports.lookAgain();
@@ -587,6 +621,11 @@ export class StayConnected {
       if (this.pendingMore) this.sooner("drafts", MORE_MS, () => this.ports.lookAgain());
       return;
     }
+    const preparing = this.ports.prepareBoilerplate?.();
+    if (preparing) {
+      await preparing;
+      if (!this.current(generation) || this.looked !== looked) return;
+    }
     this.roomWrites.prune(looked, (path) => (NOTE_PHASE_POLICY[this.ports.phaseOf(path)].hasLiveRoom ? "live" : "local"));
     const { data } = this.state;
     const recordForeignHold = (): void => { this.holds.noteChanged(); this.state.save(); };
@@ -615,6 +654,8 @@ export class StayConnected {
       this.ports.notify(SAID.taken(taken.length));
       return this.ports.lookAgain();
     }
+    if (this.leftPaths.waiting(looked) && ((await this.forgetReplaced(looked, generation)) || !this.current(generation))) return;
+    if (releaseCaughtUp(looked, data)) this.state.save();
     this.inbound ??= new Inbound({ newFilePermit: (path) => this.draftInbound(() => this.on).renames.permitUnrelated(path), ports: this.ports, state: this.state, activity: this.activity, holds: this.holds, notices: this.notices, isLiveDeleted: (path) => this.isLiveDeleted(path), isRemoteRoom: (path, sha) => this.roomWrites.matches(path, sha), isOwnBlob: (path, sha) => this.ownBlobs.matches(path, sha), onSettled: (path, sha) => this.ownBlobs.settled(path, sha), onRebasedSent: (path, sha) => this.ownBlobs.noteRebasedSent(path, sha), ...(this.options?.quietWaitMs ? { quietWaitMs: this.options.quietWaitMs } : {}), current: () => this.current(generation), onResolved: (path) => this.clearConflictState(path) });
     const draftIn = this.draftInbound(() => this.current(generation));
     const seenSnapshot = inboundActivePaths(looked, data.seen);
@@ -693,14 +734,26 @@ export class StayConnected {
       await this.keepBases(looked, generation);
       if (!this.current(generation)) return;
       sent = (await this.outbound(looked, generation, undefined, sentThisPass)) || sent;
+      this.markPassed(generation);
       if (sent && this.current(generation)) this.ports.lookAgain();
       return;
     }
     if (!inboundFailed && this.current(generation)) {
       sent = (await this.outbound(looked, generation, { busyPaths: new Set([...seenSnapshot, ...liveHandled, ...draftBusy]) }, sentThisPass)) || sent;
     }
+    this.markPassed(generation);
     if (!this.current(generation)) return;
     if (changed > 0 || rescan || sent) this.ports.lookAgain();
+  }
+
+  private markPassed(generation: number): void {
+    if (this.passedOnce || !this.current(generation)) return;
+    this.passedOnce = true;
+    this.ports.holdsChanged?.();
+  }
+
+  passed(): boolean {
+    return this.passedOnce;
   }
 
   async bringIn(path: string): Promise<boolean> {
@@ -822,6 +875,7 @@ export class StayConnected {
     if (!this.on || !this.looked?.drafts) return new Set<string>();
     return this.draftIn?.skippedHydratingPaths(this.looked) ?? new Set<string>();
   }
+  deferredHydratingDraftPaths(paths: ReadonlySet<string>): Set<string> { return this.draftIn?.deferredPaths(paths) ?? new Set<string>(); }
   hydratingDraftsCount(): number {
     const paths = this.hydratingDraftPaths();
     return isHydrationUnknown(paths) ? 0 : paths.size;

@@ -8,7 +8,6 @@ import type { MainFile } from "../auth/git-copy";
 import { Budget } from "../disk/diff";
 import { follows } from "./draft-state";
 import { changesBetween } from "../disk/merge";
-import type { Shown } from "../disk/regions";
 import { stripBom, toLf, withBomAndEol } from "../disk/line-endings";
 import { buildReviewRequest, mergeFile } from "../disk/structured-merge";
 import type { ReviewPayload } from "../editor/services";
@@ -16,7 +15,7 @@ import { CasePathIndex, casePathKey, type DocumentRef, fileName, lookedNoticeNam
 import { ACTION_MS } from "../notices";
 import type { Activity } from "./activity";
 import { rewriteCanvasFileRefsOnRename } from "./canvas-rename";
-import { BRANCH_READ_CONCURRENCY, heldDeletesWords, holdsOpenDeletedNote, NOTE_PHASE_POLICY, type NotePhasePolicy, prefetchBranchDrafts, READS_PER_PASS, trashedWords } from "./draft-batch";
+import { BRANCH_READ_CONCURRENCY, heldDeletesWords, holdsOpenDeletedNote, leftToOpenEditor, NOTE_PHASE_POLICY, type NotePhasePolicy, prefetchBranchDrafts, READS_PER_PASS, trashedWords } from "./draft-batch";
 import { notifyChoiceWithDedupe } from "./draft-hydrate";
 import { caseCollisionWords, StayHolds, vaultCaseIndex } from "./holds";
 import { BURST_FILES } from "./limits";
@@ -27,7 +26,7 @@ import { pairTrailingNewlineMoves, type PairedMove, trailingNewlineMatch } from 
 import { CHOOSE_UNREADABLE, runMainSettleNow } from "./settle-choice";
 import { CHOICE_WORDS, changedInBothWords, DRAFT_SAID, renamedPhrase } from "./words";
 import type { StayState } from "./state";
-import type { StayPorts } from "./types";
+import type { Said, StayPorts } from "./types";
 import { BackoffWaits, WakeClock } from "./wait";
 
 export { BRANCH_READ_CONCURRENCY, heldDeletesWords, NOTE_PHASE_POLICY, type NotePhasePolicy, prefetchBranchDrafts, READS_PER_PASS, trashedWords };
@@ -67,16 +66,6 @@ export interface InboundPass {
 }
 
 type MainText = Extract<MainFile, { kind: "file" }>;
-
-interface Said {
-  updated: string[];
-  merged: string[];
-  created: string[];
-  moved: Array<{ from: string; to: string }>;
-  trashed: string[];
-  trashedSpecgit: string[];
-  came: Array<{ path: string; shown: Shown[] }>;
-}
 
 export class Inbound {
   private readonly declined = new Map<string, string>();
@@ -280,7 +269,7 @@ export class Inbound {
     const said: Said = { updated: [], merged: [], created: [], moved: [], trashed: [], trashedSpecgit: [], came: [] };
     await this.guarded(path, sha, () => this.add(looked, path, sha, said, true));
     this.ctx.state.save();
-    return said.updated.length > 0;
+    return said.updated.length > 0 || said.matched === true;
   }
 
   private async fetchTexts(looked: Looked, added: Array<[string, string]>, inMove: ReadonlySet<string>): Promise<Map<string, string>> {
@@ -716,19 +705,21 @@ export class Inbound {
     if (!entry && looked.deleted.some((gone) => gone.path === path)) return this.settled(path, sha);
     if (!entry && this.caseIndex.collision(path) !== null) return this.holdCaseCollision(path, sha);
     const seenBefore = this.ctx.state.data.seen?.[path] ?? null;
+    const asked = explicit && !this.opening.has(path);
     const diskUnchanged = entry !== undefined && (entry.sha === seenBefore || this.isUnchanged(path, entry));
     if (entry && !diskUnchanged && this.isOwnBlob(path, entry, sha)) {
       this.rebaseOwn(looked, path, doc, entry, sha);
       return this.settled(path, sha);
     }
-    if (entry && !this.opening.has(path) && this.followsDraft(looked, path, doc, entry)) {
+    if (entry && !explicit && !this.opening.has(path) && this.followsDraft(looked, path, doc, entry)) {
       return this.settled(path, sha);
     }
-    if (!(await this.free(path, doc, sha, entry === undefined))) return;
+    if (!(await this.free(path, doc, sha, entry === undefined || asked || this.mayWriteUnderTheirDraft(looked, path, entry)))) return;
     const batched = this.texts.get(sha);
     const main: MainFile = batched !== undefined ? { kind: "file", text: batched, sha } : await this.readMain(doc);
     if (main.kind !== "file" || !this.ctx.current()) return this.wait(path, sha);
     if (entry?.sha === main.sha) {
+      said.matched = true;
       if (this.opening.has(path)) this.settleReason.set(path, "matched");
       if (entry.base !== main.sha) {
         this.keepAsBase(path, doc, main);
@@ -750,6 +741,13 @@ export class Inbound {
     const phase = ports.phaseOf(path);
     if (!draft || (NOTE_PHASE_POLICY[phase].blocksInbound && !(phase === "live" && this.isCleanDraftForMain(looked, path))) || ports.disconnected(doc) || ports.inGroup(path)) return false;
     return follows(draft, ports.login(), entry, ports.policy());
+  }
+
+  private mayWriteUnderTheirDraft(looked: Looked, path: string, entry: CacheEntry): boolean {
+    const { ports } = this.ctx;
+    const draft = looked.drafts?.byPath.get(path);
+    const published = entry.sha === this.ctx.state.data.seen?.[path] || unchangedHere(entry);
+    return published && draft !== undefined && !this.opening.has(path) && !ports.inGroup(path) && !follows(draft, ports.login(), entry, ports.policy());
   }
 
   private async readMain(doc: DocumentRef): Promise<MainFile> {
@@ -811,6 +809,7 @@ export class Inbound {
     delete this.ctx.state.data.endedOwn?.[path];
     this.settled(path, main.sha);
     said.updated.push(path);
+    ports.landed?.(path);
   }
 
   private async merge(path: string, doc: DocumentRef, entry: CacheEntry, before: string | null, main: MainText, said: Said): Promise<void> {
@@ -988,7 +987,8 @@ export class Inbound {
     }
     await yieldQuiet(this.ctx);
     if (!this.ctx.current()) return this.wait(path, sha);
-    activity.ownWrite(path);
+    if (await leftToOpenEditor(ports, path, entry.sha)) return this.wait(path, sha);
+    activity.ownTrash(path);
     if (!(await ports.vault.trash(path, entry.sha))) return this.unwritten(path, sha);
     this.caseIndex.removeFile(path, (dir) => ports.vault.exists(dir));
     ports.forgetDelete(path);

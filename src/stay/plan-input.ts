@@ -77,6 +77,7 @@ export function buildPlanInput(env: PlanEnv, looked: Looked, use: PlanUse): Outb
         ports.isMoving?.(row.change.path) !== true &&
         (row.change.from === undefined || ports.isMoving?.(row.change.from) !== true) &&
         !isBlankLocalNew(row.change.path, entry) &&
+        !(isFreshLocalUntitled(row.change.path, entry) && entry !== undefined && ports.isBoilerplateBlob?.(entry.sha) === true) &&
         !(isFreshLocalUntitled(row.change.path, entry) && looked.drafts?.byPath.has(row.change.path) === true) &&
         !(row.change.kind === "new" && !looked.repo.has(row.change.path) && data.seen?.[row.change.path] !== undefined && entry?.sha === data.seen[row.change.path]) &&
         !env.roomWrites.matches(row.change.path, entry?.sha) &&

@@ -201,10 +201,12 @@ function Card({ number, total, conflict, choice, pick, words, rule }: CardProps)
   const edited = typeof choice === "object";
   const showEditor = rule.allowEdit && (editing || edited);
   const keeps = (side: "mine" | "theirs"): boolean => choice === side || choice === "both";
+  const title = MERGE.conflictOf(number, total, conflict.property);
+  const sides = conflict.property === undefined ? rule.sides : rule.sides.filter((side) => side !== "both");
   return (
-    <section class={`specgit-card${choice !== undefined ? " is-resolved" : ""}`} aria-label={MERGE.conflictOf(number, total)}>
+    <section class={`specgit-card${choice !== undefined ? " is-resolved" : ""}`} aria-label={title}>
       <header class="specgit-card-head">
-        <span>{MERGE.conflictOf(number, total)}</span>
+        <span>{title}</span>
         {choice !== undefined && <span class="specgit-card-mark">{markOf(choice, words.keeps)}</span>}
       </header>
       <div class="specgit-card-sides">
@@ -212,7 +214,7 @@ function Card({ number, total, conflict, choice, pick, words, rule }: CardProps)
         <Side label={words.side} text={conflict.theirs} empty={words.sideEmpty} tone={keeps("theirs") ? "kept" : undefined} words={marks?.theirs} />
       </div>
       <div class="specgit-card-actions" role="group" aria-label={`Choose for conflict ${number}`}>
-        {rule.sides.map((side) => (
+        {sides.map((side) => (
           <button key={side} type="button" class="specgit-button" aria-pressed={choice === side} onClick={() => { setEditing(false); pick(side); }}>
             {MERGE.keep(kindOf(side), words.keeps)}
           </button>

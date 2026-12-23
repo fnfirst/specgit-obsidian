@@ -411,7 +411,8 @@ function isElementShown(el: Element, doc: Document | null): boolean {
 export function willFocusInlineTitle(plugin: Plugin, target: unknown, doc: Document | null): boolean {
   const leaf = closestLeafOf(target) ?? doc?.querySelector?.(".workspace-leaf.mod-active") ?? null;
   const scope: ParentNode | null = leaf ?? doc;
-  if (vaultShowInlineTitle(plugin) !== false) {
+  const tabShowsInline = leaf?.querySelector?.(".workspace-leaf-content")?.classList?.contains("show-inline-title") === true;
+  if (tabShowsInline || vaultShowInlineTitle(plugin) !== false) {
     const found = scope?.querySelector?.(".inline-title") ?? null;
     if (found && typeof found === "object" && isElementShown(found, doc)) return true;
   }

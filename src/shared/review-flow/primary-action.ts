@@ -1,5 +1,6 @@
+import { DISCARD_DRAFT } from "./lifecycle-copy";
 import type { PrInfo } from "./pr-info";
-import { CLOSE_REVIEW_LABEL, isCommentOnlyPr, isEmptyOpenPr, viewerCanApprove } from "./review-state";
+import { CLOSE_REVIEW_LABEL, isCommentOnlyPr, isEmptyDraftPr, isEmptyOpenPr, viewerCanApprove } from "./review-state";
 
 export type PrimaryKind = "submit" | "publish" | "approve" | "published" | "propose" | "resolve" | "discard";
 
@@ -16,6 +17,9 @@ export function resolvePrimary(
   }
   if (isEmptyOpenPr(active) || isCommentOnlyPr(active)) {
     return { kind: "discard", label: `${CLOSE_REVIEW_LABEL}…` };
+  }
+  if (isEmptyDraftPr(active)) {
+    return { kind: "discard", label: DISCARD_DRAFT.item };
   }
   if (upstream) {
     return { kind: "propose", label: `Propose to ${upstream.owner}/${upstream.repo}` };

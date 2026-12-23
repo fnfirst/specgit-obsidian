@@ -39,7 +39,7 @@ export class Review {
         kind: "text",
         name: this.host.name(),
         ...(this.host.path ? { path: this.host.path() } : {}),
-        ...(outcome.other ? { other: outcome.other } : {}),
+        ...(outcome.other && !outcome.withLive ? { other: outcome.other } : {}),
         regions: outcome.regions,
         fromBase: outcome.fromBase,
         settle: () => this.settle(),

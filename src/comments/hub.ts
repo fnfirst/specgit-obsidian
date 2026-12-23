@@ -12,22 +12,25 @@ import {
   findConversation,
   concernsDocument,
   createPollGateFor,
-  isSuggestionStillApplied,
   type LiveEvent,
   normalizeLineEndings,
   openThreadCount,
-  type PollSignals,
   type PrInfo,
   ReviewOpener,
-  type SuggestionSnapshot,
+  SUGGEST_WORDS,
   type ThreadAnchorLines,
   ThreadsStore,
-  type ThreadsStoreDeps,
 } from "../shared/review-flow";
-import { type CommentsPort, isAmbiguousCommentsError, isReviewNotOpen } from "./api";
-import type { ApplyStatus, CommentMarks, MarkThread, SuggestionPlacement } from "./marks";
-import { copyOfWords, placeMark, type Span } from "./place";
+import { isAmbiguousCommentsError, isReviewNotOpen } from "./api";
+import type { CommentsHost } from "./host";
+import type { ApplyStatus, MarkThread } from "./marks";
+import { copyOfWords, findLines, placeMark, type Span } from "./place";
+import { type AppliedSuggestion, isAppliedPresent } from "./applied";
+import { aroundOf, findByAround, suggestionFor, typedIn, whyNoSuggestion } from "./suggest";
+import { SaveCancelled, SaveTimedOut, SaveWait, SuggestRefused } from "./waits";
 import { PLUGIN_COMMENT_WORDS } from "./words";
+
+export type { CommentsHost };
 
 export interface Draft {
   quote: string;
@@ -35,6 +38,9 @@ export interface Draft {
   to: number;
   lineStart: number;
   lineEnd: number;
+  suggest?: boolean;
+  block?: string;
+  around?: { before: string; after: string };
 }
 
 export interface NoteUi {
@@ -47,6 +53,7 @@ export interface NoteUi {
   waiting: boolean;
   waitingIds: readonly string[];
   applyingId: string | null;
+  why: string | null;
 }
 
 interface HeldDraft {
@@ -64,7 +71,11 @@ export interface KeptComment {
   lineEnd: number;
   body: string;
   sendId?: string;
+  suggest?: true;
+  around?: Draft["around"];
 }
+
+const SUGGEST_DRAFT = "suggest-draft";
 
 function newSendId(now: number): string {
   return `send:${now}:${Math.random().toString(36).slice(2, 10)}`;
@@ -79,74 +90,9 @@ export interface KeptStore {
   write(doc: DocumentRef, items: KeptComment[]): boolean;
 }
 
-class SaveTimedOut extends Error {}
-
-class SaveCancelled extends Error {}
-
-class SaveWait {
-  cancelled = false;
-  private end: () => void = () => undefined;
-  readonly ended = new Promise<void>((resolve) => (this.end = resolve));
-
-  cancel(): void {
-    this.cancelled = true;
-    this.end();
-  }
-
-  check(): void {
-    if (this.cancelled) throw new SaveCancelled();
-  }
-}
-
-export interface CommentsHost {
-  marks: CommentMarks;
-  api: CommentsPort;
-  documentFor(path: string): DocumentRef | null;
-  signedIn(): boolean;
-  stayConnected?(): boolean;
-  me: ThreadsStoreDeps["me"];
-  isLive(path: string): boolean;
-  phone?(): boolean;
-  isLocalOnlyNew?(path: string): boolean;
-  saveNote(path: string): Promise<void>;
-  discardUnsent(quote: string): Promise<boolean>;
-  error(title: string, description: string): void;
-  stay(title: string, description: string): void;
-  alert(title: string, description: string): Promise<void>;
-  showPanel(): void | Promise<void>;
-  afterJump(): void;
-  signals: PollSignals;
-  every(run: () => void, ms: number): () => void;
-  wait(ms: number): Promise<void>;
-  later(run: () => void, ms: number): void;
-  now?(): number;
-  kept?: KeptStore;
-  agentSuggestions?: {
-    list(doc: DocumentRef): readonly AgentSuggestion[];
-    subscribe(doc: DocumentRef, listener: () => void): () => void;
-    resolve?: (doc: DocumentRef, suggestion: AgentSuggestion, docText: string) => Span | SuggestionPlacement | null;
-    status?: (doc: DocumentRef, suggestion: AgentSuggestion, docText: string | null) => "current" | "out_of_date";
-  };
-}
-
-interface AppliedSuggestion {
-  snapshot: SuggestionSnapshot;
-  saved: boolean;
-  savedText: string | null;
-}
-
-function isAppliedPresent(entry: AppliedSuggestion, text: string | null): boolean {
-  if (text === null) return false;
-  return isSuggestionStillApplied(entry.snapshot, {
-    replaceCount: (needle) => countOccurrences(text, needle),
-    findCount: (needle) => countOccurrences(text, needle),
-    sourceCount: (needle) => countOccurrences(text, needle),
-  });
-}
-
 export class NoteComments {
   readonly store: ThreadsStore;
-  private ui: NoteUi = { selectedId: null, openId: null, draft: null, draftBody: "", posting: false, focusRequests: 0, waiting: false, waitingIds: [], applyingId: null };
+  private ui: NoteUi = { selectedId: null, openId: null, draft: null, draftBody: "", posting: false, focusRequests: 0, waiting: false, waitingIds: [], applyingId: null, why: null };
   private readonly listeners = new Set<() => void>();
   private readonly applied = new Map<string, AppliedSuggestion>();
   private readonly replyDrafts = new Map<string, string>();
@@ -277,6 +223,7 @@ export class NoteComments {
         quotedText: thread.anchor.quotedText,
         exactText: thread.anchor.exactText,
         exactCopy: thread.anchor.exactCopy,
+        repeats: thread.anchor.repeats,
         prefix: thread.anchor.prefix,
         suffix: thread.anchor.suffix,
       },
@@ -286,17 +233,30 @@ export class NoteComments {
 
   async beginDraft(draft: Draft): Promise<boolean> {
     const { draft: current, draftBody } = this.ui;
-    if (current && draftBody.trim() !== "") {
-      const same = current.from === draft.from && current.to === draft.to;
-      if (same || !(await this.host.discardUnsent(plainQuote(current.quote)))) {
+    if (current && typedIn(current, draftBody)) {
+      const same = current.from === draft.from && current.to === draft.to && current.suggest === draft.suggest;
+      if (same || !(await this.host.discardUnsent(plainQuote(current.quote), current.suggest))) {
         this.patch({ focusRequests: this.ui.focusRequests + 1 });
         return same;
       }
     }
     this.boxSendId = null;
     this.dropBoxKept();
-    this.patch({ draft, draftBody: "", openId: null, focusRequests: this.ui.focusRequests + 1 });
+    const text = draft.suggest ? this.host.marks.text(this.path) : null;
+    this.watch(draft.suggest ? draft : null);
+    if (text !== null) draft = { ...draft, around: aroundOf(text, draft) };
+    this.patch({ draft, draftBody: draft.suggest ? draft.quote : "", why: null, openId: null, focusRequests: this.ui.focusRequests + 1 });
     return true;
+  }
+
+  private watch(draft: Draft | null): void {
+    this.host.marks.release(this.path, SUGGEST_DRAFT);
+    if (draft && draft.to > draft.from) this.host.marks.follow(this.path, SUGGEST_DRAFT, draft);
+  }
+
+  private spanOf(draft: Draft): Span | null {
+    const text = this.host.marks.text(this.path);
+    return this.host.marks.tracked(this.path, SUGGEST_DRAFT) ?? (text === null ? null : findByAround(text, draft));
   }
 
   private focusHandled = 0;
@@ -317,10 +277,21 @@ export class NoteComments {
   }
 
   cancelDraft(): void {
+    this.watch(null);
     this.boxSendId = null;
     this.dropBoxKept();
-    this.patch({ draft: null, draftBody: "" });
+    this.patch({ draft: null, draftBody: "", why: null });
     this.bringBack();
+  }
+
+  commentInstead(): void {
+    const { draft, draftBody } = this.ui;
+    if (!draft) return;
+    this.boxSendId = null;
+    this.dropBoxKept();
+    const { suggest: _suggest, around: _around, ...words } = draft;
+    this.watch(null);
+    this.patch({ draft: words, draftBody: draftBody === draft.quote ? "" : draftBody, why: null, focusRequests: this.ui.focusRequests + 1 });
   }
 
   replyDraft(threadId: string): string {
@@ -360,6 +331,7 @@ export class NoteComments {
 
   private async locate(draft: Draft): Promise<ThreadAnchorLines | null> {
     const source = await this.host.api.savedSource(this.doc);
+    if (draft.block !== undefined) return findLines(source, draft.block, draft.lineStart);
     const placed = placeQuote(source, { lineStart: draft.lineStart, lineEnd: draft.lineEnd, exactText: draft.quote });
     return placed ? { lineStart: placed.lineStart, lineEnd: placed.lineEnd } : null;
   }
@@ -372,7 +344,10 @@ export class NoteComments {
 
   private async placeInSavedFile(draft: Draft): Promise<ThreadAnchorLines> {
     const anchor = await this.locate(draft);
-    if (!anchor) throw new Error(this.host.isLive(this.path) ? PLUGIN_COMMENT_WORDS.notSavedYet : PLUGIN_COMMENT_WORDS.onlyHere(this.host.stayConnected?.() !== false));
+    if (!anchor) {
+      if (draft.block !== undefined) throw new SuggestRefused(whyNoSuggestion(await this.host.api.savedSource(this.doc), draft, this.host.isLive(this.path)));
+      throw new Error(this.host.isLive(this.path) ? PLUGIN_COMMENT_WORDS.notSavedYet : PLUGIN_COMMENT_WORDS.onlyHere(this.host.stayConnected?.() !== false));
+    }
     return anchor;
   }
 
@@ -465,7 +440,7 @@ export class NoteComments {
   private restoreKept(): void {
     for (const item of this.host.kept?.read(this.doc) ?? []) {
       this.setKept(item);
-      this.held.push({ draft: { quote: item.quote, from: 0, to: 0, lineStart: item.lineStart, lineEnd: item.lineEnd }, body: item.body, key: null, id: item.id, ...(item.sendId ? { sendId: item.sendId } : {}) });
+      this.held.push({ draft: { quote: item.quote, from: 0, to: 0, lineStart: item.lineStart, lineEnd: item.lineEnd, ...(item.suggest ? { suggest: true, around: item.around } : {}) }, body: item.body, key: null, id: item.id, ...(item.sendId ? { sendId: item.sendId } : {}) });
     }
     this.bringBack();
   }
@@ -480,7 +455,7 @@ export class NoteComments {
   private followBoxKept(): void {
     const item = this.boxKept === null ? undefined : this.kept.get(this.boxKept);
     if (!item) return;
-    if (this.ui.draftBody.trim() === "") {
+    if (this.ui.draft ? !typedIn(this.ui.draft, this.ui.draftBody) : this.ui.draftBody.trim() === "") {
       this.boxSendId = null;
       this.dropBoxKept();
     } else {
@@ -492,6 +467,7 @@ export class NoteComments {
         lineStart: item.lineStart,
         lineEnd: item.lineEnd,
         body: this.ui.draftBody,
+        ...(item.suggest ? { suggest: item.suggest, around: item.around } : {}),
         ...(!changed && item.sendId ? { sendId: item.sendId } : {}),
       });
       this.persist();
@@ -534,35 +510,44 @@ export class NoteComments {
     if (!deletedAny) return;
     this.persist();
     if (boxCleared) {
-      this.patch({ draft: null, draftBody: "" });
+      this.patch({ draft: null, draftBody: "", why: null });
       this.bringBack();
     }
   }
 
   private keep(draft: Draft, body: string, key: string | null, error: unknown, keptId: string | null, sendId?: string): void {
+    const suggest = draft.suggest === true;
+    const failedTitle = suggest ? SUGGEST_WORDS.failedTitle : COMMENT_WORDS.postFailedTitle;
     if (this.noteGone) {
-      this.host.error(COMMENT_WORDS.postFailedTitle, failureWords(error));
+      this.host.error(failedTitle, failureWords(error));
       return;
     }
     const timedOut = error instanceof SaveTimedOut;
     const cancelled = error instanceof SaveCancelled;
     const id = keptId ?? this.newKeptId();
-    this.setKept({ id, quote: draft.quote, lineStart: draft.lineStart, lineEnd: draft.lineEnd, body, ...(sendId ? { sendId } : {}) });
+    const refused = error instanceof SuggestRefused ? error.message : null;
+    this.setKept({ id, quote: draft.quote, lineStart: draft.lineStart, lineEnd: draft.lineEnd, body, ...(suggest ? { suggest: true as const, around: draft.around } : {}), ...(sendId ? { sendId } : {}) });
     this.persist();
+    const { block: _block, ...reopened } = draft;
     if (this.boxFree()) {
       const range = this.takeBack(key, draft);
       this.boxKept = id;
       this.boxSendId = sendId ?? null;
-      this.patch({ draft: range ? { ...draft, from: range.from, to: range.to } : draft, draftBody: body });
-      if (cancelled) return;
+      const why = refused ?? (suggest && timedOut ? SUGGEST_WORDS.notSaved : null);
+      const back = range ? { ...reopened, from: range.from, to: range.to } : reopened;
+      this.watch(suggest && range ? back : null);
+      this.patch({ draft: back, draftBody: body, why });
+      if (cancelled || why !== null) return;
       if (timedOut) this.stayOrSay(COMMENT_WORDS.saveTimedOut);
-      else this.host.error(COMMENT_WORDS.postFailedTitle, failureWords(error));
+      else this.host.error(failedTitle, failureWords(error));
       return;
     }
-    this.held.push({ draft, body, key, id, ...(sendId ? { sendId } : {}) });
-    if (cancelled) this.host.error(COMMENT_WORDS.cancelledKept.title, COMMENT_WORDS.cancelledKept.description);
-    else if (timedOut) this.stayOrSay(COMMENT_WORDS.saveTimedOutKept);
-    else this.host.error(COMMENT_WORDS.postFailedTitle, `${failureWords(error).replace(/[.!?]+$/, "")}. ${COMMENT_WORDS.keptForLater}`);
+    this.held.push({ draft: reopened, body, key, id, ...(sendId ? { sendId } : {}) });
+    const kept = suggest ? SUGGEST_WORDS.keptForLater : COMMENT_WORDS.keptForLater;
+    if (cancelled && suggest) this.host.error(SUGGEST_WORDS.cancelledTitle, SUGGEST_WORDS.cancelledBody);
+    else if (cancelled) this.host.error(COMMENT_WORDS.cancelledKept.title, COMMENT_WORDS.cancelledKept.description);
+    else if (timedOut && !suggest) this.stayOrSay(COMMENT_WORDS.saveTimedOutKept);
+    else this.host.error(failedTitle, `${(timedOut ? SUGGEST_WORDS.notSaved : failureWords(error)).replace(/[.!?]+$/, "")}. ${kept}`);
   }
 
   private stayOrSay(notice: { title: string; description: string }): void {
@@ -586,7 +571,8 @@ export class NoteComments {
     if (this.inFlight > 0 || !this.boxFree()) return;
     const next = this.held.shift();
     if (!next) return;
-    const range = this.takeBack(next.key, next.draft);
+    const range = next.draft.suggest ? this.spanOf(next.draft) : this.takeBack(next.key, next.draft);
+    this.watch(next.draft.suggest && range ? { ...next.draft, ...range } : null);
     this.boxKept = next.id;
     this.boxSendId = next.sendId ?? null;
     this.patch({ draft: range ? { ...next.draft, from: range.from, to: range.to } : next.draft, draftBody: next.body });
@@ -614,7 +600,7 @@ export class NoteComments {
       const first = t.displayComments[0];
       if (!first || first.author?.login !== login || normalizeWords(first.body) !== words) return false;
       if (!t.anchor) return true;
-      return [t.anchor.quotedText, t.anchor.exactText].some((q) => q !== undefined && normalizeWords(q) === plain);
+      return [t.anchor.quotedText, t.anchor.exactText].some((q) => q !== undefined && [plain, normalizeWords(quote)].includes(normalizeWords(q)));
     });
   }
 
@@ -642,10 +628,19 @@ export class NoteComments {
   }
 
   async postDraft(): Promise<void> {
-    const { draft } = this.ui;
-    const body = this.ui.draftBody.trim();
-    if (!draft || body === "") return;
-    const span = draft.to > draft.from ? { from: draft.from, to: draft.to } : this.placeNow(draft);
+    const open = this.ui.draft;
+    const typed = open?.suggest ? this.ui.draftBody : this.ui.draftBody.trim();
+    if (!open || !typedIn(open, typed)) return;
+    this.patch({ why: null });
+    const made = open.suggest ? suggestionFor(this.host.marks.text(this.path), open, typed, () => this.spanOf(open)) : null;
+    if (typeof made === "string") {
+      this.patch({ why: made });
+      return;
+    }
+    if (made) this.watch(null);
+    const draft = made?.draft ?? open;
+    const body = made?.body ?? typed;
+    const span = made?.span ?? (draft.to > draft.from ? { from: draft.from, to: draft.to } : this.placeNow(draft));
     const key = span ? `post:${++this.seq}` : null;
     if (key !== null && span) {
       try {
@@ -655,7 +650,8 @@ export class NoteComments {
         return;
       }
     }
-    const exactCopy = this.copyOf(draft);
+    const exactCopy = made ? made.copy : this.copyOf(draft);
+    const words = made ? draft.quote : plainQuote(draft.quote);
     let keptId = this.boxKept;
     const retrySendId = this.boxSendId;
     const sendId = retrySendId ?? newSendId(this.host.now?.() ?? Date.now());
@@ -666,15 +662,15 @@ export class NoteComments {
     const keepWords = (): void => {
       if (keptId !== null) return;
       keptId = this.newKeptId();
-      this.setKept({ id: keptId, quote: draft.quote, lineStart: draft.lineStart, lineEnd: draft.lineEnd, body, sendId });
+      this.setKept({ id: keptId, quote: draft.quote, lineStart: draft.lineStart, lineEnd: draft.lineEnd, body: typed, ...(made ? { suggest: true as const, around: draft.around } : {}), sendId });
       this.persist();
     };
     this.inFlight += 1;
-    this.patch({ draft: null, draftBody: "", posting: true });
+    this.patch({ draft: null, draftBody: "", why: null, posting: true });
     let sendingId: string | null = null;
     try {
       const thread = await this.store.createThread(
-        { lineStart: draft.lineStart, lineEnd: draft.lineEnd, body, quotedText: plainQuote(draft.quote), ...(exactCopy !== undefined ? { exactCopy } : {}), key: sendId, again },
+        { lineStart: draft.lineStart, lineEnd: draft.lineEnd, body, quotedText: words, ...(exactCopy !== undefined ? { exactCopy } : {}), key: sendId, again },
         () => this.anchorFor(draft, () => sendingId, keepWords),
         (id) => {
           sendingId = id;
@@ -684,7 +680,7 @@ export class NoteComments {
     } catch (error) {
       const landed = await this.reconcileCreatedThread(error, sendId, body, draft.quote, beforeIds);
       if (landed) this.adoptCreatedThread(landed, key, sendingId, keptId);
-      else this.keep(draft, body, key, error, keptId, sendId);
+      else this.keep(draft, typed, key, error, keptId, sendId);
     } finally {
       this.inFlight -= 1;
       this.patch({ posting: this.inFlight > 0 });
@@ -734,10 +730,10 @@ export class NoteComments {
         const { anchor } = thread ?? {};
         let status: ApplyStatus = "failed";
         if (anchor && replacement !== null) {
-          status = this.host.marks.applyEdit(this.path, { lineStart: anchor.lineStart, lineEnd: anchor.lineEnd, quotedText: anchor.quotedText, exactText: anchor.exactText, exactCopy: anchor.exactCopy }, replacement);
+          status = this.host.marks.applyEdit(this.path, { lineStart: anchor.lineStart, lineEnd: anchor.lineEnd, quotedText: anchor.quotedText, exactText: anchor.exactText, exactCopy: anchor.exactCopy, prefix: anchor.prefix, suffix: anchor.suffix }, replacement);
         }
         if (status !== "applied") {
-          await this.host.alert(COMMENT_WORDS.applyFailedTitle, COMMENT_WORDS.applyFailedBody);
+          await this.host.alert(COMMENT_WORDS.applyFailedTitle, status === "property" ? SUGGEST_WORDS.propertyChanged : COMMENT_WORDS.applyFailedBody);
           return;
         }
         const afterText = this.host.marks.text(this.path) ?? "";
@@ -976,7 +972,7 @@ export class CommentsHub {
     note?.moveKept(newDoc);
   }
 
-  async startComment(path: string, selection: { quote: string; from: number; to: number; lineStart: number; lineEnd: number }): Promise<boolean> {
+  async startComment(path: string, selection: Draft): Promise<boolean> {
     const note = this.forNote(path);
     if (!note || looseText(selection.quote) === "") return false;
     const shown = Promise.resolve(this.host.showPanel());

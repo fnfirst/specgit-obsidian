@@ -196,7 +196,7 @@ export function watchCanvasEditing(win: Window, on: OnWindow, onChange?: () => v
     const doc = win.document;
     if (typeof doc.hasFocus === "function" && !doc.hasFocus()) return false;
     const active = doc.activeElement;
-    return active !== null && active.tagName === "IFRAME" && editing.contains(active);
+    return active !== null && (active.tagName === "IFRAME" || active.tagName === "WEBVIEW") && editing.contains(active);
   };
   const staysFocusedInNode = (editing: Element): boolean => {
     const doc = win.document;

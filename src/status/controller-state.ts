@@ -47,7 +47,8 @@ export function collectReviewNumbers(
     if (n <= 0) continue;
     known.add(n);
     const diverged = row.change.mainMoved || (row.change.repoSha !== null && row.change.baseUnknown);
-    if (!row.entry!.isDraft || row.entry!.stage === "conflicts" || diverged || choices.has(row.change.path) || shouldRead(n)) {
+    const unsettled = row.change.repoSha === null && row.review?.pr?.mergeableState === "unknown" && flight?.paths[row.doc.path]?.some((one) => one.prNumber === n && one.changedStatus === "modified") === true;
+    if (!row.entry!.isDraft || row.entry!.stage === "conflicts" || diverged || unsettled || choices.has(row.change.path) || shouldRead(n)) {
       found.add(n);
       own.add(n);
     }
@@ -432,7 +433,8 @@ export function vaultConflictViews(
     for (const file of vault.files.values()) {
       const compared = comparedOf(file.state);
       if (compared?.kind !== "both") continue;
-      if (!compared.baseUnknown && !rowOf(file.path)?.entry) both.add(file.path);
+      const row = rowOf(file.path);
+      if (!compared.baseUnknown && !row?.entry && (compared.github !== "deleted" || row?.theirs)) both.add(file.path);
       views.set(file.path, viewsOf(compared).flatMap((one) => (one === "github" || one === "difference" ? [one] : [])));
     }
   }

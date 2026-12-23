@@ -7,7 +7,7 @@ import { type DocumentRef, lookedRenamedNames } from "../mapping";
 import { sameLogin } from "../shared/review-flow";
 import type { NotePhase } from "../status";
 import type { DraftContext } from "./draft-inbound";
-import { type Draft, draftKey, draftWriter, follows, isClean, type LeftAlone } from "./draft-state";
+import { type Draft, draftKey, draftWriter, follows, isClean, type LeftAlone, matchesDraftIdentity } from "./draft-state";
 import { EMPTY_BLOB, READS_PER_PASS } from "./inbound";
 import { changeKey } from "./outbound";
 import { BLANK_BASE_SHAS, BLANK_CANVAS_SHAS } from "./outbound-pass";
@@ -40,7 +40,7 @@ const TRIVIAL_BOILERPLATE_SHAS: ReadonlySet<string> = new Set([
   ].flatMap((text) => [gitBlobShaOfText(text, "sha1"), gitBlobShaOfText(text, "sha256")]),
 ]);
 
-const isBoilerplateBlob = (blob: string | null): boolean => blob === null || TRIVIAL_BOILERPLATE_SHAS.has(blob);
+const isBoilerplateBlob = (blob: string | null, extra?: (sha: string) => boolean): boolean => blob === null || TRIVIAL_BOILERPLATE_SHAS.has(blob) || extra?.(blob) === true;
 
 const isOwnDraftAuthor = (draft: Pick<Draft, "by" | "lastBy">, login: string): boolean =>
   sameLogin(draft.by, login) && (draft.lastBy == null || sameLogin(draft.lastBy, login));
@@ -142,12 +142,6 @@ export const isRenameSourceOfOtherDraft = (
   return { matched, targetAgreed: false };
 };
 
-const matchesDraftIdentity = (entry: Pick<CacheEntry, "sentTo">, draft: Pick<Draft, "prNumber" | "inGroup" | "branch">): boolean => {
-  if (entry.sentTo === undefined) return false;
-  const key = draftKey(draft);
-  return (key !== null && entry.sentTo === key) || (draft.branch !== "" && entry.sentTo === `branch:${draft.branch}`);
-};
-
 const isDraftOnly = (looked: Looked, byPath: ReadonlyMap<string, Draft>, from: string, entry: Pick<CacheEntry, "sent">, phase: NotePhase): boolean =>
   !looked.repo.has(from) && !byPath.has(from) && (entry.sent !== undefined || phase === "live");
 
@@ -159,8 +153,9 @@ const isSafeByteOnlyDraftRename = (
   draft: Pick<Draft, "blob" | "by" | "lastBy" | "prNumber" | "inGroup" | "branch" | "removes">,
   login: string,
   phase: NotePhase,
+  extraBoilerplate?: (sha: string) => boolean,
 ): boolean => {
-  if (isBoilerplateBlob(draft.blob) || listedAsOtherDraft(byPath, from, draft) || looked.repo.has(from)) return false;
+  if (isBoilerplateBlob(draft.blob, extraBoilerplate) || listedAsOtherDraft(byPath, from, draft) || looked.repo.has(from)) return false;
   if (draft.removes !== undefined && draft.removes.has(from) && draft.removes.get(from) !== null) return false;
   if (matchesDraftIdentity(entry, draft)) return true;
   if (!looked.drafts?.level || !isOwnDraftAuthor(draft, login)) return false;
@@ -437,9 +432,9 @@ export class DraftRenames {
     if (isRemovedBy(draft, from)) return draft.blob === null || bytesMatch(entry, draft.blob);
     if (matchesDraftIdentity(entry, draft) && !listedAsOtherDraft(byPath, from, draft)) return true;
     if (draft.blob === null) return looked.drafts?.level === true && isOwnDraftAuthor(draft, ports.login()) && entry.sent !== undefined && !byPath.has(from);
-    if (isBoilerplateBlob(draft.blob)) return false;
+    if (isBoilerplateBlob(draft.blob, ports.isBoilerplateBlob)) return false;
     if (bytesMatch(entry, draft.blob)) {
-      if (isSafeByteOnlyDraftRename(looked, byPath, from, entry, draft, ports.login(), ports.phaseOf(from))) return true;
+      if (isSafeByteOnlyDraftRename(looked, byPath, from, entry, draft, ports.login(), ports.phaseOf(from), ports.isBoilerplateBlob)) return true;
       if (draft.removes === undefined && looked.drafts?.level === true && looked.repo.has(from) && !byPath.has(from)) return true;
     }
     return false;
@@ -590,6 +585,13 @@ export class DraftRenames {
     const askedRenames = new Map<string, RenamedTarget | null | "unknown">();
     const pendingTargets = new Map<string, { from: string; paused: boolean }>();
     const nlVariantsByPath = new Map<string, Map<string, string> | null>();
+    if (byPath.size > 0 && ports.prepareBoilerplate) {
+      const preparing = ports.prepareBoilerplate();
+      if (preparing) {
+        await preparing;
+        if (!this.ctx.current()) return out;
+      }
+    }
     for (const [to, draft] of byPath) {
       if (!this.ctx.current()) break;
       if (looked.files.has(to)) {
@@ -655,10 +657,10 @@ export class DraftRenames {
               ?.find(
                 ([from, entry]) =>
                   eligible([from, entry]) &&
-                  (isRemovedBy(draft, from) || isSafeByteOnlyDraftRename(looked, byPath, from, entry, draft, ports.login(), ports.phaseOf(from))),
+                  (isRemovedBy(draft, from) || isSafeByteOnlyDraftRename(looked, byPath, from, entry, draft, ports.login(), ports.phaseOf(from), ports.isBoilerplateBlob)),
               )
           : undefined);
-      if (!found && !isEmptyBlob(draft.blob) && !isBoilerplateBlob(draft.blob) && follows(draft, ports.login(), undefined, ports.policy())) {
+      if (!found && !isEmptyBlob(draft.blob) && !isBoilerplateBlob(draft.blob, ports.isBoilerplateBlob) && follows(draft, ports.login(), undefined, ports.policy())) {
         const nlCandidates: Array<[string, CacheEntry]> = [];
         const nlSeen = new Set<string>();
         const pushNl = (pair: [string, CacheEntry]): void => {
@@ -674,7 +676,7 @@ export class DraftRenames {
           }
         }
         for (const pair of getUnlistedHoldCandidates()) {
-          if (isSafeByteOnlyDraftRename(looked, byPath, pair[0], pair[1], draft, ports.login(), ports.phaseOf(pair[0]))) {
+          if (isSafeByteOnlyDraftRename(looked, byPath, pair[0], pair[1], draft, ports.login(), ports.phaseOf(pair[0]), ports.isBoilerplateBlob)) {
             pushNl(pair);
           }
         }
@@ -966,7 +968,7 @@ export class DraftRenames {
         if (left === "unsaved") this.host.deferUnsaved(from);
         continue;
       }
-      activity.ownWrite(from);
+      activity.ownTrash(from);
       if (!(await ports.vault.trash(from, entry.sha))) {
         activity.notWritten(from);
         this.host.wait(from);

@@ -5,6 +5,7 @@ import { MARK_ICON } from "../brand/mark";
 import { statusTip, statusText } from "../status";
 import type { NotePhase } from "../status";
 import { fromRoom } from "./binding";
+import { linkField } from "./link-lost";
 
 export type Phase = "off" | NotePhase;
 
@@ -126,7 +127,8 @@ export const phaseBadge = ViewPlugin.fromClass(
         update.startState.field(phaseField) !== update.state.field(phaseField) ||
         update.startState.field(readerField) !== update.state.field(readerField) ||
         update.startState.field(deletedField, false) !== update.state.field(deletedField, false) ||
-        update.startState.field(pausedOfflineField, false) !== update.state.field(pausedOfflineField, false)
+        update.startState.field(pausedOfflineField, false) !== update.state.field(pausedOfflineField, false) ||
+        update.startState.field(linkField, false) !== update.state.field(linkField, false)
       ) {
         this.draw();
       }
@@ -159,7 +161,7 @@ export const phaseBadge = ViewPlugin.fromClass(
 
     private fit(): void {
       const header = this.watching;
-      if (!header || !activeDocument.body.classList.contains("is-phone") || this.badge.hidden) return this.badge.classList.remove("is-compact");
+      if (!header || !(header.ownerDocument ?? activeDocument).body.classList.contains("is-phone") || this.badge.hidden) return this.badge.classList.remove("is-compact");
       const compact = this.badge.classList.contains("is-compact");
       if (!compact) this.full = this.badge.offsetWidth;
       const others = [...(this.badge.parentElement?.children ?? [])].filter((child) => child !== this.badge).reduce((sum, child) => sum + (child as HTMLElement).offsetWidth, 0);
@@ -168,17 +170,21 @@ export const phaseBadge = ViewPlugin.fromClass(
     }
 
     private draw(): void {
-      const phase = this.view.state.field(phaseField);
+      const inner = this.view.state.field(phaseField);
       const readOnly = this.view.state.field(readerField);
       const paused = this.view.state.field(pausedOfflineField, false) === true;
+      const phase = inner === "local" && !paused && this.view.state.field(linkField, false) === "lost" ? "live" : inner;
       const offline = phase === "local" && paused;
       const hidden = phase === "off" || (phase === "local" && !paused);
+      const link = this.view.state.field(linkField, false);
+      const lost = link === "lost" && phase !== "local";
+      const following = link === "following" && phase === "live";
       this.badge.hidden = hidden;
       this.badge.classList.toggle("is-offline", offline);
       if (hidden) return;
-      this.badge.setAttribute("aria-label", statusTip({ phase, readOnly, ...(paused ? { paused: true } : {}), ...(this.view.state.field(deletedField, false) ? { why: "deleted" as const } : {}) }));
-      this.badge.setAttribute("data-phase", offline ? "offline" : phase);
-      const words = statusText({ phase, online: true, readOnly, others: 0, ...(paused ? { paused: true } : {}) });
+      this.badge.setAttribute("aria-label", statusTip({ phase: following ? "joining" : phase, readOnly, ...(lost ? { away: true, shut: inner === "local" || phase === "joining" && this.view.state.field(joiningEditableField, false) !== true } : {}), ...(paused ? { paused: true } : {}), ...(this.view.state.field(deletedField, false) ? { why: "deleted" as const } : {}) }));
+      this.badge.setAttribute("data-phase", offline ? "offline" : following ? "joining" : phase);
+      const words = statusText({ phase, online: !following, readOnly, others: 0, ...(following ? { following: true as const } : {}), ...(lost ? { away: true as const } : {}), ...(paused ? { paused: true } : {}) });
       if (this.shown !== words) this.badge.querySelector(".specgit-room-badge-words")!.textContent = words;
       this.shown = words;
       this.fit();

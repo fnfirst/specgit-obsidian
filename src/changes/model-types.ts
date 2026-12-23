@@ -61,6 +61,7 @@ export interface Doing {
 
 export interface ChangesState {
   phase: ChangesPhase;
+  notSeen?: boolean;
   rows: ChangeRow[];
   set: ChangeSet;
   sections: Array<{ section: ChangesSectionId; rows: ChangeRow[] }>;
@@ -125,5 +126,6 @@ export interface ChangesDeps {
   refreshIgnore?: () => Promise<void>;
   isIgnored?: (path: string) => boolean;
   isOwnWrite?: (path: string) => boolean;
+  isDefaultTemplateUntitled?: (path: string, size: number, sha: string) => Promise<boolean>;
   onHashAlgorithm?: (algo: HashAlgorithm) => void;
 }

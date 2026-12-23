@@ -39,6 +39,9 @@ export function notifyLookedInboundRename(looked: object, from: string, to: stri
   lookedInboundRename.get(looked)?.(from, to);
 }
 
+export const isOpenDraftEntry = (one: { isReviewBranch?: boolean; changedStatus?: string; branch?: string; prIsDraft?: boolean }): boolean =>
+  one.isReviewBranch !== false && one.changedStatus !== "removed" && !(typeof one.branch === "string" && isGroupBranch(one.branch)) && one.prIsDraft !== false;
+
 export function isSoleViewerDraftEntry(
   one: {
     isReviewBranch?: boolean;
@@ -51,9 +54,7 @@ export function isSoleViewerDraftEntry(
   },
   viewer: string,
 ): boolean {
-  if (one.isReviewBranch === false || one.changedStatus === "removed") return false;
-  if (typeof one.branch === "string" && isGroupBranch(one.branch)) return false;
-  if (one.prIsDraft === false) return false;
+  if (!isOpenDraftEntry(one)) return false;
   const author = one.prAuthorLogin ?? one.authorLogin ?? null;
   if (viewer === "") {
     return author === null && (one.writers === undefined || one.writers.length === 0);

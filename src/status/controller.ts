@@ -1,7 +1,9 @@
 import { holdLineOf } from "../changes/name-hold-notices";
+import { DEFAULT_SERVER } from "../auth/config";
+import { onceAtATime, reconnectUrl } from "../links";
 import { ACCESS_LOST_WORDS, type CatchUpPreview, STATUS_DRAFT_END } from "../shared/review-flow";
 import { ActionTrack, type ActionAnswer, type PanelAction, type PanelHost, type ReviewFacts, type StatusNotice, type StatusReviewer } from "../shared/status-panel";
-import { onGitHubFiles, type VaultStates } from "../changes/vault-state";
+import { canBringIn, onGitHubFiles, type VaultStates } from "../changes/vault-state";
 import { type Built, panelModelFromVault, type VaultPanelBase, vaultPanelOf } from "./panel-model";
 import { statusPortsOf } from "./controller-ports";
 import { runAction } from "./panel-actions";
@@ -9,7 +11,7 @@ import type { ChangeRow, ChangesPhase, ChangesState, Looked } from "../changes/m
 import type { PanelState } from "../panel/model";
 import type { PanelActions } from "../panel/panel";
 import { factsOf } from "../review/review-api";
-import { isRetiredOnGitHub, phaseOf } from "../status";
+import { isRetiredOnGitHub, phaseOf, shownPhaseOf } from "../status";
 import { activeFileOf, BaseChangeTracker } from "./base-refresh";
 import { JoinsWatch } from "./joins-watch";
 import { needsGitHub } from "./needs-github";
@@ -27,6 +29,7 @@ export type { StatusEnv };
 
 export const FACTS_PER_REQUEST = 50;
 export const FACTS_FRESH_MS = 120_000;
+const FIRST_LOOK_WAIT_MS = 15_000;
 export const FACTS_RETRY_MS = 15_000;
 export const FACTS_RETRY_MAX_MS = 120_000;
 export const RECOVERY_JITTER_MIN_MS = 500;
@@ -72,6 +75,8 @@ export class StatusController {
   private previewRead = 0;
   private previewPath: string | null = null;
   private version = 0;
+  private firstLookOver = false;
+  private firstLookTimer: unknown = null;
   private readonly track = new ActionTrack(() => this.changed(false));
   private vaultVersion = 0;
   private vaultBuilt: { key: unknown[]; value: VaultPanelBase } | null = null;
@@ -92,7 +97,10 @@ export class StatusController {
   private readonly random: () => number;
   private readonly modalAsk: ReturnType<typeof askWithModal>;
 
+  private readonly openReconnect: (url: string) => void;
+
   constructor(private readonly env: StatusEnv) {
+    this.openReconnect = onceAtATime((url) => this.env.note.openUrl(url));
     this.now = env.now ?? Date.now;
     this.random = env.random ?? Math.random;
     this.modalAsk = askWithModal(env.model.operations, env.ask);
@@ -136,6 +144,7 @@ export class StatusController {
     this.draftSigs.clear();
     this.lastChoices.clear();
     this.cancelRetry();
+    if (this.firstLookTimer !== null) this.clearTimer(this.firstLookTimer);
     this.joins.stop();
     this.uncomputed.clear();
     this.holds.clear();
@@ -707,7 +716,7 @@ export class StatusController {
     const activeRemoteDeleted = path !== null && this.env.isRemoteDeleted?.(path) === true;
     const activeRemoteDeletedEdited = activeRemoteDeleted && path !== null && this.env.isRemoteDeletedEdited?.(path) === true;
     this.trackCurrentFlight(false);
-    const vaultKey: unknown[] = [rawState, this.facts, this.vaultVersion, vault, offered, viewer, linked, this.editing, this.trackers.flightSignature(), hydratingDraftsCount, stay, renameSig, copyKey, this.env.sitePreview?.snapshot(), `${this.env.pendingMoveSignature?.() ?? ""}#${model.possibleMoveSignature?.() ?? ""}`, this.trackers.gateSignature(), rawFlight?.stale === true];
+    const vaultKey: unknown[] = [rawState, this.facts, this.vaultVersion, vault, offered, viewer, linked, this.editing, this.trackers.flightSignature(), hydratingDraftsCount, stay, renameSig, copyKey, this.env.sitePreview?.snapshot(), `${this.env.pendingMoveSignature?.() ?? ""}#${model.possibleMoveSignature?.() ?? ""}`, this.trackers.gateSignature(), rawFlight?.stale === true, model.missingFiles?.()];
     let learnedExpired = false;
     if (this.vaultBuilt !== null) {
       for (const one of this.vaultBuilt.value.learnedProtected) {
@@ -752,6 +761,7 @@ export class StatusController {
         both,
         viewsOf: (one) => views.get(one) ?? [],
         newer: vault ? onGitHubFiles(vault) : [],
+        notHere: model.missingFiles?.().map((file) => file.path) ?? [],
         heldDeletes: state.heldDeletes?.count ?? 0,
         offered,
         isLive: (one) => this.env.isLive(one),
@@ -797,6 +807,7 @@ export class StatusController {
     const activeComments = path !== null ? this.env.openComments(path) : 0;
     const readOnly = model.readOnly();
     const accessLost = model.accessLost();
+    const githubLost = model.githubLost();
     const plansUrl = this.env.plansUrl();
     const serverUrl = this.env.serverUrl?.();
     const publishQuota = typeof model.publishQuota === "function" ? model.publishQuota() : null;
@@ -818,7 +829,7 @@ export class StatusController {
       if (pruned.length !== this.checked.length) this.checked = pruned;
     }
     const githubStatus = this.env.githubStatus?.snapshot() ?? null;
-    const activePeople = liveCapable && phaseOf(status) === "local" && (view?.state.people ?? 0) > 0 ? view!.state.people! : 0;
+    const activePeople = liveCapable && shownPhaseOf(status) === "local" && (view?.state.people ?? 0) > 0 ? view!.state.people! : 0;
     const activeLearned = path !== null && model.isLearned?.(path) === true;
     const isPublishedPath = (one: string): boolean => {
       if (this.isLocalOnlyNew(one)) return false;
@@ -829,8 +840,10 @@ export class StatusController {
     const activePublished = path === null ? true : isPublishedPath(path);
     const activeJoinsByItself = path !== null && liveCapable && this.joins.check(this.env.joinsByItself?.(path, { fresh: this.isLocalOnlyNew(path) && !isRetiredOnGitHub(this.env.model.row(path)?.change.onGitHub), phase: phaseOf(status), now: this.now() }) === true, () => this.changed(false));
     const activeDirty = path !== null && this.env.isLocallyDirty?.(path) === true;
+    const activeGitHub = path !== null && (state.phase === "offline" || state.phase === "rate-limited") && !this.isLocalOnlyNew(path) ? this.env.differsFromGitHub?.(path) : undefined;
+    const holdPill = this.awaitingFirstLook() || activeGitHub === "unknown";
     const activeLeftOutFrom = path !== null && !this.isLocalOnlyNew(path) ? (model.foreignOrigin?.(path) ?? undefined) : undefined;
-    const key: unknown[] = [vaultBase, this.version, path, liveCapable, behind, statusSignature(status), activePeople, saverSignature(saver), stay, paused, hold, showChanges, unchangedSignature(unchanged), activeComments, activeLearned, draftsKnown, draftsShown, groupsUnreachable, activePublished, activeJoinsByItself, activeDirty, activeLeftOutFrom, activeLiveDelete, activeRemoteDeleted, this.checked, this.notice, githubStatus, this.reviewers, readOnly, accessLost, plansUrl, serverUrl, publishQuotaSig, joinKey, repo, outdated, hydratingDraftsCount, renameSig, copyKey, state.operations, ...this.track.signature];
+    const key: unknown[] = [vaultBase, this.version, path, liveCapable, behind, statusSignature(status), activePeople, saverSignature(saver), stay, paused, hold, showChanges, unchangedSignature(unchanged), activeComments, activeLearned, draftsKnown, draftsShown, groupsUnreachable, activePublished, activeJoinsByItself, activeDirty, activeGitHub, holdPill, activeLeftOutFrom, activeLiveDelete, activeRemoteDeleted, this.checked, this.notice, githubStatus, this.reviewers, readOnly, accessLost, githubLost, plansUrl, serverUrl, publishQuotaSig, joinKey, repo, outdated, hydratingDraftsCount, renameSig, copyKey, state.operations, ...this.track.signature];
     if (this.built && this.built.key.length === key.length && this.built.key.every((one, at) => one === key[at])) {
       this.lastView = view;
       return this.built.value;
@@ -851,17 +864,19 @@ export class StatusController {
       ...(hydratingDraftsCount > 0 ? { hydratingDraftsCount } : {}),
       ...(copyProgress ? { copyProgress } : {}),
       ...(this.env.isPendingInboundRenameTarget ? { isPendingInboundRenameTarget: this.env.isPendingInboundRenameTarget } : {}),
+      isMovingRename: (one) => this.env.flows.isMovingRename?.(one) === true,
       ...(this.env.isRemoteDeleted ? { isRemoteDeleted: this.env.isRemoteDeleted } : {}),
       ...(this.env.isRemoteDeletedEdited ? { isRemoteDeletedEdited: this.env.isRemoteDeletedEdited } : {}),
       ...(this.env.stayOn ? { stayOn: this.env.stayOn } : {}),
       isDraftNewer: (one) => this.trackers.isDraftNewer(one),
-      isPublished: (one) => (one === path ? activePublished : isPublishedPath(one)),
+      ...(holdPill ? { holdFallbackPill: true } : {}),
+      isPublished: (one) => (one !== path ? isPublishedPath(one) : activeGitHub === "same" || (activeGitHub !== "differs" && activePublished)),
       ...(typeof model.liveDeleteState === "function" ? { liveDeleteState: (one) => model.liveDeleteState(one) } : {}),
       stay,
       joinsByItself: (one) => one === path && activeJoinsByItself,
       ...(this.env.isPaused ? { isPaused: this.env.isPaused } : {}),
       openComments: (one) => this.env.openComments(one),
-      active: path ? { path, status, behind, people: liveCapable ? (view?.state.people ?? null) : null, liveCapable, ...(outdated ? { outdated: true } : {}), ...(saver ? { saver } : {}), ...(activeDirty ? { dirty: true } : {}), ...(activeLeftOutFrom !== undefined ? { leftOutFrom: activeLeftOutFrom } : {}) } : null,
+      active: path ? { path, status, behind, people: liveCapable ? (view?.state.people ?? null) : null, liveCapable, ...(outdated ? { outdated: true } : {}), ...(saver ? { saver } : {}), ...(activeDirty ? { dirty: true } : {}), ...(activeLeftOutFrom !== undefined ? { leftOutFrom: activeLeftOutFrom } : {}), ...(canBringIn(vault?.files.get(path)) ? { bringsIn: true } : {}) } : null,
       showChanges,
       checked: this.checked,
       notice: this.notice,
@@ -870,20 +885,35 @@ export class StatusController {
       reviewers: this.reviewers,
       readOnly,
       accessLost,
+      ...(githubLost ? { githubLost: { reconnect: () => this.openReconnect(reconnectUrl(this.env.serverUrl?.() ?? DEFAULT_SERVER)) } } : {}),
       onAction: (action) => this.act(action),
       onChecked: (ids) => this.remember(ids),
       acting: this.track.current,
       failed: this.track.failed,
     });
     const safeUnits = this.renames.stripSyntheticUnits(value.units, rawState, activeRenames, (one) => Boolean(model.row(one) || model.unchangedRow(one)));
-    const builtValue = safeUnits === value.units ? value : { ...value, units: safeUnits };
+    const builtValue = { ...value, units: safeUnits };
     this.units = builtValue.units;
     this.lastView = view;
     this.built = { key, value: builtValue };
     return builtValue;
   }
 
+  private awaitingFirstLook(): boolean {
+    if (this.firstLookOver || this.env.stayLooked?.() !== false) {
+      this.firstLookOver = true;
+      return false;
+    }
+    if (this.firstLookTimer === null)
+      this.firstLookTimer = this.setTimer(() => {
+        this.firstLookOver = true;
+        this.changed(false);
+      }, FIRST_LOOK_WAIT_MS);
+    return true;
+  }
+
   phase(): ChangesPhase { return this.env.model.state().phase; }
+  notSeen(): boolean { return this.phase() === "offline" && this.env.model.state().notSeen === true; }
   private remember(ids: readonly string[]): void { this.checked = ids; }
 
   private offerOnScreen = false;
@@ -924,6 +954,7 @@ export class StatusController {
       env.dialogs.toast(ACCESS_LOST_WORDS);
       return Promise.resolve();
     }
+    if (action.type === "fold-item" && action.action === "bring-in") return Promise.resolve(env.copyOne?.(action.id)).then(() => undefined);
     const ports = statusPortsOf(env, {
       view: this.lastView,
       units: () => this.units,
@@ -936,6 +967,7 @@ export class StatusController {
         this.changed();
       },
       reviewersAre: () => this.reviewers,
+      listed: () => this.built?.value.model.folds?.find((fold) => fold.id === "not-here")?.items?.map((item) => item.id),
       setReviewers: (next) => {
         this.reviewers = next;
         this.changed(false);

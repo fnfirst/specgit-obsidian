@@ -160,6 +160,7 @@ function operationConflicts(candidate: ConflictQuery, active: ActiveOperation): 
   if (candidate.kind === "connect-live" && active.kind === "disconnect" && !active.modal && active.phase !== "confirming") {
     return false;
   }
+  if (candidate.kind === "copy-in" && active.kind === "bring-in" && active.scope === "note" && !active.modal && active.phase !== "confirming") return false;
   if (candidate.scope === "action" || active.scope === "action") {
     if (candidate.scope !== "action" || active.scope !== "action") return false;
     return entitiesOverlap(candidate.entities, active.entities);

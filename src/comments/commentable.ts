@@ -16,7 +16,11 @@ export function commentableIn(view: EditorView | null, path: string, world: Comm
   return !insideCodeFence(doc.toString(), selection.from);
 }
 
-export async function startCommentOn(hub: CommentsHub, view: EditorView | null, path: string, offered: Span | null = null, lost?: () => void): Promise<void> {
+function inked(words: string, span: Span): Span {
+  return { from: span.from + words.length - words.trimStart().length, to: span.to - (words.length - words.trimEnd().length) };
+}
+
+export async function startCommentOn(hub: CommentsHub, view: EditorView | null, path: string, offered: Span | null = null, lost?: () => void, suggest = false): Promise<void> {
   if (!view) return;
   const { doc } = view.state;
   const current = view.state.selection.main;
@@ -25,9 +29,10 @@ export async function startCommentOn(hub: CommentsHub, view: EditorView | null, 
     lost?.();
     return;
   }
-  const last = doc.lineAt(selection.to);
-  const lineEnd = last.from === selection.to ? Math.max(doc.lineAt(selection.from).number, last.number - 1) : last.number;
-  const started = await hub.startComment(path, { quote: doc.sliceString(selection.from, selection.to), from: selection.from, to: selection.to, lineStart: doc.lineAt(selection.from).number, lineEnd });
+  const { from, to } = suggest ? inked(doc.sliceString(selection.from, selection.to), selection) : selection;
+  const last = doc.lineAt(to);
+  const lineEnd = last.from === to ? Math.max(doc.lineAt(from).number, last.number - 1) : last.number;
+  const started = await hub.startComment(path, { quote: doc.sliceString(from, to), from, to, lineStart: doc.lineAt(from).number, lineEnd, ...(suggest ? { suggest } : {}) });
   const now = view.state.selection.main;
   if (started && now.from === selection.from && now.to === selection.to) view.dispatch({ selection: { anchor: selection.to } });
 }

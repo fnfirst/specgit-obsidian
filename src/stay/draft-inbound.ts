@@ -10,6 +10,7 @@ import { runConcurrent } from "./draft-batch";
 import { acceptReadDraft, canHoldCreateCollision, draftFailureTag, failCreateOrWait, hasBatchedDrafts, pruneFailedCreates, readBatchedDraftTexts, scanDraftHydration } from "./draft-create-fails";
 import { applyAwaitingRecords, type AwaitingRecord, checkDraftEnded, collectBranchPaths, draftLeftAlone, handleRemovedOnBranchCheck, isOpenOnGitHub, isRebasedDraftToMain, notifyChoiceWithDedupe, pruneDraftPassMaps, pruneStaleDraftKeys, resolvePausedRenameConflict, runDraftCreate, runDraftEnd, runDraftMergeOrClassify, runDraftTake, runSettleDraftNow, type SeenDraftEntry, syncDraftAttachments, trySettleRebasedDraft } from "./draft-hydrate";
 import { TeammateOffers } from "./draft-offers";
+import { DraftStarts } from "./draft-start";
 import { captureRetiredInboundSource, DraftRenames, isFreshDraftAtRetired, isRenameSourceOfOtherDraft, RENAME_HOLD_MS, type RetiredInboundSource } from "./draft-renames";
 import type { End } from "./ends";
 import { caseCollisionWords, StayHolds, vaultCaseIndex } from "./holds";
@@ -17,7 +18,7 @@ import { FIRST_WAIT_MS, MAX_WAIT_MS, NOTE_PHASE_POLICY, prefetchBranchDrafts, RE
 import type { StayNoticeDedupe } from "./notice-dedupe";
 import { admitDraftReads, backfillAgreed, collectDraftEnds, computeBusyBeforeDraftRun, endedMemoOf, excludeRenameLooked, fallbackHeardDraft, fileFactsOf, finalizeDraftBusy, isFreshLocalUntitled, isSkippableDraftMerge, matchesDraftBlobOnDisk, prioritizeDraftPaths, readDraftMergeBase, resolveDraftMergeBase, RETRY_WAITS_MS, retryWaitFor, snapshotDraftBusy, stepBackoff, writeDraftText, yieldQuiet } from "./outbound-pass";
 import type { StayState } from "./state";
-import type { StayPorts } from "./types";
+import type { Agreement, StayPorts } from "./types";
 import { BackoffWaits, WakeClock } from "./wait";
 import { CHOICE_WORDS, changedInBothWords, DRAFT_SAID } from "./words";
 
@@ -88,6 +89,7 @@ export class DraftInbound {
   private readonly cleanMerges = new Map<string, string>();
   private readonly noticed = new Set<string>();
   private readonly offers: TeammateOffers;
+  private readonly starts: DraftStarts;
   private readonly attachmentsFor = new Map<string, { blob: string; replaced: boolean }>();
   private readonly attachmentWaits = new Map<string, { strikes: number; until: number }>();
   private readonly baseWaits = new Map<string, { strikes: number; until: number }>();
@@ -123,13 +125,13 @@ export class DraftInbound {
   private readonly deciding = new Set<string>();
   private queue: Promise<void> = Promise.resolve();
   private readonly abort = new AbortController();
-
   readonly renames: DraftRenames;
   private readonly deletes: DraftDeletes;
 
   constructor(private readonly ctx: DraftContext) {
     this.endedMemo = endedMemoOf(ctx.state);
     this.holds = ctx.holds ?? new StayHolds(ctx.state, ctx.activity, ctx.ports);
+    this.starts = new DraftStarts(ctx.ports);
     this.offers = new TeammateOffers({ ports: ctx.ports, state: ctx.state, settleNow: (path) => this.settleNow(path) });
     const delayFor = (strikes: number): number => Math.min(MAX_WAIT_MS, FIRST_WAIT_MS * 2 ** strikes);
     this.waiting = new BackoffWaits(() => this.ctx.ports.now(), delayFor);
@@ -207,7 +209,7 @@ export class DraftInbound {
     const index = looked ? this.caseIndexFor(looked) : this.caseIndex;
     return scanDraftHydration({ looked, ports: this.ctx.ports, isRetired: (p, d) => this.isRetired(p) || this.isLocallyRetiredFor(p, d) || this.renames.movedAway(p), isDeletedLocally: (p) => this.isDeletedLocally(p), isLiveDeleted: (p) => this.ctx.isLiveDeleted?.(p) === true, isDeletedHere: (p) => this.deletedHere.has(p), isCaseHeld: (p) => this.holds.isCaseHeld(p), hasCaseCollision: (p) => index.collision(p) !== null, isPausedRename: (p, d) => this.holds.isPausedRenameTarget(p) || this.renames.isConflictBlocked(looked!, p, d), isHeldDeleted: (p) => this.ctx.state.data.heldWhy?.[p] === "reopenedAfterDelete" || this.ctx.state.data.heldWhy?.[p] === "deleted", isFailedCreate: (p, d) => this.failedCreates.get(p) === draftFailureTag(d), policyFor: (p, d) => this.policyFor(p, d), failedKeys: this.failedCreates.keys() });
   }
-  hydratingPaths(looked: Looked | null): Set<string> { return this.scanHydration(looked).pending; }
+  hydratingPaths(looked: Looked | null): Set<string> { return this.scanHydration(looked).pending; } deferredPaths(paths: ReadonlySet<string>): Set<string> { return new Set([...paths].filter((path) => this.waiting.deferred(path))); }
   skippedHydratingPaths(looked: Looked | null): Set<string> { return this.scanHydration(looked).skipped; }
   evictRetiredOnHeard(path: string, sha?: string): boolean {
     const retired = this.retiredInboundSources.get(path);
@@ -591,7 +593,7 @@ export class DraftInbound {
   }
   private needsEndedReconcile(looked: Looked, path: string, facts = this.facts(looked, path)): boolean { return this.endedMemo.has(path) && facts.present && !isClean(facts); }
 
-  private agreeDraft(path: string, entry: Pick<CacheEntry, "sent" | "base"> | undefined, agreement: { sent: string; to: string | null; agreed?: string }): void {
+  private agreeDraft(path: string, entry: Pick<CacheEntry, "sent" | "base"> | undefined, agreement: Agreement): void {
     this.progressed = true;
     this.cleanMerges.delete(path);
     this.ctx.clearRebasedSent?.(path, agreement.sent);
@@ -672,6 +674,9 @@ export class DraftInbound {
       (await this.leftAlone(looked, path, { allowLive: true })) === null
     ) {
       const to = draftKey(draft);
+      const rebase = await this.starts.baseFor({ path, doc, draft, entry: same, samePublished: looked.repo.get(path) === draft.blob });
+      if (!this.ctx.current()) return false;
+      rebase();
       this.agreeDraft(path, same, { sent: draft.blob, to, agreed: same.sha });
       Object.assign(same, { sent: draft.blob, agreed: same.sha, ...(to === null ? {} : { sentTo: to }) });
       if (this.holds.isEditHeld(path, same.sha)) {
@@ -945,7 +950,7 @@ export class DraftInbound {
   }
 
   private take(path: string, doc: DocumentRef, looked: Looked, draft: Draft, knownMine?: string): Promise<boolean> {
-    return runDraftTake({ path, doc, looked, draft, ...(knownMine !== undefined ? { knownMine } : {}), ports: this.ctx.ports, readDraft: (p, d, dr) => this.readDraft(p, d, dr), writeText: (p, m, t) => this.writeText(p, m, t), agreeDraft: (p, e, a) => this.agreeDraft(p, e, a), settled: (p) => this.settled(p), clearConflict: (p) => this.clearConflict(p), ...(this.ctx.onResolved ? { onResolved: (p: string) => this.ctx.onResolved!(p) } : {}), attachments: (p, d, dr, r, k) => this.attachments(p, d, dr, r, k) });
+    return runDraftTake({ path, doc, looked, draft, ...(knownMine !== undefined ? { knownMine } : {}), ports: this.ctx.ports, readDraft: (p, d, dr) => this.readDraft(p, d, dr), writeText: (p, m, t) => this.writeText(p, m, t), baseFor: (taken) => this.starts.baseFor(taken), agreeDraft: (p, e, a) => this.agreeDraft(p, e, a), settled: (p) => this.settled(p), clearConflict: (p) => this.clearConflict(p), ...(this.ctx.onResolved ? { onResolved: (p: string) => this.ctx.onResolved!(p) } : {}), attachments: (p, d, dr, r, k) => this.attachments(p, d, dr, r, k) });
   }
 
   private create(path: string, doc: DocumentRef, looked: Looked, draft: Draft): Promise<boolean> {
@@ -987,7 +992,7 @@ export class DraftInbound {
     this.deciding.add(path);
     this.queue = this.queue.then(async () => {
       try {
-        await runSettleDraftNow({ path, doc, draft, looked, ports: this.ctx.ports, signal: this.abort.signal, isCurrent: () => this.ctx.current(), isRemoteRoom: (p, sha) => this.isRemoteRoom(p, sha), endOwn: (p, d, l) => this.end(p, d, l, "end-own", false, true), readBase: (p, d, e, dr) => this.readBase(p, d, e, dr), writeText: (p, m, t) => this.writeText(p, m, t, { confirmed: true, notifyOnFail: true }), agreeDraft: (p, e, a) => this.agreeDraft(p, e, a), clearConflict: (p) => this.clearConflict(p), ...(this.ctx.onResolved ? { onResolved: (p: string) => this.ctx.onResolved!(p) } : {}) });
+        await runSettleDraftNow({ path, doc, draft, looked, ports: this.ctx.ports, signal: this.abort.signal, isCurrent: () => this.ctx.current(), isRemoteRoom: (p, sha) => this.isRemoteRoom(p, sha), endOwn: (p, d, l) => this.end(p, d, l, "end-own", false, true), readBase: (p, d, e, dr) => this.readBase(p, d, e, dr), writeText: (p, m, t) => this.writeText(p, m, t, { confirmed: true, notifyOnFail: true }), baseFor: (taken) => this.starts.baseFor(taken), agreeDraft: (p, e, a) => this.agreeDraft(p, e, a), clearConflict: (p) => this.clearConflict(p), ...(this.ctx.onResolved ? { onResolved: (p: string) => this.ctx.onResolved!(p) } : {}) });
       } finally { this.deciding.delete(path); }
     });
     return this.queue;

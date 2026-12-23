@@ -12,9 +12,9 @@ export interface OnboardActions {
 }
 
 function Onboarding({ state, actions }: { state: OnboardState; actions: OnboardActions }) {
-  const [open, setOpen] = useTipOpen();
-  const touch = useTipTouch(setOpen);
   const button = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useTipOpen(button);
+  const touch = useTipTouch(setOpen);
   if (state.kind === "stopped") {
     return (
       <>

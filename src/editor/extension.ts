@@ -3,9 +3,12 @@ import { EditorView, keymap, ViewPlugin } from "@codemirror/view";
 import { Platform } from "obsidian";
 import { markedRanges, marksChanged } from "../comments/marks";
 import { renderedLayer } from "../cursors/rendered";
+import { roomChangesReachProperties } from "./hidden-properties";
 import { NoteEditor } from "./note-editor";
 import { NoteNotices } from "./note-notices";
+import { linkField } from "./link-lost";
 import { deletedField, openStatusFacet, pausedOfflineField, phaseBadge, phaseField, readerField } from "./phase";
+import { readingView } from "./reading-view";
 import { NoteRegistry } from "./registry";
 import type { EditorServices } from "./services";
 import type { RoomUndo } from "./undo";
@@ -24,8 +27,11 @@ export function liveEditor(services: EditorServices): Extension {
     readerField,
     deletedField,
     pausedOfflineField,
+    linkField,
     openStatusFacet.of(services.openStatus ? () => services.openStatus?.() : undefined),
     phaseField,
+    roomChangesReachProperties,
+    readingView,
     Platform.isMobile ? phaseBadge : [],
     Prec.highest([
       keymap.of([

@@ -3,16 +3,18 @@ import { baseBelongsToRepo } from "../disk/bases";
 import { Budget, diffTokens, withoutFinalBreaks } from "../disk/diff";
 import { toLf } from "../disk/line-endings";
 import { reconcile, roomIsUnwritten } from "../disk/reconcile";
+import { isPublishedCopy, rememberPublished } from "./published-copies";
 import type { Region } from "../disk/regions";
 import { type DocumentRef, docKey, noteName } from "../mapping";
 import { GIT_COPY_PATIENCE_MS, SENT_BASE_PATIENCE_MS, withDeadline } from "../patience";
 import { holdsLineage, roomBaseSha } from "../room/lineage";
 import type { Room } from "../room/room";
-import { reconcileRemoteBranch, type RemoteBranchState } from "./resume-branch";
+import { reconcileRemoteBranch, remoteBesideRoom, type RemoteBranchState } from "./resume-branch";
 import type { EditorServices, ReviewSide } from "./services";
 import { STATUS_CARD } from "../shared/review-flow";
 
 const MERGE_MS = 400;
+const REREADS_MOST = 3;
 
 export const MAX_NOTE_BYTES = 1024 * 1024;
 
@@ -81,7 +83,7 @@ export type Outcome =
   | { kind: "apart"; why: string }
   | { kind: "retire" }
   | { kind: "behind" }
-  | { kind: "review"; regions: Region[]; fromBase: boolean; snapshot: Snapshot; base: string | null; other?: ReviewSide }
+  | { kind: "review"; regions: Region[]; fromBase: boolean; snapshot: Snapshot; base: string | null; other?: ReviewSide; withLive?: true }
   | { kind: "bind"; text: string; notice: string | null; kept: boolean; base: string | null; git?: string | null; remoteSynced?: boolean; fromRemote?: boolean };
 
 const WAIT: Outcome = { kind: "wait" };
@@ -107,6 +109,7 @@ export class Join {
   private joiningFrom: string | null = null;
   private checkRemote = false;
   private remote: RemoteBranchState | null | undefined = undefined;
+  private rereads = 0;
   private remoteAbort: AbortController | null = null;
   private resolved: { text: string; base: string | null } | null = null;
 
@@ -145,6 +148,7 @@ export class Join {
 
   private cancelRemote(): void {
     this.remote = undefined;
+    this.rereads = 0;
     this.remoteAbort?.abort();
     this.remoteAbort = null;
   }
@@ -198,6 +202,7 @@ export class Join {
   }
 
   bound(): void {
+    rememberPublished(this.host.path(), null);
     this.apart = null;
     this.either = null;
     this.letOutWith = null;
@@ -278,8 +283,11 @@ export class Join {
           : withoutFinalBreaks(editor) === withoutFinalBreaks(apart.base) || roomDroppedBase(apart.base, roomText, new Budget(MERGE_MS));
       if (rejectRestartBase) safeApart = { base: null, startedOver: true, fromGit: false };
     }
+    const hasSent = this.sent !== null && this.sent !== undefined;
     if (joiningMatchedRoom) {
       safeApart = { base: roomText, startedOver: false, fromGit: false };
+    } else if (safeApart.base === null && !safeApart.startedOver && !hasSent && differs && this.services.unchangedCopy?.(this.host.path(), editor) === true) {
+      safeApart = { base: editor, startedOver: false, fromGit: true };
     } else if (
       safeApart.base === null &&
       (this.sent === null || this.sent === undefined) &&
@@ -294,7 +302,6 @@ export class Join {
       }
       if (this.git === null) safeApart = { base: roomText, startedOver: false, fromGit: false };
     }
-    const hasSent = this.sent !== null && this.sent !== undefined;
     const sentDiffersFromRoom = hasSent && withoutFinalBreaks(this.sent!) !== withoutFinalBreaks(roomText);
     const staleRoomAgainstSent =
       sentDiffersFromRoom &&
@@ -338,7 +345,18 @@ export class Join {
           const roomBaseBehindRemote = roomMatchesBase && this.remote.fileSha !== null && baseSha !== this.remote.fileSha;
           const shouldReconcileRemote =
             this.checkRemote || room.bridgeBehind || staleRoomAgainstSent || this.remote.saverBehind || this.remote.rewritten || roomBaseBehindRemote;
-          if (shouldReconcileRemote) {
+          const beside =
+            !shouldReconcileRemote || staleRoomAgainstSent || room.bridgeBehind
+              ? this.remote
+              : remoteBesideRoom({ roomText, base: effective.base, remote: this.remote, roomBaseSha: baseSha, roomSaved: roomMatchesBase });
+          if (beside === "read again" && baseSha !== null && this.rereads < REREADS_MOST) {
+            this.rereads++;
+            this.remote = undefined;
+            void this.askRemote(baseSha);
+            return WAIT;
+          }
+          const remote = beside === "read again" ? null : beside;
+          if (shouldReconcileRemote && remote !== null) {
             const remoteBase = staleRoomAgainstSent && hasSent ? this.sent! : effective.base;
             const locallyEdited =
               remoteBase !== null
@@ -348,7 +366,7 @@ export class Join {
               editor,
               roomText,
               base: remoteBase,
-              remote: room.bridgeBehind ? { ...this.remote, saverBehind: true } : this.remote,
+              remote: room.bridgeBehind ? { ...remote, saverBehind: true } : remote,
               locallyEdited,
               readOnly: room.readOnly,
             });
@@ -365,6 +383,7 @@ export class Join {
                   snapshot: remoteOutcome.snapshot,
                   base: remoteOutcome.base,
                   other: remoteOutcome.other,
+                  ...(remoteOutcome.withLive ? { withLive: true } : {}),
                 };
               case "merged":
                 return {
@@ -412,9 +431,10 @@ export class Join {
         return { kind: "review", regions: joined.regions, fromBase: joined.fromBase, snapshot: { mine: editor, theirs: roomText }, base: joined.fromBase ? effective.base : null };
       case "text": {
         const sameBody = withoutFinalBreaks(editor) === withoutFinalBreaks(roomText);
-        const finalText = !room.readOnly && editor !== "" && sameBody ? editor : joined.text;
+        const takesBreaks = sameBody && isPublishedCopy(this.host.path(), editor);
+        const finalText = takesBreaks ? roomText : !room.readOnly && editor !== "" && sameBody ? editor : joined.text;
         const base =
-          effective.base ??
+          (takesBreaks ? roomText : effective.base) ??
           (sameBody
             ? finalText
             : !roomIsUnwritten(roomText, editor) && this.git != null && withoutFinalBreaks(editor) === withoutFinalBreaks(this.git)
@@ -450,7 +470,7 @@ export class Join {
     });
   }
 
-  private askRemote(): Promise<void> {
+  private askRemote(savedSha?: string): Promise<void> {
     const ref = this.host.ref();
     return this.settle(async () => {
       if (!ref || !this.services.remoteBranchState) {
@@ -461,7 +481,7 @@ export class Join {
       this.remoteAbort?.abort();
       this.remoteAbort = abort;
       try {
-        const state = await withDeadline((signal) => this.services.remoteBranchState!(this.host.path(), ref, signal), GIT_COPY_PATIENCE_MS, null, abort.signal);
+        const state = await withDeadline((signal) => this.services.remoteBranchState!(this.host.path(), ref, signal, savedSha), GIT_COPY_PATIENCE_MS, null, abort.signal);
         if (!abort.signal.aborted && !this.host.destroyed() && this.host.ref() === ref) this.remote = state;
       } catch {
         if (!abort.signal.aborted && !this.host.destroyed() && this.host.ref() === ref) this.remote = null;

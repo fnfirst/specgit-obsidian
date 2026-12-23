@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import { STATUS_LABELS, type StatusPillState } from "../review-flow";
 import { CloseIcon } from "./icons";
 import { positionCard } from "./place-card";
+import { useSay } from "./say";
 
 const HOVER_MS = 500;
 const ARRIVE_HOLD_MS = 300;
@@ -17,6 +18,7 @@ export interface TipContent {
   picture?: TipPicture;
   lit?: StatusPillState | null;
   name: string;
+  ownName?: true;
   line: string;
   reason?: string;
   link?: { label: string; href: string; sameTab?: boolean; onClick?: () => void };
@@ -461,12 +463,14 @@ export function TipCard({
   }, [tip, root]);
   const linkHref = tip.content.link ? safeTipHref(tip.content.link.href) : null;
   const interactive = linkHref !== null;
+  const say = useSay();
+  const name = tip.content.ownName ? tip.content.name : say(tip.content.name);
   return (
     <div
       ref={card}
       id={id}
       role={interactive ? "dialog" : "tooltip"}
-      aria-label={interactive ? tip.content.name : undefined}
+      aria-label={interactive ? name : undefined}
       className={interactive ? "sp-tip sp-tip-interactive" : "sp-tip"}
       data-sp-tip={tip.key}
       style={{ left: 0, top: 0, width: CARD_WIDTH }}
@@ -474,14 +478,14 @@ export function TipCard({
       onPointerLeave={interactive ? onPointerLeave : undefined}
     >
       {interactive && onClose ? (
-        <button type="button" className="sp-icon-button sp-tip-close" aria-label={STATUS_LABELS.close} onClick={onClose}>
+        <button type="button" className="sp-icon-button sp-tip-close" aria-label={say(STATUS_LABELS.close)} onClick={onClose}>
           <CloseIcon />
         </button>
       ) : null}
       {tip.content.picture ? <Picture content={tip.content} /> : null}
-      <div className="sp-tip-name">{tip.content.name}</div>
-      <p className="sp-tip-line">{tip.content.line}</p>
-      {tip.content.reason ? <p className="sp-tip-reason">{tip.content.reason}</p> : null}
+      <div className="sp-tip-name">{name}</div>
+      <p className="sp-tip-line">{say(tip.content.line)}</p>
+      {tip.content.reason ? <p className="sp-tip-reason">{say(tip.content.reason)}</p> : null}
       {tip.content.link && linkHref !== null ? (
         <a
           className="sp-tip-link"
@@ -499,7 +503,7 @@ export function TipCard({
               : undefined
           }
         >
-          {tip.content.link.label}
+          {say(tip.content.link.label)}
         </a>
       ) : null}
     </div>

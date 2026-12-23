@@ -1,7 +1,7 @@
 import type { BlobsAnswer, AttachmentFile, MainFile } from "../auth/git-copy";
 import type { CommitScope, StreamCreateResult } from "../disk/vault-binary";
 import { type DocumentRef, isHiddenPath, noteName } from "../mapping";
-import { MAX_ATTACHMENT_BYTES, type PauseCause, slowedBy } from "../shared/review-flow";
+import { MAX_ATTACHMENT_BYTES, nameProblemLine, newPathProblem, type PauseCause, slowedBy } from "../shared/review-flow";
 import { gitBlobSha, gitBlobShaOfText, type HashAlgorithm, hashAlgorithmOfOid, readStreamBounded } from "./blob-sha";
 import { attachmentTarget, fileAttachmentLinks } from "./attachment-links";
 import { type LeftOut, leftOutKinds, leftOutTotal } from "./left-out";
@@ -26,6 +26,7 @@ export interface CopyInPorts {
   gitBlobs?(repo: string, commit: string, files: ReadonlyArray<{ sha: string; path: string }>): Promise<BlobsAnswer>;
   gitAttachment?(repo: string, at: string | null, path: string): Promise<AttachmentFile>;
   create(path: string, text: string): Promise<"created" | "exists" | "failed">;
+  folderAt?(path: string): boolean;
   agreed?(repoPath: string, sha: string): void;
   createBinary?(path: string, bytes: ArrayBuffer): Promise<"created" | "exists" | "failed">;
   createBinaryStream?(path: string, stream: ReadableStream<Uint8Array>, size?: number, commit?: CommitScope): Promise<StreamCreateResult>;
@@ -51,6 +52,9 @@ export interface CopyInResult {
   left: number;
   unreadable: string[];
   skipped: string[];
+  refused?: string[];
+  folders?: string[];
+  unreached?: string[];
   leftOut: LeftOut;
   stopped: "slow" | "unreadable" | "unloaded" | null;
   slowBy?: PauseCause;
@@ -86,6 +90,9 @@ export async function copyIn(ports: CopyInPorts, files: readonly CopyInFile[], s
   };
   let sliceStart = ports.clock();
   const shown: Array<{ note: string; links: string[] }> = [];
+  const settled = new Set<CopyInFile>();
+  const refused: string[] = [];
+  const folders: string[] = [];
   const wantAttachments = (options.attachments?.size ?? 0) > 0 && ports.gitAttachment !== undefined && (ports.createBinary !== undefined || ports.createBinaryStream !== undefined);
   const tell = (final = false): void => {
     if (!final && ports.clock() - told < PROGRESS_EVERY_MS) return;
@@ -115,10 +122,14 @@ export async function copyIn(ports: CopyInPorts, files: readonly CopyInFile[], s
     if (main.kind === "unreadable") {
       there.delete(key);
       if (main.outage) result.stopped = "unreadable";
-      else result.unreadable.push(file.path);
+      else {
+        result.unreadable.push(file.path);
+        settled.add(file);
+      }
       return "skip";
     }
     if (main.kind === "absent") {
+      settled.add(file);
       there.delete(key);
       result.gone++;
       return "done";
@@ -132,6 +143,7 @@ export async function copyIn(ports: CopyInPorts, files: readonly CopyInFile[], s
       return "unloaded";
     }
     const made = await ports.during([file.path], () => ports.create(file.path, main.text), (result) => (result === "created" ? { [file.path]: gitBlobShaOfText(main.text, hashAlgorithmOfOid(main.sha)) } : null));
+    settled.add(file);
     if (made === "created") {
       result.created++;
       ports.recordBase?.(file, main.text, main.sha);
@@ -141,8 +153,10 @@ export async function copyIn(ports: CopyInPorts, files: readonly CopyInFile[], s
       }
     } else {
       ports.notWritten(file.path);
-      if (made === "exists") result.existed++;
+      const folder = made === "exists" && ports.folderAt?.(file.path) === true;
+      if (made === "exists" && !folder) result.existed++;
       else {
+        (folder ? folders : refused).push(file.path);
         there.delete(key);
         return "skip";
       }
@@ -153,9 +167,11 @@ export async function copyIn(ports: CopyInPorts, files: readonly CopyInFile[], s
   for (const file of files) {
     if (isHiddenPath(file.path)) {
       done++;
+      settled.add(file);
     } else if (there.has(file.path.toLowerCase())) {
       result.existed++;
       done++;
+      settled.add(file);
     } else pending.push(file);
   }
   tell();
@@ -183,6 +199,7 @@ export async function copyIn(ports: CopyInPorts, files: readonly CopyInFile[], s
           if (there.has(key)) {
             result.existed++;
             done++;
+            settled.add(file);
           } else {
             there.add(key);
             taken.push({ file, key });
@@ -234,6 +251,7 @@ export async function copyIn(ports: CopyInPorts, files: readonly CopyInFile[], s
       if (there.has(key)) {
         result.existed++;
         done++;
+        settled.add(file);
       } else {
         there.add(key);
         const landed = await land(file, key, await ports.gitFile(file.doc, commit));
@@ -288,6 +306,9 @@ export async function copyIn(ports: CopyInPorts, files: readonly CopyInFile[], s
   checkpoint(true);
   result.leftOut = leftOutKinds((options.others ?? []).filter((path) => !copiedAttachments.has(path)));
   result.left = files.length - result.created - result.existed - result.gone - files.filter((file) => isHiddenPath(file.path)).length;
+  result.refused = refused;
+  result.folders = folders;
+  result.unreached = files.filter((file) => !settled.has(file)).map((file) => file.path);
   tell(true);
   return result;
 }
@@ -335,22 +356,36 @@ async function landCopiedAttachment(ports: CopyInPorts, path: string, read: Atta
   return finish(await ports.createBinaryStream!(path, stream, bytes.byteLength, commit));
 }
 
-const named = (paths: readonly string[]): string => {
-  const names = paths.slice(0, 3).map(noteName);
+const fileName = (path: string): string => path.slice(path.lastIndexOf("/") + 1);
+
+const named = (paths: readonly string[], nameOf: (path: string) => string = noteName): string => {
+  const names = paths.slice(0, 3).map(nameOf);
   return paths.length > 3 ? `${names.join(", ")} and ${paths.length - 3} more` : names.join(", ");
+};
+
+const refusedWords = (path: string): string => {
+  const problem = newPathProblem(path);
+  return `${noteName(path)} wasn't copied. ${problem ? nameProblemLine(problem) : "This computer couldn't make the file."}`;
 };
 
 export function copiedWords(result: CopyInResult): string {
   const notes = (count: number): string => (count === 1 ? "1 note" : `${count} notes`);
   const parts: string[] = [];
+  const refused = result.refused ?? [];
+  const folders = result.folders ?? [];
   if (result.created > 0) parts.push(`Copied ${notes(result.created)}${result.attachments > 0 ? ` and ${result.attachments === 1 ? "1 file" : `${result.attachments} files`}` : ""} into your vault.`);
   else if (result.left === 0 && result.skipped.length === 0) parts.push("Nothing needed copying.");
   if (result.unreadable.length > 0) parts.push(`${named(result.unreadable)} couldn't be read, so ${result.unreadable.length === 1 ? "it was" : "they were"} left out.`);
   if (result.skipped.length > 0) parts.push(`${named(result.skipped)} ${result.skipped.length === 1 ? "was" : "were"} left out: another note has the same name in different capitals.`);
-  const unreached = result.left - result.unreadable.length;
+  if (folders.length > 0) parts.push(folders.length === 1 ? `There's already a folder named ${fileName(folders[0]!)} here.` : `There are already folders named ${named(folders, fileName)} here.`);
+  if (refused.length === 1) parts.push(refusedWords(refused[0]!));
+  else if (refused.length > 1) parts.push(`${named(refused)} weren't copied because this computer refused their names.`);
+  const unreached = result.left - result.unreadable.length - refused.length - folders.length;
   if (unreached > 0 && result.stopped !== null) {
-    const why = result.stopped === "slow" ? slowedBy(result.slowBy ?? "github") : result.stopped === "unloaded" ? "copying was stopped" : "specgit couldn't read them just now";
-    parts.push(`${notes(unreached)} ${unreached === 1 ? "wasn't" : "weren't"} copied because ${why}. The Status tab offers them again.`);
+    const why = result.stopped === "slow" ? slowedBy(result.slowBy ?? "github") : result.stopped === "unloaded" ? "copying was stopped" : null;
+    const one = unreached === 1 ? result.unreached?.[0] : undefined;
+    if (one !== undefined) parts.push(why === null ? `Couldn't read ${noteName(one)} just now. Try again.` : `${noteName(one)} wasn't copied because ${why}.`);
+    else parts.push(`${notes(unreached)} ${unreached === 1 ? "wasn't" : "weren't"} copied because ${why ?? "specgit couldn't read them just now"}. The Status tab offers them again.`);
   }
   if (leftOutTotal(result.leftOut) > 0) parts.push(leftOutWords(result.leftOut));
   return parts.join(" ");

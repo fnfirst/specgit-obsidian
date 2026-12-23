@@ -3,9 +3,11 @@ import { gitBlobShaOfText } from "../changes/blob-sha";
 import type { CacheEntry } from "../changes/cache";
 import type { Looked } from "../changes/model";
 import { stripBom } from "../disk/line-endings";
+import { mayTrash } from "../disk/trash-guard";
 import type { DocumentRef } from "../mapping";
 import type { NotePhase } from "../status";
 import type { Activity } from "./activity";
+import type { StayPorts } from "./types";
 
 export interface NotePhasePolicy {
   readonly hasLiveRoom: boolean;
@@ -33,6 +35,9 @@ export const holdsOpenDeletedNote = (ports: { statusOf?(path: string): { phase: 
   const status = ports.statusOf?.(path);
   return status?.phase === "locked" && status.why === "deleted";
 };
+
+export const leftToOpenEditor = async (ports: Pick<StayPorts, "markOpenDeleted" | "vault">, path: string, sha: string): Promise<boolean> =>
+  ports.markOpenDeleted !== undefined && mayTrash(await ports.vault.read(path), sha, () => false) && !(await ports.vault.hasUnsavedText(path)) && ports.markOpenDeleted(path);
 
 export const READS_PER_PASS = 40;
 export const BRANCH_READ_CONCURRENCY = 5;
@@ -66,10 +71,7 @@ export async function prefetchBranchDrafts(
 export const trashedWords = (names: readonly string[], options?: { permanent?: boolean; source?: "github" | "specgit" }): string => {
   const one = names.length === 1;
   const target = one ? names[0]! : `${names.length} notes`;
-  const where = options?.source === "specgit" ? "specgit.com" : "GitHub";
-  if (options?.permanent === true && options?.source === "specgit") {
-    return `Permanently deleted ${target} (deleted on specgit.com).`;
-  }
+  const where = options?.source === "specgit" ? "GitHub or specgit.com" : "GitHub";
   const action = options?.permanent === true ? `Permanently deleted ${target}.` : `Moved ${target} to the trash.`;
   return `${action} ${one ? "It was" : "They were"} deleted on ${where}.`;
 };

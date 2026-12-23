@@ -1,4 +1,7 @@
 import type { Plugin } from "obsidian";
+import { watchNewerInBases } from "../bases/newer";
+import type { NewerSource } from "../bases/newer-count";
+import { registerBaseViews } from "../bases/views";
 import type { Dialogs } from "../changes/flow-deps";
 import type { SpecgitAccount } from "../account";
 import type { Board } from "../board";
@@ -13,10 +16,13 @@ import type { CopyInProgressState } from "../pick/flow";
 import { showChanges } from "../review/modals";
 import { type OperationLedger, type PollSignals, STATUS_CARD } from "../shared/review-flow";
 import type { NotePhase, StatusBoard } from "../status";
+import { registerSpecgitBasesView } from "../bases/review-view";
+import { registerSpecgitCli } from "../cli/setup";
 import { addNoteCommands } from "./commands";
 import type { Connections } from "./connections";
 import { NoteFlows } from "./flow";
 import { pressedControl } from "./press";
+import { registerPropertyMenu } from "./property-menu";
 
 export interface ConnectDeps {
   placeOf: (path: string) => Place;
@@ -42,6 +48,7 @@ export interface ConnectDeps {
   hasUnsentEdits: (path: string) => boolean;
   accessLost: () => boolean;
   comments: PanelComments;
+  model?: NewerSource;
   disconnected?: () => void;
   applyPendingOfflineRename?: (path: string) => Promise<string | null>;
   tryNow?: () => void;
@@ -52,10 +59,21 @@ export interface ConnectDeps {
   operations?: OperationLedger;
 }
 
-export async function ensureOpen(plugin: Plugin, path: string): Promise<void> {
+const LEAF_TYPES = ["markdown", "canvas", "bases"] as const;
+
+export async function ensureOpen(plugin: Plugin, path: string, options?: { focus?: boolean }): Promise<void> {
   const { workspace, vault } = plugin.app;
-  const shows = workspace.getLeavesOfType("markdown").find((leaf) => leaf.getViewState().state?.file === path);
-  if (shows) return shows.loadIfDeferred();
+  const shows = LEAF_TYPES.flatMap((type) => workspace.getLeavesOfType(type)).find(
+    (leaf) => leaf.getViewState().state?.file === path,
+  );
+  if (shows) {
+    await shows.loadIfDeferred();
+    if (options?.focus) {
+      if (typeof workspace.revealLeaf === "function") await workspace.revealLeaf(shows);
+      workspace.setActiveLeaf?.(shows, { focus: true });
+    }
+    return;
+  }
   const file = vault.getFileByPath(path);
   if (file) await workspace.getLeaf("tab").openFile(file);
 }
@@ -159,6 +177,57 @@ export function setUpConnect(plugin: Plugin, deps: ConnectDeps): PanelHandle {
   );
   panelModel = panel.model;
   plugin.register(deps.account.onChange(() => panel.model.update()));
-  addNoteCommands(plugin, { openNote: noteOpen, placeOf: deps.placeOf, status: deps.status, flows, stayConnected: deps.stayConnected });
+  registerBaseViews(plugin, { openInSpecgit: (path) => void flows.openInSpecgit(path) });
+  if (deps.model) watchNewerInBases(plugin, deps.model, () => panel.reveal("status"));
+  addNoteCommands(plugin, {
+    openNote: noteOpen,
+    placeOf: deps.placeOf,
+    status: deps.status,
+    flows,
+    stayConnected: deps.stayConnected,
+    signedIn: deps.signedIn,
+    openComments: (path) => void ensureOpen(plugin, path, { focus: true }).then(() => panel.reveal("comments")),
+  });
+  const changesModel = deps.comments.tabs?.model;
+  registerSpecgitCli(plugin, {
+    openNote: noteOpen,
+    placeOf: deps.placeOf,
+    server: deps.server,
+    repo: deps.repo,
+    folder: deps.folder,
+    signedIn: deps.signedIn,
+    stayConnected: deps.stayConnected,
+    status: deps.status,
+    flows,
+    ...(changesModel ? { model: changesModel } : {}),
+  });
+  registerSpecgitBasesView(plugin, {
+    repo: deps.repo,
+    signedIn: deps.signedIn,
+    statusReady: () => deps.signedIn() && changesModel?.state().phase === "ready",
+    placeOf: deps.placeOf,
+    phaseOf: (path) => deps.status.phaseOf(path),
+    rowFor: (path) => changesModel?.row(path) ?? changesModel?.unchangedRow?.(path),
+    subscribe: (listener) => {
+      const stopStatus = deps.status.subscribe(listener);
+      const stopModel = changesModel?.subscribe(listener);
+      const stopAccount = deps.account.onChange(listener);
+      return () => {
+        stopStatus();
+        stopModel?.();
+        stopAccount();
+      };
+    },
+    openInSpecgit: (path) => flows.openInSpecgit(path),
+    openStatus: () => panel.reveal("status"),
+  });
+  registerPropertyMenu(plugin, {
+    openNote: noteOpen,
+    placeOf: deps.placeOf,
+    openInSpecgit: (path) => flows.openInSpecgit(path),
+    openStatus: () => panel.reveal("status"),
+    openComments: () => panel.reveal("comments"),
+    hasUnsentOrReview: (path) => deps.hasUnsentEdits(path) || changesModel?.row(path) !== undefined,
+  });
   return panel;
 }

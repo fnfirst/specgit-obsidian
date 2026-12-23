@@ -148,6 +148,7 @@ export const ROOM_TOO_LARGE = "room_too_large";
 
 export const ROOM_OVER_BUDGET = "over_budget";
 
+export const ROOM_RENAMED_MOVED_MESSAGE = "room_renamed:moved";
 export const ROOM_DELETED_MESSAGE = "room_deleted";
 
 export const ROOM_ENDED_REASON = "room_ended";

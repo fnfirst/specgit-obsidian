@@ -1,8 +1,10 @@
 import type { Plugin } from "obsidian";
+import { MARK_ICON } from "../brand/mark";
 import type { SpecgitAccount } from "../account";
 import type { SpecgitAuth } from "../auth";
 import { resetLocallyCreated } from "../changes/local-new";
 import type { GitBases } from "../disk/git-bases";
+import { device } from "../network/device";
 import type { ConnectionLifecycle } from "../network/lifecycle";
 import type { RoomPool } from "../room/pool";
 import { appHidden, watchWindows } from "../windows";
@@ -54,6 +56,7 @@ export function watchConnection(deps: {
   watchWindows(plugin, (win, on) => {
     on(win.document, "visibilitychange", () => {
       if (!appHidden()) {
+        if (navigator.onLine) device.back();
         onResume?.();
         lifecycle.resumed();
         askIfOwed();
@@ -65,9 +68,12 @@ export function watchConnection(deps: {
       askIfOwed();
     });
   });
+  if (!navigator.onLine) device.offline();
+  plugin.registerDomEvent(window, "offline", () => device.offline());
   plugin.registerDomEvent(window, "online", () => {
+    device.back();
     lifecycle.online();
     askIfOwed();
   });
-  plugin.addCommand({ id: "reconnect", name: "Reconnect live notes", callback: () => lifecycle.online() });
+  plugin.addCommand({ id: "reconnect", name: "Reconnect live notes", icon: MARK_ICON, aliases: ["retry", "sync", "online"], callback: () => lifecycle.online() });
 }

@@ -1,12 +1,16 @@
+import { asGitHubWrites } from "../changes/base-as-github";
 import { isValidBaseYaml, sameBaseText } from "../changes/same-base";
 import type { ReviewFormat, ReviewPayload, ReviewRequest, ReviewSide } from "../editor/services";
 import { noteName, pathKind } from "../mapping";
+import { mergeFrontmatterParts, type PropertyPart } from "../shared/base/frontmatter-merge";
 import { mergeCanvas } from "../shared/canvas/canvas-merge";
 import { parseCanvas } from "../shared/canvas/canvas-parse";
 import { EMPTY_CANVAS_SOURCE, serializeCanvas } from "../shared/canvas/canvas-serialize";
 import type { CanvasDoc, CanvasMergeResult } from "../shared/canvas/canvas-types";
 import { sameCanvasText } from "../shared/review-flow/same-canvas";
+import { commentsOf, mergeBaseSettings } from "./base-settings";
 import { type Budget, withoutFinalBreaks } from "./diff";
+import { bodyOf, frontmatterRegion } from "./front-matter";
 import { changesBetween, mergeRegions, twoWayRegions } from "./merge";
 import { conflictsIn, type Region, resolved as resolvedRegions, theirsStanding } from "./regions";
 
@@ -102,14 +106,30 @@ function twoWayBaseConflict(mine: string, theirs: string, budget: Budget): FileM
   };
 }
 
-function mergeBaseFile(base: string | null, mine: string, theirs: string, budget: Budget): FileMerge {
-  if (mine === theirs || withoutFinalBreaks(mine) === withoutFinalBreaks(theirs) || sameBaseText(mine, theirs)) {
-    return cleanText(theirs, mine, "base", base !== null);
-  }
-  if (base !== null && sameBaseText(mine, base)) return cleanText(theirs, mine, "base", true);
-  if (base !== null && sameBaseText(theirs, base)) return cleanText(mine, mine, "base", true);
-  if (base === null) return twoWayBaseConflict(mine, theirs, budget);
+function spares(dropped: string, kept: string, base: string | null): boolean {
+  if (base !== null && withoutFinalBreaks(dropped) === withoutFinalBreaks(base)) return true;
+  const [lost, held] = [commentsOf(dropped).join("\n"), commentsOf(kept).join("\n")];
+  return lost === "" || lost === held || (base !== null && held !== "" && lost === commentsOf(base).join("\n"));
+}
 
+function mergeBaseFile(path: string, base: string | null, mine: string, theirs: string, budget: Budget): FileMerge {
+  if (mine === theirs || withoutFinalBreaks(mine) === withoutFinalBreaks(theirs)) return cleanText(theirs, mine, "base", base !== null);
+  if (sameBaseText(mine, theirs)) {
+    if (spares(mine, theirs, base)) return cleanText(theirs, mine, "base", base !== null);
+    if (spares(theirs, mine, base)) return cleanText(mine, mine, "base", base !== null);
+  }
+  if (base !== null && sameBaseText(mine, base) && spares(mine, theirs, base)) return cleanText(theirs, mine, "base", true);
+  if (base !== null && sameBaseText(theirs, base) && spares(theirs, mine, base)) return cleanText(mine, mine, "base", true);
+  if (base === null) return twoWayBaseConflict(mine, theirs, budget);
+  if (theirs === base) return cleanText(mine, mine, "base", true);
+  const ours = asGitHubWrites(path, mine, base);
+  const byLines = mergeBaseLines(base, ours, theirs, budget);
+  if (byLines.kind === "clean") return byLines;
+  const text = mergeBaseSettings(base, ours, theirs);
+  return text === null ? byLines : cleanText(text, ours, "base", true);
+}
+
+function mergeBaseLines(base: string, mine: string, theirs: string, budget: Budget): FileMerge {
   const mineValid = isValidBaseYaml(mine);
   const theirsValid = isValidBaseYaml(theirs);
   const regions = mergeRegions(base, mine, theirs, budget);
@@ -127,10 +147,24 @@ function mergeBaseFile(base: string | null, mine: string, theirs: string, budget
   return { kind: "conflict", conflicts: count, review: { kind: "text", regions, format: "base", fromBase: true } };
 }
 
+const propertyRegion = (part: PropertyPart): Region => (part.kind === "same" ? { kind: "same", text: part.text } : { kind: "conflict", mine: part.ours, theirs: part.theirs, property: part.name });
+
+export function noteRegions(base: string, mine: string, theirs: string, budget: Budget): Region[] {
+  const [was, own, other] = [frontmatterRegion(base), frontmatterRegion(mine), frontmatterRegion(theirs)];
+  const parts = own === was || other === was ? null : mergeFrontmatterParts(was, own, other);
+  if (parts === null) return mergeRegions(base, mine, theirs, budget);
+  return [...parts.map(propertyRegion), ...mergeRegions(bodyOf(base), bodyOf(mine), bodyOf(theirs), budget)].reduce<Region[]>((out, region) => {
+    const last = out.at(-1);
+    if (region.kind === "same" && last?.kind === "same") last.text += region.text;
+    else out.push({ ...region });
+    return out;
+  }, []);
+}
+
 function mergeNoteFile(base: string | null, mine: string, theirs: string, budget: Budget): FileMerge {
   if (mine === theirs || withoutFinalBreaks(mine) === withoutFinalBreaks(theirs)) return cleanText(theirs, mine, "note", base !== null);
   if (base !== null) {
-    const regions = mergeRegions(base, mine, theirs, budget);
+    const regions = noteRegions(base, mine, theirs, budget);
     const count = conflictsIn(regions);
     if (count > 0) return { kind: "conflict", conflicts: count, review: { kind: "text", regions, format: "note", fromBase: true } };
     return cleanText(theirsStanding(regions), mine, "note", true, regions);
@@ -145,7 +179,7 @@ function mergeNoteFile(base: string | null, mine: string, theirs: string, budget
 export function mergeFile(path: string, base: string | null, mine: string, theirs: string, budget: Budget): FileMerge {
   const format = reviewFormatOf(path);
   if (format === "canvas") return mergeCanvasFile(base, mine, theirs);
-  if (format === "base") return mergeBaseFile(base, mine, theirs, budget);
+  if (format === "base") return mergeBaseFile(path, base, mine, theirs, budget);
   return mergeNoteFile(base, mine, theirs, budget);
 }
 

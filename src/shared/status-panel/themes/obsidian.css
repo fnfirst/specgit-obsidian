@@ -79,3 +79,5 @@
   color: var(--sp-fg);
   text-decoration: underline;
 }
+.sp-theme-obsidian .sp-pinned-here { flex-wrap: nowrap; }
+.sp-theme-obsidian .sp-pinned-here > .sp-live-btn { flex: 1 0 auto; width: auto; }

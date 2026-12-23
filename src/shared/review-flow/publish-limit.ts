@@ -352,7 +352,10 @@ export function planLimitModalCopy(detail: PlanLimitDetail): PlanLimitModalCopy 
     return {
       collaborator: false,
       title: "Editor seats are full",
-      lead: `All ${detail.limit} ${detail.limit === 1 ? "seat is" : "seats are"} in use this month. Add seats or turn on Auto-increase in Billing.`,
+      lead:
+        detail.limit === 1
+          ? "Your seat is in use this month. Add seats or turn on Auto-increase in Billing."
+          : `All ${detail.limit} seats are in use this month. Add seats or turn on Auto-increase in Billing.`,
       actionKind: "link",
       primaryLabel: "Manage seats",
       primaryPath: detail.billingPath ?? seatsBillingPath,

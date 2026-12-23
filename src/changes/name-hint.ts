@@ -1,6 +1,6 @@
 import { Platform, type Plugin } from "obsidian";
 import { hasPathCaseCollision, isRepoFile, placeOf, underMappingFolder, type MappingSettings } from "../mapping";
-import { NAME_GUIDE_FAILS, NAME_GUIDE_WORKS, nameHint, newPathProblem, useNameLabel } from "../shared/review-flow";
+import { NAME_GUIDE_FAILS, NAME_GUIDE_WORKS, nameHint, nameHintWaitMs, newPathProblem, useNameLabel } from "../shared/review-flow";
 import { watchWindows } from "../windows";
 import { inlineTitleElementOf } from "./title-rescue";
 import { HintView, type HintWords } from "./name-hint-view";
@@ -86,7 +86,7 @@ export function setUpNameHint(plugin: Plugin, deps: NameHintDeps): () => void {
     return (entry?.parent?.children ?? []).map((one) => ({ path: one.path, folder: "children" in one }));
   };
 
-  const wordsFor = (target: Target): (HintWords & { suggestion: string | null; clear: boolean }) | null => {
+  const wordsFor = (target: Target): (HintWords & { suggestion: string | null; clear: boolean; waitMs: number }) | null => {
     const name = (target.field.textContent ?? "").trim();
     if (name === "" || !eligible(target)) return null;
     const tail = target.folder ? "/x.md" : `.${target.path.slice(target.path.lastIndexOf(".") + 1)}`;
@@ -106,11 +106,15 @@ export function setUpNameHint(plugin: Plugin, deps: NameHintDeps): () => void {
       label: shaped.suggestion === null ? null : useNameLabel(shaped.suggestion),
       suggestion: shaped.suggestion,
       clear: target.inNote && OBSIDIAN_NOTE_BELOW.test(name),
+      waitMs: nameHintWaitMs(problem),
     };
   };
 
   let renaming: MutationObserver | null = null;
+  let waiting: { field: HTMLElement; cancel: () => void } | null = null;
   const hide = (): void => {
+    waiting?.cancel();
+    waiting = null;
     shown = null;
     renaming?.disconnect();
     renaming = null;
@@ -123,8 +127,24 @@ export function setUpNameHint(plugin: Plugin, deps: NameHintDeps): () => void {
     if (composing.has(target.field)) return;
     const words = wordsFor(target);
     if (!words) return hide();
+    if (words.waitMs === 0) return reveal(target, words);
+    hide();
+    const win = target.field.ownerDocument.defaultView;
+    if (!win) return;
+    const timer = win.setTimeout(() => {
+      waiting = null;
+      if (target.field.isConnected) reveal(target, words);
+    }, words.waitMs);
+    waiting = { field: target.field, cancel: () => win.clearTimeout(timer) };
+  };
+
+  const reveal = (target: Target, words: HintWords & { suggestion: string | null; clear: boolean }): void => {
+    waiting?.cancel();
+    waiting = null;
+    const moved = shown?.field !== target.field;
     shown = { ...target, suggestion: words.suggestion };
     view.show(target.field, words, words.clear);
+    if (moved || renaming === null) watchRename();
   };
 
   const use = (): void => {
@@ -161,14 +181,15 @@ export function setUpNameHint(plugin: Plugin, deps: NameHintDeps): () => void {
     const doc = win.document;
     on(doc, "input", (event) => {
       if ((event as InputEvent).isComposing) return;
-      const had = shown?.field;
       check(event.target);
-      if (shown && (shown.field !== had || renaming === null)) watchRename();
     }, { capture: true });
     on(doc, "input", () => view.place());
     on(doc, "compositionstart", (event) => {
       const field = targetOf(event.target)?.field;
-      if (field) composing.add(field);
+      if (!field) return;
+      composing.add(field);
+      waiting?.cancel();
+      waiting = null;
     }, { capture: true });
     on(doc, "compositionend", (event) => {
       const field = targetOf(event.target)?.field;
@@ -178,11 +199,11 @@ export function setUpNameHint(plugin: Plugin, deps: NameHintDeps): () => void {
     on(doc, "focusout", (event) => {
       const field = inlineTitleElementOf(event.target) ?? closestOf(event.target, LIST_FIELD);
       if (field) composing.delete(field);
-      if (shown && field === shown.field) hide();
+      if (field && field === (shown?.field ?? waiting?.field)) hide();
     }, { capture: true });
     on(doc, "keydown", (event) => {
       const key = (event as KeyboardEvent).key;
-      if (shown && (key === "Escape" || key === "Enter" || key === "Tab")) hide();
+      if (key === "Escape" || key === "Enter" || key === "Tab") hide();
     }, { capture: true });
     on(doc, "scroll", () => view.place(), { capture: true, passive: true });
     on(win, "resize", () => view.place());
@@ -190,14 +211,14 @@ export function setUpNameHint(plugin: Plugin, deps: NameHintDeps): () => void {
   });
 
   const settle = (): void => {
-    const field = shown?.field;
+    const field = shown?.field ?? waiting?.field;
     if (field && (!field.isConnected || field.ownerDocument.activeElement !== field)) hide();
   };
   plugin.registerEvent(workspace.on("active-leaf-change", settle));
   plugin.registerEvent(workspace.on("layout-change", settle));
   plugin.registerEvent(
     workspace.on("window-close", (_closed, win) => {
-      if (shown?.field.ownerDocument === win.document) hide();
+      if ((shown?.field ?? waiting?.field)?.ownerDocument === win.document) hide();
     }),
   );
 

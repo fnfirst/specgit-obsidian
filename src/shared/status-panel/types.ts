@@ -26,6 +26,7 @@ export interface StatusPeople {
 }
 
 export interface StatusDoc extends StatusPeople {
+  deletedHere?: boolean;
   kind: "doc";
   id: string;
   name: string;
@@ -45,6 +46,7 @@ export interface StatusDoc extends StatusPeople {
   noStopReview?: boolean;
   draft?: boolean;
   bringIn?: boolean;
+  bringListed?: boolean;
   propose?: string;
   tipPeople?: readonly string[];
   folder?: string;
@@ -59,6 +61,7 @@ export interface StatusGroupMember {
   name: string;
   deletedHere?: boolean;
   bringIn?: boolean;
+  bringListed?: boolean;
   noTakeOut?: boolean;
   notInVault?: boolean;
   reason?: string;
@@ -67,6 +70,7 @@ export interface StatusGroupMember {
 export interface StatusGroup extends StatusPeople {
   kind: "group";
   id: string;
+  number?: number;
   name: string;
   members: readonly StatusGroupMember[];
   state: StatusPillState;
@@ -107,6 +111,8 @@ export interface PluginHint {
 }
 
 export interface StatusPinned extends StatusPeople {
+  noun?: StatusNoun;
+  hereSaidAbove?: boolean;
   id: string;
   name: string;
   state: StatusPillState;
@@ -119,10 +125,11 @@ export interface StatusPinned extends StatusPeople {
   showChanges: boolean;
   showHistory?: boolean;
   reviewers?: readonly StatusReviewer[];
-  step?: "choose" | "resolve" | "save-now" | "resume-sync" | "rename";
+  step?: "choose" | "resolve" | "save-now" | "resume-sync" | "rename" | "bring-in";
   tipPeople?: readonly string[];
   note?: string;
   warning?: string;
+  checksLine?: string;
   site?: { state: "building" | "ready" | "failed"; label: string; link: string | null; url: string | null; tip: string };
   groupId?: string;
   group?: { name: string; files: number };
@@ -131,6 +138,7 @@ export interface StatusPinned extends StatusPeople {
   reviewMenu?: boolean;
   teammate?: boolean;
   nothingToSend?: boolean;
+  offerDiscard?: boolean;
   publishable?: boolean;
   canApprove?: boolean;
   viewerRequestedChanges?: boolean;
@@ -175,7 +183,7 @@ export interface StatusFoldItem {
 
 export type RowAction = StatusRowMenuItem | StatusRowButton;
 export type GroupAction = StatusGroupMenuItem | "choose" | "catch-up" | "open-web";
-export type PinnedAction = "add-reviewer" | "catch-up" | "ask-changes" | "choose" | "connect-live" | "disconnect" | "open-in-specgit" | "copy-link" | "discard" | "view-on-github" | "propose" | "move-to-trash" | "keep-copy";
+export type PinnedAction = "add-reviewer" | "catch-up" | "ask-changes" | "choose" | "connect-live" | "disconnect" | "open-in-specgit" | "copy-link" | "discard" | "view-on-github" | "propose" | "move-to-trash" | "keep-copy" | "bring-in";
 
 export type PanelAction =
   | { type: "row"; id: string; action: RowAction }
@@ -193,7 +201,7 @@ export type PanelAction =
   | { type: "rename-group"; id: string; name: string }
   | { type: "add-reviewer"; ids: readonly string[] }
   | { type: "remove-reviewer"; login: string }
-  | { type: "fold-item"; fold: "newer"; id: string; action: "open" | "see-github" }
+  | { type: "fold-item"; fold: "newer" | "not-here"; id: string; action: "open" | "see-github" | "bring-in" }
   | { type: "retry" };
 
 export type ActionAnswer = { groupId?: string; stayed?: true } | void;
@@ -232,7 +240,9 @@ export interface StatusPanelModel {
   unreachable?: boolean;
   offline?: boolean;
   offlineReadOnly?: boolean;
+  offlineSaidAbove?: boolean;
   accessLost?: string;
+  githubLost?: { reconnect: () => void };
   rateLimited?: string | null;
   busy?: boolean;
   doing?: StatusDoing;
@@ -255,6 +265,7 @@ export interface StatusPanelModel {
   pinned?: StatusPinned | null;
   items: readonly StatusItem[];
   folds?: readonly StatusFold[];
+  foldsAboveTeammates?: boolean;
   checked: readonly string[];
   reviewers?: readonly StatusReviewer[];
   notice?: StatusNotice | null;
@@ -267,6 +278,7 @@ export interface StatusPanelModel {
 
 export interface PanelMenuItem {
   label: string;
+  verbatim?: string;
   reason?: true;
   danger?: boolean;
   disabled?: boolean;

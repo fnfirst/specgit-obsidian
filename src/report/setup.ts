@@ -45,6 +45,6 @@ export function setUpReport(plugin: Plugin, deps: ReportSetupDeps): ReportHandle
     draft = { form, fromAlert };
     new ReportModal(plugin.app, form, fromAlert, () => (draft = null)).open();
   };
-  plugin.addCommand({ id: "report-a-problem", name: "Report a problem", callback: () => open() });
+  plugin.addCommand({ id: "report-a-problem", name: "Report a problem", icon: "bug", aliases: ["feedback", "support", "issue", "diagnostics"], callback: () => open() });
   return { open, openForAlert: (title, description) => open(alertReportText(title, description)) };
 }

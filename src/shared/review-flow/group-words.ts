@@ -1,5 +1,6 @@
 import { DISCARD_DRAFT } from "./lifecycle-copy";
 import type { GroupLabel } from "./pr-info";
+import type { StatusNoun } from "./status-panel-words";
 
 const files = (n: number): string => `${n} ${n === 1 ? "file" : "files"}`;
 
@@ -7,12 +8,9 @@ export const groupStanding = (group: GroupLabel): string => `Part of ${group.nam
 
 export const groupNames = (group: GroupLabel): string => `${group.name}, ${files(group.files)}`;
 
-export const groupPublishWords = (group: GroupLabel): { title: string; description: string } => ({
-  title: `Publish ${group.name}?`,
-  description:
-    group.files <= 0
-      ? `This publishes ${group.name} and makes your changes the official version everyone sees.`
-      : `This publishes ${group.files === 1 ? "the 1 file" : `all ${group.files} files`} in the group together and makes your changes the official version everyone sees.`,
+export const groupPublishWords = (group: GroupLabel, noun: StatusNoun = "document"): { title: string; description: string } => ({
+  title: group.files <= 0 ? `Publish ${group.name}?` : `Publish ${group.files} ${noun}${group.files === 1 ? "" : "s"}?`,
+  description: group.files === 1 ? "Everyone will see it." : "Everyone will see them.",
 });
 
 export const GROUP_BUSY_WORDS = {
@@ -45,8 +43,8 @@ export const GROUP_TIP = {
   line: "Everything added to a group is submitted as one review instead of individual reviews.",
 } as const;
 
-export const GROUP_NOT_ON_WORDS = "Group together isn't switched on for your account yet, so these files wait in Changes. You can submit or publish them one at a time from there. Write to support@specgit.com to ask for it.";
-export const GROUP_PLAN_WORDS = "Group together is on the Pro and Pro Plus plans, and this repository's account isn't on one, so these files wait in Changes. You can still submit or publish them one at a time. Whoever manages the account's plan can change it on specgit.com.";
+export const GROUP_NOT_ON_WORDS = "Group together isn't on for your account yet, so these files wait in Changes for you to submit one at a time.";
+export const GROUP_PLAN_WORDS = "Group together is on the Pro and Pro Plus plans, so these files wait in Changes for you to submit one at a time.";
 
 export const HOLD_PICKS = { mine: "Keep my text", theirs: "Keep GitHub's" } as const;
 

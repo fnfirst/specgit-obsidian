@@ -37,6 +37,10 @@ export class RoomUndo {
     return this.run(view, () => this.manager.redo());
   }
 
+  endStep(): void {
+    this.manager.stopCapturing();
+  }
+
   destroy(): void {
     this.manager.destroy();
     this.view = null;

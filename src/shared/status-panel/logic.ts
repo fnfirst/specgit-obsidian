@@ -43,7 +43,7 @@ export function pinnedCheck(pinned: StatusPinned): CheckKind | undefined {
   const reviewable = pinned.state === "in-review" || pinned.state === "changes-requested";
   const canReview = Boolean(pinned.asksYou || (pinned.canApprove && (!pinned.teammate || pinned.viewerRequestedChanges)));
   if (pinned.nothingToSend) return reviewable && canReview ? "approve" : undefined;
-  const unsent = pinned.state === "draft" || pinned.state === "edited";
+  const unsent = pinned.state === "draft" || pinned.state === "edited" || (pinned.state === "out-of-date" && pinned.draft === true && !pinned.group);
   if (unsent && pinned.propose) return undefined;
   if (unsent) return "submit";
   if (reviewable && canReview) return "approve";
@@ -92,11 +92,33 @@ export function offeredFoldDrawn(model: Pick<StatusPanelModel, "folds" | "cardOn
 }
 
 const isHeldDoc = (entry: Entry): boolean => entry.item.kind === "doc" && entry.item.state === "held";
-const byChange = (entries: readonly Entry[]): Entry[] =>
-  [...entries].sort((a, b) => Number(b.needs) - Number(a.needs) || Number(isHeldDoc(b)) - Number(isHeldDoc(a)) || (b.item.changed ?? 0) - (a.item.changed ?? 0));
+const numberOf = (entry: Entry): number => (entry.item.kind === "group" ? (entry.item.number ?? 0) : 0);
+export type GroupPlaces = ReadonlyMap<string, number>;
+const byChange = (entries: readonly Entry[], places?: GroupPlaces): Entry[] => {
+  const changed = ({ item }: Entry): number => places?.get(item.id) ?? item.changed ?? 0;
+  return [...entries].sort((a, b) => Number(b.needs) - Number(a.needs) || Number(isHeldDoc(b)) - Number(isHeldDoc(a)) || changed(b) - changed(a) || numberOf(b) - numberOf(a));
+};
+
+export function groupPlaces(items: readonly StatusItem[], before: GroupPlaces): GroupPlaces {
+  const fresh = items.flatMap((item): Array<[string, number]> => (item.kind === "group" && item.changed !== undefined && !before.has(item.id) ? [[item.id, item.changed]] : []));
+  return fresh.length > 0 ? new Map([...before, ...fresh]) : before;
+}
+
+function underItsGroup(entries: readonly Entry[], under: ReadonlyMap<string, string> | undefined): Entry[] {
+  const out = [...entries];
+  for (const [member, group] of under ?? []) {
+    const from = out.findIndex((entry) => entry.item.id === member);
+    if (from < 0 || !out.some((entry) => entry.item.id === group)) continue;
+    const [moved] = out.splice(from, 1);
+    out.splice(out.findIndex((entry) => entry.item.id === group) + 1, 0, moved!);
+  }
+  return out;
+}
 const liveFirst = (entries: readonly Entry[]): Entry[] => [...entries].sort((a, b) => Number(b.needs) - Number(a.needs) || Number(b.live) - Number(a.live));
 
-export function layoutOf(model: StatusPanelModel): Layout {
+export const isTheirs = (entry: Entry): boolean => entry.item.teammate === true && !entry.open;
+
+export function layoutOf(model: StatusPanelModel, under?: ReadonlyMap<string, string>, places?: GroupPlaces): Layout {
   const pinned = model.pinned ?? null;
   const seen = new Set<string>();
   const needs = new Set(model.notice?.ids ?? []);
@@ -149,7 +171,7 @@ export function layoutOf(model: StatusPanelModel): Layout {
     );
   }
   for (const item of model.items) add(item, false);
-  const sorted = byChange(entries);
+  const sorted = underItsGroup(byChange(entries, places), under);
   const byLane: Record<Lane, Entry[]> = { approve: [], publish: [], drafts: [], others: [], none: [] };
   for (const entry of liveFirst(sorted)) byLane[entry.lane].push(entry);
   const isDeleted = (entry: Entry): boolean => entry.item.kind === "doc" && entry.item.state === "deleted";
@@ -158,11 +180,12 @@ export function layoutOf(model: StatusPanelModel): Layout {
   for (const lane of LANES) counts[lane] = byLane[lane].length;
   const isUnsavedHeld = (item: StatusItem): boolean =>
     item.kind === "doc" && item.state === "held" && item.hasReview === false && !item.teammate && item.lane !== "none";
+  const shown = sorted.filter((entry) => entry.lane !== "none" || (!entry.open && entry.live) || isUnsavedHeld(entry.item));
   return {
     pinned,
     entries: sorted,
     byLane,
-    all: sorted.filter((entry) => entry.lane !== "none" || (!entry.open && entry.live) || isUnsavedHeld(entry.item)),
+    all: model.foldsAboveTeammates ? [...shown.filter((entry) => !isTheirs(entry)), ...shown.filter(isTheirs)] : shown,
     live: sorted.filter((entry) => entry.live && !entry.open),
     counts,
     empty: entries.length === 0,

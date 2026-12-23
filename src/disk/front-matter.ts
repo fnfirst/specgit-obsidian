@@ -1,15 +1,19 @@
+const LINE_BREAK_RE = /\r\n|\n|\r/;
+
 export function frontmatterRegion(text: string): string {
-  const firstEnd = text.indexOf("\n");
-  if (firstEnd < 0) return "";
-  const fence = text.slice(0, firstEnd).trimEnd();
+  const firstBreak = LINE_BREAK_RE.exec(text);
+  if (!firstBreak) return "";
+  const fence = text.slice(0, firstBreak.index).trimEnd();
   if (fence !== "---" && fence !== "+++") return "";
-  let start = firstEnd + 1;
+  let start = firstBreak.index + firstBreak[0].length;
   while (start <= text.length) {
-    const end = text.indexOf("\n", start);
-    const line = text.slice(start, end < 0 ? text.length : end);
-    if (line.trimEnd() === fence) return text.slice(0, end < 0 ? text.length : end + 1);
-    if (end < 0) return "";
-    start = end + 1;
+    const nextBreak = LINE_BREAK_RE.exec(text.slice(start));
+    const lineEnd = nextBreak ? start + nextBreak.index : text.length;
+    const afterBreak = nextBreak ? lineEnd + nextBreak[0].length : text.length;
+    const line = text.slice(start, lineEnd);
+    if (line.trimEnd() === fence) return text.slice(0, afterBreak);
+    if (!nextBreak) return "";
+    start = afterBreak;
   }
   return "";
 }

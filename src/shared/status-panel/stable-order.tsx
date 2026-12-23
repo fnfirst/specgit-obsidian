@@ -1,6 +1,7 @@
 import { statusNewRows } from "../review-flow";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { StatusItem } from "./types";
+import { useSay } from "./say";
 
 export function knownIdsOf(entries: readonly { item: StatusItem }[]): ReadonlySet<string> {
   const known = new Set<string>();
@@ -202,12 +203,13 @@ export function useStableListOrder(scopeKey: string, root?: { current: HTMLEleme
 }
 
 export function NewRowsPill<T extends { item: StatusItem }>({ entries, order, known, takeIn }: { entries: readonly T[]; order: readonly string[] | null; known: ReadonlySet<string> | null; takeIn: (entries: readonly T[]) => void }) {
+  const say = useSay();
   const waiting = newSinceLock(entries, order, known);
   if (waiting === 0) return null;
   return (
     <li className="sp-more-row sp-new-rows">
       <button type="button" className="sp-new-pill" onClick={() => takeIn(entries)}>
-        {statusNewRows(waiting)}
+        {say(statusNewRows(waiting))}
       </button>
     </li>
   );

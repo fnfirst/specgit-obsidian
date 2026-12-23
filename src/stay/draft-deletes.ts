@@ -2,7 +2,7 @@ import type { Looked } from "../changes/model";
 import { type DocumentRef, fileName, lookedNoticeName } from "../mapping";
 import { ACTION_MS } from "../notices";
 import type { DraftContext } from "./draft-inbound";
-import { holdsOpenDeletedNote } from "./draft-batch";
+import { holdsOpenDeletedNote, leftToOpenEditor } from "./draft-batch";
 import { heldDeletesWords, trashedWords } from "./inbound";
 import { BURST_FILES } from "./limits";
 import { changeKey } from "./outbound";
@@ -31,7 +31,7 @@ export class DraftDeletes {
   ) {}
 
   dropGone(looked: Looked): void {
-    for (const path of [...this.toTrash.keys()]) if (!looked.files.has(path)) this.toTrash.delete(path);
+    for (const path of [...this.toTrash.keys()]) if (!looked.files.has(path) || looked.repo.has(path)) this.toTrash.delete(path);
   }
 
   async absentMain(path: string, doc: DocumentRef, sha: string, looked: Looked, kind: "settle" | "restore" | "end-own", published = false): Promise<void> {
@@ -120,11 +120,11 @@ export class DraftDeletes {
     for (const path of allowed) {
       if (!this.ctx.current()) break;
       const one = this.toTrash.get(path)!;
-      if (holdsOpenDeletedNote(ports, path)) {
+      if (holdsOpenDeletedNote(ports, path) || (await leftToOpenEditor(ports, path, one.sha))) {
         this.host.wait(path);
         continue;
       }
-      activity.ownWrite(path);
+      activity.ownTrash(path);
       if (!(await ports.vault.trash(path, one.sha))) {
         activity.notWritten(path);
         this.toTrash.delete(path);

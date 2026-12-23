@@ -132,6 +132,7 @@ export function setUpOnboard(plugin: Plugin, deps: OnboardSetupDeps): VaultOnboa
   plugin.addCommand({
     id: "put-vault-on-github",
     name: ONBOARD,
+    aliases: ["upload vault", "backup", "create repository", "git", "publish vault"],
     icon: MARK_ICON,
     checkCallback: (checking) => {
       if (deps.repoChosen()) return false;

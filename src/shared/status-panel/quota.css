@@ -194,14 +194,23 @@
 }
 @media (max-height: 499px) {
   .sp-root > .sp-list {
+    flex: 1 9999 auto;
     min-height: 96px;
   }
-  .sp-band.sp-quota-band {
+  .sp-band.sp-quota-band:not(.sp-quota-band-expanded) {
+    flex: 0 0 auto;
+    min-height: auto;
+    max-height: none;
+    overflow: visible;
+  }
+  .sp-band.sp-quota-band.sp-quota-band-expanded {
     flex: 0 1 auto;
-    min-height: 0;
-    max-height: 45%;
+    min-height: 44px;
+    max-height: calc(100% - 96px);
     overflow-y: auto;
     overscroll-behavior: contain;
+    padding-block: 6px;
+    gap: 4px;
   }
   .sp-band.sp-quota-band .sp-quota-band-compact {
     flex: none;

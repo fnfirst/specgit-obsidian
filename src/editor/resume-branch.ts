@@ -2,8 +2,10 @@ import type { BranchFile } from "../auth/git-copy";
 import { Budget, withoutFinalBreaks } from "../disk/diff";
 import { stripBom, toLf } from "../disk/line-endings";
 import { mergeRegions, twoWayRegions } from "../disk/merge";
-import { conflictsIn, type Region, theirsStanding } from "../disk/regions";
+import { both, conflictsIn, isConflict, type Region, theirsStanding } from "../disk/regions";
+import { noteRegions } from "../disk/structured-merge";
 import { type DocumentRef, docKey } from "../mapping";
+import { ROOM_BEHIND } from "../review/codes";
 
 export interface RemoteReviewStatus {
   readonly reviewBranch: string | null;
@@ -19,8 +21,11 @@ export interface RemoteBranchState {
   readonly text: string | null;
   readonly saverBehind: boolean;
   readonly rewritten: boolean;
+  readonly pushedOver?: boolean;
   readonly unreadable?: boolean;
   readonly chose?: { readonly mine: string };
+  readonly withLive?: true;
+  readonly besides?: { readonly sha: string; readonly text: string | null };
 }
 
 export interface RemoteBranchEvent {
@@ -43,10 +48,36 @@ export type RemoteBranchOutcome =
       snapshot: { mine: string; theirs: string };
       base: string | null;
       other: "github";
+      withLive?: true;
       remoteBranch: string | null;
     };
 
+export class ChoiceRefused extends Error {
+  constructor(message: string, readonly code: string | null) {
+    super(message);
+    this.name = "ChoiceRefused";
+  }
+}
+
+export const movedMeanwhile = (error: unknown): boolean => error instanceof ChoiceRefused && error.code === ROOM_BEHIND;
+
 const sameText = (a: string, b: string): boolean => withoutFinalBreaks(a) === withoutFinalBreaks(b);
+
+export function remoteBesideRoom(input: { roomText: string; base: string | null; remote: RemoteBranchState; roomBaseSha: string | null; roomSaved: boolean }): RemoteBranchState | null | "read again" {
+  const { roomText, base, remote, roomBaseSha, roomSaved } = input;
+  if (remote.text === null || remote.saverBehind || remote.rewritten || remote.chose !== undefined) return remote;
+  const draft = toLf(remote.text);
+  if (sameText(draft, roomText)) return remote;
+  if (roomBaseSha !== null) {
+    if (roomBaseSha === remote.fileSha) return null;
+    if (remote.besides?.sha !== roomBaseSha) return "read again";
+    if (roomSaved || (base !== null && sameText(base, roomText))) return remote;
+  }
+  const from = remote.besides?.text ?? base;
+  if (from === null || sameText(from, roomText)) return remote;
+  const together = mergeRegions(from, draft, roomText, new Budget(REMOTE_MERGE_MS)).map((region) => (isConflict(region) ? both(region) : region.text)).join("");
+  return sameText(together, roomText) ? null : { ...remote, text: together, withLive: true };
+}
 
 export function reconcileRemoteBranch(input: {
   editor: string;
@@ -87,10 +118,11 @@ export function reconcileRemoteBranch(input: {
           snapshot: { mine: editor, theirs: remoteText },
           base: null,
           other: "github",
+          ...(remote.withLive ? { withLive: true } : {}),
           remoteBranch: remote.branch,
         };
       }
-      const merged = mergeRegions(base, editor, remoteText, new Budget(REMOTE_MERGE_MS));
+      const merged = noteRegions(base, editor, remoteText, new Budget(REMOTE_MERGE_MS));
       if (merged !== null && conflictsIn(merged) === 0) {
         return { kind: "merged", text: theirsStanding(merged), base, remoteBranch: remote.branch };
       }
@@ -101,6 +133,7 @@ export function reconcileRemoteBranch(input: {
         snapshot: { mine: editor, theirs: remoteText },
         base: merged !== null ? base : null,
         other: "github",
+        ...(remote.withLive ? { withLive: true } : {}),
         remoteBranch: remote.branch,
       };
     }
@@ -117,6 +150,7 @@ export function choiceUsedUp(remote: RemoteBranchState, roomText: string, outcom
 export interface RemoteBranchTrackerDeps {
   reviewStatus(doc: DocumentRef, signal?: AbortSignal): Promise<RemoteReviewStatus | null>;
   readBranchFile(doc: DocumentRef, branch: string, signal?: AbortSignal): Promise<BranchFile>;
+  readBlob?(doc: DocumentRef, sha: string, signal?: AbortSignal): Promise<string | null>;
 }
 
 export class RemoteBranchTracker {
@@ -163,7 +197,7 @@ export class RemoteBranchTracker {
     };
   }
 
-  async inspect(doc: DocumentRef, signal?: AbortSignal): Promise<RemoteBranchState | null> {
+  async inspect(doc: DocumentRef, signal?: AbortSignal, savedSha?: string): Promise<RemoteBranchState | null> {
     if (signal?.aborted) return null;
     const status = await this.deps.reviewStatus(doc, signal);
     if (!status || signal?.aborted) return null;
@@ -179,12 +213,16 @@ export class RemoteBranchTracker {
     if (file.kind === "unreadable") {
       return { branch, headSha: null, fileSha: null, text: null, saverBehind, rewritten: false, unreadable: true };
     }
+    const blob = savedSha === undefined ? null : ((await this.deps.readBlob?.(doc, savedSha, signal)) ?? null);
+    if (signal?.aborted) return null;
+    const besides = savedSha === undefined ? {} : { besides: { sha: savedSha, text: blob === null ? null : stripBom(toLf(blob)) } };
     const text = file.kind === "file" ? file.text : null;
     const fileSha = file.kind === "file" ? file.sha : null;
-    const rewritten = saverBehind || this.rewrittenKeys.has(key);
+    const pushedOver = this.rewrittenKeys.has(key);
+    const rewritten = saverBehind || pushedOver;
     this.known.set(key, { branch, sha: fileSha });
     const chose = this.chosen.get(key);
     const choice = chose !== undefined && text !== null && sameText(stripBom(toLf(text)), chose.resolved) ? { chose: { mine: chose.mine } } : {};
-    return { branch, headSha: null, fileSha, text, saverBehind, rewritten, ...choice };
+    return { branch, headSha: null, fileSha, text, saverBehind, rewritten, ...(pushedOver ? { pushedOver } : {}), ...choice, ...besides };
   }
 }

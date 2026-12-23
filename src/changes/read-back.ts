@@ -54,15 +54,21 @@ export async function groupLanded(deps: ReadBackDeps, repo: string, paths: reado
   return (await readBack(holds, deps.pause)) ? found : null;
 }
 
+export function askedAll(pr: NonNullable<ReviewStatus["pr"]>, reviewers: readonly string[]): boolean {
+  const asked = new Set([...(pr.requestedReviewers ?? []), ...(pr.reviewPolicy?.reviewers ?? []).map((one) => one.login)].map((login) => login.toLowerCase()));
+  return reviewers.every((login) => asked.has(login.toLowerCase()));
+}
+
 export async function submitLandedAs(
   deps: ReadBackDeps,
   doc: DocumentRef,
+  reviewers: readonly string[] = [],
 ): Promise<{ reviewBranch: string | null; pr: NonNullable<ReviewStatus["pr"]> } | null> {
   let found: { reviewBranch: string | null; pr: NonNullable<ReviewStatus["pr"]> } | null = null;
   const there = async (): Promise<boolean> => {
     const read = await deps.review.status(doc);
     const pr = read?.pr;
-    if (!pr || pr.isDraft || pr.state === "draft") return false;
+    if (!pr || pr.isDraft || pr.state === "draft" || !askedAll(pr, reviewers)) return false;
     found = { reviewBranch: read.reviewBranch, pr };
     return true;
   };
@@ -74,7 +80,7 @@ export const submitLanded = async (deps: ReadBackDeps, doc: DocumentRef): Promis
 export class ReadBacks {
   constructor(
     private readonly deps: () => ReadBackDeps,
-    private readonly found: () => void,
+    private readonly found: (submitted?: DocumentRef) => void,
   ) {}
 
   async save(doc: DocumentRef, text: string, saved: StepResult): Promise<StepResult> {
@@ -91,11 +97,11 @@ export class ReadBacks {
     return made;
   }
 
-  async submit(doc: DocumentRef, answer: StepResult): Promise<StepResult> {
+  async submit(doc: DocumentRef, answer: StepResult, reviewers: readonly string[] = []): Promise<StepResult> {
     if (!isLostAnswerResult(answer)) return answer;
-    const landed = await submitLandedAs(this.deps(), doc);
+    const landed = await submitLandedAs(this.deps(), doc, reviewers);
     if (landed === null) return answer;
-    this.found();
+    this.found(doc);
     return {
       ok: true,
       body: {

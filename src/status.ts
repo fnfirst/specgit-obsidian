@@ -1,8 +1,10 @@
+import { GITHUB_RECONNECT_MESSAGE } from "./auth/errors";
 import { Board } from "./board";
 import type { Here } from "./presence";
 import { PLUGIN_OUTDATED_BANNER } from "./room/outdated";
 import { STATUS_PILL_WORDS } from "./shared/review-flow";
-import { NEW_NOTE_JOIN_WINDOW_MS } from "./editor/note-words";
+import { NEW_NOTE_JOIN_WINDOW_MS, SAID } from "./editor/note-words";
+import { NOT_LIVE } from "./review/words";
 
 export type NotePhase = "local" | "joining" | "live" | "offline" | "blocked" | "locked";
 
@@ -15,6 +17,9 @@ export interface NoteStatus {
   alsoIn?: string;
   paused?: boolean;
   choosing?: boolean;
+  away?: true;
+  following?: true;
+  shut?: true;
   updateWaiting?: true;
   why?: "read-only" | "revoked" | "github-reconnect" | "unreachable" | "deleted" | "full" | "timeout" | "behind" | "too-large";
   retryAt?: number;
@@ -25,19 +30,23 @@ export const isNotLive = (phase: NotePhase): boolean => phase === "offline" || p
 
 export const phaseOf = (status: NoteStatus | null | undefined): NotePhase => status?.phase ?? "local";
 
+export const shownPhaseOf = (status: NoteStatus | null | undefined): NotePhase => (status?.away === true && status.phase === "local" ? "live" : phaseOf(status));
+
 export const CHANGED_IN_BOTH_WORD = STATUS_PILL_WORDS["changed-in-both"];
 
 export type NoteWord = "Local" | "Offline" | "Connecting…" | typeof CHANGED_IN_BOTH_WORD | "Live" | "Reconnecting…" | "Not live";
 
-export function wordFor({ phase, online, paused, choosing }: NoteStatus): NoteWord {
+export function wordFor({ phase, online, paused, choosing, away, following }: NoteStatus): NoteWord {
   if (choosing === true) return CHANGED_IN_BOTH_WORD;
+  if (away === true) return "Reconnecting…";
   switch (phase) {
     case "local":
       return paused === true ? "Offline" : "Local";
     case "joining":
       return "Connecting…";
     case "live":
-      return online ? "Live" : "Reconnecting…";
+      if (online) return "Live";
+      return following === true ? "Connecting…" : "Reconnecting…";
     case "offline":
     case "blocked":
     case "locked":
@@ -52,19 +61,21 @@ export const NOT_CONNECTED = "Couldn't connect this note just now. Try again in 
 export function joinFailedWords(problem: string): string {
   const reason = problem.trim().replace(/\.$/, "");
   if (/out of date/i.test(reason)) return PLUGIN_OUTDATED_BANNER;
+  if (problem === GITHUB_RECONNECT_MESSAGE) return problem;
   return /try again/i.test(reason) ? `Couldn't connect this note live: ${reason}.` : `Couldn't connect this note live: ${reason}. Try again in a moment.`;
 }
 
 export function statusText(status: NoteStatus | undefined, joinsByItself = false): string {
-  if (joinsByItself && phaseOf(status) === "local" && status?.paused !== true) return "Connecting…";
+  if (joinsByItself && shownPhaseOf(status) === "local" && status?.paused !== true) return "Connecting…";
   if (!status) return "";
   const word = wordFor(status);
   return word === "Live" && status.readOnly ? "Live, read-only" : word;
 }
 
-export function statusTip(status: { phase: NotePhase; online?: boolean; readOnly?: boolean; paused?: boolean; choosing?: boolean; updateWaiting?: boolean; why?: NoteStatus["why"] }): string {
+export function statusTip(status: { phase: NotePhase; online?: boolean; readOnly?: boolean; paused?: boolean; choosing?: boolean; updateWaiting?: boolean; away?: boolean; following?: boolean; shut?: boolean; why?: NoteStatus["why"] }): string {
   if (status.choosing === true) return "specgit: this note changed here and on GitHub. Choose what to keep before reconnecting.";
-  switch (status.phase) {
+  if (status.away === true) return `specgit: ${status.readOnly === true || status.shut === true ? NOT_LIVE.reconnecting : SAID.stillPaused}`;
+  switch (status.following === true && status.phase === "live" ? "joining" : status.phase) {
     case "local":
       return status.paused === true
         ? "specgit: you're working offline on this note. Your edits stay in this vault until you resume sync."
@@ -79,7 +90,7 @@ export function statusTip(status: { phase: NotePhase; online?: boolean; readOnly
     case "blocked":
       return "specgit: this note isn't live right now. Your edits stay in this vault.";
     case "locked":
-      if (status.why === "deleted") return "specgit: this note was deleted on specgit.com, so you can't edit it here.";
+      if (status.why === "deleted") return "specgit: this note was deleted, so you can't edit it here.";
       return "specgit: this note is read-only and isn't live. Reconnect it from the specgit panel to edit again.";
   }
 }

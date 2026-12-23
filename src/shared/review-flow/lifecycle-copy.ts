@@ -51,6 +51,7 @@ export const DISCARD_DRAFT = {
   confirm: "Discard draft",
   busy: "Discarding…",
   done: "Draft discarded",
+  backInFolder: "It was never published, so you're back in its folder.",
   forCount: (count: number): CountedWords =>
     count > 1 ? { title: `Discard ${count} drafts?`, confirm: "Discard drafts", done: `${count} drafts discarded` } : { title: DISCARD_DRAFT.title, confirm: DISCARD_DRAFT.confirm, done: DISCARD_DRAFT.done },
   failed: "Couldn't discard the draft",
@@ -242,7 +243,7 @@ const clipNoteQuote = (raw: string): string => {
 
 export function changesRequestedPublishConfirm(
   notes: readonly ChangesRequestedConfirmNote[],
-  options?: { quota?: PublishQuota | null; needed?: number; repoLabel?: string; withBoard?: boolean; deleted?: boolean; noun?: Noun; count?: number },
+  options?: { quota?: PublishQuota | null; needed?: number; repoLabel?: string; withBoard?: boolean; deleted?: boolean; noun?: Noun; count?: number; warning?: string | null },
 ): { title: string; quote?: string; lines: string[]; description: string; confirm: string } {
   const count = options?.count ?? 1;
   const noun = options?.noun ?? "document";
@@ -278,7 +279,7 @@ export function changesRequestedPublishConfirm(
     ? publishQuotaSentence(options.needed, options.quota, undefined, options.repoLabel)
     : "";
   const question = "This repository doesn't require approval on GitHub. Publish anyway?";
-  const tail = [question, deletedLine, boardLine, quotaLine].filter(Boolean).join(" ");
+  const tail = [options?.warning, question, deletedLine, boardLine, quotaLine].filter(Boolean).join(" ");
   const description = quote ? `${quote}\n\n${tail}` : tail;
   return {
     title,

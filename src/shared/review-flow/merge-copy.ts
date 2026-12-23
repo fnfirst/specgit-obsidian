@@ -9,7 +9,7 @@ export const MERGE = {
   edit: "Edit",
   edited: "Edited",
   editAria: "Edit the resolution for this conflict",
-  conflictOf: (number: number, total: number): string => `Conflict ${number} of ${total}`,
+  conflictOf: (number: number, total: number, property?: string): string => `Conflict ${number} of ${total}${property === undefined ? "" : `: ${property}`}`,
   resolved: (chosen: number, total: number): string => `${chosen} of ${total} resolved`,
   keepAll: (kind: "ours" | "theirs", theirs: string): string => (kind === "ours" ? "Keep mine for all" : `Keep ${theirs} for all`),
   intro: (side: string, conflicts: number): string =>

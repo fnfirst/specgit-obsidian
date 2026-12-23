@@ -10,6 +10,7 @@ import {
 } from "../review-flow";
 import type { Band } from "./bands";
 import { ChevronIcon } from "./icons";
+import { useSay } from "./say";
 import { cx } from "./shared";
 import { safeTipHref, type TipContent, type Tips } from "./tips";
 import type { PanelHost, StatusPublishQuota } from "./types";
@@ -31,6 +32,7 @@ function QuotaLink({
   host: PanelHost;
   onClick?: () => void;
 }) {
+  const say = useSay();
   const safe = safeTipHref(href);
   if (!safe) return null;
   const external = !safe.startsWith("/");
@@ -47,7 +49,7 @@ function QuotaLink({
         }
       }}
     >
-      {label}
+      {say(label)}
     </a>
   );
 }
@@ -97,6 +99,7 @@ export function PublishQuotaBand({
   const timerRef = useRef<number | null>(null);
   const shownRef = useRef(false);
   const failedId = useId();
+  const say = useSay();
 
   const tone: PublishQuotaTone | null = quota ? publishQuotaTone(quota) : null;
   const exhausted = tone === "exhausted";
@@ -157,7 +160,7 @@ export function PublishQuotaBand({
   const renderCta = (collaboratorLabel: string, ownerLabel: string, className: string) =>
     copy.collaborator ? (
       <button type="button" className={cx("sp-btn", className)} onClick={() => void copyLink()}>
-        {copyState === "copied" ? copy.copiedLabel : collaboratorLabel}
+        {say(copyState === "copied" ? copy.copiedLabel : collaboratorLabel)}
       </button>
     ) : (
       <QuotaLink
@@ -179,19 +182,19 @@ export function PublishQuotaBand({
     >
       <div className="sp-quota-band-compact">
         <button type="button" className="sp-quota-band-toggle" aria-expanded={showFull} onClick={() => setExpanded((v) => !v)}>
-          <span className="sp-quota-band-compact-label">{compactCount}</span>
+          <span className="sp-quota-band-compact-label">{say(compactCount)}</span>
           <ChevronIcon />
         </button>
         {renderCta(STATUS_CARD.copyLink, "Upgrade", "sp-quota-band-compact-cta")}
       </div>
       <div className="sp-quota-band-details">
-        <div className="sp-quota-band-title">{copy.title}</div>
-        <p className="sp-quota-band-body">{copy.body}</p>
+        <div className="sp-quota-band-title">{say(copy.title)}</div>
+        <p className="sp-quota-band-body">{say(copy.body)}</p>
         <div className="sp-quota-band-actions">{renderCta(copy.ctaLabel, copy.ctaLabel, "sp-quota-band-cta")}</div>
         {copy.collaborator && copyState === "failed" ? (
           <>
             <p id={failedId} role="status" className="sp-quota-copy-error">
-              {copy.copyFailedLabel}
+              {say(copy.copyFailedLabel)}
             </p>
             <input ref={fieldRef} readOnly value={copyUrl} aria-labelledby={failedId} className="sp-quota-copy-input" />
           </>
@@ -212,6 +215,7 @@ export function PublishQuotaStrip({
   tips: Tips;
   host: PanelHost;
 }) {
+  const say = useSay();
   if (!quota || quota.limit === null) return null;
   const copy: PublishQuotaStripCopy | null = publishQuotaStripCopy(quota, now);
   if (!copy) return null;
@@ -249,11 +253,11 @@ export function PublishQuotaStrip({
         {...tips.bind("quota:publish", tip)}
         onClick={(event) => tips.toggle(event.currentTarget, "quota:publish", tip)}
       >
-        <span className="sp-quota-count">{copy.countLabel}</span>
+        <span className="sp-quota-count">{say(copy.countLabel)}</span>
         <span className="sp-quota-sep" aria-hidden="true">
           ·
         </span>
-        <span className="sp-quota-reset">{copy.resetLabel}</span>
+        <span className="sp-quota-reset">{say(copy.resetLabel)}</span>
       </button>
       <QuotaLink
         href={targetHref}

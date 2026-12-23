@@ -8,12 +8,14 @@ import { eolOf, toLf } from "../disk/line-endings";
 import { changesBetween, mergeRegions, unpublishedPlaces } from "../disk/merge";
 import { cameInNow, changesIn, conflictsIn, joinedWords, resolved, theirsStanding } from "../disk/regions";
 import { type DocumentRef, noteName } from "../mapping";
+import { device } from "../network/device";
 import { within } from "../patience";
 import { leadingTab } from "../presence";
 import { lineageOf } from "../room/lineage";
 import { mergeLedgerOf } from "../room/merge-claims";
 import type { Room } from "../room/room";
 import { joinFailedWords, type NoteStatus } from "../status";
+import { isBeingRenamed } from "./follow-rename";
 import { addedAttachmentLinks, fromRoom, type LocalLinkSink } from "./binding";
 import type { Outcome } from "./join";
 import type { NoteNotices } from "./note-notices";
@@ -23,6 +25,7 @@ import { joiningEditableField, pausedOfflineField, type Phase, phaseField, setJo
 import { choiceUsedUp, reconcileRemoteBranch, type RemoteBranchEvent, type RemoteBranchState } from "./resume-branch";
 import type { EditorServices } from "./services";
 import { BACKGROUND_RELEASE_MS, isDomVisible } from "./visibility";
+import { shownDom } from "./reading-view";
 
 export interface BoundSession {
   readonly boundFrom: string;
@@ -76,20 +79,23 @@ export function announceCameIn(
   git: string | null | undefined,
   room: string,
   isCurrent: () => boolean,
+  unsaid = false,
 ): void {
   if (services.mainMoved?.(path)) services.notify(SAID.mainMoved);
+  if (unsaid) return;
   const shown = changesBetween(before, after);
   if (shown === null) return;
-  const update = services.cameIn(path, shown, cameInNow(changesIn(shown), kept));
+  const unnamed = cameInNow(changesIn(shown), kept);
+  const update = services.cameIn(path, shown, unnamed, ref !== null);
   if (!update || !ref) return;
   const patience = <T,>(read: Promise<T> | undefined, fallback: T): Promise<T> => within(read ?? Promise.resolve(fallback), DRAFT_AUTHOR_PATIENCE_MS, fallback).catch(() => fallback);
   void Promise.all([
     patience(services.draftBy?.(path), null),
     patience<string | null>(git !== undefined ? Promise.resolve(git) : services.gitCopy(ref).then((copy) => (copy === null ? null : toLf(copy))), null),
   ]).then(([by, gitText]) => {
-    if (!isCurrent()) return;
-    const split = unpublishedPlaces(shown, gitText, room);
-    if (split !== null) update(joinedWords(split, by, kept), split.unpublished === 0 ? null : by);
+    const split = isCurrent() ? unpublishedPlaces(shown, gitText, room) : null;
+    if (split === null) update(unnamed);
+    else update(joinedWords(split, by, kept), split.unpublished === 0 ? null : by);
   });
 }
 
@@ -118,12 +124,14 @@ export function resolveFollowerBind(input: {
   roomText: string;
   readOnly: boolean;
   session: BoundSession | null;
+  lostFrom?: string | null;
   locallyEdited: boolean;
   peerOwnWrites: readonly OwnWrites[];
 }): { kind: "follow"; replaced: boolean } | { kind: "merge"; kept: string; base: string; both: number } {
-  const { followerText, roomText, readOnly, session, locallyEdited, peerOwnWrites } = input;
+  const { followerText, roomText, readOnly, session, lostFrom = null, locallyEdited, peerOwnWrites } = input;
   const knownSnapshot =
     followerText === roomText ||
+    followerText === lostFrom ||
     followerText === session?.boundFrom ||
     (!locallyEdited &&
       (followerText === session?.boundBase ||
@@ -132,7 +140,7 @@ export function resolveFollowerBind(input: {
         peerOwnWrites.some((writes) => writes.holds(followerText))));
   if (knownSnapshot) return { kind: "follow", replaced: false };
   const ancestor = session?.boundBase ?? null;
-  const base = ancestor !== null && (ancestor !== roomText || locallyEdited) ? ancestor : null;
+  const base = lostFrom ?? (ancestor !== null && (ancestor !== roomText || locallyEdited) ? ancestor : null);
   if (readOnly || base === null) return { kind: "follow", replaced: true };
   const merged = mergeRegions(base, followerText, roomText, new Budget(250));
   if (conflictsIn(merged) === 0) return { kind: "merge", kept: theirsStanding(merged), base, both: 0 };
@@ -142,7 +150,7 @@ export function resolveFollowerBind(input: {
 }
 
 export interface LiveRemoteHost {
-  active(): { room: Room; ref: DocumentRef; path: string; text: string; base: string | null; locallyEdited: boolean } | null;
+  active(): { room: Room; ref: DocumentRef; path: string; text: string; base: string | null; locallyEdited: boolean; settlesAt?: number } | null;
   takeRemote(room: Room, text: string, notice: string | null): void;
   applyMerged(room: Room, path: string, ref: DocumentRef, text: string, base: string): void;
   review(outcome: Extract<Outcome, { kind: "review" }>): void;
@@ -151,12 +159,17 @@ export interface LiveRemoteHost {
 }
 
 const TAB_TURN_MS = 15_000;
+export const RENAME_SETTLES_MS = 30_000;
+const SETTLING_LOOK_MS = 5_000;
+const OWED_LOOK_MS = 30_000;
 
 export class LiveRemoteController {
   private abort: AbortController | null = null;
   private checking = false;
   private turn: { key: string; since: number; timer: number | null } | null = null;
   private watching: { room: Room; run: () => void } | null = null;
+  private settling: number | null = null;
+  private owesQuestion = false;
 
   constructor(
     private readonly services: EditorServices,
@@ -167,6 +180,7 @@ export class LiveRemoteController {
     this.abort?.abort();
     this.abort = null;
     this.checking = false;
+    this.owesNothing();
     this.endTurn();
   }
 
@@ -176,6 +190,26 @@ export class LiveRemoteController {
     this.watching = null;
     room.awareness.off("change", run);
     room.waitOnReview(false);
+  }
+
+  private looksAgainSoon(settlesAt: number): boolean {
+    const left = settlesAt - Date.now();
+    this.owesQuestion = left > 0;
+    if (this.owesQuestion) this.looksAgainIn(Math.min(left, SETTLING_LOOK_MS));
+    return this.owesQuestion;
+  }
+
+  private owesNothing(): void {
+    if (this.settling !== null) window.clearTimeout(this.settling);
+    this.settling = null;
+    this.owesQuestion = false;
+  }
+
+  private looksAgainIn(ms: number): void {
+    this.settling ??= window.setTimeout(() => {
+      this.settling = null;
+      void this.check();
+    }, ms);
   }
 
   private endTurn(): void {
@@ -240,6 +274,7 @@ export class LiveRemoteController {
 
   async check(): Promise<void> {
     const cur = this.host.active();
+    if (this.owesQuestion) this.looksAgainIn((cur?.settlesAt ?? 0) > Date.now() ? SETTLING_LOOK_MS : OWED_LOOK_MS);
     if (!this.services.remoteBranchState || !cur || this.checking) return;
     this.checking = true;
     const abort = new AbortController();
@@ -266,6 +301,8 @@ export class LiveRemoteController {
       });
       const writesRoom = outcome.kind === "take-remote" || outcome.kind === "merged";
       if (writesRoom && this.leavesItToATab(after.room, effectiveRemote)) return;
+      if (outcome.kind === "review" && remote.pushedOver !== true && this.looksAgainSoon(after.settlesAt ?? 0)) return;
+      this.owesNothing();
       this.endTurn();
       if (choiceUsedUp(effectiveRemote, roomText, outcome)) this.services.forgetRemoteChoice?.(after.ref);
       if (outcome.kind === "take-remote") {
@@ -318,7 +355,7 @@ export class BackgroundParkController {
   ) {}
 
   isVisible(): boolean {
-    if (!isDomVisible(this.host.view.dom)) return false;
+    if (!isDomVisible(shownDom(this.host.view))) return false;
     return this.services.isVisible?.(this.host.path()) !== false;
   }
 
@@ -554,12 +591,18 @@ export function detachLiveUi(
   return null;
 }
 
+export const serverSaidNo = (room: Room | null): boolean => {
+  if (room === null) return false;
+  if (room.failureCode != null) return room.failureCode !== "network";
+  return room.problem != null || room.stopped != null;
+};
+
 export function notifyGiveUp(
   services: Pick<EditorServices, "signedIn" | "notify">,
   room: Room | null,
   path: string,
 ): void {
-  if (services.signedIn?.() === false || room?.failureCode === "signed_out") return;
+  if ((device.away && !serverSaidNo(room)) || services.signedIn?.() === false || room?.failureCode === "signed_out" || isBeingRenamed(path)) return;
   const problem = room?.problem;
   if (problem) services.notify(joinFailedWords(problem), path);
   else if (room?.state === "ready" && room.bridgeReason !== "full") services.notify(SAID.stillPaused, path);
@@ -568,6 +611,7 @@ export function notifyGiveUp(
 export function buildNoteStatus(input: {
   phase: Exclude<Phase, "off">;
   room: Room | null;
+  returning?: Room | null;
   paused: boolean;
   choosing?: boolean;
   choosingBehind?: boolean;
@@ -577,9 +621,10 @@ export function buildNoteStatus(input: {
   patienceTimedOut: boolean;
   blockedForSize?: boolean;
   capParked?: boolean;
+  shut?: boolean;
   stayOn: boolean;
 }): NoteStatus {
-  const { phase, room, paused, choosing, choosingBehind, documentDeleted, behind, suppressBehind, patienceTimedOut, blockedForSize, capParked, stayOn } = input;
+  const { phase, room, returning, paused, choosing, choosingBehind, documentDeleted, behind, suppressBehind, patienceTimedOut, blockedForSize, capParked, stayOn } = input;
   const why = (): NonNullable<NoteStatus["why"]> => {
     if (behind || room?.bridgeBehind) return "behind";
     if (room?.readOnly) return "read-only";
@@ -589,7 +634,11 @@ export function buildNoteStatus(input: {
     if (patienceTimedOut && room?.state !== "failed" && room?.problem === null && stayOn) return "timeout";
     return "unreachable";
   };
-  const resolvedWhy = phase === "offline" ? why() : undefined;
+  const asking = choosing === true || suppressBehind === true;
+  const refused = documentDeleted || blockedForSize === true || serverSaidNo(room) || (phase === "offline" && room?.readOnly === true);
+  const lost = phase === "local" ? returning != null && !paused : device.away && (phase === "live" || phase === "joining" || phase === "offline");
+  const away = lost && !asking && !refused;
+  const resolvedWhy = phase === "offline" && !away ? why() : undefined;
   const reportedPhase = phase === "offline" && suppressBehind === true && resolvedWhy === "behind" ? "local" : phase;
   const statusWhy =
     choosing === true && choosingBehind === true
@@ -603,8 +652,11 @@ export function buildNoteStatus(input: {
             : undefined;
   return {
     phase: reportedPhase,
-    online: room?.online ?? false,
-    readOnly: room?.readOnly ?? false,
+    online: !away && (room?.online ?? false),
+    ...(away ? { away: true as const } : {}),
+    ...(!away && room?.following === true && !room.online ? { following: true as const } : {}),
+    ...(input.shut === true ? { shut: true as const } : {}),
+    readOnly: (away ? (room ?? returning) : room)?.readOnly ?? false,
     others: room?.others ?? 0,
     ...(room && room.alsoIn !== "" ? { alsoIn: room.alsoIn } : {}),
     ...(room && room.otherPeople.length ? { here: room.otherPeople } : {}),
@@ -612,8 +664,8 @@ export function buildNoteStatus(input: {
     ...(choosing === true ? { choosing: true } : {}),
     ...(reportedPhase === "live" && room?.updateWaits === true ? { updateWaiting: true as const } : {}),
     ...(statusWhy !== undefined ? { why: statusWhy } : {}),
-    ...(reportedPhase === "offline" && room?.retryAt != null ? { retryAt: room.retryAt } : {}),
-    ...(reportedPhase === "offline" && room?.bridgeRetryAt != null ? { bridgeRetryAt: room.bridgeRetryAt } : {}),
+    ...(!away && reportedPhase === "offline" && room?.retryAt != null ? { retryAt: room.retryAt } : {}),
+    ...(!away && reportedPhase === "offline" && room?.bridgeRetryAt != null ? { bridgeRetryAt: room.bridgeRetryAt } : {}),
   };
 }
 

@@ -1,5 +1,6 @@
 import { Budget, codePoints, diffTokens, splitLines, withoutFinalBreaks, WORD_GAP } from "./diff";
 import { diff3 } from "./diff3";
+import { itemsApart } from "./line-pairs";
 import type { Change, Conflict, Region, Same, Shown } from "./regions";
 import { sentenceTokens, writesNewSentence } from "./sentences";
 
@@ -24,6 +25,11 @@ export function mergeRegions(base: string, mine: string, theirs: string, budget:
     for (const chunk of diff3(splitLines(base), splitLines(mine), splitLines(theirs), budget)) {
       if (chunk.kind === "merged") {
         append(regions, chunk.tokens.join(""));
+        continue;
+      }
+      const items = itemsApart(chunk.base, chunk.mine, chunk.theirs);
+      if (items !== null) {
+        append(regions, items);
         continue;
       }
       const conflict: Conflict = { kind: "conflict", mine: chunk.mine.join(""), theirs: chunk.theirs.join("") };

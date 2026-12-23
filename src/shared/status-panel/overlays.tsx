@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { STATUS_RESOLVE } from "../review-flow";
+import { useSay } from "./say";
 import type { ConfirmQuestion, PanelMenuItem } from "./types";
 
 export interface OpenMenu {
@@ -46,6 +47,7 @@ export function MenuPopover({
   restoreFocus?: (el: HTMLElement) => void;
 }) {
   const list = useRef<HTMLDivElement | null>(null);
+  const say = useSay();
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const [pos, setPos] = useState<Pick<OpenMenu, "right" | "top" | "bottom">>(() => ({ right: menu.right, top: menu.top, bottom: menu.bottom }));
@@ -118,7 +120,7 @@ export function MenuPopover({
     >
       {menu.items.map((item) => item.reason ? (
         <div key={item.label} role="none" className="sp-menu-why">
-          {item.label}
+          {say(item.label)}
         </div>
       ) : (
         <button
@@ -133,7 +135,7 @@ export function MenuPopover({
             item.run();
           }}
         >
-          {item.label}
+          {item.verbatim ?? say(item.label)}
         </button>
       ))}
     </div>
@@ -142,6 +144,7 @@ export function MenuPopover({
 
 export function ConfirmDialog({ question, onChoose }: { question: ConfirmQuestion; onChoose: (id: string) => void }) {
   const box = useRef<HTMLDivElement | null>(null);
+  const say = useSay();
   useEffect(() => {
     box.current?.querySelector<HTMLElement>(".sp-primary, button")?.focus();
   }, []);
@@ -154,18 +157,18 @@ export function ConfirmDialog({ question, onChoose }: { question: ConfirmQuestio
       }}
       onKeyDown={(event) => event.key === "Escape" && onChoose("")}
     >
-      <div ref={box} role="dialog" aria-modal="true" aria-label={question.title} className="sp-dialog">
-        <p className="sp-dialog-title">{question.title}</p>
-        {question.body ? <p className="sp-dialog-body">{question.body}</p> : null}
+      <div ref={box} role="dialog" aria-modal="true" aria-label={say(question.title)} className="sp-dialog">
+        <p className="sp-dialog-title">{say(question.title)}</p>
+        {question.body ? <p className="sp-dialog-body">{say(question.body)}</p> : null}
         <div className="sp-dialog-buttons">
           {!hasCancel ? (
             <button type="button" className="sp-btn" onClick={() => onChoose("")}>
-              {STATUS_RESOLVE.cancel}
+              {say(STATUS_RESOLVE.cancel)}
             </button>
           ) : null}
           {question.choices.map((choice) => (
             <button key={choice.id} type="button" className={choice.primary ? "sp-btn sp-primary" : "sp-btn"} onClick={() => onChoose(choice.id)}>
-              {choice.label}
+              {say(choice.label)}
             </button>
           ))}
         </div>

@@ -112,7 +112,7 @@ export function setUpPanel(plugin: Plugin, deps: PanelDeps, actions: PanelAction
     await show();
   };
   plugin.addRibbonIcon(MARK_ICON, OPEN_PANEL, () => void show());
-  plugin.addCommand({ id: "show-panel", name: OPEN_PANEL, icon: MARK_ICON, callback: () => void show() });
+  plugin.addCommand({ id: "show-panel", name: OPEN_PANEL, aliases: ["status", "review", "publish", "sync", "github", "diff", "changes"], icon: MARK_ICON, callback: () => void show() });
 
   const readActive = (): string | null => (typeof deps.activeNote === "function" ? deps.activeNote() : null);
   let lastActive: string | null = readActive();

@@ -12,7 +12,7 @@ import { TREE_ROOT, type AgentSuggestion } from "../protocol";
 import type { RoomPool } from "../room/pool";
 import type { Room } from "../room/room";
 import { looseText, plainQuote } from "../shared/anchoring/anchor";
-import { ACCESS_LOST_WORDS, type PollSignals, type ThreadsStoreDeps } from "../shared/review-flow";
+import { ACCESS_LOST_WORDS, SUGGEST_WORDS, type PollSignals, type ThreadsStoreDeps } from "../shared/review-flow";
 import type { StatusBoard } from "../status";
 import { CommentsApi } from "./api";
 import { CommentsHub, type CommentsHost } from "./hub";
@@ -230,10 +230,10 @@ export function setUpComments(plugin: Plugin, deps: CommentsSetup): CommentsPart
         0,
       ),
     alert: (title, description) => deps.dialogs.alert({ title, description }),
-    discardUnsent: (quote) =>
+    discardUnsent: (quote, suggest) =>
       deps.dialogs.confirm({
-        title: PLUGIN_COMMENT_WORDS.unsent.title,
-        description: PLUGIN_COMMENT_WORDS.unsent.description(quote),
+        title: suggest ? SUGGEST_WORDS.unsentTitle : PLUGIN_COMMENT_WORDS.unsent.title,
+        description: suggest ? SUGGEST_WORDS.unsentBody(quote) : PLUGIN_COMMENT_WORDS.unsent.description(quote),
         confirmLabel: PLUGIN_COMMENT_WORDS.unsent.discard,
         cancelLabel: PLUGIN_COMMENT_WORDS.unsent.keep,
         destructive: true,
@@ -301,12 +301,12 @@ export function setUpComments(plugin: Plugin, deps: CommentsSetup): CommentsPart
   plugin.register(onLocalNewUpdate(plugin, scheduleWake));
   workspace.onLayoutReady(follow);
 
-  const comment = (editor: Editor, path: string, offered: Span | null = null, lost?: () => void): void => {
+  const comment = (editor: Editor, path: string, offered: Span | null = null, lost?: () => void, suggest = false): void => {
     if (env.accessLost.is()) {
       void new Notice(ACCESS_LOST_WORDS);
       return;
     }
-    void startCommentOn(hub, marks.editorFor(editor), path, offered, lost);
+    void startCommentOn(hub, marks.editorFor(editor), path, offered, lost, suggest);
   };
 
   const commentable = (info: MarkdownView | MarkdownFileInfo | null, editor: Editor): string | null => {
@@ -322,16 +322,30 @@ export function setUpComments(plugin: Plugin, deps: CommentsSetup): CommentsPart
       const selected = view?.state.selection.main;
       if (view && selected && !selected.empty) marks.offer(view, { from: selected.from, to: selected.to });
       menu.addItem((item) => item.setTitle(PLUGIN_COMMENT_WORDS.menuItem).setIcon(MARK_ICON).onClick(() => comment(editor, path, view ? marks.offeredNow(view) : null, () => void new Notice(PLUGIN_COMMENT_WORDS.menuWordsChanged))));
+      menu.addItem((item) => item.setTitle(SUGGEST_WORDS.commandName).setIcon("pencil-line").onClick(() => comment(editor, path, view ? marks.offeredNow(view) : null, () => void new Notice(SUGGEST_WORDS.menuWordsChanged), true)));
     }),
   );
   plugin.addCommand({
     id: "comment-on-selection",
     name: PLUGIN_COMMENT_WORDS.commandName,
+    aliases: ["annotate", "review comment", "feedback", "thread"],
     icon: MARK_ICON,
     editorCheckCallback: (checking, editor, info) => {
       const path = commentable(info, editor);
       if (!path) return false;
       if (!checking) comment(editor, path);
+      return true;
+    },
+  });
+
+  plugin.addCommand({
+    id: "suggest-on-selection",
+    name: SUGGEST_WORDS.commandName,
+    icon: "pencil-line",
+    editorCheckCallback: (checking, editor, info) => {
+      const path = commentable(info, editor);
+      if (!path) return false;
+      if (!checking) comment(editor, path, null, undefined, true);
       return true;
     },
   });
@@ -352,12 +366,12 @@ export function setUpComments(plugin: Plugin, deps: CommentsSetup): CommentsPart
     toolbar,
     told: (message) => void new Notice(message),
     canComment: (path) => commentableIn(marks.editorOf(path), path, deps),
-    startComment: async (path) => {
+    startComment: async (path, suggest) => {
       if (env.accessLost.is()) {
         void new Notice(ACCESS_LOST_WORDS);
         return;
       }
-      await startCommentOn(hub, marks.editorOf(path), path);
+      await startCommentOn(hub, marks.editorOf(path), path, null, undefined, suggest);
     },
     onSelection: (listener) => {
       selectionListeners.add(listener);

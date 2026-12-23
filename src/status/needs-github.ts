@@ -28,6 +28,7 @@ export function needsGitHub(action: PanelAction, reviewed: (id: string) => boole
     case "add-reviewer":
       return true;
     case "fold-item":
+      return action.action === "bring-in";
     case "show-changes":
     case "remove-reviewer":
     case "retry":

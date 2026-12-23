@@ -41,6 +41,10 @@ export function safeExternalUrl(raw: string, server?: string): string | null {
   return null;
 }
 
+export function reconnectUrl(server: string): string {
+  return `${server.replace(/\/+$/, "")}/settings/account#obsidian`;
+}
+
 export function openExternalUrl(raw: string, server?: string): boolean {
   const safe = safeExternalUrl(raw, server);
   if (safe === null) return false;
@@ -73,6 +77,10 @@ export function noteUrl(server: string, doc: DocumentRef): string {
 export function giveAccessUrl(server: string, repo: string, ownerInstallationId: number | null = null): string {
   if (ownerInstallationId !== null) return `https://github.com/settings/installations/${ownerInstallationId}`;
   return `${normalizeServer(server)}/api/auth/app/install?returnTo=${encodeURIComponent(`/repos/${GIT_PROVIDER}/${repo}`)}`;
+}
+
+export function adminBriefUrl(server: string): string {
+  return `${normalizeServer(server)}/for-your-admin`;
 }
 
 export function serverBaseFromUrl(raw?: string): string {
@@ -164,4 +172,15 @@ export function safeRelativeBillingPath(raw: string | undefined): string | null 
   } catch {
     return null;
   }
+}
+
+const ONE_PRESS_MS = 1_000;
+
+export function onceAtATime(open: (url: string) => void, now: () => number = Date.now): (url: string) => void {
+  let last = Number.NEGATIVE_INFINITY;
+  return (url) => {
+    if (now() - last < ONE_PRESS_MS) return;
+    last = now();
+    open(url);
+  };
 }

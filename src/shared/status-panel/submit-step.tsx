@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { STATUS_SUBMIT_STEP, statusOpenComments } from "../review-flow";
 import { controlFor, entityBlocked, expandEntities } from "./command-state";
 import { CloseIcon } from "./icons";
+import { useSay } from "./say";
 import { ActionBtn, DoBtn, doingFor, DoingPill, Face, type Ctx } from "./shared";
 import { OVERLAYS } from "./tips";
 import type { StatusReviewer } from "./types";
@@ -28,6 +29,7 @@ export function SubmitStep({
   onBack: () => void;
   onSubmit: () => void;
 }) {
+  const say = useSay();
   const warning = statusOpenComments(openComments, documents, ctx.noun);
   const stepEntities = expandEntities(ids, ctx.groupMembers);
   const submitState = controlFor(ctx.operations, { kind: "submit", scope: "note", entities: stepEntities, targets: ["step"], offline: ctx.offline, readOnly: ctx.readOnly });
@@ -67,15 +69,15 @@ export function SubmitStep({
   }, []);
   return (
     <div ref={stepRef} tabIndex={-1} className="sp-footer sp-step" data-testid="sp-footer">
-      <div className="sp-step-title">{STATUS_SUBMIT_STEP.title(documents, ctx.noun, groupName)}</div>
-      {warning ? <p className="sp-step-warning">{warning}</p> : null}
-      <div className="sp-label">{STATUS_SUBMIT_STEP.reviewers}</div>
+      <div className="sp-step-title">{say(STATUS_SUBMIT_STEP.title(documents, ctx.noun, groupName))}</div>
+      {warning ? <p className="sp-step-warning">{say(warning)}</p> : null}
+      <div className="sp-label">{say(STATUS_SUBMIT_STEP.reviewers)}</div>
       <div className="sp-chips">
         {reviewers.map((one) => (
           <span key={one.login} className="sp-chip">
             <Face login={one.login} url={one.avatarUrl} />
             <span>{one.login}</span>
-            <ActionBtn className="sp-icon-button" aria-label={STATUS_SUBMIT_STEP.remove(one.login)} off={stepLocked} onPress={() => ctx.act({ type: "remove-reviewer", login: one.login })}>
+            <ActionBtn className="sp-icon-button" aria-label={say(STATUS_SUBMIT_STEP.remove(one.login))} off={stepLocked} onPress={() => ctx.act({ type: "remove-reviewer", login: one.login })}>
               <CloseIcon />
             </ActionBtn>
           </span>
@@ -84,16 +86,16 @@ export function SubmitStep({
           <DoingPill words={addingReviewer} />
         ) : (
           <ActionBtn className="sp-chip sp-chip-add" off={addReviewerState.disabled} onPress={() => ctx.act({ type: "add-reviewer", ids })}>
-            {STATUS_SUBMIT_STEP.add}
+            {say(STATUS_SUBMIT_STEP.add)}
           </ActionBtn>
         )}
       </div>
       <div className="sp-footer-buttons">
         <ActionBtn className="sp-btn" off={backLocked} onPress={onBack}>
-          {STATUS_SUBMIT_STEP.back}
+          {say(STATUS_SUBMIT_STEP.back)}
         </ActionBtn>
         <DoBtn className="sp-btn sp-primary" doing={submitState.label ?? doingFor(ctx, "step")} disabled={submitState.disabled} onPress={onSubmit}>
-          {STATUS_SUBMIT_STEP.submit}
+          {say(STATUS_SUBMIT_STEP.submit)}
         </DoBtn>
       </div>
     </div>

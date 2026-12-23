@@ -1,6 +1,7 @@
+import { GITHUB_RECONNECT_CODE } from "../auth/errors";
 import { noteName } from "../mapping";
 import { isLostAnswerResult, pausedBy, type StepResult } from "../review/review-api";
-import { ACCESS_LOST_CODE, ACCESS_LOST_WORDS, isBurstUnavailable, type PauseCause, type PlanLimitDetail } from "../shared/review-flow";
+import { ACCESS_LOST_CODE, ACCESS_LOST_WORDS, isBurstUnavailable, type PauseCause, type PlanLimitDetail, slowedBy, STATUS_GITHUB_LOST } from "../shared/review-flow";
 import type { ChangeRow } from "./model";
 import { gitBlobSha, type HashAlgorithm } from "./blob-sha";
 
@@ -26,7 +27,7 @@ export interface Carried {
 }
 
 export type Sent =
-  | { ok: true; expectMain: string | null; inVault?: false; unchanged?: true; attachments?: string; commit?: string }
+  | { ok: true; expectMain: string | null; inVault?: false; unchanged?: true; published?: true; attachments?: string; commit?: string }
   | { ok: false; message: string; moved?: true; carried?: Carried; decide?: true; limited?: true; retryAfterMs?: number; by?: PauseCause; unsure?: true; unreadable?: true; deleted?: number; planLimit?: PlanLimitDetail }
   | { ok: false; held: true };
 
@@ -64,6 +65,7 @@ export const REVIEW_UNCHECKED_TITLE = "Nothing was changed";
 export const REVIEW_UNCHECKED = (names: readonly string[]): string => (names.length === 1 ? `Couldn't check the review of ${names[0]!} on GitHub. Try again in a moment.` : `Couldn't check ${names.length} reviews on GitHub. Try again in a moment.`);
 export const UNREADABLE = (name: string): string => `specgit couldn't load ${name} from GitHub just now, so nothing was sent. Try again in a moment.`;
 
+export const alreadyPublishedWords = (names: readonly string[]): string => `${names.join(", ")} ${names.length === 1 ? "is" : "are"} already published.`;
 export const NO_CHANGE_TITLE = "Nothing to send";
 export const NO_CHANGE_TO_SEND = "Nothing to send: this note differs from the version in GitHub only in line endings or spacing.";
 export const noChangeWords = (names: readonly string[], all: boolean): string | null =>
@@ -85,7 +87,17 @@ export async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (it
 }
 
 export const names = (rows: readonly ChangeRow[]) => rows.map((row) => noteName(row.change.path)).join(", ");
-export const failure = (result: Extract<StepResult, { ok: false }>, fallback: string): string => (result.code === ACCESS_LOST_CODE ? ACCESS_LOST_WORDS : result.message || fallback);
+const limitedUntilWords = (result: Extract<StepResult, { ok: false }>): string | null => {
+  const wait = result.retryAfterMs;
+  if (!isLimited(result) || wait === undefined || !Number.isFinite(wait) || wait <= 0) return null;
+  const minutes = Math.ceil(wait / 60_000);
+  return `${slowedBy(pausedBy(result.body).by ?? "github")}. You can go on in ${minutes === 1 ? "1 minute" : `${minutes} minutes`}.`;
+};
+export const failure = (result: Extract<StepResult, { ok: false }>, fallback: string): string => {
+  if (result.code === ACCESS_LOST_CODE) return ACCESS_LOST_WORDS;
+  if (result.code === GITHUB_RECONNECT_CODE) return STATUS_GITHUB_LOST;
+  return limitedUntilWords(result) ?? (result.message || fallback);
+};
 
 export async function blobShasOf(texts: ReadonlyArray<readonly [string, string]>, algo: HashAlgorithm = "sha1"): Promise<Array<readonly [string, string]>> {
   const out: Array<readonly [string, string]> = [];

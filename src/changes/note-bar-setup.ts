@@ -1,5 +1,5 @@
 import type { EditorView } from "@codemirror/view";
-import { MarkdownView, type Plugin } from "obsidian";
+import { MarkdownView, type Plugin, Platform } from "obsidian";
 import { bindLocalNewModel, coalesceDuringUntitled, isFreshUntitled, trackFreshLocalNotes } from "./local-new";
 import type { ChangesModel } from "./model";
 import { PANEL_TYPE } from "../panel/view";
@@ -17,6 +17,17 @@ export interface NoteBarSetup {
   stayOn?: () => boolean;
   settleFromMain?: (path: string) => void;
   settling?: (path: string) => boolean;
+}
+
+export function noteBarOnScreen(workspace: Plugin["app"]["workspace"], path: string): boolean {
+  if (Platform.isPhone && (workspace.leftSplit?.collapsed === false || workspace.rightSplit?.collapsed === false)) return false;
+  const front = typeof activeDocument === "undefined" ? undefined : activeDocument;
+  let shown = false;
+  workspace.iterateAllLeaves?.((leaf) => {
+    const view = leaf.view;
+    if (view instanceof MarkdownView && view.file?.path === path && view.getMode?.() !== "preview" && view.containerEl?.isShown() === true && (view.containerEl.ownerDocument ?? front) === front) shown = true;
+  });
+  return shown;
 }
 
 export function setUpNoteBar(plugin: Plugin, deps: NoteBarSetup): void {

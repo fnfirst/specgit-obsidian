@@ -21,7 +21,7 @@ export class AuthError extends Error {
 }
 
 export const GITHUB_RECONNECT_CODE = "github_reconnect_needed";
-export const GITHUB_RECONNECT_MESSAGE = "GitHub access needs to be reconnected in specgit Settings, then try again.";
+export const GITHUB_RECONNECT_MESSAGE = "specgit lost its access to GitHub. Reconnect it, and this note goes live again.";
 export const SIGNED_OUT_MESSAGE = "You're signed out of specgit. Choose Sign in to continue.";
 export const NETWORK_MESSAGE = "specgit didn't answer. Check your connection and try again.";
 export const ROOM_ENDED_MESSAGE = "This note's live session ended. Open the note again to rejoin.";

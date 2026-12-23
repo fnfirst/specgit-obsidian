@@ -1,11 +1,12 @@
-import { draftWorkItems, inFlightEntries, isGroupBranch, isSomeoneElses, mergedInFlightMap, sameLogin, type ChangeSetEntry, type InFlightBranch, type InFlightResponse, type PrInfo } from "../shared/review-flow";
-import type { DocExtra, ReviewFacts, StatusPerson } from "../shared/status-panel";
+import { draftWorkItems, inFlightEntries, isGroupBranch, isSomeoneElses, mergedInFlightMap, sameLogin, STATUS_PINNED, type ChangeSetEntry, type InFlightBranch, type InFlightResponse, type PrInfo } from "../shared/review-flow";
+import type { DocExtra, ReviewFacts, StatusFold, StatusPerson, StatusPinned } from "../shared/status-panel";
 import { writersOf } from "../changes/aware";
 import { withViewerSavePaths } from "../changes/batch-reviews";
 import { draftEntry, type ChangeRow, type ChangesState } from "../changes/model";
-import { noteName, type DocumentRef } from "../mapping";
+import { noteName, pathKind, type DocumentRef } from "../mapping";
 import { shownIn } from "../presence";
-import type { NoteStatus } from "../status";
+import { type NoteStatus, shownPhaseOf } from "../status";
+import type { PanelInput } from "./panel-model";
 
 export interface Drawn {
   entry: ChangeSetEntry;
@@ -160,4 +161,17 @@ export function ownListedOf(flight: InFlightResponse | null, viewer: string): Ma
   }
   for (const entry of inFlightEntries(flight, viewer, flight.base)) if (mine.has(entry.path)) own.set(entry.path, entry);
   return own;
+}
+
+export function behindPinned(pinned: StatusPinned, folds: readonly StatusFold[], input: Pick<PanelInput, "state" | "active" | "holdFallbackPill">): StatusPinned {
+  const newer = folds.some((fold) => fold.id === "newer" && fold.items?.some((item) => item.id === pinned.id));
+  const joined = pinned.plugin?.joining === true || (input.active?.liveCapable !== false && shownPhaseOf(input.active?.status) !== "local");
+  if (!newer || input.active?.bringsIn !== true || joined || pinned.state !== "published" || input.state.phase === "offline" || input.holdFallbackPill === true) return pinned;
+  return { ...pinned, state: "out-of-date", reason: STATUS_PINNED.newerText, step: "bring-in", lane: "none", hideChanges: true };
+}
+
+export function cardNameOf(path: string, own: { name: string } | undefined): { name: string; noun?: "Base" | "board" } {
+  const kind = pathKind(path);
+  const name = (own && own.name.includes(".") ? own.name : noteName(path)).replace(/\.(base|canvas)$/i, "");
+  return kind === "base" ? { name, noun: "Base" } : kind === "board" ? { name, noun: "board" } : { name };
 }

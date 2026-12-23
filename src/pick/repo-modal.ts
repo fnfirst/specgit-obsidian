@@ -1,9 +1,9 @@
 import { type App, SuggestModal } from "obsidian";
 import { reportIfNotChosen } from "./closing";
 import type { PickedRepo } from "./flow";
-import { emptyWords, type RepoChoice, type RepoList, type Row, rowsFor } from "./repo-list";
+import { adminMayApprove, emptyWords, type RepoChoice, type RepoList, type Row, rowsFor } from "./repo-list";
 import { CAN_WRITE, NOT_INSTALLED, NOT_LISTED, PRIVATE_WORD, PUBLIC_WORD, READ_ONLY, SEARCH_PLACEHOLDER, TRY_AGAIN, useRepository } from "./words";
-import { GIVE_ACCESS_LABEL } from "../changes/words";
+import { ADMIN_BRIEF_LABEL, ADMIN_MAY_APPROVE, GIVE_ACCESS_LABEL } from "../changes/words";
 import { ONBOARD, PICKER_META } from "../onboard/words";
 
 export interface RepoModalDeps {
@@ -12,6 +12,8 @@ export interface RepoModalDeps {
   giveAccess(repo: RepoChoice): void;
   retry(): void;
   dismissed(): void;
+  login(): string;
+  openAdminBrief(): void;
   onboard?(): void;
 }
 
@@ -41,13 +43,14 @@ export class RepoSuggestModal extends SuggestModal<Row> {
 
   override onOpen(): void {
     void super.onOpen();
-    this.note = createDiv({ cls: "specgit-pick-note" });
+    this.note = (this.resultContainerEl.parentElement ?? this.resultContainerEl).createDiv({ cls: "specgit-pick-note" });
     this.resultContainerEl.before(this.note);
     this.showNote();
     void this.deps.load().then((list) => {
       this.list = list;
       this.showNote();
-      this.inputEl.dispatchEvent(new Event("input"));
+      const EventCtor = this.inputEl.ownerDocument?.defaultView?.Event ?? Event;
+      this.inputEl.dispatchEvent(new EventCtor("input"));
     });
   }
 
@@ -60,8 +63,12 @@ export class RepoSuggestModal extends SuggestModal<Row> {
   private showNote(): void {
     if (!this.note) return;
     const failed = this.list !== null && this.list.kind !== "ok";
-    this.note.setText(failed ? emptyWords(this.list, "") : "");
-    this.note.toggleClass("is-shown", failed);
+    const admin = adminMayApprove(this.list, this.deps.login());
+    this.note.setText(failed ? emptyWords(this.list, "") : admin ? ADMIN_MAY_APPROVE : "");
+    if (admin) {
+      this.note.createEl("button", { text: ADMIN_BRIEF_LABEL, cls: "specgit-button is-link specgit-admin-brief" }, (button) => button.addEventListener("click", () => this.deps.openAdminBrief()));
+    }
+    this.note.toggleClass("is-shown", failed || admin);
     this.emptyStateText = emptyWords(this.list, this.inputEl.value);
   }
 

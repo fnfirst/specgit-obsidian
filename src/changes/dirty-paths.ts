@@ -10,10 +10,11 @@ export function reconcileLookedDirtyPaths(input: {
   openEditors: () => ReadonlyMap<string, string>;
 }): boolean {
   const { looked, dirtyPaths, forgottenOnSwitch, hasRow, liveText, isRemoteDeleted, matchesCleanFile, isCandidatePath, openEditors } = input;
+  if (looked === null) return false;
   let changed = false;
   if (dirtyPaths.size > 0) {
     for (const path of [...dirtyPaths]) {
-      if (hasRow(path) || !looked?.files.has(path)) {
+      if (hasRow(path) || !looked.files.has(path)) {
         dirtyPaths.delete(path);
         changed = true;
         continue;
@@ -32,24 +33,22 @@ export function reconcileLookedDirtyPaths(input: {
       }
     }
   }
-  if (looked !== null) {
-    for (const path of [...forgottenOnSwitch]) {
-      const vf = looked.files.get(path);
-      const repoSha = looked.repo.get(path);
-      const live = liveText(path);
-      if (hasRow(path) || !vf || !repoSha || live === null || matchesCleanFile(live, repoSha, vf.sha)) {
-        forgottenOnSwitch.delete(path);
-      }
+  for (const path of [...forgottenOnSwitch]) {
+    const vf = looked.files.get(path);
+    const repoSha = looked.repo.get(path);
+    const live = liveText(path);
+    if (hasRow(path) || !vf || !repoSha || live === null || matchesCleanFile(live, repoSha, vf.sha)) {
+      forgottenOnSwitch.delete(path);
     }
-    for (const [path, live] of openEditors()) {
-      if (!isCandidatePath(path) || hasRow(path) || dirtyPaths.has(path) || forgottenOnSwitch.has(path)) continue;
-      const vf = looked.files.get(path);
-      const repoSha = looked.repo.get(path);
-      if (!vf || !repoSha) continue;
-      if (!matchesCleanFile(live, repoSha, vf.sha)) {
-        dirtyPaths.add(path);
-        changed = true;
-      }
+  }
+  for (const [path, live] of openEditors()) {
+    if (!isCandidatePath(path) || hasRow(path) || dirtyPaths.has(path) || forgottenOnSwitch.has(path)) continue;
+    const vf = looked.files.get(path);
+    const repoSha = looked.repo.get(path);
+    if (!vf || !repoSha) continue;
+    if (!matchesCleanFile(live, repoSha, vf.sha)) {
+      dirtyPaths.add(path);
+      changed = true;
     }
   }
   return changed;

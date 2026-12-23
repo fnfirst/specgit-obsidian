@@ -211,6 +211,25 @@ export function actorMayLeadSaves(actor: unknown): boolean {
   return actor === undefined || actor === null || (read(actor, "kind") === "person" && !actorInObsidian(actor));
 }
 
+export const SAVE_STANDING_FIELD = "saveStanding";
+
+export type SaveStanding = "wrote" | "refused";
+
+const standingRank = (standing: unknown): number => (standing === "wrote" ? 0 : standing === "refused" ? 2 : 1);
+
+export function electedSaver(states: Iterable<readonly [number, unknown]>): number | null {
+  let elected: number | null = null;
+  let best = 0;
+  for (const [client, state] of states) {
+    if (!actorMayLeadSaves(read(state, ACTOR_FIELD))) continue;
+    const rank = standingRank(read(state, SAVE_STANDING_FIELD));
+    if (elected !== null && (rank > best || (rank === best && client > elected))) continue;
+    elected = client;
+    best = rank;
+  }
+  return elected;
+}
+
 export const LEADER_HOLD_FIELD = "saveHold";
 
 export type LeaderHold = "review" | "behind";

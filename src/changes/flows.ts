@@ -2,7 +2,8 @@ import { changesBetween } from "../disk/merge";
 import { stripBom, toLf } from "../disk/line-endings";
 import { BURST_FROM } from "./burst";
 import type { Shown } from "../disk/regions";
-import { type DocumentRef, noteName, uniqueNoteName } from "../mapping";
+import { type DocumentRef, noteName, uniqueNoteName, pathKind } from "../mapping";
+import { GITHUB_RECONNECT_CODE } from "../auth/errors";
 import type { MainFile } from "../auth/git-copy";
 import { DELETED_WORDS } from "../deleted-words";
 import { deletedAtOf, isLostAnswerResult, MAIN_MOVED, type ReviewApi, reviewIsOpen, type Reviewer, type StepResult } from "../review/review-api";
@@ -61,6 +62,7 @@ import {
   type PauseCause,
 } from "../shared/review-flow";
 import { watchActiveNote } from "./active-abort";
+import { LostAnswers } from "./lost-answers";
 import { ATTACHMENT_LATER, ATTACHMENT_NOT_SENT, ATTACHMENTS_SAID, attachmentName, toldOf } from "./attachment-memory";
 import { carriesAttachments } from "./attachment-links";
 import { gitBlobShaOfText, isTextOfBytes } from "./blob-sha";
@@ -71,7 +73,7 @@ import { attachmentAnswer, attachmentEntry, attachmentsToCarry, INLINE_ATTACHMEN
 import { linksKeptWords, MoveFlows, obsidianDeleteNoun } from "./move-flows";
 import { PublishFlows } from "./publish-flows";
 import { ADD_REVIEWER_BEFORE_SUBMIT, ADD_REVIEWER_HERE, CHANGES_VIEW, DELETE_CONFIRM, DELETE_HELD_BACK, GONE_FROM_VAULT, partialReview, PUBLISHED_HERE, readOnlyRepo, REVIEW_REQUESTED_HERE, NOT_LIVE, STAGE_REVIEWER_BUTTON, STAGE_REVIEWER_TITLE } from "../review/words";
-import { type AutoCommit, type AutoCommitOutcome, type Carried, DELETED_ON_GITHUB, failure, isDenied, isLimited, mapLimit, MOVED_AGAIN, MOVED_ATTEMPTS, names, NO_CHANGE_TITLE, noChangeWords, REVIEW_UNCHECKED, REVIEW_UNCHECKED_TITLE, type Sent, transientFailure, UNREADABLE } from "./flow-helpers";
+import { alreadyPublishedWords, type AutoCommit, type AutoCommitOutcome, type Carried, DELETED_ON_GITHUB, failure, isDenied, isLimited, mapLimit, MOVED_AGAIN, MOVED_ATTEMPTS, names, NO_CHANGE_TITLE, noChangeWords, REVIEW_UNCHECKED, REVIEW_UNCHECKED_TITLE, type Sent, transientFailure, UNREADABLE } from "./flow-helpers";
 import { type GroupChange, GroupFlows, groupableRows } from "./group-flows";
 import { GroupSettle, type SettleMode } from "./group-settle";
 import { Claims, DISCARD_CLAIM } from "./claims";
@@ -81,6 +83,7 @@ import { ApproveFlows } from "./approve";
 import { MemberSync } from "./member-sync";
 import { mergedWith } from "./note-merge";
 import { inRepoEndings } from "./repo-endings";
+import { asGitHubWrites } from "./base-as-github";
 import { SentMemory } from "./sent-memory";
 import { writeCost } from "./write-cost";
 import { CHECKING_WORDS, closedHeldDraftReviewWords, closedReviewWords, couldntSaveHeldWords, heldSaveNeedsChoiceWords, RENAMING_WORDS } from "./words";
@@ -154,6 +157,8 @@ export class ChangesFlows {
   private readonly busyHandles = new Set<OperationHandle>();
   private activeBusy = 0;
   private lostAnswers = 0;
+  private readonly lostSteps: LostAnswers;
+  private readonly stopOnline: () => void;
   private lostSeen = 0;
   private refusals = 0;
   private readonly stopOps: () => void;
@@ -178,7 +183,7 @@ export class ChangesFlows {
   constructor(deps: FlowDeps) {
     this.deps = { ...deps, review: this.watched(deps.review, deps.model) };
     this.memory = new SentMemory({ deps: this.deps, model: this.deps.model }, undefined, deps.sentText);
-    this.catchUps = new CatchUpFlows({ deps: this.deps, model: this.deps.model, memory: this.memory, busy: (work, doing, opts) => this.busy(work, doing, opts), alert: (options) => this.alert(options), send: (row, options) => this.send(row, options), syncMember: (row) => this.settleSync.syncAll([row], "this group"), stayOn: () => this.stayOnCheck?.() === true });
+    this.catchUps = new CatchUpFlows({ deps: this.deps, model: this.deps.model, memory: this.memory, busy: (work, doing, opts) => this.busy(work, doing, opts), alert: (options) => this.alert(options), send: (row, options) => this.send(row, options), syncMember: (row) => this.settleSync.syncAll([row], "this group"), stayOn: () => this.stayOnCheck?.() === true, inReviewOfSomeoneElse: (row) => this.inReviewOfSomeoneElse(row), discard: (rows) => this.discard(rows) });
     this.moving = new MoveFlows(this.deps);
     this.publishing = new PublishFlows({
       deps: this.deps,
@@ -254,6 +259,7 @@ export class ChangesFlows {
       rename: (from, to) => deps.review.rename(from, to),
       status: (doc) => deps.review.status(doc),
       documentFor: (path) => this.deps.documentFor(path),
+      fileAt: (path) => this.deps.fileAt?.(path) ?? null,
       isSavingDraft: (path) => this.deps.model.isSavingDraft(path),
       othersHere: (path) => this.deps.othersHere(path),
       toast: (words) => this.deps.dialogs.toast(words),
@@ -271,9 +277,30 @@ export class ChangesFlows {
       },
       fallBack: (_from, to) => this.flushSupersededIfReady(to),
     });
+    this.lostSteps = new LostAnswers({
+      review: () => this.deps.review,
+      documentFor: (path) => this.deps.documentFor(path),
+      currentName: (path) => this.renames.currentName(path),
+      readText: (path) => this.deps.readText(path),
+      gitFile: (doc) => this.deps.gitFile(doc),
+      now: () => this.deps.now?.() ?? Date.now(),
+      pause: (ms) => this.deps.pause?.(ms) ?? new Promise((resolve) => window.setTimeout(resolve, ms)),
+      signedIn: () => this.deps.signedIn?.() !== false,
+      rows: (path) => this.model.state().rows.filter((row) => row.change.path === path),
+      dialogs: this.deps.dialogs,
+      submit: (rows, reviewers) => this.submit(rows, reviewers),
+      publish: (rows) => this.publish(rows),
+      refresh: () => void this.model.refresh({ fresh: true }),
+    });
+    let wasOffline = false;
+    this.stopOnline = this.deps.model.subscribe(() => {
+      const offline = this.deps.model.offline();
+      if (wasOffline && !offline) this.lostSteps.reconnected();
+      wasOffline = offline;
+    });
     this.deps.model.setOnLocalMove((from, to, facts) => {
       if (this.deps.isPausedOffline?.(from) === true || this.deps.isPausedOffline?.(to) === true) return;
-      if (facts.live || (facts.draft && this.stayOnCheck?.() === true) || this.renames.isMoving(from)) this.renames.queue(from, to);
+      if (facts.live || (facts.draft && this.stayOnCheck?.() === true) || this.renames.isMoving(from)) this.renames.queue(from, to, facts.live);
     });
     this.deps.model.setOnLocalRename((_oldPath, newPath) => this.flushSupersededIfReady(newPath));
     this.deps.model.setIsRestoringUndo((path) => this.deletes.isRestoringUndo(path));
@@ -306,6 +333,8 @@ export class ChangesFlows {
   }
 
   dispose(): void {
+    this.lostSteps.stop();
+    this.stopOnline();
     this.stopOps();
     this.deletes.dispose();
   }
@@ -328,8 +357,20 @@ export class ChangesFlows {
     return this.renames.isMoving(path);
   }
 
+  currentName(path: string): string {
+    return this.renames.currentName(path);
+  }
+
+  isMovedTo(path: string): boolean {
+    return this.renames.isMovedTo(path);
+  }
+
   isMovedAway(path: string): boolean {
     return this.renames.isMovedAway(path);
+  }
+
+  get moves(): Pick<RenameMover<unknown>, "settled" | "cameBack" | "joinedNote"> {
+    return this.renames;
   }
 
   renameOutcome(from: string): Promise<boolean> | null {
@@ -376,8 +417,12 @@ export class ChangesFlows {
   }
 
   private watched(review: ReviewApi, model: ChangesModel): ReviewApi {
-    const lost = (): void => void (this.lostAnswers += 1);
+    const lost = (key: string, args: readonly unknown[]): void => {
+      this.lostAnswers += 1;
+      if (key === "share" || key === "requestReview" || key === "publish") this.lostSteps.note(args[0] as DocumentRef, { reviewers: key === "requestReview" ? (args[1] as readonly string[]) : [], ...(key === "publish" ? { mainBefore: args[2] as string | null } : {}) });
+    };
     const refused = (): void => void (this.refusals += 1);
+    const answered = (doc: DocumentRef, by: "publish" | "submit"): void => this.lostSteps.answered(doc, by);
     const meter = this.meter;
     return new Proxy(review, {
       get(target, key, receiver) {
@@ -392,9 +437,12 @@ export class ChangesFlows {
             if (typeof said === "number") meter.writes += said - cost;
           }
           if (result !== null && typeof result === "object" && "ok" in result) {
-            if (isLostAnswerResult(result as StepResult)) lost();
+            if (isLostAnswerResult(result as StepResult)) lost(String(key), args);
             else if ((result as StepResult).ok === false) refused();
-            else if (!READS.has(String(key))) model.wroteOk();
+            else if (!READS.has(String(key))) {
+              model.wroteOk();
+              if (key === "share" || key === "requestReview" || key === "publish") answered(args[0] as DocumentRef, key === "publish" ? "publish" : "submit");
+            }
           }
           return result;
         };
@@ -404,16 +452,17 @@ export class ChangesFlows {
 
   private async alert(options: Parameters<Dialogs["alert"]>[0], handle?: OperationHandle | null): Promise<void> {
     const during = this.activeBusy > 0;
-    const target = handle === null ? undefined : (handle ?? (this.busyHandles.size === 1 ? [...this.busyHandles][0] : undefined));
-    if (target) {
-      this.busyHandles.delete(target);
-      target.finish();
-    }
-    if (during && this.lostAnswers > this.lostSeen) {
+    const unanswered = during && this.lostAnswers > this.lostSeen;
+    if (unanswered) {
       this.lostSeen = this.lostAnswers;
       this.deps.dialogs.toast(LOST_ANSWER_TITLE, LOST_ANSWER_DESCRIPTION);
       void this.model.refresh({ fresh: true });
       if (this.refusals === 0) return;
+    }
+    const target = handle === null ? undefined : (handle ?? (this.busyHandles.size === 1 ? [...this.busyHandles][0] : undefined));
+    if (target) {
+      this.busyHandles.delete(target);
+      target.finish();
     }
     const alertHandle = this.model.operations.registerExternal({
       kind: "custom",
@@ -431,7 +480,7 @@ export class ChangesFlows {
   }
 
   private refusal(result: Extract<StepResult, { ok: false }>, doc: DocumentRef, fallback: string): string {
-    if (isLimited(result)) return failure(result, fallback);
+    if (isLimited(result) || result.code === GITHUB_RECONNECT_CODE) return failure(result, fallback);
     if (result.status === 401) return NOT_LIVE.revoked;
     if (this.model.readOnly()) return readOnlyRepo(doc.repo);
     if (result.code === "already_merged") return "This note is already published.";
@@ -458,23 +507,28 @@ export class ChangesFlows {
     const owned = opts?.handle ? null : this.model.operations.registerExternal(specFromDoing(doing, opts));
     const handle = opts?.handle ?? owned!;
     if (opts?.handle && doing?.words && handle.op.phase !== "confirming") handle.setLabel(doing.words);
+    const press = doing?.kind === "submit" || doing?.kind === "publish" ? this.lostSteps.press(doing.kind, doing.paths) : undefined;
     const addedHandle = !this.busyHandles.has(handle);
     if (addedHandle) this.busyHandles.add(handle);
     try {
       return await work(handle);
     } finally {
       if (addedHandle) this.busyHandles.delete(handle);
-      owned?.finish();
-      this.activeBusy -= 1;
       if (this.lostAnswers > Math.max(lostBefore, this.lostSeen)) {
         this.lostSeen = this.lostAnswers;
         this.deps.dialogs.toast(LOST_ANSWER_TITLE, LOST_ANSWER_DESCRIPTION);
       }
+      this.activeBusy -= 1;
+      const looking = press && this.lostSteps.holds(press) ? this.model.operations.registerExternal(specFromDoing(doing, { ...opts, source: "system" })) : null;
+      owned?.finish();
+      const announce = press ? await this.lostSteps.settle(press) : undefined;
+      looking?.finish();
       if (this.activeBusy === 0) {
         this.lostAnswers = 0;
         this.lostSeen = 0;
         this.refusals = 0;
       }
+      announce?.();
       void this.model.refresh({ fresh: true });
       if (!this.drainingSaveHeld && this.saveHeldQueue.length > 0 && this.canDrainAnySaveHeld()) void this.drainSaveHeldQueue();
     }
@@ -597,7 +651,12 @@ export class ChangesFlows {
         if (transient !== null) return transient;
         return { ok: false, message: failure(uploaded, COULDNT_FINISH) };
       }
-      const at = (uploaded.body as { reviewBranch?: unknown }).reviewBranch;
+      const body = uploaded.body as { path?: unknown; reviewBranch?: unknown };
+      if (typeof body.path === "string" && body.path !== attachment.repoPath) {
+        problems.push({ name: attachmentName(attachment.repoPath), why: "The server stored this file under a different name." });
+        continue;
+      }
+      const at = body.reviewBranch;
       this.uploaded.set(`${row.doc.repo}\n${row.doc.path}\n${attachment.repoPath}\n${sha}`, typeof at === "string" ? at : (row.review?.reviewBranch ?? null));
       deps.attachmentAgreed?.(attachment.repoPath, sha);
     }
@@ -633,7 +692,14 @@ export class ChangesFlows {
     const probe = change.kind !== "new" || Boolean(row.review?.reviewBranch);
     const carried = probe ? new Set<NamedAttachment>() : attachmentsToCarry(named);
     const like = main.kind === "file" ? main.text : options.toReview ? there?.text : undefined;
-    const outgoing = like === undefined ? body : inRepoEndings(body, like);
+    let onGitHub = there?.text ?? (main.kind === "file" ? main.text : undefined);
+    if (onGitHub === undefined && options.toReview && pathKind(change.path) === "base") {
+      const read = await deps.gitFile(doc);
+      if (read.kind === "unreadable") return { ok: false, unreadable: true, message: UNREADABLE(noteName(change.path)) };
+      if (read.kind === "file") onGitHub = read.text;
+    }
+    const written = asGitHubWrites(change.path, body, onGitHub);
+    const outgoing = like === undefined ? written : inRepoEndings(written, like);
     const approvedCreateOver = options.toReview ? null : this.approvedCreateOverFor(change.path);
     const createOver = options.toReview ? null : (options.createOver ?? approvedCreateOver ?? (lenient ? null : (this.deps.deletedAt?.(change.path) ?? null)));
     const inFlightAbandon = main.kind === "absent" ? this.deletes.inFlightAbandon(change.path) : undefined;
@@ -787,9 +853,10 @@ export class ChangesFlows {
       if (saved.body.unchanged === true && expectMain !== null && saved.body.contentSha === expectMain && body === text) {
         const ours = main.kind === "file" && sameAsVault(change.path, main.text, text);
         if (isTextOfBytes(text, change.sha)) deps.model.learnSame(change.path, change.sha, expectMain, ours ? undefined : "server");
+        if (!automatic && (row.review?.pr || row.review?.reviewBranch) && (await deps.review.status(doc))?.ended === "merged") return { ok: true, expectMain, unchanged: true, published: true };
         return { ok: true, expectMain, unchanged: true };
       }
-      const inVault = await memory.accepted(change.path, text, outgoing, merged && main.kind === "file" && !options.toReview ? main.sha : levelledWith, saved.body);
+      const inVault = await memory.accepted(change.path, text, outgoing, merged && main.kind === "file" && !options.toReview ? main.sha : levelledWith, saved.body, written === body ? undefined : body);
       await this.deletes.closeSupersededFor(change.path, deps);
       const said = { ...(!lenient && problems.length > 0 ? { attachments: ATTACHMENTS_SAID(problems) } : {}), ...(typeof saved.body.commitSha === "string" && saved.body.commitSha !== "" ? { commit: saved.body.commitSha } : {}) };
       return inVault ? { ok: true, expectMain, ...said } : { ok: true, expectMain, inVault: false, ...said };
@@ -862,7 +929,12 @@ export class ChangesFlows {
         problems.push({ name: attachmentName(attachment.repoPath), ...(lenient ? { why: ATTACHMENT_LATER } : attachmentNotSent(uploaded)) });
         continue;
       }
-      sent(attachment, typeof (uploaded.body as { reviewBranch?: unknown }).reviewBranch === "string" ? (uploaded.body as { reviewBranch: string }).reviewBranch : branch, sha);
+      const body = uploaded.body as { path?: unknown; reviewBranch?: unknown };
+      if (typeof body.path === "string" && body.path !== attachment.repoPath) {
+        problems.push({ name: attachmentName(attachment.repoPath), why: "The server stored this file under a different name." });
+        continue;
+      }
+      sent(attachment, typeof body.reviewBranch === "string" ? body.reviewBranch : branch, sha);
     }
     return null;
   }
@@ -880,7 +952,13 @@ export class ChangesFlows {
     return { review: this.deps.review, branchFile: (doc, branch) => this.deps.branchFile(doc, branch), pause: (ms) => this.deps.pause?.(ms) ?? new Promise((done) => window.setTimeout(done, ms)) };
   }
 
-  private readonly backs = new ReadBacks(() => this.back, () => void (this.lostAnswers = Math.max(this.lostSeen, this.lostAnswers - 1)));
+  private readonly backs = new ReadBacks(
+    () => this.back,
+    (submitted) => {
+      this.lostAnswers = Math.max(this.lostSeen, this.lostAnswers - 1);
+      if (submitted) this.lostSteps.forget(submitted);
+    },
+  );
 
   private async reviewHoldsRename(row: ChangeRow, fromPath: string): Promise<boolean> {
     const branch = row.review?.reviewBranch;
@@ -927,6 +1005,7 @@ export class ChangesFlows {
   }
 
   autoCommit(row: ChangeRow, isCurrent: () => boolean, hooks?: SendHooks): Promise<AutoCommitOutcome> {
+    if (this.lostSteps.isLookingAt(row.change.path)) return Promise.resolve({ result: "later", writes: 0 });
     return this.auto.autoCommit(row, isCurrent, hooks);
   }
 
@@ -1117,6 +1196,7 @@ export class ChangesFlows {
       const refused: string[] = [];
       let held = false;
       const unchanged: string[] = [];
+      const published: string[] = [];
       const attachmentNotes: string[] = [];
       for (const row of rows) {
         const sent = await this.sendUnit(row);
@@ -1134,10 +1214,10 @@ export class ChangesFlows {
         }
         if (sent.attachments) attachmentNotes.push(sent.attachments);
         if (sent.unchanged && !row.group) {
-          unchanged.push(noteName(row.change.path));
+          (sent.published ? published : unchanged).push(noteName(row.change.path));
           continue;
         }
-        const result = await this.backs.submit(row.doc, reviewers.length ? await this.deps.review.requestReview(row.doc, reviewers) : await this.deps.review.share(row.doc));
+        const result = await this.backs.submit(row.doc, reviewers.length ? await this.deps.review.requestReview(row.doc, reviewers) : await this.deps.review.share(row.doc), reviewers);
         if (!result.ok && result.code === "reviewer_rejected" && reviewers.length) {
           const each = await this.askEach(row, reviewers);
           if (each) {
@@ -1151,18 +1231,24 @@ export class ChangesFlows {
       }
       const partial = refused.length ? partialReview([...new Set(wereAsked)], [...new Set(refused)]) : null;
       const unchangedWords = noChangeWords(unchanged, unchanged.length === rows.length);
+      const publishedWords = published.length > 0 ? alreadyPublishedWords(published) : null;
       if (problems.length) {
-        await this.alert({ title: reviewers.length ? ASK_REVIEW_FAILED : SUBMIT_FAILED, description: [problems.join("\n"), partial && `${partial.title}. ${partial.description}`, unchangedWords].filter(Boolean).join("\n") });
+        await this.alert({ title: reviewers.length ? ASK_REVIEW_FAILED : SUBMIT_FAILED, description: [problems.join("\n"), partial && `${partial.title}. ${partial.description}`, unchangedWords, publishedWords].filter(Boolean).join("\n") });
         return false;
       }
       if (partial) await this.alert({ title: partial.title, description: [partial.description, ...attachmentNotes].join(" ") });
       if (held) return false;
+      if (rows.length > 0 && published.length > 0 && unchanged.length + published.length === rows.length) {
+        if (unchangedWords) await this.alert({ title: NO_CHANGE_TITLE, description: unchangedWords });
+        this.deps.dialogs.toast(publishedWords!);
+        return false;
+      }
       if (rows.length > 0 && unchanged.length === rows.length) {
         await this.alert({ title: NO_CHANGE_TITLE, description: unchangedWords! });
         return false;
       }
       if (partial) return true;
-      this.deps.dialogs.toast(SUBMITTED_TITLE, [submittedDescription(reviewers), unchangedWords, ...attachmentNotes].filter(Boolean).join(" ") || undefined);
+      this.deps.dialogs.toast(SUBMITTED_TITLE, [submittedDescription(reviewers), unchangedWords, publishedWords, ...attachmentNotes].filter(Boolean).join(" ") || undefined);
       return true;
     }, { words: BUSY_WORDS.submit, paths: this.pathsOfUnits(asked), kind: "submit", ...(this.singleGroupId(asked) ? { groupId: this.singleGroupId(asked)! } : {}) });
   }
@@ -1460,10 +1546,11 @@ export class ChangesFlows {
       const others = rows.filter((row) => !toDelete.includes(row));
       const currentState = this.model.state();
       const canGroup = currentState.groupsOn && !currentState.groupsLocked;
-      if (others.length > 0 && (!canGroup || publishQuotaRemaining(this.model.publishQuota()) === 0)) {
-        const blocked = publishLimitFromQuota(this.model.publishQuota(), others.length);
+      const costing = others.filter((row) => row.unit.stage !== "auto_publish" && row.review?.pr?.autoMergeEnabled !== true).length;
+      if (costing > 0 && (!canGroup || publishQuotaRemaining(this.model.publishQuota()) === 0)) {
+        const blocked = publishLimitFromQuota(this.model.publishQuota(), costing);
         if (blocked) {
-          await this.showPublishLimit(blocked, {}, others.length);
+          await this.showPublishLimit(blocked, {}, costing);
           return false;
         }
       }
@@ -1490,10 +1577,10 @@ export class ChangesFlows {
         }
       }
       if (guard?.stale()) return false;
-      if (others.length > 0) {
-        const blocked = publishLimitFromQuota(this.model.publishQuota(), others.length);
+      if (costing > 0) {
+        const blocked = publishLimitFromQuota(this.model.publishQuota(), costing);
         if (blocked) {
-          await this.showPublishLimit(blocked, {}, others.length);
+          await this.showPublishLimit(blocked, {}, costing);
           return false;
         }
       }
@@ -1506,29 +1593,30 @@ export class ChangesFlows {
       const targetRepos = new Set((others.length > 0 ? others : rows).map((row) => row.doc.repo).filter(Boolean));
       const repoLabel = targetRepos.size === 1 ? [...targetRepos][0] : undefined;
       const single = publishConfirm("note", others.length === 1 ? { name: noteName(others[0]!.change.path) } : undefined);
-      const singleQuota = publishQuotaSentence(1, this.model.publishQuota(), undefined, repoLabel);
+      const quota = costing > 0 ? this.model.publishQuota() : null;
+      const singleQuota = publishQuotaSentence(1, quota, undefined, repoLabel);
       const crNotes = await this.unprotectedChangesNotes(others);
       const words =
         crNotes.length > 0
           ? changesRequestedPublishConfirm(crNotes, {
-              quota: group ? null : this.model.publishQuota(),
-              needed: group ? 0 : others.length,
+              quota: group ? null : quota,
+              needed: group ? 0 : costing,
               repoLabel,
               withBoard,
               noun: "note",
               count: totalCount,
             })
           : group
-            ? { ...groupPublishWords(group), confirm: "Publish" }
+            ? { ...groupPublishWords(group, "note"), confirm: "Publish" }
             : options.document
               ? { ...single, description: singleQuota ? `${single.description} ${singleQuota}` : single.description }
               : setPublishConfirm(
                   allNames,
                   totalCount,
                   withBoard,
-                  this.model.publishQuota(),
+                  quota,
                   0,
-                  others.length,
+                  costing,
                   toDelete.length,
                   "note",
                   repoLabel,
@@ -1562,9 +1650,11 @@ export class ChangesFlows {
     await this.busy(async (handle) => {
       const done: ChangeRow[] = [];
       const unchanged: string[] = [];
+      let published = false;
       try {
         const went = await this.publishing.single(row, handle);
-        if (went === "unchanged") unchanged.push(noteName(row.change.path));
+        if (went === "published") published = true;
+        else if (went === "unchanged") unchanged.push(noteName(row.change.path));
         else if (!went) return;
         else {
           done.push(...this.filesOf(row));
@@ -1575,6 +1665,7 @@ export class ChangesFlows {
       }
       const unchangedWords = noChangeWords(unchanged, done.length === 0);
       if (unchangedWords) await this.alert({ title: NO_CHANGE_TITLE, description: unchangedWords });
+      if (published) this.deps.dialogs.toast(alreadyPublishedWords([noteName(row.change.path)]));
     }, { words: BUSY_WORDS.publish, paths: this.pathsOfUnits([row]), kind: "publish", ...(this.singleGroupId([row]) ? { groupId: this.singleGroupId([row])! } : {}) });
   }
 
@@ -1582,6 +1673,7 @@ export class ChangesFlows {
     return this.busy(async (handle) => {
       const done: ChangeRow[] = [];
       const unchanged: string[] = [];
+      const published: string[] = [];
       const outcomes: Array<ItemOutcome> = [];
       const deleteToasts: Array<{ title: string; description: string }> = [];
       const linksKept: string[] = [];
@@ -1619,8 +1711,8 @@ export class ChangesFlows {
             unsettled = true;
             return;
           }
-          if (went === "unchanged") {
-            unchanged.push(noteName(row.change.path));
+          if (went === "unchanged" || went === "published") {
+            (went === "published" ? published : unchanged).push(noteName(row.change.path));
             return;
           }
           if ("kind" in went) {
@@ -1753,11 +1845,12 @@ export class ChangesFlows {
           this.deps.dialogs.toast(PUBLISHED_HERE.title, `${outcomesDescription(groups, published.length - groups)}.`);
         }
       }
-      const unchangedWords = noChangeWords(unchanged, outcomes.length === 0);
+      const unchangedWords = noChangeWords(unchanged, outcomes.length === 0 && published.length === 0);
       if (unchangedWords) {
-        if (outcomes.length === 0) await this.alert({ title: NO_CHANGE_TITLE, description: unchangedWords });
+        if (outcomes.length === 0 && published.length === 0) await this.alert({ title: NO_CHANGE_TITLE, description: unchangedWords });
         else this.deps.dialogs.toast(NO_CHANGE_TITLE, unchangedWords);
       }
+      if (published.length > 0) this.deps.dialogs.toast(alreadyPublishedWords(published));
       return true;
     }, { words: others.length === 0 && moves.length === 0 ? "Deleting…" : moves.length > 0 && others.length === 0 && toDelete.length === 0 ? RENAMING_WORDS : BUSY_WORDS.publish, paths: rows.map((row) => row.change.path), kind: "publish" });
   }
@@ -1858,6 +1951,10 @@ export class ChangesFlows {
         if (!this.deps.vault.exists(row.change.path)) this.approvedCreateOvers.delete(row.change.path);
       }
     });
+  }
+
+  bringBack(row: ChangeRow): Promise<void> {
+    return this.claims.hold(DISCARD_CLAIM, undefined, () => this.discarding.run([row], { bringBack: true }));
   }
 
   discardAll(look: () => Promise<void>): Promise<void> {

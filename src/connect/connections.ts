@@ -11,6 +11,7 @@ export class Connections {
   private readonly off: Set<string>;
   private readonly resumed = new Set<string>();
   private readonly retries = new Set<string>();
+  private readonly asked = new Set<string>();
   private readonly settledChoice = new Map<string, { text: string; base: string | null }>();
   private readonly seamlessMoved = new Set<string>();
   private readonly pressed = new Map<string, PressClaim>();
@@ -26,7 +27,7 @@ export class Connections {
 
   wants(doc: DocumentRef, parked = false): boolean {
     const key = keyOf(doc);
-    return this.chosen.get(key) ?? (this.off.has(key) ? false : this.byDefault(doc, parked));
+    return !this.asked.has(key) && (this.chosen.get(key) ?? (this.off.has(key) ? false : this.byDefault(doc, parked)));
   }
 
   hasExplicitConnect(doc: DocumentRef): boolean {
@@ -35,7 +36,27 @@ export class Connections {
 
   isDisconnected(doc: DocumentRef): boolean {
     const key = keyOf(doc);
-    return this.chosen.get(key) === false || (this.chosen.get(key) === undefined && this.off.has(key));
+    return this.asked.has(key) || this.chosen.get(key) === false || (this.chosen.get(key) === undefined && this.off.has(key));
+  }
+
+  isAsked(doc: DocumentRef): boolean {
+    return this.asked.has(keyOf(doc));
+  }
+
+  leaveAsked(doc: DocumentRef): void {
+    this.choose(doc, false, false);
+    this.asked.add(keyOf(doc));
+    this.notifyChoices();
+  }
+
+  askedDocs(): DocumentRef[] {
+    return [...this.asked].map((key) => ({ repo: key.slice(0, key.indexOf("\0")), path: key.slice(key.indexOf("\0") + 1) }));
+  }
+
+  moveAsked(from: DocumentRef | null, to: DocumentRef | null): void {
+    if (from === null || !this.asked.delete(keyOf(from))) return;
+    if (to !== null && to.repo === from.repo) this.asked.add(keyOf(to));
+    this.notifyChoices();
   }
 
   isPausedOffline(doc: DocumentRef, stayOn: boolean): boolean {
@@ -53,7 +74,7 @@ export class Connections {
   pinOn(docs: Iterable<DocumentRef>): void {
     for (const doc of docs) {
       const key = keyOf(doc);
-      if (this.chosen.get(key) === false || this.off.has(key)) continue;
+      if (this.chosen.get(key) === false || this.off.has(key) || this.asked.has(key)) continue;
       this.chosen.set(key, true);
     }
   }
@@ -99,6 +120,7 @@ export class Connections {
   }
 
   private release(key: string): void {
+    this.asked.delete(key);
     this.pressed.get(key)?.drop();
     this.pressed.delete(key);
   }
@@ -139,6 +161,7 @@ export class Connections {
 
   move(from: DocumentRef, to: DocumentRef | null, options?: { preserveLive?: boolean }): void {
     if (to !== null && to.repo !== from.repo) return;
+    this.moveAsked(from, to);
     const key = keyOf(from);
     const choice = this.chosen.get(key);
     const wasOff = this.off.delete(key);
@@ -196,9 +219,10 @@ export class Connections {
     let offChanged = false;
     let chosenChanged = false;
     if (options.includeOffline === true) {
-      for (const key of [...this.off]) {
+      for (const key of [...this.off, ...this.asked]) {
         if (matches(key)) {
           this.off.delete(key);
+          this.asked.delete(key);
           this.resumed.add(key);
           offChanged = true;
         }
@@ -218,6 +242,7 @@ export class Connections {
 
   reset(): void {
     this.chosen.clear();
+    this.asked.clear();
     this.resumed.clear();
     this.retries.clear();
     this.settledChoice.clear();

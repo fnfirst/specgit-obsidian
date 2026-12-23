@@ -10,6 +10,7 @@ import type { Dialogs, FlowDeps } from "./flow-deps";
 import { gitBlobShaOfText, hashAlgorithmOfOid } from "./blob-sha";
 import { failure, UNREADABLE, type Sent } from "./flow-helpers";
 import { matchedBase } from "./merge-base";
+import { askAboutRemoved, removedOnMain } from "./removed-on-main";
 import { lineMergeConflicts, mergedWith } from "./note-merge";
 import { inRepoEndings } from "./repo-endings";
 import type { SyncedAll } from "./member-sync";
@@ -26,6 +27,8 @@ export interface CatchUpHost {
   alert(options: Parameters<Dialogs["alert"]>[0]): Promise<void>;
   send(row: ChangeRow, options: { toReview?: boolean; afresh?: boolean }): Promise<Sent>;
   syncMember(row: ChangeRow): Promise<Sent | SyncedAll>;
+  inReviewOfSomeoneElse(row: ChangeRow): boolean;
+  discard(rows: readonly ChangeRow[]): Promise<void>;
   stayOn?(): boolean;
 }
 
@@ -44,6 +47,8 @@ const UP_TO_DATE_TRIES = 4;
 const UP_TO_DATE_EVERY_MS = 2_000;
 
 export const SAVE_FIRST = "Save or disconnect this note first, then try Choose what to keep again.";
+
+const refusedWords = (result: { kind?: string; message?: string } | undefined): string => (result?.kind === "unsupported" && result.message ? result.message : CATCH_UP.failedBody);
 
 export class CatchUpFlows {
   constructor(private readonly host: CatchUpHost) {}
@@ -71,6 +76,7 @@ export class CatchUpFlows {
     if (options.handle === undefined && ownedHandle === null) return false;
     const handle = options.handle ?? ownedHandle!;
     const nextOptions: CatchUpAsked = { ...options, handle };
+    let discarding = false;
     try {
       if (this.deps.phaseOf(row.change.path) === "live" && this.deps.settleText) {
         await this.deps.settleText(row.change.path);
@@ -81,19 +87,33 @@ export class CatchUpFlows {
       }
       const preview = await this.preview(row.doc);
       if (preview?.kind === "behind") return await this.catchUp(row, preview, nextOptions);
+      if (removedOnMain(preview) && this.asksAboutRemoval(row, options)) {
+        const answer = await askAboutRemoved(this.host, row, handle);
+        discarding = answer === "discard";
+        return answer === "kept";
+      }
+      const refused = preview?.kind === "unsupported" && preview.reason === "other_files" ? preview.message : undefined;
       return options.groupBranch === undefined
-        ? await this.catchUpWithMain(row, nextOptions)
+        ? await this.catchUpWithMain(row, nextOptions, refused)
         : await this.settleInline(row, options.groupBranch, nextOptions);
     } finally {
       ownedHandle?.finish();
+      if (discarding) {
+        options.handle?.finish();
+        void this.host.discard([row]);
+      }
     }
+  }
+
+  private asksAboutRemoval(row: ChangeRow, options: CatchUpAsked): boolean {
+    return (row.entry !== null || row.theirs != null) && options.groupBranch === undefined && options.quiet !== true && options.source !== "stay" && this.host.model.groupOf(row.change.path) === undefined;
   }
 
   async unsavedText(path: string): Promise<boolean> {
     return this.deps.phaseOf(path) === "live" && (await this.deps.vault.hasUnsavedText(path));
   }
 
-  async catchUpWithMain(row: ChangeRow, options: CatchUpAsked = {}): Promise<boolean> {
+  async catchUpWithMain(row: ChangeRow, options: CatchUpAsked = {}, refused?: string): Promise<boolean> {
     const doing = { words: CATCH_UP_HERE.busy, paths: [row.change.path] };
     const busyOpts = { ...(options.source ? { source: options.source } : {}), ...(options.handle ? { handle: options.handle } : {}) };
     if (row.entry === null) return this.host.busy((handle) => this.catchUpVault(row, handle), doing, busyOpts);
@@ -106,6 +126,10 @@ export class CatchUpFlows {
       }
       this.host.model.resolved(row.change.path, { ...(sent.commit === undefined ? {} : { head: sent.commit }), ...(sent.expectMain === null ? {} : { mainBlob: sent.expectMain }) });
       this.deps.conflictResolved?.(row.change.path, sent.commit, { clear: true });
+      if (refused !== undefined) {
+        await this.host.alert({ title: CATCH_UP_HERE.failed, description: refused });
+        return true;
+      }
       const said = sent.inVault === false ? CATCH_UP_HERE.doneInReview : CATCH_UP_HERE.done;
       this.deps.dialogs.toast(said.title, said.description);
       return true;
@@ -211,7 +235,7 @@ export class CatchUpFlows {
         await this.host.alert({ title: CATCH_UP_HERE.failed, description: main.kind === "absent" ? `${noteName(row.change.path)} is no longer on GitHub, so there is nothing to catch up with.` : UNREADABLE(noteName(row.change.path)) });
         return false;
       }
-      type Answer = { kind?: string; base?: string; source?: string; commitSha?: string; changes?: { summary: string } };
+      type Answer = { kind?: string; message?: string; base?: string; source?: string; commitSha?: string; changes?: { summary: string } };
       const sent = await this.host.syncMember(row);
       if ("held" in sent) return false;
       if (!sent.ok) {
@@ -239,14 +263,14 @@ export class CatchUpFlows {
         const merged = await this.commitChosen(row, { base: result.base }, mine, options.picked, handle);
         return merged === null ? false : this.land(row, main.sha, mine, merged, options);
       }
-      await this.host.alert({ title: CATCH_UP_HERE.failed, description: CATCH_UP.failedBody });
+      await this.host.alert({ title: CATCH_UP_HERE.failed, description: refusedWords(result) });
       return false;
     }, doing, busyOpts);
   }
 
   private async commitClean(row: ChangeRow, preview: Behind, mine: string, options: CatchUpAsked, handle?: OperationHandle): Promise<{ text: string; summary: string; commit?: string } | null> {
     const done = await this.deps.review.catchUp(row.doc, preview.mainBlob);
-    const result = done.ok ? (done.body.result as { kind?: string; base?: string; source?: string; commitSha?: string; changes?: { summary: string } } | undefined) : undefined;
+    const result = done.ok ? (done.body.result as { kind?: string; message?: string; base?: string; source?: string; commitSha?: string; changes?: { summary: string } } | undefined) : undefined;
     if (result?.kind === "conflicts") {
       if (options.conflicted) {
         options.conflicted();
@@ -255,7 +279,7 @@ export class CatchUpFlows {
       return this.commitChosen(row, { base: typeof result.base === "string" && result.base !== "" ? result.base : preview.base }, mine, options.picked, handle);
     }
     if (!done.ok || !result || result.kind !== "caught_up" || result.source === undefined) {
-      await this.host.alert({ title: result?.kind === "main_moved" ? CATCH_UP.toastMoved.title : CATCH_UP_HERE.failed, description: result?.kind === "main_moved" ? CATCH_UP.toastMoved.description : done.ok ? CATCH_UP.failedBody : failure(done, CATCH_UP.failedBody) });
+      await this.host.alert({ title: result?.kind === "main_moved" ? CATCH_UP.toastMoved.title : CATCH_UP_HERE.failed, description: result?.kind === "main_moved" ? CATCH_UP.toastMoved.description : done.ok ? refusedWords(result) : failure(done, CATCH_UP.failedBody) });
       return null;
     }
     const commit = typeof result.commitSha === "string" && result.commitSha !== "" ? result.commitSha : undefined;

@@ -54,12 +54,16 @@ export interface StayPorts {
   phaseOf(path: string): NotePhase;
   statusOf?(path: string): { phase: NotePhase; why?: NoteStatus["why"] } | undefined;
   isRemoteDeleted?(path: string): boolean;
+  markOpenDeleted?(path: string): boolean;
   disconnected(doc: DocumentRef): boolean;
   wasDeletedLocally?(path: string): boolean;
   isDoomedDraft?(path: string): boolean;
   isMoving?(path: string): boolean;
   nameHeld?(path: string): boolean;
   movedAway?(path: string): boolean;
+  movedTo?(path: string): boolean;
+  prepareBoilerplate?: () => Promise<void> | void;
+  isBoilerplateBlob?: (sha: string) => boolean;
   keptOpenAfterDelete?(path: string, prNumber: number | null): boolean;
   deletesForGood?(): boolean;
   yieldChunk?(): Promise<void>;
@@ -70,7 +74,8 @@ export interface StayPorts {
   baseText(path: string, sha: string | null): string | null;
   blobText(doc: DocumentRef, sha: string): Promise<string | null>;
   recordBase(path: string, doc: DocumentRef, text: string, raw: string): void;
-  rebase(path: string, sha: string): void;
+  rebase(path: string, sha: string | null): void;
+  landed?(path: string): void;
   chooseWhatToKeep(request: ReviewRequest): Promise<string | null>;
   commit(row: ChangeRow, isCurrent: () => boolean, hooks?: SendHooks): Promise<AutoCommitOutcome>;
   localSentBase?(path: string, doc: DocumentRef, draft: Pick<Draft, "branch" | "prNumber" | "inGroup">): Promise<string | null>;
@@ -108,6 +113,7 @@ export interface StayPorts {
   bringFor?(path: string, text: string): Promise<void>;
   bringAttachments?(doc: DocumentRef, branch: string, notePath: string, text: string, said: (words: string | null) => void, options?: { replace?: boolean }): Promise<void>;
   openStatus?(): void;
+  bannerShows?(path: string): boolean;
   pauseLiveForChoice?(path: string, doc: DocumentRef): Promise<{ resume: () => void } | null>;
   settleReview(path: string): Promise<unknown>;
   lookAgain(): void;
@@ -118,4 +124,15 @@ export interface StayPorts {
     checkSince(saved: StayGitMark | undefined): Promise<GitObservation>;
     poll(): Promise<GitObservation>;
   };
+}
+
+export interface Said {
+  updated: string[];
+  merged: string[];
+  created: string[];
+  moved: Array<{ from: string; to: string }>;
+  trashed: string[];
+  trashedSpecgit: string[];
+  came: Array<{ path: string; shown: Shown[] }>;
+  matched?: true;
 }

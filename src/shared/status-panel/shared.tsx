@@ -5,6 +5,7 @@ import { inNote, PANEL_ARRIVE_MS } from "./doing";
 import { loginsOf, type Checkable } from "./logic";
 import type { Tips, TipContent } from "./tips";
 import { DotsIcon, RobotIcon } from "./icons";
+import { useSay } from "./say";
 import type { CheckKind, PanelAction, PanelMenuItem, StatusChipKey, StatusDoc, StatusGroup, StatusGroupMember, StatusDoing, StatusNoun, StatusPerson } from "./types";
 
 export interface Ctx {
@@ -51,6 +52,7 @@ interface PillTipContext {
   teammate?: boolean;
   author?: string;
   unassignedReview?: boolean;
+  behind?: boolean;
 }
 
 export function pillTip(
@@ -99,7 +101,7 @@ export function pillTip(
               : STATUS_TIPS.readyUnblocked,
       };
     case "out-of-date":
-      return { picture: "ladder", lit: "ready", name, line: reason ?? STATUS_TIPS.outOfDate };
+      return { ...(context?.behind ? {} : { picture: "ladder" as const, lit: "ready" as const }), name, line: reason ?? STATUS_TIPS.outOfDate };
     case "changed-in-both":
       return { picture: "ladder", lit: null, name, line: reason ?? STATUS_NO_STEP.changedInBoth.line };
     case "held":
@@ -131,6 +133,7 @@ export function StepPill({ className, text, step, ctx, disabled }: { className: 
   const ref = useRef<HTMLButtonElement | null>(null);
   const arriving = useArriving(ref, `${step.menuId}:${text}`);
   const inactive = arriving || Boolean(disabled);
+  const say = useSay();
   return (
     <button
       ref={ref}
@@ -138,8 +141,8 @@ export function StepPill({ className, text, step, ctx, disabled }: { className: 
       className={cx("sp-pill sp-pill-step", className, arriving && "sp-arriving")}
       aria-haspopup="menu"
       aria-expanded={ctx.openMenuId === step.menuId}
-      aria-label={step.label}
-      title={step.label}
+      aria-label={say(step.label)}
+      title={say(step.label)}
       aria-disabled={inactive ? true : undefined}
       data-sp-menu={step.menuId}
       onClick={(event) => {
@@ -148,21 +151,22 @@ export function StepPill({ className, text, step, ctx, disabled }: { className: 
         ctx.openItems(step.items, event.currentTarget, step.menuId);
       }}
     >
-      {text}
+      {say(text)}
     </button>
   );
 }
 
-export function Pill({ state, tipPeople, reason, asksYou, autoPublish, approved, teammate, author, unassignedReview, id, ctx, step, doing }: { state: StatusPillState; tipPeople?: readonly string[]; reason?: string; asksYou?: boolean; autoPublish?: boolean; approved?: boolean; teammate?: boolean; author?: string; unassignedReview?: boolean; id: string; ctx: Ctx; step?: PillStep; doing?: string | undefined }) {
+export function Pill({ state, tipPeople, reason, asksYou, autoPublish, approved, teammate, author, unassignedReview, behind, id, ctx, step, doing }: { state: StatusPillState; tipPeople?: readonly string[]; reason?: string; asksYou?: boolean; autoPublish?: boolean; approved?: boolean; teammate?: boolean; author?: string; unassignedReview?: boolean; behind?: boolean; id: string; ctx: Ctx; step?: PillStep; doing?: string | undefined }) {
+  const say = useSay();
   if (doing !== undefined) return <DoingPill words={doing} />;
   const word = STATUS_PILL_WORDS[state];
   if (step) return <StepPill className={`sp-pill-${state}`} text={word} step={step} ctx={ctx} />;
-  const tip = pillTip(state, tipPeople, reason, asksYou, autoPublish, approved, ctx.publishQuotaExhausted, ctx.publishResetLabel, { teammate, author, unassignedReview });
-  if (!tip) return <span className={`sp-pill sp-pill-${state}`} title={word}>{word}</span>;
+  const tip = pillTip(state, tipPeople, reason, asksYou, autoPublish, approved, ctx.publishQuotaExhausted, ctx.publishResetLabel, { teammate, author, unassignedReview, behind });
+  if (!tip) return <span className={`sp-pill sp-pill-${state}`} title={say(word)}>{say(word)}</span>;
   const key = `${id}:pill:${state}`;
   return (
-    <button type="button" className={`sp-pill sp-pill-${state}`} title={word} aria-describedby={ctx.tips.open?.key === key ? ctx.tips.id : undefined} {...ctx.tips.bind(key, tip)} onClick={(event) => ctx.tips.toggle(event.currentTarget, key, tip)}>
-      {word}
+    <button type="button" className={`sp-pill sp-pill-${state}`} title={say(word)} aria-describedby={ctx.tips.open?.key === key ? ctx.tips.id : undefined} {...ctx.tips.bind(key, tip)} onClick={(event) => ctx.tips.toggle(event.currentTarget, key, tip)}>
+      {say(word)}
     </button>
   );
 }
@@ -221,6 +225,7 @@ function noStepTip(item: StatusDoc | StatusGroup, noun: StatusNoun): TipContent 
 export function Check({ item, ctx, checked, otherKind, dimCount, wait }: { item: StatusDoc | StatusGroup; ctx: Ctx; checked: boolean; otherKind: CheckKind | null; dimCount: number; wait?: boolean }) {
   const { id, name } = item;
   const tipKey = `${id}:check:${item.state ?? "none"}:${otherKind ?? "none"}`;
+  const say = useSay();
   const own = ctx.readOnly ? undefined : ctx.checkables.get(id);
   const locked = wait ?? boxesWait(ctx);
   if (!own && ctx.held.has(id)) return <HeldBox name={name} />;
@@ -235,21 +240,23 @@ export function Check({ item, ctx, checked, otherKind, dimCount, wait }: { item:
         if (!locked) ctx.toggle(id, !!event.shiftKey);
       }}
     >
-      <input type="checkbox" className="sp-check" aria-label={STATUS_LABELS.select(name)} aria-disabled={locked ? "true" : undefined} checked={checked} onChange={() => undefined} />
+      <input type="checkbox" className="sp-check" aria-label={say(STATUS_LABELS.select(name))} aria-disabled={locked ? "true" : undefined} checked={checked} onChange={() => undefined} />
     </label>
   );
 }
 
 function HeldBox({ name }: { name: string }) {
+  const say = useSay();
   return (
     <label className="sp-check-hit sp-check-wait">
-      <input type="checkbox" className="sp-check" aria-label={STATUS_LABELS.select(name)} aria-disabled="true" checked onChange={() => undefined} />
+      <input type="checkbox" className="sp-check" aria-label={say(STATUS_LABELS.select(name))} aria-disabled="true" checked onChange={() => undefined} />
     </label>
   );
 }
 
 function DimBox({ id, tipKey, name, tip, ctx }: { id: string; tipKey: string; name: string; tip: TipContent; ctx: Ctx }) {
   const key = `${tipKey || id}:dim`;
+  const say = useSay();
   return (
     <label
       className="sp-check-hit sp-check-dim"
@@ -260,7 +267,7 @@ function DimBox({ id, tipKey, name, tip, ctx }: { id: string; tipKey: string; na
         ctx.tips.toggle(event.currentTarget, key, tip);
       }}
     >
-      <input type="checkbox" className="sp-check" aria-label={STATUS_LABELS.select(name)} aria-disabled="true" checked={false} onChange={(event) => ctx.tips.toggle(event.currentTarget.parentElement ?? event.currentTarget, key, tip)} />
+      <input type="checkbox" className="sp-check" aria-label={say(STATUS_LABELS.select(name))} aria-disabled="true" checked={false} onChange={(event) => ctx.tips.toggle(event.currentTarget.parentElement ?? event.currentTarget, key, tip)} />
     </label>
   );
 }
@@ -278,36 +285,42 @@ export const noteDoing = (ctx: Pick<Ctx, "doing" | "pinnedId" | "operations">, i
   (ctx.doing && (inNote(ctx.doing.target, `row:${id}`) || (ctx.pinnedId === id && inNote(ctx.doing.target, "pinned"))) ? ctx.doing.words : undefined);
 
 export function DoingLive({ words }: { words: string | undefined }) {
+  const say = useSay();
   return (
     <span className="sp-sr-only" role="status" aria-live="polite" data-testid="sp-doing-live">
-      {words ?? ""}
+      {words ? say(words) : ""}
     </span>
   );
 }
 
 export function DoingPill({ words }: { words: string }) {
+  const say = useSay();
   return (
-    <span className="sp-pill sp-pill-doing sp-doing" aria-busy="true" aria-disabled="true" title={words} aria-label={words}>
-      <span className="sp-doing-label">{words}</span>
+    <span className="sp-pill sp-pill-doing sp-doing" aria-busy="true" aria-disabled="true" title={say(words)} aria-label={say(words)}>
+      <span className="sp-doing-label">{say(words)}</span>
     </span>
   );
 }
 
 export interface ArrivalTracker {
   box: DOMRect | null;
-  endedAt: number | null;
+  until: number;
+  stepping: boolean;
 }
 
 export const ArrivalContext = createContext<ArrivalTracker | null>(null);
 
-export function useArrivalTracker(rootRef: RefObject<HTMLElement | null>): ArrivalTracker & { was: boolean } {
-  const tracker = useRef<ArrivalTracker & { was: boolean }>({ box: null, endedAt: null, was: false }).current;
+export function useArrivalTracker(rootRef: RefObject<HTMLElement | null>): ArrivalTracker {
+  const tracker = useRef<ArrivalTracker>({ box: null, until: 0, stepping: false }).current;
   useEffect(() => {
     const root = rootRef.current;
     if (!root) return;
-    const record = (event: Event) => {
+    const record = (event: MouseEvent) => {
+      if (event.detail === 0) return;
       const hit = (event.target as Element | null)?.closest?.("button, [role=switch], label, input");
       tracker.box = hit ? hit.getBoundingClientRect() : null;
+      tracker.until = Date.now() + PANEL_ARRIVE_MS;
+      tracker.stepping = false;
     };
     root.addEventListener("click", record, true);
     return () => root.removeEventListener("click", record, true);
@@ -315,13 +328,12 @@ export function useArrivalTracker(rootRef: RefObject<HTMLElement | null>): Arriv
   return tracker;
 }
 
-export function ArrivalWatch({ tracker, running, failed }: { tracker: ArrivalTracker & { was: boolean }; running: boolean; failed: boolean }) {
-  useLayoutEffect(() => {
-    if (running) tracker.endedAt = null;
-    else if (tracker.was && !failed) tracker.endedAt = Date.now();
-    tracker.was = running;
-  }, [tracker, running, failed]);
-  return null;
+export function followStep(tracker: ArrivalTracker, running: boolean): void {
+  if (running) tracker.stepping ||= Date.now() <= tracker.until;
+  else if (tracker.stepping) {
+    tracker.stepping = false;
+    tracker.until = Date.now() + PANEL_ARRIVE_MS;
+  }
 }
 
 const overlaps = (a: DOMRect, b: DOMRect): boolean => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
@@ -341,17 +353,15 @@ export function useArriving(ref: RefObject<HTMLElement | null>, identity: string
     const before = was.current;
     was.current = identity;
     const el = ref.current;
-    if (before === identity || !tracker || tracker.endedAt === null || !tracker.box || !el) return;
-    const left = PANEL_ARRIVE_MS - (Date.now() - tracker.endedAt);
-    if (left <= 0 || !overlaps(el.getBoundingClientRect(), tracker.box)) return;
-    until.current = Date.now() + left;
+    if (before === identity || !tracker?.box || !(tracker.stepping || Date.now() <= tracker.until) || !el || !overlaps(el.getBoundingClientRect(), tracker.box)) return;
+    until.current = Date.now() + PANEL_ARRIVE_MS;
     setArriving(true);
   }, [identity, ref, tracker]);
   useEffect(() => {
     if (!arriving) return;
     const timer = window.setTimeout(() => setArriving(false), Math.max(0, until.current - Date.now()));
     return () => window.clearTimeout(timer);
-  }, [arriving]);
+  }, [arriving, identity]);
   return arriving;
 }
 
@@ -362,7 +372,7 @@ export function ActionBtn({ off, onPress, className, children, ...rest }: Action
   const arriving = useArriving(ref, identityOf(children, rest["aria-label"]));
   const inactive = !!off || arriving;
   return (
-    <button {...rest} ref={ref} type="button" className={cx(className, arriving && "sp-arriving")} aria-disabled={inactive ? true : rest["aria-disabled"]} onClick={(event) => (inactive ? undefined : onPress(event.currentTarget))}>
+    <button {...rest} ref={ref} type="button" className={cx(className, arriving && "sp-arriving")} aria-disabled={inactive ? true : rest["aria-disabled"]} onClick={(event) => (off || (arriving && event.detail > 0) ? undefined : onPress(event.currentTarget))}>
       {children}
     </button>
   );
@@ -380,6 +390,7 @@ export function DoBtn({ doing, onPress, className, disabled, children, ...rest }
   const identity = identityOf(children, rest["aria-label"]);
   const arriving = useArriving(ref, identity);
   const inactive = locked || arriving;
+  const say = useSay();
   const cancelFrame = () => {
     if (clearFrameRef.current !== null) {
       window.cancelAnimationFrame(clearFrameRef.current);
@@ -403,7 +414,7 @@ export function DoBtn({ doing, onPress, className, disabled, children, ...rest }
       aria-busy={on ? true : undefined}
       aria-disabled={inactive ? true : rest["aria-disabled"]}
       onClick={(event) => {
-        if (inactive) return;
+        if (locked || (arriving && event.detail > 0)) return;
         const target = event.currentTarget;
         const width = target.offsetWidth;
         if (width > 0) target.style.minWidth = `${width}px`;
@@ -415,7 +426,7 @@ export function DoBtn({ doing, onPress, className, disabled, children, ...rest }
         onPress(target);
       }}
     >
-      {on ? doing : children}
+      {on ? say(doing) : children}
     </button>
   );
 }
@@ -423,20 +434,22 @@ export function DoBtn({ doing, onPress, className, disabled, children, ...rest }
 export function MoreButton({ id, name, ctx, disabled, open, expanded, busy }: { id: string; name: string; ctx: Ctx; disabled?: boolean; open?: (anchor: HTMLElement) => void; expanded?: boolean; busy?: boolean }) {
   const ref = useRef<HTMLButtonElement | null>(null);
   const arriving = useArriving(ref, id);
-  const inactive = !!disabled || !!busy || (!ctx.scopedOps && ctx.running) || arriving;
+  const off = !!disabled || !!busy || (!ctx.scopedOps && ctx.running);
+  const inactive = off || arriving;
+  const say = useSay();
   return (
     <button
       ref={ref}
       type="button"
       className={cx("sp-more", arriving && "sp-arriving")}
       aria-disabled={inactive ? true : undefined}
-      aria-label={STATUS_LABELS.more(name)}
+      aria-label={say(STATUS_LABELS.more(name))}
       aria-haspopup="menu"
       aria-expanded={expanded ?? ctx.openMenuId === id}
       data-sp-menu={id}
       {...ctx.tips.bind(`${id}:more`, statusControlMoreTip(ctx.noun))}
       onClick={(event) => {
-        if (inactive) return;
+        if (off || (arriving && event.detail > 0)) return;
         ctx.tips.hide();
         (open ?? ((anchor: HTMLElement) => ctx.menuFor(id, anchor)))(event.currentTarget);
       }}
@@ -507,7 +520,7 @@ export function Faces({ people, id, kind, ctx }: { people: readonly (string | St
         : kind === "unassigned"
           ? STATUS_TIPS.needsApproval
           : STATUS_TIPS.worked;
-  const tip: TipContent = { picture: kind === "live" ? "join" : "changes", name: names, line };
+  const tip: TipContent = { picture: kind === "live" ? "join" : "changes", name: names, ownName: true, line };
   return (
     <span className="sp-who" tabIndex={0} role="group" aria-label={names} {...ctx.tips.bind(`${id}:faces`, tip)}>
       <WhoInitials people={others} />
@@ -519,7 +532,7 @@ export function LiveWho({ people, id, ctx }: { people: readonly (string | Status
   const others = othersOf(people);
   if (others.length === 0) return null;
   const names = others.map(displayOf).join(", ");
-  const tip: TipContent = { picture: "join", name: names, line: STATUS_TIPS.live(others.length) };
+  const tip: TipContent = { picture: "join", name: names, ownName: true, line: STATUS_TIPS.live(others.length) };
   return (
     <span className="sp-live-who" tabIndex={0} role="group" aria-label={names} {...ctx.tips.bind(`${id}:faces`, tip)}>
       <span className="sp-live-dot" aria-hidden="true" />
@@ -531,11 +544,12 @@ export function LiveWho({ people, id, ctx }: { people: readonly (string | Status
 }
 
 export function Edge({ when, more, open, reserve }: { when?: string; more: ReactNode; open?: boolean; reserve?: boolean }) {
+  const say = useSay();
   return (
     <span className={cx("sp-edge", !when && !reserve && "sp-edge-no-when", !more && "sp-edge-no-more", Boolean(more) && open && "sp-edge-open")}>
       {when ? (
         <span className="sp-when-slot">
-          <span className="sp-when">{when}</span>
+          <span className="sp-when">{say(when)}</span>
         </span>
       ) : null}
       {more}

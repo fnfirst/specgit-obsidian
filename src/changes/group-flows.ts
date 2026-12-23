@@ -1,7 +1,8 @@
 import { type Attachment, withBytes } from "./attachment-memory";
 import { carriesAttachments } from "./attachment-links";
-import { noteName } from "../mapping";
+import { noteName, pathKind } from "../mapping";
 import { limitOf, REVIEW_UNCHECKED, REVIEW_UNCHECKED_TITLE } from "./flow-helpers";
+import { asGitHubWrites } from "./base-as-github";
 import type { PauseCause } from "../shared/review-flow";
 import { toLf } from "../disk/line-endings";
 import { isTextOfBytes } from "./blob-sha";
@@ -16,6 +17,7 @@ import type { Dialogs, FlowDeps } from "./flow-deps";
 import type { SyncedAll } from "./member-sync";
 import type { ReadBacks } from "./read-back";
 import type { SentMemory } from "./sent-memory";
+import { BRANCH_READ_CONCURRENCY, runConcurrent } from "../stay/draft-batch";
 import {
   DELETE_CANT_JOIN,
   endingConfirm,
@@ -226,7 +228,18 @@ export class GroupFlows {
     if (extraUsual.length > 0 && send.length < 2) {
       return this.usualGroup([...files, ...usual]);
     }
-    const burst = send.flatMap((pick, i) => (texts[i] === null ? [] : [{ path: pick.row.doc.path, content: toLf(texts[i]!), base: pick.base }]));
+    const rewritten = new Map<string, string>();
+    const compare = send.map((pick, i) => async (): Promise<void> => {
+      const text = texts[i] ?? null;
+      if (text === null || pick.base === null || pathKind(pick.row.change.path) !== "base") return;
+      const main = await this.host.deps.gitFile(pick.row.doc);
+      if (main.kind !== "file" || main.sha !== pick.base) return;
+      const kept = toLf(asGitHubWrites(pick.row.change.path, toLf(text), main.text));
+      if (kept !== toLf(text)) rewritten.set(pick.row.change.path, kept);
+    });
+    await runConcurrent(compare, BRANCH_READ_CONCURRENCY);
+    const sentAs = (path: string, text: string): string => rewritten.get(path) ?? toLf(text);
+    const burst = send.flatMap((pick, i) => (texts[i] === null ? [] : [{ path: pick.row.doc.path, content: sentAs(pick.row.change.path, texts[i]!), base: pick.base }]));
     if (burst.length < 2) {
       await this.groupFailed("specgit couldn't read those files in your vault just now. Try again in a moment.");
       return { ok: false };
@@ -276,7 +289,8 @@ export class GroupFlows {
     if (!done.ok) return this.limitedRefusal(done.result);
     this.uploads.delete(key);
     const leftOnServer = new Set(done.left.map((one) => one.path));
-    await this.host.memory.rememberMany(send.flatMap((pick, i) => (texts[i] !== null && !leftOnServer.has(pick.row.doc.path) ? [[pick.row.change.path, toLf(texts[i]!)] as const] : [])));
+    const held = new Map(send.flatMap((pick, i) => (rewritten.has(pick.row.change.path) ? [[pick.row.change.path, { held: texts[i]!, same: true as const }] as const] : [])));
+    await this.host.memory.rememberMany(send.flatMap((pick, i) => (texts[i] !== null && !leftOnServer.has(pick.row.doc.path) ? [[pick.row.change.path, sentAs(pick.row.change.path, texts[i]!)] as const] : [])), undefined, held);
     const level = send.flatMap((pick, i) => {
       const said = done.left.find((one) => one.why === "same" && one.path === pick.row.doc.path);
       return said ? [{ pick, text: texts[i] ?? null, comparedWith: said.sha }] : [];

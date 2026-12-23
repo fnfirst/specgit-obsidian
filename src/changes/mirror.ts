@@ -1,4 +1,5 @@
 import { ACCESS_LOST_CODE, pauseCauseOfReason, type PauseCause, READ_DEADLINE_MS } from "../shared/review-flow";
+import { GITHUB_RECONNECT_CODE } from "../auth/errors";
 import type { LocalState } from "../disk/bases";
 import { hashText } from "../hash";
 import { splitRepo, type SpecgitApi } from "../api";
@@ -94,7 +95,9 @@ export type MirrorState =
     }
   | { kind: "building" }
   | { kind: "not_installed" }
+  | { kind: "not_seen" }
   | { kind: "access_lost" }
+  | { kind: "github_lost" }
   | { kind: "rate_limited"; retryAfterMs: number | null; by: PauseCause }
   | { kind: "unknown"; status: number | null };
 
@@ -273,7 +276,9 @@ export class MirrorClient {
     }
     if (answer.status === 202) return { kind: "building" };
     if (answer.code === "app_not_installed") return { kind: "not_installed" };
+    if (answer.status === 404 && answer.code === "not_found" && this.version === null) return { kind: "not_seen" };
     if (answer.code === ACCESS_LOST_CODE) return { kind: "access_lost" };
+    if (answer.code === GITHUB_RECONNECT_CODE) return { kind: "github_lost" };
     if (answer.status === 429 || answer.code === "rate_limited") {
       const retryAfterMs = retryAfterOf(answer);
       const pauseMs = retryAfterMs ?? Math.min(DEFAULT_MIRROR_PAUSE_MS * 2 ** Math.min(this.pausedCount, 4), MAX_MIRROR_RETRY_AFTER_MS);

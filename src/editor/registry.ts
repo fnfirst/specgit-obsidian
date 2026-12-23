@@ -3,7 +3,7 @@ export class NoteRegistry<Editor extends object> {
 
   add(path: string, editor: Editor): boolean {
     const open = this.editors.get(path) ?? [];
-    open.push(editor);
+    if (!open.includes(editor)) open.push(editor);
     this.editors.set(path, open);
     return open[0] === editor;
   }
@@ -34,4 +34,15 @@ export class NoteRegistry<Editor extends object> {
     for (const open of this.editors.values()) out.push(...open);
     return out;
   }
+}
+
+export class OpenDeletedMarks {
+  private readonly listeners = new Set<(path: string) => boolean>();
+
+  subscribe = (listener: (path: string) => boolean): (() => void) => {
+    this.listeners.add(listener);
+    return () => void this.listeners.delete(listener);
+  };
+
+  mark = (path: string): boolean => [...this.listeners].filter((listener) => listener(path)).length > 0;
 }

@@ -3,20 +3,21 @@ import { useEffect, useId, useRef, useState } from "preact/hooks";
 import { CommentsTab, type CommentsTabEnv } from "../comments/tab";
 import { EmptyState, Icon, Mark, Wordmark } from "../brand/parts";
 import { Tip, useTipOpen, useTipTouch } from "../brand/tip";
-import { allowancePauseWords, lastCheckedSentence, type PauseCause, slowedBy, STATUS_CONTROL_TIPS, statusWho } from "../shared/review-flow";
+import { allowancePauseWords, lastCheckedSentence, type PauseCause, slowedBy, STATUS_CONTROL_TIPS } from "../shared/review-flow";
 import type { OnboardState } from "../onboard/flow";
 import { ChooseRepository, CopyInProgress, OnboardProgress, type OnboardActions, Welcome } from "./states";
 import { StayControl } from "./stay-control";
 import { cameInWords } from "../disk/regions";
 import { CHANGED_IN_BOTH_WORD, isNotLive, type NoteWord, phaseOf, statusTip, UPDATE_WAITING, wordFor } from "../status";
 import { FILE_WORDS, outsideFolderWords } from "../pick/words";
-import { type PanelModel, type PanelState, REMOTE_DELETED_STATUS, type TabId } from "./model";
+import { effectiveStatusOf, type PanelModel, type PanelState, saysReconnecting, type TabId } from "./model";
 import type { NoteHint } from "./note-hint";
 import { NEVER, useWatch } from "./use-watch";
 import { NOT_LIVE } from "../review/words";
+import { SAID } from "../editor/note-words";
 import { typing } from "../phone/above-keyboard";
-import { shownIn } from "../presence";
 import { outdatedRooms } from "../room/outdated";
+import { HereNames } from "./here-names";
 import type { StatusView } from "../status/controller";
 
 export interface OnboardingWatch {
@@ -85,6 +86,13 @@ export interface PanelTabs {
   rateLimit?: () => RateLimitNotice | null;
   stayBlocked?: () => boolean;
   stepActive?: () => boolean;
+  model?: {
+    state(): import("../changes/model").ChangesState;
+    row(path: string): import("../changes/model").ChangeRow | undefined;
+    unchangedRow?(path: string): import("../changes/model").ChangeRow | undefined;
+    refresh(options?: { fresh?: boolean }): Promise<void>;
+    subscribe(listener: () => void): () => void;
+  };
 }
 
 function usePendingAction(): { pending: boolean; run: (fn: () => void | Promise<unknown>) => void } {
@@ -205,7 +213,7 @@ export function Panel({ model, actions, badges = NO_BADGES, comments }: { model:
   const onPhoneComments = tab === "comments" && comments.env.phone;
   return (
     <div class={`specgit-panel${onPhoneComments && typingNow ? " is-typing" : ""}`}>
-      <Header state={state} actions={actions} cardShowsPeople={tab === "status" && statusTab != null} stayBlocked={stayBlocked} folded={onPhoneComments} />
+      <Header state={state} actions={actions} stayBlocked={stayBlocked} folded={onPhoneComments} />
       <Tabs ids={ids} tab={tab} tabs={ALL_TABS} select={model.selectTab} badges={shown} />
       <div class={`specgit-panel-body${statusTab || said ? " specgit-panel-body-status" : ""}${said ? " specgit-panel-body-has-said" : ""}`} role="tabpanel" id={`${ids}-panel`} aria-labelledby={`${ids}-tab-${tab}`}>
         {tab === "comments" ? <CommentsTab env={comments.env} path={note?.path ?? null} file={state.file?.kind} /> : statusTab}
@@ -354,9 +362,9 @@ function Retrying({ at, disableUntil = null, tryNow }: { at: number | null; disa
 }
 
 function StatePill({ word, status }: { word: NoteWord; status: PanelState["status"] }) {
-  const [open, setOpen] = useTipOpen();
-  const touch = useTipTouch(setOpen);
   const pill = useRef<HTMLParagraphElement>(null);
+  const [open, setOpen] = useTipOpen(pill);
+  const touch = useTipTouch(setOpen);
   const tipId = useId();
   const tip = statusTip(status ?? { phase: "local" });
   useEffect(() => {
@@ -388,12 +396,7 @@ function StatePill({ word, status }: { word: NoteWord; status: PanelState["statu
   );
 }
 
-function effectiveStatusOf(state: PanelState): PanelState["status"] {
-  if (!state.remoteDeleted) return state.status;
-  return state.status?.phase === "locked" && state.status.why === "deleted" ? state.status : REMOTE_DELETED_STATUS;
-}
-
-function Header({ state, actions, cardShowsPeople, stayBlocked, folded }: { state: PanelState; actions: PanelActions; cardShowsPeople: boolean; stayBlocked: boolean; folded: boolean }) {
+function Header({ state, actions, stayBlocked, folded }: { state: PanelState; actions: PanelActions; stayBlocked: boolean; folded: boolean }) {
   const { note } = state;
   const effectiveStatus = effectiveStatusOf(state);
   const word = effectiveStatus ? wordFor(effectiveStatus) : "Local";
@@ -402,9 +405,14 @@ function Header({ state, actions, cardShowsPeople, stayBlocked, folded }: { stat
     <Top
       repo={folded ? undefined : state.repo}
       tools={folded ? undefined : <StayControl on={state.stay} set={actions.setStayConnected} disabled={stayBlocked} />}
-      bar={note && <StatePill word={word} status={effectiveStatus} />}
+      bar={note && (
+        <>
+          <StatePill word={word} status={effectiveStatus} />
+          <HereNames status={effectiveStatus} />
+        </>
+      )}
     >
-      {note ? noteLines(state, actions, outdated, cardShowsPeople || folded) : state.file ? <FileBlock file={state.file} actions={actions} /> : <NoNote elsewhere={state.elsewhere} elsewhereOwner={state.elsewhereOwner} repo={state.repo} folder={state.folder} />}
+      {note ? noteLines(state, actions, outdated) : state.file ? <FileBlock file={state.file} actions={actions} /> : <NoNote elsewhere={state.elsewhere} elsewhereOwner={state.elsewhereOwner} repo={state.repo} folder={state.folder} />}
     </Top>
   );
 }
@@ -412,9 +420,11 @@ function Header({ state, actions, cardShowsPeople, stayBlocked, folded }: { stat
 function FileBlock({ file, actions }: { file: NonNullable<PanelState["file"]>; actions: PanelActions }) {
   return (
     <>
-      <p class="specgit-state-note" title={file.name}>
-        {file.name}
-      </p>
+      {file.kind === "other" && (
+        <p class="specgit-state-note" title={file.name}>
+          {file.name}
+        </p>
+      )}
       <p class="specgit-hint" data-testid="file-words">{FILE_WORDS[file.kind]}</p>
       {file.kind !== "other" && <Links path={file.path} actions={actions} />}
     </>
@@ -460,26 +470,19 @@ function NoNote({ elsewhere, elsewhereOwner, repo, folder }: { elsewhere: PanelS
   );
 }
 
-function noteLines(state: PanelState, actions: PanelActions, outdated: string | null, cardShowsPeople: boolean): ComponentChildren {
+function noteLines(state: PanelState, actions: PanelActions, outdated: string | null): ComponentChildren {
   const effectiveStatus = effectiveStatusOf(state);
   const phase = phaseOf(effectiveStatus);
   const choosingBehind = effectiveStatus?.choosing === true && effectiveStatus?.why === "behind";
   const readOnly = phase === "live" && effectiveStatus?.readOnly === true;
   const updateWaiting = phase === "live" && !readOnly && effectiveStatus?.updateWaiting === true;
-  const teammates =
-    phase === "live" && !cardShowsPeople
-      ? (effectiveStatus?.here ?? []).map((one) => shownIn(one) || one.login).filter((name): name is string => Boolean(name && name.trim() !== ""))
-      : [];
-  if (!isNotLive(phase) && !choosingBehind && !readOnly && !updateWaiting && teammates.length === 0) return null;
+  const reconnecting = saysReconnecting(state);
+  if (!isNotLive(phase) && !reconnecting && !choosingBehind && !readOnly && !updateWaiting) return null;
   return (
     <>
-      {teammates.length > 0 && (
-        <p class="specgit-hint specgit-here" data-testid="header-here" role="status">
-          Editing with {statusWho(teammates)}
-        </p>
-      )}
       {choosingBehind && <p class="specgit-hint" data-testid="not-live-why">{NOT_LIVE.behind}</p>}
-      {isNotLive(phase) && <NotLiveWhy status={effectiveStatus} actions={actions} outdated={outdated} />}
+      {reconnecting && <p class="specgit-hint" data-testid="reconnecting">{effectiveStatus?.readOnly === true || effectiveStatus?.shut === true ? NOT_LIVE.reconnecting : SAID.stillPaused}</p>}
+      {isNotLive(phase) && !reconnecting && <NotLiveWhy status={effectiveStatus} actions={actions} outdated={outdated} />}
       {readOnly && <p class="specgit-hint">You can read this note live but not change it.</p>}
       {updateWaiting && <p class="specgit-hint" data-testid="update-waiting">{UPDATE_WAITING}</p>}
     </>
@@ -533,9 +536,9 @@ function tipOf(id: TabId): { name: string; line: string } {
 }
 
 function TabButton({ ids, id, icon, label, selected, aria, tip, select, children }: { ids: string; id: TabId; icon: string; label: string; selected: boolean; aria: string; tip: { name: string; line: string } | undefined; select: (tab: TabId) => void; children: ComponentChildren }) {
-  const [open, setOpen] = useTipOpen();
-  const touch = useTipTouch(setOpen);
   const button = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useTipOpen(button);
+  const touch = useTipTouch(setOpen);
   const tipId = `${ids}-tip-${id}`;
   return (
     <>

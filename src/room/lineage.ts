@@ -1,5 +1,6 @@
 import { HocuspocusProvider } from "@hocuspocus/provider";
 import * as Y from "yjs";
+import { isBaseFillClient } from "../shared/review-flow";
 
 const SYNC_MESSAGE = 0;
 const SYNC_STEP_1 = 0;
@@ -22,7 +23,7 @@ export function roomBaseSha(doc: Y.Doc): string | null {
 const stateOf = (doc: Y.Doc): Map<number, number> => Y.decodeStateVector(Y.encodeStateVector(doc));
 
 function holds(roomVector: Map<number, number>, clients: readonly number[]): boolean {
-  return clients.length === 0 || roomVector.size === 0 || clients.some((client) => (roomVector.get(client) ?? 0) > 0);
+  return clients.length === 0 || roomVector.size === 0 || clients.some((client) => !isBaseFillClient(client) && (roomVector.get(client) ?? 0) > 0);
 }
 
 export function sameLineage(doc: Y.Doc, roomVector: Map<number, number>): boolean {
@@ -31,6 +32,7 @@ export function sameLineage(doc: Y.Doc, roomVector: Map<number, number>): boolea
 
 export function lineageOf(doc: Y.Doc, most = 16): number[] {
   return [...stateOf(doc)]
+    .filter(([client]) => !isBaseFillClient(client))
     .sort(([, a], [, b]) => b - a)
     .slice(0, most)
     .map(([client]) => client);
@@ -44,7 +46,7 @@ function carriedBy(doc: Y.Doc): ReadonlySet<number> {
 export function holdsLineage(doc: Y.Doc, lineage: readonly number[]): boolean {
   if (holds(stateOf(doc), lineage)) return true;
   const carried = carriedBy(doc);
-  return lineage.some((client) => carried.has(client));
+  return lineage.some((client) => !isBaseFillClient(client) && carried.has(client));
 }
 
 type SyncRead = { kind: "step1"; vector: Map<number, number> } | { kind: "sync" } | { kind: "other" };

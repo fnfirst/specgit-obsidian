@@ -5,6 +5,7 @@ import { deletedAtOf } from "../review/review-api";
 import type { BranchFile } from "../auth/git-copy";
 import { COULDNT_FINISH } from "../shared/review-flow";
 import { BRANCH_MOVED_AGAIN, failure, MOVED_ATTEMPTS, type Sent, transientFailure, UNREADABLE } from "./flow-helpers";
+import { asGitHubWrites } from "./base-as-github";
 import { behindOf, levelWith, sendThroughBranch } from "./branch-send";
 import type { FlowDeps } from "./flow-deps";
 import type { ChangeRow } from "./model";
@@ -68,10 +69,11 @@ export class MemberSync {
       return { ok: true, expectMain: null };
     }
     return sendThroughBranch(this.host, row, text, there, async (body, head, levelledWith) => {
-      const outgoing = inRepoEndings(body, head!.text);
+      const written = asGitHubWrites(change.path, body, head!.text);
+      const outgoing = inRepoEndings(written, head!.text);
       const saved = await this.host.backs.save(row.doc, outgoing, await deps.review.save(doc, outgoing, undefined, { toExistingReview: true, expectBranch: head!.sha }));
       if (saved.ok) {
-        const inVault = await memory.accepted(change.path, text, outgoing, levelledWith, saved.body);
+        const inVault = await memory.accepted(change.path, text, outgoing, levelledWith, saved.body, written === body ? undefined : body);
         return inVault ? { ok: true, expectMain: null } : { ok: true, expectMain: null, inVault: false };
       }
       const gone = deletedAtOf(saved);

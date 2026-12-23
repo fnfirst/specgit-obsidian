@@ -5,8 +5,9 @@ import { retryAfterFromError } from "../api/retry-after";
 import { AuthError } from "../auth/errors";
 import type { BridgeReason, RoomTokenAnswer } from "../auth/token-source";
 import type { DocumentRef } from "../mapping";
+import { device } from "../network/device";
 import { type Lease, rejoinDelay, type SocketPool } from "../network/sockets";
-import { ROOM_DELETED_MESSAGE, ROOM_DIVERGED_MESSAGE, ROOM_ENDED_REASON, ROOM_OVER_BUDGET, ROOM_TOO_LARGE, sessionSeedClaim } from "../protocol";
+import { ROOM_DELETED_MESSAGE, ROOM_DIVERGED_MESSAGE, ROOM_ENDED_REASON, ROOM_OVER_BUDGET, ROOM_RENAMED_MOVED_MESSAGE, ROOM_TOO_LARGE, sessionSeedClaim } from "../protocol";
 import type { RoomSteps, RoomToken, TokenSource } from "../token-source";
 import { sameAccount, tokenSub } from "./account";
 import { type BridgeHint, positiveSeconds } from "./bridge-requests";
@@ -25,6 +26,7 @@ export interface Transport {
   readonly acknowledged: boolean;
   readonly startOver: boolean;
   readonly stopped: Stop | null;
+  readonly following?: boolean;
   readonly outdated?: string | null;
   readonly online: boolean;
   readonly refusal: string | null;
@@ -38,6 +40,7 @@ export type OpenTransport = (ref: DocumentRef, doc: Y.Doc, awareness: Awareness,
 const FIRST_TOKEN_MAX_AGE_MS = 60_000;
 const BUDGET_SETTLE_MS = 5_000;
 export const ACK_GRACE_MS = 5_000;
+export const FOLLOW_WAIT_MS = 5_000;
 
 interface TokenEvents {
   readOnly(readOnly: boolean): void;
@@ -127,6 +130,8 @@ class HocuspocusTransport implements Transport {
   startOver = false;
   stopped: Stop | null = null;
   outdated: string | null = null;
+  following = false;
+  private followTimer: number | null = null;
   private readonly listeners = new Set<() => void>();
   private rejoins = 0;
   private budgetRejoins = 0;
@@ -138,6 +143,11 @@ class HocuspocusTransport implements Transport {
   private unacknowledgedTooLong = false;
   private ackTimer: number | null = null;
   private waitingEdits = 0;
+  private probing = false;
+  private readonly stopProbing = device.subscribe(() => {
+    if (device.away) this.stopFollowing();
+    if (device.away && this.live) this.probe();
+  });
 
   constructor(
     private readonly provider: GuardedProvider,
@@ -151,8 +161,11 @@ class HocuspocusTransport implements Transport {
     readonly joinedAt: number | null = null,
     readonly endedByDeleteAt: number | null = null,
   ) {
-    provider.on("unsyncedChanges", (event?: { number?: number }) => this.watchAcknowledgement(event?.number));
+    provider.on("unsyncedChanges", (event?: { number?: number }) => {
+      if (!this.probing) this.watchAcknowledgement(event?.number);
+    });
     provider.on("synced", () => {
+      this.stopFollowing();
       this.rejoins = 0;
       this.connectOnClose = false;
       this.pendingRetryAfterMs = null;
@@ -172,6 +185,7 @@ class HocuspocusTransport implements Transport {
       });
       this.changed();
     });
+    provider.on("message", () => device.back());
     provider.on("status", () => {
       this.changed();
       this.connectIfClosed();
@@ -187,6 +201,7 @@ class HocuspocusTransport implements Transport {
       if (payload === ROOM_DIVERGED_MESSAGE) this.stop("diverged");
       else if (payload === ROOM_TOO_LARGE) this.stop("too_large");
       else if (payload === ROOM_DELETED_MESSAGE) this.stop("deleted");
+      else if (payload === ROOM_RENAMED_MOVED_MESSAGE) this.expectMove();
       else if (payload === ROOM_OVER_BUDGET) {
         this.budgetRefused = true;
         this.changed();
@@ -208,6 +223,14 @@ class HocuspocusTransport implements Transport {
 
   get online(): boolean {
     return this.live && this.lease.socket.status === WebSocketStatus.Connected && this.provider.isAuthenticated && !this.unacknowledgedTooLong;
+  }
+
+  private probe(): void {
+    const waiting = this.provider.unsyncedChanges;
+    this.probing = true;
+    this.provider.forceSync();
+    this.probing = false;
+    this.provider.unsyncedChanges += waiting;
   }
 
   private watchAcknowledgement(reported?: number): void {
@@ -303,6 +326,8 @@ class HocuspocusTransport implements Transport {
   destroy(): void {
     this.listeners.clear();
     this.clearAckTimer();
+    this.stopFollowing();
+    this.stopProbing();
     this.stopRejoining();
     this.provider.destroy();
     this.lease.release();
@@ -310,6 +335,22 @@ class HocuspocusTransport implements Transport {
 
   private get live(): boolean {
     return this.stopped === null && !this.startOver && this.outdated === null;
+  }
+
+  private expectMove(): void {
+    this.stopFollowing();
+    this.following = true;
+    this.followTimer = window.setTimeout(() => {
+      this.stopFollowing();
+      this.changed();
+    }, FOLLOW_WAIT_MS);
+    this.changed();
+  }
+
+  private stopFollowing(): void {
+    if (this.followTimer !== null) window.clearTimeout(this.followTimer);
+    this.followTimer = null;
+    this.following = false;
   }
 
   private changed(): void {
@@ -335,6 +376,7 @@ class HocuspocusTransport implements Transport {
 
   private end(): void {
     this.pendingRetryAfterMs = null;
+    this.stopFollowing();
     this.stopRejoining();
     this.provider.detach();
   }

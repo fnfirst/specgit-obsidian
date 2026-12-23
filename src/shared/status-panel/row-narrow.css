@@ -24,7 +24,7 @@
 }
 @container sp (max-width: 339px) {
   .sp-group-row .sp-pill:not(.sp-doing),
-  .sp-row-one .sp-pill:not(.sp-doing) {
+  .sp-row-one .sp-pill:not(.sp-doing):not(.sp-pill-deleted) {
     width: 10px;
     height: 10px;
     padding: 0;

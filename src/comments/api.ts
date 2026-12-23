@@ -1,6 +1,7 @@
 import { type Bearer, withBearer } from "../auth/bearer";
 import { GIT_PROVIDER, HASH_ALGORITHMS_HEADER, NOTE_BRANCH, normalizeServer, SUPPORTED_HASH_ALGORITHMS, VERSION_HEADER } from "../auth/config";
-import { NETWORK_MESSAGE, SIGNED_OUT_MESSAGE } from "../auth/errors";
+import { GITHUB_RECONNECT_CODE, NETWORK_MESSAGE, SIGNED_OUT_MESSAGE } from "../auth/errors";
+import { STATUS_GITHUB_LOST } from "../shared/review-flow";
 import { jsonObject, type Transport } from "../auth/transport";
 import type { DocumentRef } from "../mapping";
 import { COMMENT_WORDS, type AnchoredThreadView, type NewThread, type PrInfo, type ReviewStart, type ThreadComment, type ThreadListing, type ThreadsIo, type WriteAnswer } from "../shared/review-flow";
@@ -73,7 +74,7 @@ export class CommentsApi implements CommentsPort {
     const error = typeof body?.error === "object" && body.error !== null ? (body.error as Record<string, unknown>) : null;
     const message = typeof error?.message === "string" ? error.message : null;
     const code = typeof error?.code === "string" ? error.code : null;
-    throw new CommentsError(response.status === 401 ? SIGNED_OUT_MESSAGE : (message ?? fallback), response.status, code);
+    throw new CommentsError(code === GITHUB_RECONNECT_CODE ? STATUS_GITHUB_LOST : response.status === 401 ? SIGNED_OUT_MESSAGE : (message ?? fallback), response.status, code);
   }
 
   private async docCall(doc: DocumentRef, path: string, init: { method: "GET" | "POST"; body?: Record<string, unknown>; query?: Record<string, string> }, fallback: string) {

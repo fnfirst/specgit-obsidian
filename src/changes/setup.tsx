@@ -3,10 +3,12 @@ import type { SpecgitBinaryFetch } from "../auth/binary-fetch";
 import type { BlobsAnswer } from "../auth/git-copy";
 import { clientPollOffset, createPollGateFor, GROUP_PRO_ONLY, type LiveEvent, type PollSignals } from "../shared/review-flow";
 import { Platform, type Plugin, TFile } from "obsidian";
+import { addBringNoteCommand } from "./bring-note";
 import type { SpecgitApi } from "../api";
 import { isDefaultServer, normalizeServer, NOTE_BRANCH } from "../auth/config";
 import { RoomPool } from "../room/pool";
-import { giveAccessUrl, openExternalUrl } from "../links";
+import { openExternalUrl } from "../links";
+import { accessActions } from "../status/access-actions";
 import { baseBelongsToRepo, type BaseStore } from "../disk/bases";
 import { guardedVault } from "../disk/guarded-vault";
 import { hashVaultBinary, readVaultBinaryBlob } from "../disk/vault-binary";
@@ -27,12 +29,14 @@ import { SitePreviewStore } from "../status/site-preview";
 import type { GithubStatusReader } from "../status/github-status";
 import { StatusPanelTab } from "../status/status-panel-tab";
 import { staySwitchBlocked } from "../status/op-wiring";
-import type { BroughtDraft } from "./bring-in";
+import { copyListed, type BroughtDraft, type BroughtNewer } from "./bring-in";
 import { chooseWhatToKeep, showChanges } from "../review/modals";
 import { ReviewApi } from "../review/review-api";
 import type { BranchFile, MainFile } from "../auth/git-copy";
 import { gitBlobShaOfText, hashAlgorithmOfOid } from "./blob-sha";
+import { isDefaultTemplateUntitled } from "./default-template";
 import { DirtyCheck } from "./clean-check";
+import { GitHubTextCheck } from "./github-text";
 import { FileCache } from "./cache";
 import { inheritForeignOnSwitch, prepareSwitchCache } from "./foreign-switch";
 import { reconcileLookedDirtyPaths } from "./dirty-paths";
@@ -99,13 +103,14 @@ export interface ChangesSetup {
   deleted?: (path: string, at: number) => void;
   deletedAt?: (path: string) => number | null;
   restored?: (path: string) => void;
-  conflictResolved?: (path: string, head?: string, settled?: { mainBlob?: string; resolvedSha?: string; preSha?: string; clear?: boolean; resolvedText?: string }) => void;
+  conflictResolved?: (path: string, head?: string, settled?: import("../stay/own-blobs").ConflictResolvedMeta & { resolvedText?: string }) => void;
   chose?: (doc: DocumentRef, mine: string, resolved: string) => () => void;
   touchNote?: (path: string) => void;
   bringFor?: (path: string, text: string) => Promise<void>;
   attachmentProblems?: (path: string, problems: ReadonlyArray<{ name: string; why: string }>) => void;
   heldWhy?: (path: string) => string | null;
   hydratingDraftsCount?: () => number;
+  stayLooked?: () => boolean;
   copyProgress?: () => CopyProgress | null;
   wasEverInVault?: (path: string) => boolean;
   isRetiredRenameSource?: (path: string) => boolean;
@@ -125,14 +130,13 @@ export interface ChangesSetup {
   addToMyNote?: (path: string) => void;
   offered?: () => readonly string[];
   addOffered?: () => void | Promise<unknown>;
-  bringInNewer?: () => Promise<unknown>;
+  bringInNewer?: (only?: string) => Promise<BroughtNewer>;
   bringInDraft?: (path: string) => Promise<BroughtDraft>;
   ownLinks?: OwnLinks;
   githubStatus?: GithubStatusReader;
   isOwnWrite?: (path: string) => boolean;
   onAuth?: (listener: (event: { kind: string; over?: boolean }) => void) => () => void;
 }
-
 export const LOOK_DEBOUNCE_MS = 1_500;
 export const MAX_LOOK_WAIT_MS = 3_500;
 export const OWN_WRITE_LOOK_MS = 4_000;
@@ -147,7 +151,6 @@ function matchesCleanFile(text: string, repoSha: string, diskSha: string | null)
   for (const candidate of cleanFileTexts(text)) if (same(gitBlobShaOfText(candidate, algo))) return true;
   return false;
 }
-
 const base64Of = (buffer: ArrayBuffer): string => {
   let binary = "";
   const bytes = new Uint8Array(buffer);
@@ -166,7 +169,6 @@ function ignoreAdapterOf(vault: { adapter?: unknown }): IgnoreAdapter | null {
     read: (path) => (read as IgnoreAdapter["read"]).call(candidate, path),
   };
 }
-
 export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { heard: number; pending: boolean } }, deps: ChangesSetup): PanelTabs & { model: ChangesModel; flows: ChangesFlows; review: ReviewApi; panelOffer: { drawn: () => boolean; subscribe: (listener: () => void) => () => void }; prepareSwitch: () => Promise<void>; settingsChanged: () => void; attachments: () => AttachmentMemory; liveFiles: LiveFiles; sentBase: (path: string, doc: DocumentRef, since?: number, signal?: AbortSignal) => Promise<string | null> | null; noteUpgradeOpened: () => void; live: { heard: (event: LiveEvent) => void; catchUp: (first?: boolean) => void } } {
   const { app } = plugin;
   const repo = (): string => deps.settings().repo;
@@ -220,6 +222,7 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
   const isOwnWrite = (path: string): boolean => deps.isOwnWrite?.(path) === true || isPluginOwnWrite(plugin, path);
   const model = new ChangesModel({
     editedHere: () => dirtyPaths,
+    isDefaultTemplateUntitled: (path, size, sha) => isDefaultTemplateUntitled(app, path, size, sha),
     prefetchBlobs: async (reads) => {
       if (!deps.gitBlobs) return;
       const missing: Array<{ doc: DocumentRef; sha: string }> = [];
@@ -423,7 +426,7 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
       if (shown) showNoticeWithAction(cameInWords(changesIn(shown)), "See changes", () => showChanges(app, shown));
       return written;
     },
-    vault,
+    vault, fileAt: (path) => app.vault.getFileByPath(path),
     phaseOf: deps.phaseOf,
     ...(deps.noteStatus ? { statusOf: deps.noteStatus } : {}),
     ...(deps.stayOn ? { stayOn: deps.stayOn } : {}),
@@ -460,6 +463,7 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
     attachmentAgreed: (repoPath, sha) => placed().attachments.agree(repoPath, sha),
     ...(deps.attachmentProblems ? { attachmentProblems: deps.attachmentProblems } : {}),
     documentFor: mapped,
+    signedIn: deps.signedIn,
     viewerLogin: deps.viewerLogin,
     candidates: (doc) => review.reviewers(doc),
     openComments: (path) => deps.openComments?.(path) ?? 0,
@@ -501,8 +505,8 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
     repo,
     folder,
     isLive: (path: string) => deps.isLive(path),
-    giveAccess: () => void openExternalUrl(giveAccessUrl(deps.server(), repo()), deps.server()),
-    copyIn: async () => void (await deps.copyIn?.(model.missingFiles(), model.missingSkipped())),
+    ...accessActions(deps, repo),
+    copyIn: (paths?: readonly string[]) => copyListed(model, deps, paths, model.missingSkipped()),
     ...(deps.join ? { join: deps.join } : {}),
     ...(deps.addToMyNote ? { addToMyNote: deps.addToMyNote } : {}),
     ...(deps.offered ? { offered: deps.offered } : {}),
@@ -564,11 +568,14 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
     storage: { load: (name) => app.loadLocalStorage(name) as unknown, save: (name, value) => app.saveLocalStorage(name, value) },
     renameHeld: (path) => renameHeldNote(app, model, path),
     note: { open: (path) => openNote(app, path), openInSpecgit: deps.openInSpecgit, openUrl: actions.openUrl, ...(deps.join ? { join: deps.join } : {}) },
-    copyIn: actions.copyIn,
-    bringInNewer: () => deps.bringInNewer?.() ?? Promise.resolve(),
+    copyIn: actions.copyIn, copyOne: (path) => copyListed(model, deps, [path]),
+    bringInNewer: (only) => deps.bringInNewer?.(only) ?? Promise.resolve(undefined),
     bringInDraft: (path) => deps.bringInDraft?.(path) ?? Promise.resolve({ kind: "none" as const }),
     inVault: (path) => app.vault.getFileByPath(path) !== null,
+    deletesForGood: () => trashOption(app) === "none",
     ...(deps.hydratingDraftsCount ? { hydratingDraftsCount: deps.hydratingDraftsCount } : {}),
+    ...(deps.stayLooked ? { stayLooked: deps.stayLooked } : {}),
+    differsFromGitHub: (path) => githubText.read(path),
     ...(deps.copyProgress ? { copyProgress: deps.copyProgress } : {}),
     wasEverInVault: (path) =>
       deps.wasEverInVault
@@ -736,11 +743,24 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
     settled: (path, clean) => settleDirty(path, !clean),
   });
   plugin.register(() => dirtyCheck.dispose());
+  const offline = (): boolean => model.state().phase === "offline" || model.state().phase === "rate-limited";
+  const githubText = new GitHubTextCheck({
+    cached: (path) => placed().cache.get(path),
+    repoSha: (path) => model.vault()?.files.get(path)?.repoSha,
+    stat: (path) => app.vault.getFileByPath(path)?.stat,
+    text: liveText,
+    matches: matchesCleanFile,
+    offline,
+    answered: () => status.noteLocalEdit(),
+  });
+  plugin.register(() => githubText.dispose());
   plugin.registerEvent(
     app.workspace.on("editor-change", (editor, info) => {
       const path = (info as { file?: { path?: string } | null } | null)?.file?.path ?? activePath();
       if (!path || !LISTED_FILE.test(path) || mapped(path) === null || isFreshUntitled(plugin, path)) return;
       forgottenOnSwitch.delete(path);
+      githubText.changed(path);
+      if (offline()) status.noteLocalEdit();
       const vaultFile = model.vault()?.files.get(path);
       if (!vaultFile?.repoSha) return;
       const size = (editor as { cm?: { state?: { doc?: { length?: number } } } } | null)?.cm?.state?.doc?.length;
@@ -776,11 +796,14 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
       if (isOwnWrite(file.path) && dirtyPaths.delete(file.path)) status.noteLocalEdit();
       snapshotDraft(file);
       watch(file);
+      githubText.changed(file.path);
+      if (offline()) status.noteLocalEdit();
     }),
   );
   plugin.registerEvent(
     app.vault.on("delete", (file) => {
       deps.ownLinks?.forget(file.path);
+      if (file instanceof TFile) model.noteGone(file.path, file.stat);
       if (dirtyPaths.delete(file.path)) status.noteLocalEdit();
       watch(file);
     }),
@@ -790,6 +813,8 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
   const unquiet = (): void => watcher.unquiet();
   plugin.register(
     model.onLooked((looked) => {
+      const open = looked === null ? activePath() : null;
+      if (open !== null) githubText.read(open);
       const changed = reconcileLookedDirtyPaths({
         looked,
         dirtyPaths,
@@ -861,14 +886,10 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
       }),
     );
   }
-  app.workspace.onLayoutReady(() => {
-    unquiet();
-    void model.refresh();
-  });
+  app.workspace.onLayoutReady(() => { unquiet(); void model.refresh(); });
   const discardAll = (): Promise<void> => flows.discardAll(() => lookBeforeDiscard(model, settleText, DISCARD.busy));
   plugin.addCommand({
-    id: "discard-all",
-    name: DISCARD.command,
+    id: "discard-all", name: DISCARD.command, icon: "rotate-ccw", aliases: ["revert", "reset", "undo changes"],
     checkCallback: (checking) => {
       if (model.state().busy || flows.claimed(DISCARD_CLAIM)) return false;
       if (!checking) void discardAll();
@@ -876,6 +897,7 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
     },
   });
 
+  addBringNoteCommand(plugin, () => model.missingFiles().map((file) => file.path), (path) => void copyListed(model, deps, [path]));
   const sentBase = (path: string, doc: DocumentRef, since?: number, signal?: AbortSignal): Promise<string | null> | null =>
     sentBaseFor(
       {

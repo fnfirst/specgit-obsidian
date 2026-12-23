@@ -1,0 +1,72 @@
+.sp-folds {
+  margin-top: 12px;
+  border-top: 1px solid var(--sp-border);
+}
+.sp-folds + .sp-rows {
+  margin-top: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--sp-border);
+}
+.sp-member .sp-fold-name {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 5px;
+  min-width: 0;
+}
+.sp-fold-name > .sp-name-link {
+  max-width: 100%;
+}
+.sp-fold-name > .sp-folder {
+  min-width: 0;
+}
+.sp-folds .sp-member {
+  padding-inline-start: 3px;
+}
+.sp-member > .sp-row-button,
+.sp-line-note > .sp-row-button {
+  flex: none;
+  margin-inline-start: auto;
+}
+.sp-member > .sp-row-button:focus-visible,
+.sp-line-note > .sp-row-button:focus-visible {
+  outline-offset: -2px;
+}
+.sp-root .sp-bring {
+  color: var(--sp-fg);
+}
+.sp-member-bring {
+  flex-wrap: wrap;
+}
+.sp-member-bring > .sp-row-button {
+  order: 1;
+}
+.sp-fold-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: var(--sp-row-gap) 0;
+}
+.sp-fold-line > .sp-pill {
+  margin-inline-start: auto;
+}
+.sp-fold-text {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: min-content;
+  gap: 1px;
+}
+.sp-fold-opens { cursor: pointer; }
+.sp-fold-search {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 30px;
+  margin: 4px 0;
+}
+.sp-coarse .sp-fold-search { min-height: 44px; }
+@media (pointer: coarse) { .sp-root .sp-fold-search { min-height: 44px; } }
+.sp-fold-none { margin: 4px 0; color: var(--sp-muted); }

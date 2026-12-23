@@ -45,6 +45,13 @@ export class RoomTokenError extends AuthError {
 
 const ROOM_ENDED = "room_ended";
 
+const renamedPathOf = (answer: Answer): string | null => {
+  if (answer.reason !== ROOM_ENDED) return null;
+  const moved = answer.body?.renamedTo;
+  const path = typeof moved === "object" && moved !== null ? (moved as { path?: unknown }).path : undefined;
+  return typeof path === "string" && path !== "" ? path : null;
+};
+
 const OLD_SERVER_WAIT_S = 60;
 
 const isIds = (value: unknown): value is string[] => Array.isArray(value) && value.every((one) => typeof one === "string");
@@ -90,12 +97,25 @@ export class SpecgitTokenSource implements TokenSource {
   private readonly now: () => number;
   onGithubFastFail?: (retryAfterMs: number | undefined) => void;
   onGithubHealthy?: () => void;
+  keeps?: (doc: DocumentRef) => { joined(): void } | null;
 
   constructor(private readonly options: TokenSourceOptions) {
     this.server = normalizeServer(options.server);
     this.now = options.now ?? Date.now;
     this.onGithubFastFail = options.onGithubFastFail;
     this.onGithubHealthy = options.onGithubHealthy;
+  }
+
+  private readonly renamedListeners = new Set<(doc: DocumentRef, to: string) => void>();
+
+  onRenamed(listener: (doc: DocumentRef, to: string) => void): () => void {
+    this.renamedListeners.add(listener);
+    return () => void this.renamedListeners.delete(listener);
+  }
+
+  private noteRenamed(doc: DocumentRef, answer: Answer): void {
+    const to = renamedPathOf(answer);
+    if (to !== null) for (const listener of [...this.renamedListeners]) listener(doc, to);
   }
 
   private static keyOf(doc: DocumentRef): string {
@@ -136,13 +156,19 @@ export class SpecgitTokenSource implements TokenSource {
     const key = SpecgitTokenSource.keyOf(doc);
 
     const joinedAt = this.joinedAt.get(key);
-    const create = joinedAt === undefined && (options.create === true || this.isRetired(key));
+    const kept = this.keeps?.(doc) ?? null;
+    const create = joinedAt === undefined && kept === null && (options.create === true || this.isRetired(key));
     const asked = (this.options.pendingSteps?.(doc) ?? []).slice(-MOST_STEPS).map(({ id, sent }) => ({ id, sent }));
     const session = joinedAt !== undefined && asked.length > 0 && options.session ? { session: options.session } : {};
     const body = { provider: GIT_PROVIDER, owner, repo, branch: NOTE_BRANCH, path: doc.path, ...(joinedAt === undefined ? {} : { joinedAt }), ...(create ? { create: true } : {}), ...(asked.length === 0 ? {} : { steps: asked.map((step) => step.id) }), ...session, ...(options.active === true ? { active: true } : {}), ...this.visibility(doc, options.visible) };
     const answer = await withBearer(this.options.auth, (token) => this.ask(token, body));
-    if (answer.status !== 200) throw this.failure(answer);
-    return this.joined(key, answer.body, asked);
+    if (answer.status !== 200) {
+      this.noteRenamed(doc, answer);
+      throw this.failure(answer);
+    }
+    const token = this.joined(key, answer.body, asked);
+    kept?.joined();
+    return token;
   }
 
   async askForBridge(doc: DocumentRef, options: { session?: string | null; active?: boolean; visible?: boolean } = {}): Promise<BridgeAskAnswer> {
@@ -153,7 +179,10 @@ export class SpecgitTokenSource implements TokenSource {
     const asked = (this.options.pendingSteps?.(doc) ?? []).slice(-MOST_STEPS).map(({ id, sent }) => ({ id, sent }));
     const body = { provider: GIT_PROVIDER, owner, repo, branch: NOTE_BRANCH, path: doc.path, ...(joinedAt === undefined ? {} : { joinedAt }), ...(asked.length === 0 ? {} : { steps: asked.map((step) => step.id) }), ...(joinedAt !== undefined && asked.length > 0 && options.session ? { session: options.session } : {}), ...(options.active === true ? { active: true } : {}), ...this.visibility(doc, options.visible), bridgeAsk: true };
     const answer = await withBearer(this.options.auth, (token) => this.ask(token, body));
-    if (answer.status !== 200) throw this.failure(answer);
+    if (answer.status !== 200) {
+      this.noteRenamed(doc, answer);
+      throw this.failure(answer);
+    }
     const hint = bridgeHintFrom(answer.body);
     const old = typeof answer.body?.token === "string";
     const seconds = hint.waitSeconds ?? 0;
@@ -261,7 +290,7 @@ export class SpecgitTokenSource implements TokenSource {
     }
     if (answer.reason === ROOM_ENDED) return new RoomTokenError("room_ended", ROOM_ENDED_MESSAGE, answer.status, answer.reason);
     if (answer.reason === GITHUB_RECONNECT_CODE) {
-      return new RoomTokenError("github_reconnect_needed", answer.message ?? GITHUB_RECONNECT_MESSAGE, answer.status, answer.reason);
+      return new RoomTokenError("github_reconnect_needed", GITHUB_RECONNECT_MESSAGE, answer.status, answer.reason);
     }
     if (answer.status === 401) return new RoomTokenError("signed_out", SIGNED_OUT_MESSAGE, 401, answer.reason);
     if (answer.status >= 500 || answer.status === 429 || answer.reason === "rate_limited" || answer.fastFail) {

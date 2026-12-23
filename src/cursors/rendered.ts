@@ -1,5 +1,6 @@
 import { type EditorState, StateEffect, type Text } from "@codemirror/state";
 import { BlockType, type BlockInfo, EditorView, layer, type LayerMarker, type ViewUpdate } from "@codemirror/view";
+import { isHtmlElement } from "../brand/dom";
 import { drawCaret, type PeerCaret, redrawCarets, sameFields } from "./carets";
 import { caretRange, selectionRanges } from "./rendered-dom";
 import { type BlockModel, blockModelAt } from "./rendered-text";
@@ -64,7 +65,7 @@ function blockElement(view: EditorView, pos: number): HTMLElement | null {
   const { node, offset } = view.domAtPos(pos);
   let at: Node | null = node === view.contentDOM ? (node.childNodes[offset] ?? node.childNodes[offset - 1] ?? null) : node;
   while (at && at.parentNode !== view.contentDOM) at = at.parentNode;
-  return at?.instanceOf(HTMLElement) ? at : null;
+  return isHtmlElement(at) ? at : null;
 }
 
 function blockBox(view: EditorView, cover: Cover): Box {

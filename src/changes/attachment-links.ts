@@ -21,7 +21,10 @@ function addAttachment(found: Set<string>, raw: string): void {
 function attachmentLinks(text: string): string[] {
   const found = new Set<string>();
   for (const match of text.matchAll(ATTACHMENT_LINK)) {
-    const raw = match[1] !== undefined ? match[1].trim().replace(/\\+$/, "").trim() : (match[2] ?? match[3] ?? "").trim();
+    const raw =
+      match[1] !== undefined
+        ? match[1].trim().replace(/\\+$/, "").trim()
+        : (match[2] ?? match[3] ?? "").split("#", 1)[0]!.trim();
     addAttachment(found, linkOf(raw));
   }
   return [...found];

@@ -3,7 +3,7 @@ import { type SpecgitApi, splitRepo } from "../api";
 import { GIT_PROVIDER } from "../auth/config";
 import type { Dialogs } from "../changes/flow-deps";
 import { MARK_ICON } from "../brand/mark";
-import { giveAccessUrl, openExternalUrl } from "../links";
+import { adminBriefUrl, giveAccessUrl, openExternalUrl } from "../links";
 import { isRepoName, type MappingSettings, otherRepoFolderOwner } from "../mapping";
 import { showNotice, showNoticeWithAction } from "../notices";
 import { bringForward, openDialogs } from "../brand/modal";
@@ -24,7 +24,7 @@ export interface PickDeps {
   server: () => string;
   signedIn: () => boolean;
   signIn: () => Promise<void>;
-  settings: () => MappingSettings;
+  settings: () => MappingSettings & { login: string };
   apply: (mapping: { repo: string; folder: string }, options?: { fromLink?: boolean }) => Promise<void>;
   unsent: () => Promise<number | null>;
   copyIn: (files: readonly CopyInFile[], skipped?: readonly string[]) => Promise<void>;
@@ -90,6 +90,8 @@ function obsidianUi(app: App, deps: PickDeps): PickerUi {
         giveAccess: (repo) => void openExternalUrl(giveAccessUrl(deps.server(), repo.fullName, repo.ownerInstallationId), deps.server()),
         retry: () => void pickRepository().then(answer),
         dismissed: () => answer(null),
+        login: () => deps.settings().login,
+        openAdminBrief: () => void openExternalUrl(adminBriefUrl(deps.server()), deps.server()),
       });
     });
   return {
@@ -135,7 +137,7 @@ export function setUpPick(plugin: Plugin, deps: PickDeps): RepoPicker {
     notify: showNotice,
     notifyWithAction: (message, label, run) => showNoticeWithAction(message, label, run),
   });
-  plugin.addCommand({ id: "choose-repository", name: CHOOSE_REPOSITORY, icon: MARK_ICON, callback: () => void picker.chooseRepository() });
+  plugin.addCommand({ id: "choose-repository", name: CHOOSE_REPOSITORY, aliases: ["link repo", "switch repo", "github repository", "connect repository"], icon: MARK_ICON, callback: () => void picker.chooseRepository() });
   plugin.registerObsidianProtocolHandler(SETUP_ACTION, (params) => void picker.setUp(params.repo));
   return picker;
 }

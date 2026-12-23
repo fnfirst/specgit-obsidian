@@ -1,6 +1,8 @@
-import type { Anchor, CommentStrategy, ReanchorResult } from "./types";
+import { between, ownPlace, type Occurrence } from "./own-place";
+import type { Anchor, CommentStrategy, Copy, ReanchorResult, Repeats } from "./types";
 
 const CONTEXT = 32;
+const LINE_BREAK_RE = /\r\n|\n|\r/;
 
 export function computeAnchor(
   source: string,
@@ -12,7 +14,7 @@ export function computeAnchor(
   exactCopy?: number,
   options: { html?: boolean } = {},
 ): Anchor {
-  const lines = source.split("\n");
+  const lines = source.split(LINE_BREAK_RE);
   const start = clamp(lineStart, 1, lines.length);
   const end = clamp(lineEnd, start, lines.length);
   const quotedText = lines.slice(start - 1, end).join("\n");
@@ -23,6 +25,7 @@ export function computeAnchor(
   const keepExact = trimmedExact && trimmedExact.length > 0 && trimmedExact.length < quotedText.trim().length;
   const keepCopy =
     keepExact && exactCopy !== undefined && Number.isInteger(exactCopy) && exactCopy >= 0 && (exactCopy > 0 || repeatsIn(quotedText, trimmedExact ?? "", options.html === true));
+  const repeats = repeatsOf(source, lines, quotedText, start, keepExact ? trimmedExact : undefined);
   return {
     path,
     lineStart: start,
@@ -33,7 +36,21 @@ export function computeAnchor(
     commitSha,
     ...(keepExact ? { exactText: trimmedExact } : {}),
     ...(keepCopy ? { exactCopy } : {}),
+    ...(repeats ? { repeats } : {}),
   };
+}
+
+function repeatsOf(source: string, lines: string[], quotedText: string, start: number, exactText: string | undefined): Repeats | undefined {
+  if (quotedText.trim() === "") return undefined;
+  const nth = (found: readonly Occurrence[]): Copy | undefined => {
+    const at = found.findIndex((occ) => occ.end >= start);
+    return found.length > 1 && at >= 0 ? [at, found.length] : undefined;
+  };
+  const html = HTML_MARKUP.test(quotedText);
+  const words = html ? extractHtmlVisible(exactText ?? quotedText).text : readsAs(exactText ?? quotedText);
+  const line = nth(findOccurrences(lines, quotedText));
+  const said = words === "" ? undefined : nth(findWordOccurrences(source, lines, words, html));
+  return line || said ? { ...(line ? { line } : {}), ...(said ? { words: said } : {}) } : undefined;
 }
 
 function repeatsIn(lines: string, words: string, asHtml: boolean): boolean {
@@ -84,7 +101,7 @@ function locateBy(
 
   let text = "";
   const pieces: { offset: number; line: number }[] = [];
-  source.split("\n").forEach((line, index) => {
+  source.split(LINE_BREAK_RE).forEach((line, index) => {
     const piece = normalize(line);
     if (piece === "") return;
     if (text !== "") text += " ";
@@ -156,14 +173,21 @@ export function placeWords(
 
 const HTML_ENTITY_AT = /&(#x[0-9a-f]+|#\d+|[a-z]+);/iy;
 const HTML_IGNORED_AT = /<(?:(script|style|title)\b[^>]*>[\s\S]*?<\/\1\s*>|head(?=[\s>])[^>]*>[\s\S]*?<\/head\s*>|!--[\s\S]*?-->)/iy;
-const HTML_FRONTMATTER_OPEN = /^\ufeff?(---|\+\+\+)[ \t]*(?:\r\n|\n)/;
-const HTML_BLANK_LINE_AT = /[ \t]*(?:\r\n|\n)/y;
+const HTML_FRONTMATTER_OPEN = /^\ufeff?(---|\+\+\+)[ \t]*(?:\r\n|\n|\r)/;
+const HTML_BLANK_LINE_AT = /[ \t]*(?:\r\n|\n|\r)/y;
 const HTML_TAG_AT = /<(?:\/[a-z][a-z0-9:-]*\s*|![a-z][^>]*|[a-z][a-z0-9:-]*(?:\s+(?:"[^"]*"|'[^']*'|[^>"'])*)?\/?)>/iy;
 const HTML_BLOCK_BREAK = /^<(?:\/(?:p|div|li|td|th|tr|h[1-6]|blockquote|section|article|header|footer|aside|main|nav|pre)|(?:br|hr)\b)/i;
 
 function countNewlines(text: string): number {
   let n = 0;
-  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) n++;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 10) n++;
+    else if (code === 13) {
+      n++;
+      if (text.charCodeAt(i + 1) === 10) i++;
+    }
+  }
   return n;
 }
 
@@ -178,9 +202,9 @@ function htmlFrontmatterEnd(source: string): number {
   const fence = open[1]!;
   let at = open[0].length;
   while (at < source.length) {
-    const newline = source.indexOf("\n", at);
-    const lineEnd = newline === -1 ? source.length : source[newline - 1] === "\r" && newline - 1 >= at ? newline - 1 : newline;
-    const next = newline === -1 ? source.length : newline + 1;
+    const m = LINE_BREAK_RE.exec(source.slice(at));
+    const lineEnd = m ? at + m.index : source.length;
+    const next = m ? lineEnd + m[0].length : source.length;
     if (source.slice(at, lineEnd).replace(/[ \t]+$/, "") === fence) {
       let end = next;
       for (;;) {
@@ -243,11 +267,16 @@ function readHtmlVisible(source: string): HtmlVisible {
     const ch = source[i]!;
     if (i < frontmatterEnd) {
       if (ch === "\n") line++;
+      else if (ch === "\r") {
+        line++;
+        if (source[i + 1] === "\n") i++;
+      }
       continue;
     }
-    if (ch === "\n") {
+    if (ch === "\n" || ch === "\r") {
       if (text.length > 0) pendingSpace = true;
       line++;
+      if (ch === "\r" && source[i + 1] === "\n") i++;
       continue;
     }
     if (ch === "<") {
@@ -348,6 +377,10 @@ export function isWholeFileAnchor(
   return !anchor.outdated && anchor.quotedText === "" && anchor.prefix === "" && anchor.suffix === "" && !anchor.exactText?.trim();
 }
 
+function normalizeQuotedLines(text: string): string {
+  return text.replace(/\r$/, "").replace(/\r\n|\r/g, "\n");
+}
+
 export function reanchor(
   anchor: Anchor,
   newSource: string,
@@ -357,110 +390,150 @@ export function reanchor(
     return { status: "exact", lineStart: anchor.lineStart, lineEnd: anchor.lineEnd, confidence: 1 };
   }
 
-  const lines = newSource.split("\n");
+  const lines = newSource.split(LINE_BREAK_RE);
+  const quoted = normalizeQuotedLines(anchor.quotedText);
+  const normalizedAnchor: Anchor = {
+    ...anchor,
+    quotedText: quoted,
+    prefix: normalizeQuotedLines(anchor.prefix),
+    suffix: normalizeQuotedLines(anchor.suffix),
+  };
 
-  const exactAtRange = lines.slice(anchor.lineStart - 1, anchor.lineEnd).join("\n");
-  if (exactAtRange === anchor.quotedText && anchor.quotedText.length > 0) {
-    return { status: "exact", lineStart: anchor.lineStart, lineEnd: anchor.lineEnd, confidence: 1 };
+  const validRange =
+    Number.isInteger(anchor.lineStart) &&
+    Number.isInteger(anchor.lineEnd) &&
+    anchor.lineStart >= 1 &&
+    anchor.lineEnd >= anchor.lineStart &&
+    anchor.lineEnd <= lines.length;
+  const outdated: ReanchorResult = { status: "outdated", lineStart: anchor.lineStart, lineEnd: anchor.lineEnd, confidence: 0 };
+  const version = sameWordsAs(normalizedAnchor);
+  const placed = (occ: Occurrence | null, confidence: number): ReanchorResult | null => {
+    if (!occ) return null;
+    const untouched = validRange && occ.start === anchor.lineStart && occ.end === anchor.lineEnd && lines.slice(occ.start - 1, occ.end).join("\n") === quoted;
+    return { status: untouched ? "exact" : "fuzzy", lineStart: occ.start, lineEnd: occ.end, confidence: untouched ? 1 : confidence };
+  };
+
+  const whole = findOccurrences(lines, quoted);
+  if (whole.length > 0) {
+    const own = placed(ownPlace(lines, whole, normalizedAnchor, version, anchor.repeats?.line), 0.9);
+    return own ?? outdated;
   }
+  if (options.allowExactTextFallback === false) return outdated;
 
-  const occurrences = findOccurrences(lines, anchor.quotedText);
-  if (occurrences.length === 1) {
-    const occ = occurrences[0]!;
-    if (
-      (occ.start !== anchor.lineStart || occ.end !== anchor.lineEnd) &&
-      looseText(anchor.quotedText).length < SHORT_SINGLE_QUOTE_MIN &&
-      (anchor.prefix.trim().length > 0 || anchor.suffix.trim().length > 0) &&
-      !shortContextMatches(lines, occ, anchor)
-    ) {
-      return { status: "outdated", lineStart: anchor.lineStart, lineEnd: anchor.lineEnd, confidence: 0 };
-    }
-    return { status: "fuzzy", lineStart: occ.start, lineEnd: occ.end, confidence: 0.9 };
-  }
-  if (occurrences.length > 1) {
-    const best = disambiguate(lines, occurrences, anchor);
-    if (best) return { status: "fuzzy", lineStart: best.start, lineEnd: best.end, confidence: 0.7 };
-    return { status: "outdated", lineStart: anchor.lineStart, lineEnd: anchor.lineEnd, confidence: 0 };
-  }
-
-  const exact = options.allowExactTextFallback === false ? undefined : anchor.exactText?.trim();
-  if (exact) {
-    const exactMatch = reanchorByExactText(lines, exact, anchor);
-    if (exactMatch) return exactMatch;
-  }
-
-  return { status: "outdated", lineStart: anchor.lineStart, lineEnd: anchor.lineEnd, confidence: 0 };
-}
-
-interface Occurrence {
-  start: number;
-  end: number;
+  const exact = anchor.exactText?.trim();
+  const holding = exact ? findExactOccurrences(lines, exact) : [];
+  if (holding.length > 0) return placed(ownPlace(lines, holding, normalizedAnchor, version, anchor.repeats?.words, holdsWholeLine(lines, normalizedAnchor)), 0.8) ?? outdated;
+  const { words, html } = quotedWords(normalizedAnchor);
+  const said = words === "" ? [] : findWordOccurrences(newSource, lines, words, html);
+  return placed(ownPlace(lines, said, normalizedAnchor, version, anchor.repeats?.words, holdsWholeLine(lines, normalizedAnchor)), 0.8) ?? outdated;
 }
 
 function findExactOccurrences(lines: string[], exact: string): Occurrence[] {
   if (!exact) return [];
-  const span = exact.split("\n").length;
+  const normalizedExact = normalizeQuotedLines(exact);
+  if (!normalizedExact) return [];
+  const span = normalizedExact.split("\n").length;
   const out: Occurrence[] = [];
   for (let i = 0; i <= lines.length - span; i++) {
     const slice = span === 1 ? lines[i]! : lines.slice(i, i + span).join("\n");
-    if (slice.includes(exact)) out.push({ start: i + 1, end: i + span });
+    if (slice.includes(normalizedExact)) out.push({ start: i + 1, end: i + span });
   }
   return out;
 }
 
-function shortExactAllowed(lines: string[], occ: Occurrence, exact: string, anchor: Anchor): boolean {
-  if (occ.start === anchor.lineStart && occ.end === anchor.lineEnd) return true;
-  if (looseText(exact).length >= SHORT_SINGLE_QUOTE_MIN) return true;
-  if (anchor.prefix.trim().length === 0 && anchor.suffix.trim().length === 0) return true;
-  return shortContextMatches(lines, occ, anchor);
+const HTML_MARKUP = /<\/?[a-z][^>]*>/i;
+
+function readsAs(text: string): string {
+  return plainQuote(text).replace(/\s+/g, " ").trim();
 }
 
-function nearestOccurrence(occurrences: Occurrence[], anchor: Anchor): Occurrence | null {
-  const ranked = occurrences
-    .map((occ) => ({ occ, distance: Math.abs(occ.start - anchor.lineStart) }))
-    .sort((a, b) => a.distance - b.distance);
-  const best = ranked[0]!;
-  const runnerUp = ranked[1];
-  if (runnerUp && best.distance === runnerUp.distance) return null;
-  return best.occ;
+function quotedWords(anchor: Anchor): { words: string; html: boolean } {
+  const quoted = anchor.exactText?.trim() || anchor.quotedText;
+  const html = HTML_MARKUP.test(anchor.quotedText);
+  return { words: html ? extractHtmlVisible(quoted).text : readsAs(quoted), html };
 }
 
-function contextScore(lines: string[], occ: Occurrence, anchor: Anchor): number {
-  const before = lines.slice(0, occ.start - 1).join("\n");
-  const after = lines.slice(occ.end).join("\n");
-  const prefixActual = before.slice(Math.max(0, before.length - anchor.prefix.length));
-  const suffixActual = after.slice(0, anchor.suffix.length);
-  return similarity(prefixActual, anchor.prefix) + similarity(suffixActual, anchor.suffix);
+const WORD_CHAR = /[\p{L}\p{N}_]/u;
+
+function wholeWords(text: string, needle: string, at: number): boolean {
+  const cuts = (inside: string, outside: string): boolean => WORD_CHAR.test(inside) && WORD_CHAR.test(outside);
+  return !cuts(needle[0]!, text[at - 1] ?? "") && !cuts(needle[needle.length - 1]!, text[at + needle.length] ?? "");
 }
 
-function reanchorByExactText(lines: string[], exact: string, anchor: Anchor): ReanchorResult | null {
-  const occurrences = findExactOccurrences(lines, exact);
-  if (occurrences.length === 0) return null;
-  if (occurrences.length === 1) {
-    const occ = occurrences[0]!;
-    if (!shortExactAllowed(lines, occ, exact, anchor)) return null;
-    return { status: "fuzzy", lineStart: occ.start, lineEnd: occ.end, confidence: 0.8 };
+function findWordOccurrences(source: string, lines: string[], words: string, html: boolean): Occurrence[] {
+  let text = "";
+  const lineOf: number[] = [];
+  if (html) {
+    const visible = extractHtmlVisible(source);
+    text = visible.text;
+    lineOf.push(...visible.lineOf);
+  } else {
+    lines.forEach((line, index) => {
+      const piece = readsAs(line);
+      if (piece === "") return;
+      const joined = text === "" ? piece : ` ${piece}`;
+      text += joined;
+      for (let unit = 0; unit < joined.length; unit++) lineOf.push(index + 1);
+    });
   }
-  const byContext = disambiguate(lines, occurrences, anchor);
-  if (byContext) {
-    if (!shortExactAllowed(lines, byContext, exact, anchor)) return null;
-    return { status: "fuzzy", lineStart: byContext.start, lineEnd: byContext.end, confidence: 0.7 };
+  const out: Occurrence[] = [];
+  for (let at = text.indexOf(words); at !== -1; at = text.indexOf(words, at + 1)) {
+    if (!wholeWords(text, words, at)) continue;
+    const start = lineOf[at === 0 || text[at] !== " " ? at : at + 1] ?? 1;
+    out.push({ start, end: lineOf[at + words.length - 1] ?? start });
   }
-  const sameLine = occurrences.filter((occ) => occ.start === anchor.lineStart && occ.end === anchor.lineEnd);
-  if (sameLine.length === 1) {
-    return { status: "fuzzy", lineStart: sameLine[0]!.start, lineEnd: sameLine[0]!.end, confidence: 0.7 };
+  return out;
+}
+
+function sentencesOf(text: string): string[] {
+  return [text, ...(text.match(/[^.!?]+[.!?]*/g) ?? []).map((sentence) => sentence.trim())];
+}
+
+function closest(wanted: readonly string[], text: string): { text: string; score: number } {
+  return sentencesOf(text)
+    .map((one) => ({ text: one, score: tokenOverlap(wanted, contextTokens(one)) }))
+    .reduce((best, one) => (one.score > best.score ? one : best), { text: "", score: 0 });
+}
+
+const shown = (line: string, html: boolean): string => (html ? extractHtmlVisible(line).text : readsAs(line));
+
+function sameWordsAs(anchor: Anchor): (line: string) => boolean {
+  const { words, html } = quotedWords(anchor);
+  const wanted = contextTokens(words);
+  return (line) => closest(wanted, shown(line, html)).score >= SAME_WORDS_SHARE;
+}
+
+function holdsWholeLine(lines: string[], anchor: Anchor): (occ: Occurrence) => boolean {
+  const html = HTML_MARKUP.test(anchor.quotedText);
+  const said = (text: string) => text.split("\n").map((line) => shown(line, html)).join(" ").trim();
+  const whole = said(anchor.quotedText);
+  const more = whole !== "" && whole !== quotedWords(anchor).words;
+  return (occ) => more && said(lines.slice(occ.start - 1, occ.end).join("\n")).includes(whole);
+}
+
+export function wordsNow(anchor: Anchor, newSource: string): string | null {
+  const lines = newSource.split(LINE_BREAK_RE);
+  const slot = between(lines, { ...anchor, prefix: normalizeQuotedLines(anchor.prefix), suffix: normalizeQuotedLines(anchor.suffix) });
+  if (!slot) return "";
+  const { words, html } = quotedWords(anchor);
+  const said = (text: string[]) => text.map((line) => shown(line, html)).filter(Boolean);
+  const now = said(lines.slice(slot.start - 1, slot.end));
+  if (now.length === 0) return null;
+  const then = said(normalizeQuotedLines(anchor.quotedText).split("\n"));
+  if (anchor.exactText?.trim() && then.length === 1) {
+    const found = now.map((line) => closest(contextTokens(words), line)).filter((one) => one.score >= SURE_SHARE);
+    if (found.length === 1) return found[0]!.text;
+    const before = new Set(sentencesOf(then[0]!));
+    return found.length === 0 && now.every((line) => sentencesOf(line).slice(1).every((sentence) => before.has(sentence))) ? null : "";
   }
-  const hasContext = anchor.prefix.trim().length > 0 || anchor.suffix.trim().length > 0;
-  const eligible = hasContext ? occurrences.filter((occ) => contextScore(lines, occ, anchor) >= MIN_FUZZY_SCORE) : occurrences;
-  if (eligible.length === 0) return null;
-  const nearest = nearestOccurrence(eligible, anchor);
-  if (!nearest || !shortExactAllowed(lines, nearest, exact, anchor)) return null;
-  return { status: "fuzzy", lineStart: nearest.start, lineEnd: nearest.end, confidence: 0.65 };
+  const sure = now.length === then.length && now.every((line, index) => tokenOverlap(contextTokens(then[index]!), contextTokens(line)) >= SURE_SHARE);
+  return sure ? now.join(" ") : "";
 }
 
 function findOccurrences(lines: string[], quoted: string): Occurrence[] {
-  if (!quoted) return [];
-  const needle = quoted.split("\n");
+  const normalized = normalizeQuotedLines(quoted);
+  if (!normalized) return [];
+  const needle = normalized.split("\n");
   const out: Occurrence[] = [];
   for (let i = 0; i <= lines.length - needle.length; i++) {
     let match = true;
@@ -475,52 +548,10 @@ function findOccurrences(lines: string[], quoted: string): Occurrence[] {
   return out;
 }
 
-const SHORT_SINGLE_QUOTE_MIN = 24;
-const MIN_SHORT_CONTEXT_SIMILARITY = 0.7;
 const MIN_TOKEN_LCS_RATIO = 0.8;
 const MIN_FUZZY_TOKEN_LEN = 4;
-const MIN_FUZZY_SCORE = 1.2;
-const MIN_FUZZY_MARGIN = 0.3;
-
-function shortContextMatches(lines: string[], occ: Occurrence, anchor: Anchor): boolean {
-  const before = lines.slice(0, occ.start - 1).join("\n");
-  const after = lines.slice(occ.end).join("\n");
-  const scores: number[] = [];
-  if (anchor.prefix.trim().length > 0) scores.push(contextSideSimilarity(anchor.prefix, before, "prefix"));
-  if (anchor.suffix.trim().length > 0) scores.push(contextSideSimilarity(anchor.suffix, after, "suffix"));
-  return scores.length > 0 && Math.max(...scores) >= MIN_SHORT_CONTEXT_SIMILARITY;
-}
-
-function contextSideSimilarity(stored: string, actual: string, side: "prefix" | "suffix"): number {
-  if (!actual) return 0;
-  const clipped = side === "prefix" ? stored.slice(Math.max(0, stored.length - CONTEXT)) : stored.slice(0, CONTEXT);
-  const window = side === "prefix" ? actual.slice(Math.max(0, actual.length - clipped.length)) : actual.slice(0, clipped.length);
-  let best = tokenOverlap(contextTokens(clipped), contextTokens(window));
-  if (clipped.includes("\n") || clipped.length < CONTEXT) {
-    const storedLine = immediateContextLine(clipped, side);
-    const actualLine = immediateContextLine(actual, side);
-    if (storedLine && actualLine) {
-      best = Math.max(best, tokenOverlap(contextTokens(storedLine), contextTokens(actualLine)));
-    }
-  }
-  return best;
-}
-
-function immediateContextLine(text: string, side: "prefix" | "suffix"): string {
-  const parts = text.split("\n");
-  if (side === "prefix") {
-    for (let i = parts.length - 1; i >= 0; i--) {
-      const trimmed = parts[i]!.trim();
-      if (trimmed) return trimmed;
-    }
-    return "";
-  }
-  for (let i = 0; i < parts.length; i++) {
-    const trimmed = parts[i]!.trim();
-    if (trimmed) return trimmed;
-  }
-  return "";
-}
+const SAME_WORDS_SHARE = 0.5;
+const SURE_SHARE = 0.6;
 
 function contextTokens(text: string): string[] {
   const normalized = wordsOf(text) || text.replace(/\s+/g, " ").trim();
@@ -570,36 +601,6 @@ function tokenOverlap(a: readonly string[], b: readonly string[]): number {
   return prev[b.length]! / Math.max(a.length, b.length);
 }
 
-function disambiguate(lines: string[], occurrences: Occurrence[], anchor: Anchor): Occurrence | null {
-  if (!anchor.prefix && !anchor.suffix) return null;
-
-  const scored = occurrences
-    .map((occ) => {
-      const before = lines.slice(0, occ.start - 1).join("\n");
-      const after = lines.slice(occ.end).join("\n");
-      const prefixActual = before.slice(Math.max(0, before.length - anchor.prefix.length));
-      const suffixActual = after.slice(0, anchor.suffix.length);
-      const score = similarity(prefixActual, anchor.prefix) + similarity(suffixActual, anchor.suffix);
-      return { occ, score };
-    })
-    .sort((a, b) => b.score - a.score);
-
-  const best = scored[0]!;
-  const runnerUp = scored[1];
-  if (best.score < MIN_FUZZY_SCORE) return null;
-  if (runnerUp && best.score - runnerUp.score < MIN_FUZZY_MARGIN) return null;
-  return best.occ;
-}
-
-function similarity(a: string, b: string): number {
-  if (!a && !b) return 1;
-  if (!a || !b) return 0;
-  const max = Math.max(a.length, b.length);
-  let same = 0;
-  for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] === b[i]) same++;
-  return same / max;
-}
-
 export function chooseCommentStrategy(
   anchor: Pick<Anchor, "lineStart" | "lineEnd">,
   diffLines: Set<number>,
@@ -617,7 +618,7 @@ export const BLOCK_ANCHOR_MIN = 48;
 export const isBlockAnchor = (length: number): boolean => length > BLOCK_ANCHOR_MIN;
 
 export function quoteNeedles(quote: string): string[] {
-  return [quote, quote.slice(0, Math.max(8, Math.floor(quote.length * 0.6))), quote.split("\n").map((line) => line.trim()).find(Boolean) ?? ""];
+  return [quote, quote.slice(0, Math.max(8, Math.floor(quote.length * 0.6))), quote.split(LINE_BREAK_RE).map((line) => line.trim()).find(Boolean) ?? ""];
 }
 
 const ENTITIES: Record<string, string> = {
@@ -650,7 +651,7 @@ export function plainQuote(markdown: string): string {
       m[0] === "\\" ? m : open ?? close ?? "",
     )
     .replace(/\\.|(^|\W)_+|_+(?=\W|$)/g, (m, pre?: string) => (m[0] === "\\" ? m : pre ?? ""))
-    .split("\n")
+    .split(LINE_BREAK_RE)
     .map((line) => line.replace(/^\s*(?:#{1,6}\s+|>\s?|[-+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)/, ""))
     .join("\n")
     .replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])|&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, esc?: string, ent?: string) =>
@@ -727,8 +728,8 @@ interface LandmarkSpec {
 }
 
 function parseLeftLandmark(storedPre: string, quote: string): LandmarkSpec | null {
-  if (!quote || !storedPre.includes("\n") || !storedPre.includes(quote)) return null;
-  const lines = storedPre.split("\n");
+  if (!quote || !LINE_BREAK_RE.test(storedPre) || !storedPre.includes(quote)) return null;
+  const lines = storedPre.split(LINE_BREAK_RE);
   let linesNeeded = 0;
   for (let i = lines.length - 2; i >= 0; i--) {
     const trimmed = lines[i]!.trim();
@@ -754,8 +755,8 @@ function parseLeftLandmark(storedPre: string, quote: string): LandmarkSpec | nul
 }
 
 function parseRightLandmark(storedSuf: string, quote: string): LandmarkSpec | null {
-  if (!quote || !storedSuf.includes("\n") || !storedSuf.includes(quote)) return null;
-  const lines = storedSuf.split("\n");
+  if (!quote || !LINE_BREAK_RE.test(storedSuf) || !storedSuf.includes(quote)) return null;
+  const lines = storedSuf.split(LINE_BREAK_RE);
   let linesNeeded = 0;
   for (let i = 1; i < lines.length; i++) {
     const trimmed = lines[i]!.trim();
@@ -782,7 +783,7 @@ function parseRightLandmark(storedSuf: string, quote: string): LandmarkSpec | nu
 
 function leftLandmarkLinesOk(haystack: string, from: number, spec: LandmarkSpec | null): boolean {
   if (!spec || !spec.bounded) return true;
-  const lines = haystack.slice(0, from).split("\n");
+  const lines = haystack.slice(0, from).split(LINE_BREAK_RE);
   let nonEmpty = 0;
   if (spec.landmark === null) {
     for (let i = lines.length - 2; i >= 0; i--) {
@@ -802,7 +803,7 @@ function leftLandmarkLinesOk(haystack: string, from: number, spec: LandmarkSpec 
 
 function rightLandmarkLinesOk(haystack: string, to: number, spec: LandmarkSpec | null): boolean {
   if (!spec || !spec.bounded) return true;
-  const lines = haystack.slice(to).split("\n");
+  const lines = haystack.slice(to).split(LINE_BREAK_RE);
   let nonEmpty = 0;
   if (spec.landmark === null) {
     for (let i = 1; i < lines.length; i++) {

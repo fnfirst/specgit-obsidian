@@ -65,7 +65,7 @@ export interface EditorServices {
   isModalBusy?(path: string): boolean;
   isPathSettling?(path: string): boolean;
   onOperationsChange?(listener: () => void): () => void;
-  cameIn(path: string, shown: Shown[] | null, words?: string): ((words: string, draftBy?: string | null) => void) | void;
+  cameIn(path: string, shown: Shown[] | null, words?: string, naming?: boolean): ((words: string, draftBy?: string | null) => void) | void;
   draftBy?(path: string): Promise<string | null>;
   vault: VaultPort;
   bases: BaseStore;
@@ -81,6 +81,7 @@ export interface EditorServices {
   roomWrote?(path: string, text: string | null): void;
   roomAcked?(path: string, text: string, pin?: boolean): void;
   hasLocalEdit?(path: string, text: string): boolean;
+  unchangedCopy?(path: string, text: string): boolean;
   sentBase?(path: string, doc: DocumentRef, since?: number, signal?: AbortSignal): Promise<string | null> | null;
   gitCopy(doc: DocumentRef, signal?: AbortSignal): Promise<string | null>;
   gitFile?(doc: DocumentRef, signal?: AbortSignal): Promise<MainFile>;
@@ -91,7 +92,7 @@ export interface EditorServices {
   isVisible?(path: string): boolean | null;
   onVisibilityChange?(listener: () => void): () => void;
   onBackgroundPark?(doc: DocumentRef): void;
-  remoteBranchState?(path: string, doc: DocumentRef, signal?: AbortSignal): Promise<RemoteBranchState | null>;
+  remoteBranchState?(path: string, doc: DocumentRef, signal?: AbortSignal, savedSha?: string): Promise<RemoteBranchState | null>;
   clearRemoteRewritten?(doc: DocumentRef): void;
   forgetRemoteChoice?(doc: DocumentRef): void;
   onRemoteBranchEvent?(listener: (event: RemoteBranchEvent) => void): () => void;
@@ -103,6 +104,7 @@ export interface EditorServices {
   onDeleted?(path: string, text: string, info?: { typed?: boolean; edited?: boolean; deletedAt?: number }): void;
   isRemoteDeleted?(path: string, text: string): boolean;
   onDeletedCleared?(listener: (path: string) => void): () => void;
+  onMarkDeleted?(listener: (path: string) => boolean): () => void;
   isRetiredPublished?(path: string): boolean;
   isKnownPublished?(path: string): boolean;
   renameOutcome?(from: string): Promise<boolean> | null;

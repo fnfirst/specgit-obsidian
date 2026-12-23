@@ -17,6 +17,7 @@ interface PortsHost extends Pick<StatusPorts, "units" | "confirmCatchUp" | "edit
   subscribe: (listener: () => void) => () => void;
   reviewersAre: () => readonly StatusReviewer[];
   setReviewers: (next: readonly StatusReviewer[]) => void;
+  listed: () => readonly string[] | undefined;
 }
 
 export function statusPortsOf(env: StatusEnv, host: PortsHost): StatusPorts {
@@ -44,12 +45,18 @@ export function statusPortsOf(env: StatusEnv, host: PortsHost): StatusPorts {
     },
     disconnect: (path) => view?.actions.disconnect(path),
     copyLink: (path) => view?.actions.copyLink(path),
-    copyIn: env.copyIn,
+    copyIn: () => env.copyIn(host.listed()),
     moveHeldDeletes: () => env.model.state().heldDeletes?.move(),
     addOffered: () => env.addOffered?.(),
     vaultFile: (path) => env.model.vault()?.files.get(path),
     bringInNewer: env.bringInNewer,
     bringInDraft: env.bringInDraft,
+    draftHasText: (path) => Boolean(env.model.draftFor(path)?.blob),
+    lastTextKept: (path) => {
+      const file = env.model.vault()?.files.get(path);
+      return file !== undefined && !env.model.editedUnseen(path) && file.sha === (env.model.draftFor(path)?.blob ?? file.repoSha);
+    },
+    deletesForGood: () => env.deletesForGood?.() === true,
     showSince: async (path, on) => {
       if (!on) return env.since.close();
       const lookup: ChangesRowLookup = env.settleText ? await rowForChangesView(env.model, path, env.settleText) : (env.model.row(path) ? { status: "found", row: env.model.row(path)! } : { status: "none" });

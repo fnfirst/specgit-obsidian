@@ -1,7 +1,7 @@
 import type { CatchUpPreview, ItemOutcome } from "../shared/review-flow";
-import { conflictingMembers, groupControls, heldWords, HOLD_PICKS, ENDING_STOP, STATUS_RESOLVE } from "../shared/review-flow";
+import { conflictingMembers, groupControls, heldWords, HOLD_PICKS, ENDING_STOP, STATUS_RESOLVE, statusNotBroughtIn, STATUS_BRING_BACK, STATUS_ROW_MENU } from "../shared/review-flow";
 import type { ActionAnswer, ConfirmQuestion, PanelAction, StatusNotice, StatusReviewer } from "../shared/status-panel";
-import type { BroughtDraft } from "../changes/bring-in";
+import type { BroughtDraft, BroughtNewer } from "../changes/bring-in";
 import { groupableRows } from "../changes/group-flows";
 import type { ChangeRow } from "../changes/model";
 import type { ChangesFlows } from "../changes/flows";
@@ -24,6 +24,7 @@ export type StatusFlows = Pick<
   | "abandon"
   | "abandonGroup"
   | "discard"
+  | "bringBack"
   | "submit"
   | "approve"
   | "askForChanges"
@@ -42,6 +43,7 @@ export type StatusFlows = Pick<
   | "settleGroup"
 > & {
   publish: (...args: Parameters<ChangesFlows["publish"]>) => Promise<unknown>;
+  isMovingRename?: (path: string) => boolean;
   closeHeldDraft?: (path: string) => Promise<boolean>;
   startNewDraftAfterClose?: (path: string) => Promise<boolean>;
   saveHeldNow?: (path: string) => Promise<boolean>;
@@ -70,8 +72,11 @@ export interface StatusPorts {
   moveHeldDeletes: () => void | Promise<unknown>;
   addOffered: () => void | Promise<unknown>;
   vaultFile: (path: string) => VaultFile | undefined;
-  bringInNewer: () => Promise<unknown>;
+  bringInNewer: (only?: string) => Promise<BroughtNewer | undefined>;
   bringInDraft: (path: string) => Promise<BroughtDraft>;
+  draftHasText: (path: string) => boolean;
+  lastTextKept: (path: string) => boolean;
+  deletesForGood: () => boolean;
   showSince: (path: string, on: boolean) => void | Promise<unknown>;
   ask: (question: ConfirmQuestion, signal?: AbortSignal, meta?: AskMeta) => Promise<string>;
   subscribe?: (listener: () => void) => () => void;
@@ -152,6 +157,11 @@ async function askWhileOpen(
   } finally {
     stop();
   }
+}
+
+async function bringNewer(ports: StatusPorts, only?: string): Promise<void> {
+  const skipped = (await ports.bringInNewer(only))?.skipped ?? 0;
+  if (skipped > 0) ports.toast(statusNotBroughtIn(skipped));
 }
 
 async function resolveHeldRow(ports: StatusPorts, path: string, kind: HeldResolveKind, row: ChangeRow | undefined): Promise<void> {
@@ -368,6 +378,21 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
           if (brought.kind !== "brought" && brought.kind !== "exists") ports.toast(ports.notBrought);
           return;
         }
+        case "bring-back": {
+          const name = noteName(action.id);
+          if (!ports.lastTextKept(action.id)) {
+            const choices = [{ id: "bring-back", label: STATUS_ROW_MENU["bring-back"], primary: true }, { id: "cancel", label: STATUS_RESOLVE.cancel }];
+            const picked = await ports.ask({ title: STATUS_BRING_BACK.title(name), body: STATUS_BRING_BACK.body(ports.deletesForGood()), choices }, undefined, { kind: "discard", scope: "note", entities: [action.id] });
+            if (picked !== "bring-back") return;
+          }
+          const brought = await ports.bringInDraft(action.id);
+          if (brought.kind === "brought") return ports.toast(STATUS_BRING_BACK.done(name));
+          if (brought.kind === "exists") return;
+          if (brought.kind !== "none" && ports.draftHasText(action.id)) return ports.toast(ports.notBrought);
+          return row ? flows.bringBack(row) : undefined;
+        }
+        case "delete-everyone":
+          return row ? bulk(ports, [row], "publish", () => flows.publish([row])) : undefined;
         case "publish":
           return row ? bulk(ports, [row], "publish", () => flows.publish([row])) : undefined;
         case "choose":
@@ -436,6 +461,8 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
           return row ? void (await flows.askForChanges([row], { document: true })) : undefined;
         case "choose":
           return path === null ? undefined : chooseForNote(ports, path, note);
+        case "bring-in":
+          return path === null ? undefined : bringNewer(ports, path);
         case "catch-up":
           return catchUp(ports, note);
         case "connect-live":
@@ -481,7 +508,7 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
         case "not-here":
           return ports.copyIn();
         case "newer":
-          return void (await ports.bringInNewer());
+          return bringNewer(ports);
         case "deleted":
           return void (await ports.moveHeldDeletes());
         case "offered":

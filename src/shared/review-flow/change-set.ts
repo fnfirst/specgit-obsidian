@@ -39,6 +39,25 @@ export interface ChangeSetEntry {
   openComments: number;
   group?: GroupRef;
   ownerUnknown?: true;
+  writers?: readonly string[];
+}
+
+interface ConflictedReview {
+  lookingAt: boolean;
+  authorLogin: string | null;
+  ownerUnknown?: true;
+  writers?: readonly string[];
+  requestedReviewers?: readonly string[];
+}
+
+export function redConflict(review: ConflictedReview, viewerLogin: string): boolean {
+  if (review.lookingAt) return true;
+  if (review.authorLogin === null && review.ownerUnknown !== true) return true;
+  return (
+    sameLogin(review.authorLogin, viewerLogin) ||
+    (review.writers ?? []).some((login) => sameLogin(login, viewerLogin)) ||
+    viewerRequestedOn(review.requestedReviewers, viewerLogin)
+  );
 }
 
 export type ChangeSetAction = "submit" | "approve" | "publish";
@@ -81,6 +100,7 @@ export interface ChangeSetCardStatus {
     } | null;
     openThreads: number;
   } | null;
+  inFlight?: readonly { prNumber?: number; writers?: readonly string[] }[];
 }
 
 export interface ChangeSetStatus {
@@ -96,6 +116,7 @@ export function buildChangeSet(boardPath: string, boardPr: PrInfo | null, status
     if (!pr || pr.merged || !card.repoPath || seen.has(card.repoPath) || card.repoPath === boardPath) continue;
     seen.add(card.repoPath);
     const stage = reviewStage(pr);
+    const writers = card.inFlight?.find((one) => one.prNumber === pr.number)?.writers;
     entries.push({
       path: card.repoPath,
       kind: "note",
@@ -111,6 +132,7 @@ export function buildChangeSet(boardPath: string, boardPr: PrInfo | null, status
       requestedReviewers: pr.requestedReviewers ?? [],
       ...(pr.reviewPolicy !== undefined ? { reviewPolicy: pr.reviewPolicy } : {}),
       ...(pr.reviewers ? { reviewers: pr.reviewers } : {}),
+      ...(writers ? { writers } : {}),
       openComments: card.review?.openThreads ?? 0,
     });
   }

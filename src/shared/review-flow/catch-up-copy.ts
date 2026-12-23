@@ -45,3 +45,16 @@ export const CATCH_UP = {
   failed: "Couldn't catch up with the published version",
   failedBody: "Please try again in a moment.",
 } as const;
+
+export const otherFileConflictsFirst = (files: string): string => `Resolve conflicts in ${files} first, then catch up the group.`;
+
+const thingAt = (path: string): string => (path.endsWith(".canvas") ? "board" : path.endsWith(".base") ? "base" : "note");
+
+export const DELETED_KEEP = {
+  title: (name: string) => `${name} was deleted on GitHub`,
+  body: (path: string, offersDiscard: boolean) => `Your draft is still saved. Keep it to publish the ${thingAt(path)} again${offersDiscard ? ", or discard it" : ""}.`,
+  keep: "Keep my draft",
+  keeping: "Keeping your draft…",
+  keptTitle: "Draft kept",
+  kept: (name: string) => `Publish it to put ${name} back on GitHub.`,
+} as const;

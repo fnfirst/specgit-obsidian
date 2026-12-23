@@ -235,7 +235,7 @@ export class RemoteDeletedStore {
 
 interface RemoteDeletedModelSlice {
   vault(): { files: ReadonlyMap<string, { sha: string | null; lfSha?: string }> } | null;
-  cacheEntry(path: string): { base: string | null; sha: string; lfSha?: string; agreed?: string; sent?: string } | null;
+  cacheEntry(path: string): { mtime: number; size: number; base: string | null; sha: string; lfSha?: string; agreed?: string; sent?: string } | null;
   isLocallyDirty(path: string): boolean;
   row(path: string): { review?: { reviewBranch?: string | null } | null } | undefined;
   redraw(): void;
@@ -246,6 +246,7 @@ export function createRemoteDeletedCoordinator(deps: {
   place: () => string;
   boardStatus: (path: string) => { phase: string; why?: string } | undefined;
   model: () => RemoteDeletedModelSlice | undefined;
+  statOf: (path: string) => { mtime: number; size: number } | undefined;
   stayDeletedAt: (path: string) => number | null;
   stayRestored: (path: string) => void;
   hashOfText: (text: string) => string;
@@ -273,9 +274,23 @@ export function createRemoteDeletedCoordinator(deps: {
     };
   };
 
-  const isDeleted = (path: string): boolean => {
+  const lockedAsDeleted = (path: string): boolean => {
     const status = deps.boardStatus(path);
-    if (status?.phase === "locked" && status.why === "deleted") return true;
+    return status?.phase === "locked" && status.why === "deleted";
+  };
+
+  const scanIsBehind = (path: string): boolean => {
+    const stat = deps.statOf(path);
+    if (!stat) return false;
+    const model = deps.model();
+    const entry = model?.cacheEntry(path);
+    if (!entry || entry.mtime !== stat.mtime || entry.size !== stat.size) return true;
+    const files = model?.vault()?.files;
+    return files !== undefined && files.get(path)?.sha !== entry.sha;
+  };
+
+  const isDeleted = (path: string): boolean => {
+    if (lockedAsDeleted(path)) return true;
     const files = deps.model()?.vault()?.files;
     const file = files?.get(path);
     if (files !== undefined && (!file || file.sha === null)) return false;
@@ -284,6 +299,8 @@ export function createRemoteDeletedCoordinator(deps: {
   };
 
   const isDeletedWithText = (path: string, text: string): boolean => {
+    if (lockedAsDeleted(path)) return true;
+    if (scanIsBehind(path)) return deps.store.has(deps.place(), path, deps.hashOfText(text));
     if (isDeleted(path)) return true;
     const files = deps.model()?.vault()?.files;
     const file = files?.get(path);

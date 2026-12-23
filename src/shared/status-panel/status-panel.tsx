@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   BUSY_WORDS, GROUP_CARD, STATUS_BAR, STATUS_CHIPS, STATUS_COUNTS_LOADING, STATUS_EMPTY, STATUS_FAILED,
   STATUS_LABELS, STATUS_RESOLVE, STATUS_RETRY, STATUS_ROW_MENU, STATUS_SELECT_ALL, STATUS_SEPARATE,
@@ -9,7 +9,7 @@ import { CloseIcon } from "./icons";
 import { cardMenuItemsFor } from "./card-menu";
 import { FoldRow } from "./folds";
 import { dimGroupReasonOf, groupButtonOf, kindsOf } from "./group-button";
-import { DRAW_LIMIT, SHOW_MORE_STEP, asksBeforeSubmit, checkablesOf, foldsOnScreen, isSoleOpen, layoutOf, loginsOf, offeredFoldDrawn, selectionOf, type Checkable, type Entry } from "./logic";
+import { DRAW_LIMIT, SHOW_MORE_STEP, asksBeforeSubmit, checkablesOf, foldsOnScreen, isSoleOpen, isTheirs, groupPlaces, layoutOf, type GroupPlaces, loginsOf, offeredFoldDrawn, selectionOf, type Checkable, type Entry } from "./logic";
 import { ConfirmDialog, MenuPopover, placeMenu, type OpenMenu } from "./overlays";
 import { useOpenGroups, type OpenGroups } from "./open-groups";
 import { PINNED_MENU_LABEL, PinnedCard, type CardButton } from "./pinned";
@@ -20,9 +20,13 @@ import { PublishQuotaStrip, publishQuotaBand, publishQuotaStripShows } from "./q
 import { actionToOperationSpec, controlFor, entityBlocked, expandEntities, groupMembersMap, liveWordsOf, operationsFromModel, useLocalOperations } from "./command-state";
 import { startsStep } from "./doing";
 import { initialSubmitStep, pinnedSubmitStep, useControlledChipAndStep, useRowOpening, useSubmitHold, type SubmitStepState } from "./pause";
-import { ActionBtn, ArrivalContext, ArrivalWatch, boxesWait, buttonsOff, cx, savingNow, useArrivalTracker, DoBtn, DoingLive, doingFor, type Ctx } from "./shared";
+import { ActionBtn, ArrivalContext, boxesWait, buttonsOff, cx, savingNow, useArrivalTracker, followStep, DoBtn, DoingLive, doingFor, type Ctx } from "./shared";
 import { checkedWithNewGroup, createdGroupIdOf, deriveChecked, deriveUniformKind, effectiveLocalOperations, followCreatedGroup, hasProvisionalInStep, isProvisionalPublish, reconcileChecked, settleJoinedSelection, startPendingGroup, type PendingGroupCreation } from "./selection-settle";
+import { useGuestRows } from "./guest-rows";
+import { useSidewaysWheel } from "./wheel";
 import { NewRowsPill, stabilizeEntries, useStableListOrder } from "./stable-order";
+import { useTakenOut } from "./taken-out";
+import { useSay } from "./say";
 import { SubmitStep } from "./submit-step";
 import { TipCard, useTips, type TipContent } from "./tips";
 import type { CheckKind, ConfirmQuestion, Lane, PanelAction, PanelHost, PanelMenuItem, StatusChipKey, StatusGroupMember, StatusNotice, StatusPanelModel } from "./types";
@@ -36,20 +40,27 @@ const AGE_TICK_MS = 60_000;
 const laneWord = (lane: Exclude<Lane, "none">): string => STATUS_CHIPS[lane];
 const CHIP_LANES = ["approve", "publish", "drafts"] as const;
 
-export function StatusPanel({ model, host }: { model: StatusPanelModel; host: PanelHost }) {
+export function StatusPanel({ model, host, cardLine }: { model: StatusPanelModel; host: PanelHost; cardLine?: ReactNode }) {
   const open = useOpenGroups(model.start?.openGroups);
   const { model: shown, slow } = useUnreachable(model);
-  return shown.loading && !shown.pinned ? <Skeleton model={shown} host={host} slow={slow} /> : <Loaded model={shown} host={host} open={open} slow={slow} />;
+  return shown.loading && !shown.pinned ? <Skeleton model={shown} host={host} slow={slow} /> : <Loaded model={shown} host={host} open={open} slow={slow} cardLine={cardLine} />;
 }
 
-function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: PanelHost; open: OpenGroups; slow: boolean }) {
+function Loaded({ model: given, host, open, slow, cardLine }: { model: StatusPanelModel; host: PanelHost; open: OpenGroups; slow: boolean; cardLine?: ReactNode }) {
+  const taken = useTakenOut(given);
+  const model = taken.model;
   const rootRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const noun = host.noun;
+  const say = useSay();
   const pointerCoarse = useCoarse();
   const coarse = pointerCoarse || host.touch === true;
   const tips = useTips(rootRef);
-  const layout = useMemo(() => layoutOf(model), [model]);
+  const [places, setPlaces] = useState<GroupPlaces>(() => new Map());
+  const placesNow = groupPlaces(model.items, places);
+  if (placesNow !== places) setPlaces(placesNow);
+  const wholeLayout = useMemo(() => layoutOf(model, taken.under, placesNow), [model, taken.under, placesNow]);
+  const layout = useGuestRows(wholeLayout, listRef, coarse, !!model.loading);
   const opening = useRowOpening(layout.pinned?.id);
   const cardOnly = !!model.cardOnly;
   const soleOpen = isSoleOpen(layout, model.folds);
@@ -156,6 +167,7 @@ function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: Pa
       const run = !startsStep(action) || spec === null
         ? opening.run(action, () => onAction(action))
         : opening.run(action, () => localOps.runWith(!scopedOps && spec.scope !== "action" ? { ...spec, scope: "repo" as const } : spec, () => onAction(action), scopedOps ? hostOpsRef.current : hostOpsRef.current.filter((op) => op.id > 0)));
+      if (action.type === "take-out") taken.follow(action.group, action.id, run);
       followCreatedGroup(
         action,
         run,
@@ -174,7 +186,7 @@ function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: Pa
         },
       );
     },
-    [groupMembers, layout.pinned?.id, localOps, onAction, onChecked, opening.run, scopedOps],
+    [groupMembers, layout.pinned?.id, localOps, onAction, onChecked, opening.run, scopedOps, taken.follow],
   );
 
   const touched = useRef(false);
@@ -344,6 +356,7 @@ function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: Pa
   const stepSubmitting = operations.some((op) => op.kind === "submit" && op.entities.some((entity) => stepEntities.includes(entity)));
   const holdStep = useSubmitHold(model.doing !== undefined || stepSubmitting, () => setStep(null));
   const arrival = useArrivalTracker(rootRef);
+  followStep(arrival, running);
 
   const runStepItem = useCallback(
     (item: string, id: string, documents: number, other: () => void, fromPinned?: true) => {
@@ -404,6 +417,7 @@ function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: Pa
   );
 
   const stableOrder = useStableListOrder(chip, listRef, menu !== null, !!model.countsIncomplete);
+  const heldCounts = useRef<Partial<Record<StatusChipKey, number>>>({});
   const resolveMember = useCallback(
     async (group: string, member: StatusGroupMember) => {
       const targetIds = [group, member.id];
@@ -471,7 +485,7 @@ function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: Pa
   const quotaNow = ageNow ?? Date.now();
   const visibleQuota = !model.readOnly && model.publishQuota && model.publishQuota.limit !== null ? model.publishQuota : null;
   const publishQuotaExhausted = visibleQuota !== null && publishQuotaTone(visibleQuota) === "exhausted";
-  const publishResetLabel = publishQuotaExhausted ? (visibleQuota.resetAt !== undefined && Number.isFinite(visibleQuota.resetAt) ? formatPublishResetCountdown(visibleQuota.resetAt, quotaNow) : "Monday") : undefined;
+  const publishResetLabel = publishQuotaExhausted ? say(visibleQuota.resetAt !== undefined && Number.isFinite(visibleQuota.resetAt) ? formatPublishResetCountdown(visibleQuota.resetAt, quotaNow) : "Monday") : undefined;
   const ctx: Ctx = useMemo(
     () => ({
       noun,
@@ -525,15 +539,16 @@ function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: Pa
       });
       if (offRef.current) return;
       if (choice === "group") {
-        const ids = things.filter((one) => !one.isGroup).map((one) => one.id);
+        const ids = selection.drafts.map((one) => one.id);
+        const besides = pickedIds.filter((id) => !ids.includes(id));
         const answer = await onAction({ type: "group-together", ids });
-        if (answer && typeof answer.groupId === "string") setStep({ ids: [answer.groupId], documents: ids.length, pendingGroup: true });
+        if (answer && typeof answer.groupId === "string") setStep({ ids: [answer.groupId, ...besides], documents: selection.documents, pendingGroup: true });
         return;
       }
       if (choice !== "submit") return;
       setStep({ ids: pickedIds, documents: selection.documents });
     }, expandEntities(pickedIds, groupMembers));
-  }, [ask, groupMembers, model.groupsOff, model.grouping, model.offline, model.readOnly, onAction, selection.documents, selection.drafts.length, selection.groups.length, things, whileStepping]);
+  }, [ask, groupMembers, model.groupsOff, model.grouping, model.offline, model.readOnly, onAction, selection.documents, selection.drafts, selection.groups.length, things, whileStepping]);
 
   const onCardButton = (button: CardButton) => {
     const id = layout.pinned?.id ?? "";
@@ -546,10 +561,11 @@ function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: Pa
     else act({ type: "pinned", action: "ask-changes" });
   };
 
+  const quiet = (!hideList && checked.size > 0) || (step !== null && !model.readOnly);
   const cardMenuBusy = layout.pinned ? entityBlocked(operations, layout.pinned.groupId ? [layout.pinned.id, layout.pinned.groupId] : [layout.pinned.id], !!model.offline, !!model.readOnly) : off;
   const cardMenu = cardMenuItemsFor(
     layout,
-    { noun, readOnly: !!model.readOnly, cardOnly, singleOpen, busy: cardMenuBusy, ...(host.draftEnd ? { draftEnd: host.draftEnd } : {}) },
+    { noun, readOnly: !!model.readOnly, cardOnly, singleOpen, busy: cardMenuBusy, quiet, ...(host.draftEnd ? { draftEnd: host.draftEnd } : {}) },
     {
       onPinned: (action) => {
         if (action === "discard" && offRef.current) return;
@@ -591,7 +607,7 @@ function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: Pa
         root.querySelector<HTMLElement>(`[data-sp-tip^="${start.tip}:"]`);
       if (anchor && start.tip.endsWith(":faces")) {
         const logins = loginsOf(layout.entries.find((entry) => `${entry.item.id}:faces` === start.tip)?.item.here);
-        tips.openAt(anchor, start.tip, { picture: "join", name: logins.join(", "), line: STATUS_TIPS.live(logins.length) });
+        tips.openAt(anchor, start.tip, { picture: "join", name: logins.join(", "), ownName: true, line: STATUS_TIPS.live(logins.length) });
       }
       else if (anchor) anchor.click();
     }
@@ -629,6 +645,7 @@ function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: Pa
         [
           ...selection.groups.map((one) => ({
             label: one.name,
+            verbatim: one.name,
             run: () => {
               if (offRef.current) return;
               act({ type: "add-to-group", ids, group: one.id });
@@ -663,12 +680,12 @@ function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: Pa
       <div className="sp-footer" data-testid="sp-footer">
         <div className="sp-footer-buttons">
           <DoBtn className={cx("sp-btn", !(kind === "publish" && publishQuotaExhausted) && "sp-primary")} doing={footerState.label ?? doingFor(ctx, "footer", singleTarget)} disabled={footerState.disabled} onPress={() => (kind === "submit" ? void submitFlow() : act({ type: kind, ids }))}>
-            {label}
+            {say(label)}
           </DoBtn>
         </div>
         {discards.count > 0 ? (
           <DoBtn className="sp-link sp-discard" doing={discardState.label ?? doingFor(ctx, "footer:discard", singleDiscard)} disabled={discardState.disabled} onPress={() => act({ type: "discard", ids: discards.ids, ...(discards.hasExcludedOpen ? { hasExcludedOpen: true } : {}) })}>
-            {noun === "note" ? statusDiscard(discards.count, noun, discards.hasExcludedOpen) : statusDiscardDrafts(discards.count, discards.hasExcludedOpen)}
+            {say(noun === "note" ? statusDiscard(discards.count, noun, discards.hasExcludedOpen) : statusDiscardDrafts(discards.count, discards.hasExcludedOpen))}
           </DoBtn>
         ) : null}
       </div>
@@ -693,18 +710,19 @@ function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: Pa
     return entry.item.kind === "group" ? <GroupCard key={id} {...props} /> : <Row key={id} {...props} />;
   };
 
-  const rowsOf = (entries: readonly Entry[], key: string, laneChip: Lane) => {
+  const rowsOf = (entries: readonly Entry[], key: string, laneChip: Lane, held = true) => {
+    const takeIn = held ? stableOrder.takeIn : (mine: readonly Entry[]) => stableOrder.takeIn([...mine, ...layout.all.filter((entry) => !mine.includes(entry))]);
     const ordered = stabilizeEntries(entries, stableOrder.lockedOrder, stableOrder.lockedKnown);
     const drawn = ordered.slice(0, shownLimits[key] ?? DRAW_LIMIT);
     const rest = ordered.length - drawn.length;
     return (
-      <ul className="sp-rows" {...stableOrder.bind(ordered)}>
-        <NewRowsPill entries={entries} order={stableOrder.lockedOrder} known={stableOrder.lockedKnown} takeIn={stableOrder.takeIn} />
+      <ul className="sp-rows" {...(held ? stableOrder.bind(ordered) : {})}>
+        <NewRowsPill entries={entries} order={stableOrder.lockedOrder} known={stableOrder.lockedKnown} takeIn={takeIn} />
         {drawn.map((entry) => renderEntry(entry, laneChip))}
         {rest > 0 ? (
           <li className="sp-more-row">
             <button type="button" className="sp-link sp-show-more" onClick={() => setShownLimits((prev) => ({ ...prev, [key]: (prev[key] ?? DRAW_LIMIT) + SHOW_MORE_STEP }))}>
-              {statusShowMore(rest)}
+              {say(statusShowMore(rest))}
             </button>
           </li>
         ) : null}
@@ -712,9 +730,10 @@ function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: Pa
     );
   };
 
+  const chipRowRef = useSidewaysWheel();
   const chips: { key: StatusChipKey; label: string; count?: number }[] = [
     { key: "all", label: STATUS_CHIPS.all },
-    ...(layout.live.length > 0 ? [{ key: "live" as const, label: STATUS_CHIPS.live, count: layout.live.length }] : []),
+    ...(wholeLayout.live.length > 0 || chip === "live" ? [{ key: "live" as const, label: STATUS_CHIPS.live, count: wholeLayout.live.length }] : []),
     ...CHIP_LANES.flatMap((lane) => (layout.counts[lane] > 0 ? [{ key: lane, label: laneWord(lane), count: layout.counts[lane] }] : [])),
   ];
 
@@ -753,22 +772,44 @@ function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: Pa
       </div>
     ) : null;
 
-  const quiet = (!hideList && checked.size > 0) || (step !== null && !model.readOnly);
+  const allRows = () => {
+    if (!model.foldsAboveTeammates) {
+      return (
+        <>
+          <section className="sp-section" aria-label={say(STATUS_CHIPS.all)}>
+            {rowsOf(layout.all, "all", "none")}
+          </section>
+          {foldRows}
+        </>
+      );
+    }
+    const own = layout.all.filter((entry) => !isTheirs(entry));
+    const theirs = layout.all.filter(isTheirs);
+    return (
+      <section className="sp-section" aria-label={say(STATUS_CHIPS.all)} {...stableOrder.bind(stabilizeEntries(layout.all, stableOrder.lockedOrder, stableOrder.lockedKnown))}>
+        {own.length > 0 ? rowsOf(own, "all", "none", false) : null}
+        {foldRows}
+        {theirs.length > 0 ? rowsOf(theirs, "theirs", "none", false) : null}
+      </section>
+    );
+  };
+
   const showCardReason = shouldShowCardReason(layout, hideList, model);
   const card = layout.pinned ? (
     <>
-      <h3 className="sp-pinned-heading" data-testid="sp-pinned-heading">{statusPinnedHeading(noun)}</h3>
-      <PinnedCard pinned={layout.pinned} ctx={ctx} quiet={quiet} hasMore={cardMenu.length > 0} showReason={showCardReason} onButton={onCardButton} onMore={onCardMore} />
+      <h3 className="sp-pinned-heading" data-testid="sp-pinned-heading">{say(statusPinnedHeading(layout.pinned.noun ?? noun))}</h3>
+      <PinnedCard pinned={layout.pinned} ctx={ctx} quiet={quiet} hasMore={cardMenu.length > 0} showReason={showCardReason} onButton={onCardButton} onMore={onCardMore} root={rootRef} touch={coarse} line={cardLine} />
     </>
   ) : null;
+  const showCard = cardOnly || model.loading || model.loadFailed || !layout.empty || Boolean(layout.pinned?.leftOut || layout.pinned?.remoteDeleted);
   const scopeHeading = layout.pinned && (layout.all.length > 0 || layout.live.length > 0) ? statusScopeHeading(model.scope, noun) : null;
   const retryState = controlFor(operations, { kind: "retry", scope: "action", entities: ["panel:retry"], targets: ["panel"], offline: !!model.offline, readOnly: false, readOnlyAllowed: true, offlineAllowed: model.unreachable === true });
   const retry = { off: retryState.disabled, press: () => act({ type: "retry" }) };
   const failed = (
     <div className="sp-state">
-      <p>{STATUS_FAILED}</p>
+      <p>{say(STATUS_FAILED)}</p>
       <ActionBtn className="sp-btn" off={retryState.disabled} onPress={() => act({ type: "retry" })}>
-        {STATUS_RETRY}
+        {say(STATUS_RETRY)}
       </ActionBtn>
     </div>
   );
@@ -783,7 +824,7 @@ function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: Pa
       shown: !model.offline && !!model.rateLimited,
       draw: (last) => (
         <div className={cx("sp-band sp-offline", last && "sp-band-last")} role="status" data-testid="sp-rate-limited">
-          {model.rateLimited}
+          {model.rateLimited ? say(model.rateLimited) : model.rateLimited}
         </div>
       ),
     },
@@ -794,8 +835,8 @@ function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: Pa
       draw: (last) =>
         notice ? (
           <div className={cx("sp-band sp-notice", last && "sp-band-last")} role="status">
-            <span>{statusBulkResult(notice.done, notice.did, notice.needs)}</span>
-            <button type="button" className="sp-icon-button" aria-label={STATUS_LABELS.close} onClick={() => setShutFor(notice)}>
+            <span>{say(statusBulkResult(notice.done, notice.did, notice.needs))}</span>
+            <button type="button" className="sp-icon-button" aria-label={say(STATUS_LABELS.close)} onClick={() => setShutFor(notice)}>
               <CloseIcon />
             </button>
           </div>
@@ -807,60 +848,49 @@ function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: Pa
 
   return (
     <ArrivalContext.Provider value={arrival}>
-    <ArrivalWatch tracker={arrival} running={running} failed={!!model.failed} />
     <DoingLive words={liveWordsOf(model.doing, operations)} />
-      <div ref={rootRef} className={cx("sp-root", coarse && "sp-coarse")} data-testid="sp-panel" aria-label={STATUS_TITLE} aria-busy={running ? true : undefined}>
+      <div ref={rootRef} className={cx("sp-root", coarse && "sp-coarse")} data-testid="sp-panel" aria-label={say(STATUS_TITLE)} aria-busy={running ? true : undefined}>
       <div className={cx("sp-list", bands.any && "sp-list-before-band")} ref={listRef} onKeyDown={onListKey}>
-        {cardOnly ? (
-          card
-        ) : model.loading ? (
-          <>
-            {card}
-            <SkeletonRows slow={slow} retry={retry} />
-          </>
+        {showCard && card ? card : cardLine}
+        {cardOnly ? null : model.loading ? (
+          <SkeletonRows slow={slow} retry={retry} />
         ) : model.loadFailed ? (
-          <>
-            {card}
-            {!model.offline && model.rateLimited ? (
-              <div className="sp-state">
-                <ActionBtn className="sp-btn" off={retryState.disabled} onPress={() => act({ type: "retry" })}>
-                  {STATUS_RETRY}
-                </ActionBtn>
-              </div>
-            ) : (
-              failed
-            )}
-          </>
+          !model.offline && model.rateLimited ? (
+            <div className="sp-state">
+              <ActionBtn className="sp-btn" off={retryState.disabled} onPress={() => act({ type: "retry" })}>
+                {say(STATUS_RETRY)}
+              </ActionBtn>
+            </div>
+          ) : (
+            failed
+          )
         ) : layout.empty ? (
           <>
-            {layout.pinned?.leftOut || layout.pinned?.remoteDeleted ? card : <p className="sp-state">{STATUS_EMPTY}</p>}
+            {layout.pinned?.leftOut || layout.pinned?.remoteDeleted ? null : <p className="sp-state">{say(STATUS_EMPTY)}</p>}
             {foldRows}
           </>
-        ) : singleOpen ? (
-          card
-        ) : (
+        ) : singleOpen ? null : (
           <>
-            {card}
             {scopeHeading ? (
               <>
                 <hr className="sp-scope-divider" aria-hidden="true" />
-                <h3 className="sp-scope-heading" data-testid="sp-scope-heading" title={scopeHeading}>
-                  {scopeHeading}
+                <h3 className="sp-scope-heading" data-testid="sp-scope-heading" title={say(scopeHeading)}>
+                  {say(scopeHeading)}
                 </h3>
               </>
             ) : null}
-            {!model.hideChips && chips.length > 1 ? (
-            <div className="sp-chip-row" role="group" aria-label={STATUS_TITLE}>
+            {!model.hideChips && (chips.length > 1 || noun === "note") ? (
+            <div ref={chipRowRef} className="sp-chip-row" role="group" aria-label={say(STATUS_TITLE)}>
               {chips.map((one) => {
                 const active = chip === one.key;
                 return (
                   <button key={one.key} type="button" className={cx("sp-chip-btn", active && "sp-chip-on")} aria-pressed={active} {...(model.countsIncomplete && one.count !== undefined && one.key !== "all" ? tips.bind(`chip:${one.key}`, { name: one.label, line: STATUS_COUNTS_LOADING }) : one.key === "live" || one.key === "approve" || one.key === "publish" || one.key === "drafts" ? tips.bind(`chip:${one.key}`, { name: one.label, line: STATUS_CHIP_TIPS[one.key] }) : one.key === "all" ? tips.bind("chip:all", STATUS_CONTROL_TIPS.all) : {})} onClick={() => pickChip(one.key)}>
                     {one.key === "live" ? <span className="sp-live-dot" aria-hidden="true" /> : null}
-                    <span>{one.label}</span>
+                    <span>{say(one.label)}</span>
                     {one.count !== undefined ? (
                       <>
                         {" "}
-                        <span className="sp-chip-count">{model.countsIncomplete ? `${one.count}+` : one.count}</span>
+                        <span className="sp-chip-count">{model.countsIncomplete ? (heldCounts.current[one.key] ?? `${one.count}+`) : (heldCounts.current[one.key] = one.count)}</span>
                       </>
                     ) : null}
                   </button>
@@ -868,7 +898,7 @@ function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: Pa
               })}
             </div>
             ) : null}
-            {model.readOnly && !layout.pinned ? <p className="sp-view-only">{STATUS_VIEW_ONLY}</p> : null}
+            {model.readOnly && !layout.pinned ? <p className="sp-view-only">{say(STATUS_VIEW_ONLY)}</p> : null}
             {!model.readOnly && (checkables.size > 0 || held.size > 0) ? (
               <>
                 <div className="sp-bar" data-testid="sp-bar">
@@ -880,13 +910,13 @@ function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: Pa
                       setChecked(allChecked ? new Set() : new Set(ofStep));
                     }}
                   >
-                    <input key={hasStepProvisional ? "loading" : "ready"} ref={allBox} type="checkbox" className="sp-check" aria-label={STATUS_LABELS.selectAll} aria-disabled={selectAllWait ? "true" : undefined} checked={allChecked} onChange={() => undefined} />
-                    <span className="sp-bar-count">{shown.size === 0 ? STATUS_SELECT_ALL : statusBarCount(held.size > 0 && selection.checked.length === 0 ? lastCount.current.documents : selection.documents, held.size > 0 && selection.checked.length === 0 ? lastCount.current.reviews : selection.reviews)}</span>
+                    <input key={hasStepProvisional ? "loading" : "ready"} ref={allBox} type="checkbox" className="sp-check" aria-label={say(STATUS_LABELS.selectAll)} aria-disabled={selectAllWait ? "true" : undefined} checked={allChecked} onChange={() => undefined} />
+                    <span className="sp-bar-count">{say(shown.size === 0 ? STATUS_SELECT_ALL : statusBarCount(held.size > 0 && selection.checked.length === 0 ? lastCount.current.documents : selection.documents, held.size > 0 && selection.checked.length === 0 ? lastCount.current.reviews : selection.reviews))}</span>
                   </label>
                   {groupButton ? (
                     groupButton.kind === "dim" ? (
                       <ActionBtn className="sp-link sp-bar-dim" off={model.grouping?.retry ? retryState.disabled : false} aria-disabled={model.grouping?.link || model.grouping?.retry ? undefined : "true"} data-sp-menu="bar" {...tips.bind("bar:group", dimGroup)} onPress={(anchor) => (model.grouping?.retry ? act({ type: "retry" }) : tips.toggle(anchor, "bar:group", dimGroup))}>
-                        {groupButton.label}
+                        {say(groupButton.label)}
                       </ActionBtn>
                     ) : (
                       <DoBtn
@@ -898,36 +928,29 @@ function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: Pa
                         {...tips.bind("bar:group", liveGroup)}
                         onPress={(anchor) => onGroupButton(anchor)}
                       >
-                        {groupButton.label}
+                        {say(groupButton.label)}
                       </DoBtn>
                     )
                   ) : null}
                 </div>
                 {groupButton?.kind === "dim" && model.grouping?.retry ? (
                   <div className="sp-bar-note" role="status">
-                    <span>{model.grouping.reason}</span>
+                    <span>{say(model.grouping.reason)}</span>
                     <ActionBtn className="sp-link" off={retryState.disabled} onPress={() => act({ type: "retry" })}>
-                      {STATUS_RETRY}
+                      {say(STATUS_RETRY)}
                     </ActionBtn>
                   </div>
                 ) : null}
               </>
             ) : null}
-            {chip === "all" ? (
-              <>
-                <section className="sp-section" aria-label={STATUS_CHIPS.all}>
-                  {rowsOf(layout.all, "all", "none")}
-                </section>
-                {foldRows}
-              </>
-            ) : null}
+            {chip === "all" ? allRows() : null}
             {chip === "live" ? (
-              <section className="sp-section" aria-label={STATUS_CHIPS.live}>
+              <section className="sp-section" aria-label={say(STATUS_CHIPS.live)}>
                 {rowsOf(layout.live, "live", "none")}
               </section>
             ) : null}
             {stepChip ? (
-              <section className="sp-section" aria-label={laneWord(chip)}>
+              <section className="sp-section" aria-label={say(laneWord(chip))}>
                 {rowsOf(layout.byLane[chip], `step:${chip}`, chip)}
               </section>
             ) : null}
@@ -941,7 +964,7 @@ function Loaded({ model, host, open, slow }: { model: StatusPanelModel; host: Pa
           reviewers={model.reviewers ?? []}
           documents={step.documents} groupName={step.groupName}
           openComments={openCommentsOf(step.ids)}
-          ctx={ctx}
+          ctx={layout.pinned?.noun && step.ids.length === 1 && step.ids[0] === layout.pinned.id ? { ...ctx, noun: layout.pinned.noun } : ctx}
           onBack={() => setStep(null)}
           onSubmit={() => {
             submittedIdsRef.current = new Set(step.ids);

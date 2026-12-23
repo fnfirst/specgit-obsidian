@@ -19,6 +19,7 @@ export const OFFER = {
 export const CHOICE_WORDS = {
   draft: "This note changed both here and in an unpublished draft.",
   main: "This note changed both here and on GitHub.",
+  live: "Your copy and the live note are different.",
   review: "This note is in review, and GitHub changed it too.",
   choose: "Choose what to keep",
   catchUp: "Catch up",
@@ -43,6 +44,8 @@ export const DRAFT_SAID = {
       ? `${name} was renamed to ${newName} elsewhere, and you changed it here. Both are in Status.`
       : `${name} was renamed to ${newName} elsewhere. Both are in Status.`,
   renamed: (from: string, to: string): string => `${renamedPhrase(from, to)} to match GitHub.`,
+  renameTaken: (from: string, to: string): string => `Couldn't rename ${from} to match GitHub: ${to} is already in your vault.`,
+  renameFailed: (from: string, to: string): string => `Couldn't rename ${from} to ${to} to match GitHub.`,
   renamedWhileOffline: (newName: string): string => `Renamed to ${newName} on GitHub. Resume sync to update.`,
   renamePendingTarget: (oldName: string, paused = false): string =>
     paused ? `Renamed from ${oldName}. Resume sync to update.` : `Waiting for ${oldName} to finish renaming.`,

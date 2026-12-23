@@ -1,14 +1,15 @@
-import { ACCESS_LOST_WORDS, GROUP_BRANCH_PREFIX, GROUP_PRO_ONLY, inFlightEntries, isIncompleteInFlight, sameLogin, saverWaitingLine, sitePreviewSite, STATUS_FOLDS, STATUS_GROUP_MEMBER_DELETED, STATUS_HELD_REASONS, STATUS_REMOTE_DELETED_COPY, type ChangeSetEntry, type GithubStatusSnapshot, type InFlightBranch, type InFlightResponse, type PrInfo, type PublishQuota, type SaverStatus, type SitePreview } from "../shared/review-flow";
+import { ACCESS_LOST_WORDS, EMPTY_DRAFT_DETAIL, GROUP_BRANCH_PREFIX, GROUP_PRO_ONLY, inFlightEntries, isIncompleteInFlight, sameLogin, saverWaitingLine, sitePreviewSite, STATUS_FOLDS, STATUS_GROUP_MEMBER_DELETED, STATUS_HELD_REASONS, STATUS_REMOTE_DELETED_COPY, type ChangeSetEntry, type GithubStatusSnapshot, type InFlightBranch, type InFlightResponse, type PrInfo, type PublishQuota, type SaverStatus, type SitePreview } from "../shared/review-flow";
 import { asksYouOf, changesRequestedNotesOf, disambiguateDocTitles, docItemOf, factsFromPr, groupItemOf, hasChangesRequestedFacts, isApprovedFacts, itemsFromInFlight, reviewerChips, withRenameLinks, type Acting, type ActionAnswer, type PanelAction, type PinnedMenuItem, type PluginLiveAction, type ReviewFacts, type StatusDoc, type StatusFold, type StatusGroup, type StatusItem, type StatusNotice, type StatusPanelModel, type StatusPerson, type StatusPinned, type StatusPillState, type StatusReviewer } from "../shared/status-panel";
 import { statusPublishQuotaOf } from "./publish-quota";
 import type { ChangeRow, ChangesState } from "../changes/model";
 import type { CopyProgress } from "../changes/copy-tally";
 import { type DocumentRef, noteName, pathKind } from "../mapping";
 import { placeUnder } from "../changes/vault-state";
+import { markListedRows, vaultFoldsOf } from "./panel-folds";
 import { doingOf } from "./doing-of";
 import { leftOutPinned } from "./left-out-card";
-import { phaseOf, type NoteStatus } from "../status";
-import { branchesOf, type Drawn, fromChangeOf, hereOf, ownListedOf, peopleOf, reviewRowOf, vaultFactsMap, withViewerSaveFlight } from "./panel-model-helpers";
+import { type NoteStatus, shownPhaseOf } from "../status";
+import { behindPinned, branchesOf, type Drawn, fromChangeOf, hereOf, ownListedOf, cardNameOf, peopleOf, reviewRowOf, vaultFactsMap, withViewerSaveFlight } from "./panel-model-helpers";
 import {
   classifyLocalHold,
   isOfflineHold,
@@ -41,6 +42,7 @@ export interface PanelInput {
   both: ReadonlySet<string>;
   viewsOf: (path: string) => readonly ("github" | "difference")[];
   newer: readonly string[];
+  notHere?: readonly string[];
   heldDeletes: number;
   offered: number;
   isLive: (path: string) => boolean;
@@ -48,6 +50,7 @@ export interface PanelInput {
   draftsKnown?: boolean;
   groupsUnreachable?: boolean;
   isPublished?: (path: string) => boolean;
+  holdFallbackPill?: boolean;
   liveDeleteState?: (path: string) => LiveDeletePhase;
   wasDeletedLocally?: (path: string) => boolean;
   hydratingDraftsCount?: number;
@@ -55,6 +58,7 @@ export interface PanelInput {
   wasEverInVault?: (path: string) => boolean;
   isRetiredRenameSource?: (path: string) => boolean;
   isPendingInboundRenameTarget?: (path: string) => boolean;
+  isMovingRename?: (path: string) => boolean;
   isPendingInboundMove?: (path: string) => boolean;
   isInboundDraftMove?: (from: string, to: string) => boolean;
   isRemoteDeleted?: (path: string) => boolean;
@@ -73,7 +77,7 @@ export interface PanelInput {
   serverUrl?: string;
   publishQuota?: PublishQuota | null;
   onUpgradeOpened?: () => void;
-  active?: { path: string; status: NoteStatus | null; behind?: boolean; people?: number | null; saver?: SaverStatus | null; liveCapable?: boolean; outdated?: boolean; dirty?: boolean; leftOutFrom?: string } | null;
+  active?: { path: string; status: NoteStatus | null; behind?: boolean; people?: number | null; saver?: SaverStatus | null; liveCapable?: boolean; outdated?: boolean; dirty?: boolean; leftOutFrom?: string; bringsIn?: boolean } | null;
   showChanges: boolean;
   checked: readonly string[];
   notice: StatusNotice | null;
@@ -83,6 +87,7 @@ export interface PanelInput {
   reviewers: readonly StatusReviewer[];
   readOnly: boolean;
   accessLost?: boolean;
+  githubLost?: { reconnect: () => void };
   onAction: (action: PanelAction) => void | Promise<ActionAnswer>;
   onChecked?: (ids: readonly string[]) => void;
   acting?: Acting | null;
@@ -98,6 +103,7 @@ export interface Units {
 
 export interface Built {
   model: StatusPanelModel;
+  holdPill?: boolean;
   units: Units;
 }
 
@@ -139,6 +145,7 @@ export type VaultPanelInput = Pick<
   | "both"
   | "viewsOf"
   | "newer"
+  | "notHere"
   | "heldDeletes"
   | "offered"
   | "isLive"
@@ -177,11 +184,13 @@ export type ActivePanelInput = Pick<
   | "hydratingDraftsCount"
   | "copyProgress"
   | "isPendingInboundRenameTarget"
+  | "isMovingRename"
   | "isRemoteDeleted"
   | "isRemoteDeletedEdited"
   | "stayOn"
   | "isDraftNewer"
   | "isPublished"
+  | "holdFallbackPill"
   | "liveDeleteState"
   | "stay"
   | "joinsByItself"
@@ -200,6 +209,7 @@ export type ActivePanelInput = Pick<
   | "reviewers"
   | "readOnly"
   | "accessLost"
+  | "githubLost"
   | "onAction"
   | "onChecked"
   | "acting"
@@ -352,7 +362,7 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
         const { check: _c, ...rest } = item;
         return { ...rest, state: "held", reason: missingDraftReasonOf(rawHold, isNewer), button: "resolve", bringIn: true };
       }
-      return item;
+      return item.state === "deleted" && !item.teammate && rowByPath.get(path)?.change.kind === "deleted" ? { ...item, deletedHere: true } : item;
     }
     if (item.state === "held") {
       const dec = classifyLocalHold(rawHold ?? item.reason ?? null);
@@ -577,7 +587,7 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
     });
   }
   const linkRenames = (drawn: readonly StatusItem[]): StatusItem[] => (flight ? withRenameLinks(drawn, flight.paths, flight.base, input.vaultPathOf) : [...drawn]);
-  const items: StatusItem[] = linkRenames(disambiguateDocTitles([...listed, ...docs, ...offlineNewer, ...groups]));
+  const items: StatusItem[] = markListedRows(linkRenames(disambiguateDocTitles([...listed, ...docs, ...offlineNewer, ...groups])), input.notHere ?? []);
   const docIndexById = new Map<string, number>();
   const joinCandidates: Array<{ index: number; raw: StatusDoc }> = [];
   for (let index = 0; index < items.length; index++) {
@@ -598,14 +608,7 @@ export function vaultPanelOf(input: VaultPanelInput): VaultPanelBase {
     }
   }
 
-  const copying = state.copying;
-  const newerItems = visibleNewer.map((path) => ({ id: path, name: noteName(path), ...folderOf(path) }));
-  const folds: StatusFold[] = [
-    copying ? { id: "not-here" as const, count: copying.total - copying.done, progress: { done: copying.done, total: copying.total } } : { id: "not-here" as const, count: state.missing },
-    { id: "newer" as const, count: visibleNewer.length, ...(newerItems.length > 0 ? { items: newerItems } : {}) },
-    { id: "deleted" as const, count: input.heldDeletes },
-    { id: "offered" as const, count: input.offered },
-  ].filter((fold) => fold.count > 0 || (fold.id === "not-here" && copying !== null));
+  const folds = vaultFoldsOf(state, { notHere: input.notHere ?? [], rows: items, newer: visibleNewer, heldDeletes: input.heldDeletes, offered: input.offered }, (path) => ({ id: path, name: noteName(path), ...folderOf(path) }));
 
   return {
     items,
@@ -716,11 +719,13 @@ export function panelModelFromVault(base: VaultPanelBase, input: ActivePanelInpu
 
   const accessLost = state.phase === "offline" && input.accessLost === true;
   const offline = state.phase === "offline" && !accessLost;
+  const githubLost = offline ? input.githubLost : undefined;
   const waitingForDrafts = state.phase === "loading" || state.phase === "signed-out" || (state.phase === "ready" && input.draftsKnown === false);
   const unreachable = state.phase === "ready" && input.groupsUnreachable === true;
   const built = active && !waitingForDrafts ? pinnedOf(input, active, activeHold, ownDoc, base.rowByPath, base.groupByPath, base.groupItemByPath, base.factsOf, units.rows, base.isPublishedChanged) : null;
   const repo = input.repo?.trim() ?? "";
-  const pinned = built && active?.leftOutFrom !== undefined ? leftOutPinned(built, active.leftOutFrom, repo) : built;
+  const pinned = built && active?.leftOutFrom !== undefined ? leftOutPinned(built.pinned, active.leftOutFrom, repo) : built && behindPinned(built.pinned, base.folds, input);
+  const holdPill = input.holdFallbackPill === true && built?.fallbackWord === true && pinned?.leftOut === undefined;
   const scope = !repo ? undefined : openPath !== null && pathKind(openPath) === "board" ? ({ kind: "board" } as const) : ({ kind: "repo", repo } as const);
   const doing = doingOf(state, input.acting, items, openPath);
   const publishQuota = statusPublishQuotaOf(input);
@@ -728,6 +733,7 @@ export function panelModelFromVault(base: VaultPanelBase, input: ActivePanelInpu
     ...(state.phase === "loading" || state.phase === "signed-out" || waitingForDrafts ? { loading: true } : {}),
     ...(offline ? { offline: true } : {}),
     ...(accessLost ? { accessLost: ACCESS_LOST_WORDS } : {}),
+    ...(githubLost ? { githubLost } : {}),
     ...((offline || accessLost) && items.length === 0 && !pinned ? { loadFailed: true } : {}),
     ...(state.busy ? { busy: true } : {}),
     ...(doing ? { doing } : {}),
@@ -744,6 +750,7 @@ export function panelModelFromVault(base: VaultPanelBase, input: ActivePanelInpu
     ...(pinned ? { pinned } : {}),
     items,
     ...(base.folds.length > 0 ? { folds: base.folds } : {}),
+    foldsAboveTeammates: true,
     checked: input.checked,
     ...(input.reviewers.length > 0 ? { reviewers: input.reviewers } : {}),
     ...(input.notice ? { notice: input.notice } : {}),
@@ -751,7 +758,7 @@ export function panelModelFromVault(base: VaultPanelBase, input: ActivePanelInpu
     ...(input.onChecked ? { onChecked: input.onChecked } : {}),
     onAction: input.onAction,
   };
-  return { model, units };
+  return { model, units, ...(holdPill ? { holdPill } : {}) };
 }
 
 export function panelModelOf(input: PanelInput): Built {
@@ -770,7 +777,7 @@ function pinnedOf(
   factsOf: (number: number, pr?: PrInfo | null, path?: string, learnedPr?: PrInfo | null) => ReviewFacts | null,
   rows: ReadonlyMap<string, ChangeRow>,
   isPublishedChanged: (path: string) => boolean,
-): StatusPinned {
+): { pinned: StatusPinned; fallbackWord: boolean } {
   const { path, status } = active;
   const { state } = input;
   const row = rows.get(path) ?? rowByPath.get(path);
@@ -799,7 +806,7 @@ function pinnedOf(
   const submitted = (entry !== null || groupPrNumber > 0) && facts !== null && !facts.isDraft;
   const liveCapable = active.liveCapable !== false;
   const here = liveCapable ? hereOf(status) : [];
-  const phase = liveCapable ? phaseOf(status) : "local";
+  const phase = liveCapable ? shownPhaseOf(status) : "local";
   const remoteDeleted = (status as { phase?: string } | null)?.phase === "deleted" || status?.why === "deleted" || input.isRemoteDeleted?.(path) === true;
   const remoteDeletedEdited = remoteDeleted && !input.readOnly && input.isRemoteDeletedEdited?.(path) === true;
   const liveDel = input.liveDeleteState?.(path) ?? null;
@@ -871,7 +878,8 @@ function pinnedOf(
     rawWarning === saverWaitingLine(null, "note") &&
     (paused || phase === "offline" || (phase === "live" && resolvedState === "draft") || input.isPendingInboundRenameTarget?.(path) === true);
   const suppressBehindWarning = resolvedState === "changed-in-both" && saver?.state === "waiting" && saver.reason === "behind";
-  const warning = suppressGenericWarning || suppressBehindWarning ? null : rawWarning;
+  const fallbackWord = !(remoteDeleted || closingDelete || choosing || state.choices.has(path) || paused || own?.state || groupedBehind || hold !== null || groupMemberState) && (resolvedState === "published" || resolvedState === "edited");
+  const warning = suppressGenericWarning || suppressBehindWarning || input.isMovingRename?.(path) === true ? null : rawWarning;
   const outdated = active.outdated === true;
   const nameLine = hold === STATUS_HELD_REASONS.needsNewName && !paused ? (input.holdLine?.(path) ?? null) : null;
   const reason = nameLine !== null
@@ -895,7 +903,8 @@ function pinnedOf(
     outdated || remoteDeleted || closingDelete || paused || state.choices.has(path)
       ? undefined
       : (own?.check ?? (!groupedBehind ? groupItem?.check : undefined));
-  const nothingToSend = outdated || remoteDeleted || closingDelete || (own?.teammate && !own.hasChanges) || (own === undefined && groupItem?.teammate && memberRow === null);
+  const emptyDraft = !outdated && !hasLocalChanges && !remoteDeleted && !closingDelete && !paused && !state.choices.has(path) && own?.reason === EMPTY_DRAFT_DETAIL;
+  const nothingToSend = outdated || remoteDeleted || closingDelete || emptyDraft || (own?.teammate && !own.hasChanges) || (own === undefined && groupItem?.teammate && memberRow === null);
   const joinsByItself = phase === "local" && !paused && input.stay === true && input.joinsByItself?.(path) === true;
   const pluginAction: PluginLiveAction | undefined =
     phase === "joining" || joinsByItself || hold === STATUS_HELD_REASONS.needsNewName
@@ -928,9 +937,9 @@ function pinnedOf(
         ? "choose"
         : heldButton
       : undefined;
-  return {
+  const pinned: StatusPinned = {
     id: path,
-    name: own && own.name.includes(".") ? own.name : noteName(path),
+    ...cardNameOf(path, own),
     state: resolvedState,
     ...(own?.when ? { when: own.when } : {}),
     ...(own?.changed === undefined ? {} : { changed: own.changed }),
@@ -938,6 +947,7 @@ function pinnedOf(
     ...(own?.asksYou || (!own && groupItem?.asksYou) ? { asksYou: true } : {}),
     ...(own?.unassignedReview || (!own && groupItem?.unassignedReview) ? { unassignedReview: true } : {}),
     here,
+    ...(liveCapable && phase === "live" && here.length > 0 ? { hereSaidAbove: true } : {}),
     ...(pinnedCheckValue ? { check: pinnedCheckValue } : {}),
     ...(publishedHeld || cleanPaused ? { lane: "none" as const } : own?.lane ? { lane: own.lane } : {}),
     ...(hasLocalChanges ? { hasChanges: true } : {}),
@@ -952,6 +962,7 @@ function pinnedOf(
     ...(own?.approved || (!own && groupItem?.approved) || isApprovedFacts(facts) ? { approved: true } : {}),
     ...(isTeammate ? { teammate: true } : {}),
     ...(nothingToSend ? { nothingToSend: true } : {}),
+    ...(emptyDraft && isMine && !isTeammate && !card ? { offerDiscard: true } : {}),
     ...(!remoteDeleted && !closingDelete && publishable ? { publishable: true } : {}),
     ...(!remoteDeleted && !closingDelete && canApprove ? { canApprove: true } : {}),
     ...(!remoteDeleted && !closingDelete && viewerRequestedChanges ? { viewerRequestedChanges: true } : {}),
@@ -984,4 +995,5 @@ function pinnedOf(
         }
       : {}),
   };
+  return { pinned, fallbackWord };
 }

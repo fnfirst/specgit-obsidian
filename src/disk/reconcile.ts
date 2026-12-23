@@ -1,7 +1,8 @@
 import { type Budget, withoutFinalBreaks } from "./diff";
 import { bodyOf, frontmatterRegion } from "./front-matter";
-import { mergeRegions, twoWayRegions } from "./merge";
+import { twoWayRegions } from "./merge";
 import { conflictsIn, type Region, theirsStanding } from "./regions";
+import { noteRegions } from "./structured-merge";
 
 export interface RoomMeeting {
   source: "room";
@@ -46,7 +47,7 @@ function againstGit(merged: string, { editor, room, base, baseIsGit, git }: Pick
   if (merged === room || base === null || !baseIsGit || editor === "") return text(merged);
   if (git === undefined) return { kind: "needs-git" };
   if (git === null || withoutFinalBreaks(git) === withoutFinalBreaks(base) || withoutFinalBreaks(git) === withoutFinalBreaks(room)) return text(merged);
-  const regions = mergeRegions(base, merged, git, budget);
+  const regions = noteRegions(base, merged, git, budget);
   return conflictsIn(regions) === 0 ? text(theirsStanding(regions)) : { kind: "review", regions, fromBase: true };
 }
 
@@ -55,7 +56,7 @@ function decide(meeting: Meeting, budget: Budget): Joined {
   if (editor === room || withoutFinalBreaks(editor) === withoutFinalBreaks(room)) return text(editor);
   if (meeting.source === "git") {
     if (base !== null) {
-      const regions = mergeRegions(base, editor, room, budget);
+      const regions = noteRegions(base, editor, room, budget);
       return conflictsIn(regions) > 0 ? { kind: "review", regions, fromBase: true } : text(theirsStanding(regions));
     }
     return { kind: "review", regions: twoWayRegions(editor, room, budget), fromBase: false };
@@ -63,7 +64,7 @@ function decide(meeting: Meeting, budget: Budget): Joined {
   if (roomIsUnwritten(room, editor)) return text(editor);
   if (editor === "" && !meeting.emptied) return text(room);
   if (base !== null) {
-    const regions = mergeRegions(base, editor, room, budget);
+    const regions = noteRegions(base, editor, room, budget);
     if (conflictsIn(regions) > 0 && editor !== "") return { kind: "review", regions, fromBase: true };
     return againstGit(theirsStanding(regions), meeting, budget);
   }

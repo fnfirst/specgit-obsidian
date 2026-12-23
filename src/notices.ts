@@ -1,4 +1,4 @@
-import { Notice } from "obsidian";
+import { Notice, requireApiVersion } from "obsidian";
 import { FIRST_RUN_PUBLISH_HINT } from "./shared/review-flow";
 
 export const ACTION_MS = 15_000;
@@ -35,13 +35,17 @@ function isMobile(): boolean {
   return activeDocument.body.classList.contains("is-mobile");
 }
 
+function isNativeNotice(notice: Notice): boolean {
+  return requireApiVersion("1.16.0") && notice.containerEl.classList.contains("mod-native");
+}
+
 function isLiveNotice(notice: Notice): boolean {
   return notice.containerEl.isConnected || notice.messageEl.isConnected;
 }
 
 function hideNotice(notice: Notice, immediate = isMobile()): void {
   notice.hide();
-  if (immediate) notice.containerEl.remove();
+  if (immediate && !isNativeNotice(notice)) notice.containerEl.remove();
 }
 
 function clearMobileSlot(notice?: Notice): void {
@@ -93,6 +97,7 @@ function closeNotice(key: string | undefined, notice: Notice): void {
 }
 
 function stack(notice: Notice, lasting: boolean): void {
+  if (!lasting && isNativeNotice(notice)) return;
   const box = notice.containerEl;
   box.classList.add("specgit-notice-lasting-host");
   if (!lasting) fading.add(box);

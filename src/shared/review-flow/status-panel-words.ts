@@ -24,7 +24,7 @@ export const STATUS_PILL_WORDS = {
   comments: COMMENT_ONLY_LABEL,
 } as const satisfies Record<StatusPillState, string>;
 
-export type StatusNoun = "document" | "note";
+export type StatusNoun = "document" | "note" | "Base" | "board";
 
 export const statusPlural = (noun: StatusNoun, count: number): string => (count === 1 ? noun : `${noun}s`);
 const counted = (count: number, noun: StatusNoun): string => `${count} ${statusPlural(noun, count)}`;
@@ -45,7 +45,11 @@ function statusRepoShort(repo: string): string | null {
   return short || null;
 }
 
-export const statusPinnedHeading = (noun: StatusNoun = "document"): string => (noun === "note" ? "This note" : "This document");
+export const statusPinnedHeading = (noun: StatusNoun = "document"): string => {
+  if (noun === "note") return "This note";
+  if (noun === "Base") return "This Base";
+  return noun === "board" ? "This board" : "This document";
+};
 
 export function statusActiveInRepo(repo: string, noun: StatusNoun = "document"): string | null {
   const short = statusRepoShort(repo);
@@ -154,6 +158,14 @@ export const STATUS_FOLD_STEP = {
   deleted: (count: number, noun: StatusNoun): string => `Move ${count} ${statusPlural(noun, count)} to trash`,
   offered: (count: number): string => `Add ${count} ${count === 1 ? "change" : "changes"}`,
 } as const;
+export const STATUS_BRING_BACK = {
+  title: (name: string): string => `Bring back ${name}?`,
+  body: (deletesForGood: boolean): string => `GitHub's version comes back. Changes you hadn't sent are ${deletesForGood ? "gone" : "in your trash"}.`,
+  done: (name: string): string => `${name} is back`,
+  failed: (name: string): string => `specgit couldn't bring back ${name}`,
+} as const;
+export const STATUS_FOLD_SEARCH = { label: "Search notes not in this vault", placeholder: "Search by name or folder", none: "No note has that name." } as const;
+export const statusNotBroughtIn = (count: number): string => (count === 1 ? "1 note wasn't brought in. Try again." : `${count} notes weren't brought in. Try again.`);
 export const statusFoldMenuLabel = (heading: string): string => `${heading}, options`;
 export const statusFoldProgress = (done: number, total: number): string => `Copying ${done} of ${total}…`;
 export const statusShowMore = (count: number): string => `Show ${count} more`;
@@ -257,7 +269,7 @@ export const STATUS_RESOLVE = {
 } as const;
 
 export const STATUS_REMOTE_DELETED_COPY = {
-  line: "Deleted on GitHub. Your edits stay here.",
+  line: "Deleted on GitHub. Choose Keep my copy to save your edits.",
   keepCopy: STATUS_RESOLVE.removedOnGitHub.keepCopy,
   moveToTrash: STATUS_RESOLVE.removedOnGitHub.moveToTrash,
 } as const;
@@ -285,6 +297,8 @@ export const STATUS_ROW_MENU = {
   discard: "Discard my changes…",
   "view-on-github": "View on GitHub",
   "bring-in": "Bring into this vault",
+  "bring-back": "Bring back",
+  "delete-everyone": "Delete for everyone…",
 } as const;
 export type StatusRowMenuItem = keyof typeof STATUS_ROW_MENU;
 
@@ -350,7 +364,7 @@ export const STATUS_SUBMIT_STEP = {
   submit: "Submit",
 } as const;
 export const statusOpenComments = (comments: number, documents: number, noun: StatusNoun): string | null =>
-  comments === 0 ? null : documents === 1 ? openCommentsWarning(comments, noun) : `${comments} open ${comments === 1 ? "comment" : "comments"} on these ${statusPlural(noun, 2)}.`;
+  comments === 0 ? null : documents === 1 ? openCommentsWarning(comments, noun === "Base" ? "base" : noun) : `${comments} open ${comments === 1 ? "comment" : "comments"} on these ${statusPlural(noun, 2)}.`;
 
 export const STATUS_PINNED = {
   showChanges: "Unpublished changes",
@@ -360,6 +374,7 @@ export const STATUS_PINNED = {
   catchUp: "Catch up",
   askChanges: "Ask for changes…",
   choose: "Choose what to keep…",
+  newerText: "GitHub has newer text.",
 } as const;
 export const STATUS_REVIEWER_MARK = { approved: "approved", changes: "asked for changes", asked: "asked" } as const;
 
@@ -371,6 +386,8 @@ export const STATUS_OFFLINE_READ_ONLY = "Offline. Read-only until connected.";
 export const STATUS_UNREACHABLE = "specgit can't reach GitHub right now and keeps trying.";
 export const ACCESS_LOST_WORDS = "You no longer have access to this repository on GitHub. Ask a repository admin to add you back.";
 export const ACCESS_LOST_CODE = "access_lost";
+export const STATUS_GITHUB_LOST = "specgit lost its access to GitHub. Your changes are kept.";
+export const STATUS_RECONNECT = "Reconnect";
 export const STATUS_SLOW = "Still waiting for GitHub. It's slower than usual.";
 export const STATUS_RATE_LIMITED = "GitHub asked specgit to slow down. Status will refresh in a moment.";
 export const statusRateLimited = (retryAfterMs?: number | null, cause: PauseCause = "github"): string => {

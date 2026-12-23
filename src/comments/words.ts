@@ -25,7 +25,7 @@ export const NO_NOTE_OPEN = "Open a note to see its comments.";
 
 export function commentEmptyWords(mobile: boolean): string {
   return mobile
-    ? "Select text in the note, then press Comment."
+    ? "Select text in the note, then press Comment or Suggest."
     : "Select text in the note, then press Comment, or right-click it and choose Comment with specgit.";
 }
 

@@ -2,6 +2,7 @@ import { type Range, StateEffect, type Text } from "@codemirror/state";
 import { Decoration, type DecorationSet, type EditorView, type ViewUpdate, WidgetType } from "@codemirror/view";
 import type { Awareness } from "y-protocols/awareness";
 import * as Y from "yjs";
+import { isDomNode } from "../brand/dom";
 import { isAgentState } from "../presence";
 import { AGENT_ROOT, CURSOR_FIELD, readAgentRecord, TREE_ROOT } from "../protocol";
 import { fillChip, forgetCaretName, pictureFailed, roomPerson, showCaretName, watchCaretChips } from "../shared/review-flow";
@@ -139,7 +140,7 @@ export class CaretLayer {
     };
     const onFocusOut = (event: FocusEvent): void => {
       const next = event.relatedTarget as Node | null;
-      if (next?.instanceOf(Node) && view.contentDOM.contains(next)) return;
+      if (isDomNode(next) && view.contentDOM.contains(next)) return;
       this.publish();
     };
     view.contentDOM.addEventListener("focusin", onFocusIn);

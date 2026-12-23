@@ -11,7 +11,7 @@ export function placeTip(tip: HTMLElement | null, anchor: HTMLElement | null): v
 const PRESS_MS = 450;
 const TOUCH_STAY_MS = 3200;
 
-export function useTipOpen(): [boolean, (open: boolean) => void] {
+export function useTipOpen(anchor?: { current: HTMLElement | null }): [boolean, (open: boolean) => void] {
   const [open, setOpen] = useState(false);
   useEffect(() => {
     if (!open) return;
@@ -19,7 +19,8 @@ export function useTipOpen(): [boolean, (open: boolean) => void] {
       if (event.key === "Escape") setOpen(false);
     };
     const hide = (): void => setOpen(false);
-    const [doc, win] = [activeDocument, activeWindow];
+    const doc = anchor?.current?.ownerDocument ?? activeDocument;
+    const win = doc.defaultView ?? activeWindow;
     doc.addEventListener("keydown", close);
     win.addEventListener("scroll", hide, true);
     win.addEventListener("resize", hide);
@@ -28,7 +29,7 @@ export function useTipOpen(): [boolean, (open: boolean) => void] {
       win.removeEventListener("scroll", hide, true);
       win.removeEventListener("resize", hide);
     };
-  }, [open]);
+  }, [open, anchor]);
   return [open, setOpen];
 }
 

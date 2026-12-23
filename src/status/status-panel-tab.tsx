@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { onUntitledQuietEnd, untitledCreateRemainingMs } from "../changes/local-new";
+import { saysReconnecting } from "../panel/model";
 import type { NoteHintState } from "../panel/note-hint";
 import { NEVER, useWatch } from "../panel/use-watch";
 import { StatusPanel, type StatusPanelModel } from "../shared/status-panel";
@@ -9,7 +10,7 @@ import type { StatusController, StatusView } from "./controller";
 
 export function StatusPanelTab({ controller, view, actions }: { controller: StatusController; view: StatusView | null; actions: ChangesActions }) {
   const [, tick] = useState(0);
-  const lastBuilt = useRef<{ controller: StatusController; model: StatusPanelModel } | null>(null);
+  const lastBuilt = useRef<{ controller: StatusController; model: StatusPanelModel; holdPill: boolean } | null>(null);
   const scheduleRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     let alive = true;
@@ -71,13 +72,17 @@ export function StatusPanelTab({ controller, view, actions }: { controller: Stat
   const hint = view?.actions.noteHint;
   const hintState = useWatch(hint?.subscribe ?? NEVER, () => (hint && view ? hint.view(view.state) : null));
   const hinted = useRef<{ from: StatusPanelModel; state: NoteHintState; close: () => void; model: StatusPanelModel } | null>(null);
-  if (phase === "not-installed") return <NotInstalled actions={actions} />;
+  const unseen = controller.notSeen();
+  if (phase === "not-installed" || unseen) return <NotInstalled actions={actions} unseen={unseen} />;
   let model: StatusPanelModel;
+  let holdPill: boolean;
   if (deferBuild) {
-    model = lastBuilt.current!.model;
+    ({ model, holdPill } = lastBuilt.current!);
   } else {
-    model = controller.build(view).model;
-    lastBuilt.current = { controller, model };
+    const built = controller.build(view);
+    model = built.model;
+    holdPill = built.holdPill === true;
+    lastBuilt.current = { controller, model, holdPill };
   }
   const quiet = phase === "rate-limited" || (view?.state.note != null && view.state.cameIn !== null);
   const pinned = model.pinned ?? null;
@@ -91,10 +96,11 @@ export function StatusPanelTab({ controller, view, actions }: { controller: Stat
       hinted.current = { from, state: hintState, close: hint.close, model };
     }
   }
+  if (view && saysReconnecting(view.state)) model = { ...model, offlineSaidAbove: true };
   const plugin = pinned?.plugin ?? null;
   const seen: LiveSeen | null = pinned !== null && plugin !== null ? { id: pinned.id, joining: plugin.joining === true, live: plugin.connected && plugin.joining !== true && model.readOnly !== true } : null;
   return (
-    <div class="sp-theme-obsidian specgit-status-panel" data-testid="status-panel">
+    <div class="sp-theme-obsidian specgit-status-panel" data-testid="status-panel" data-pill={holdPill ? "held" : undefined}>
       <StatusPanel model={model} host={controller.host} />
       <LiveSaid seen={seen} />
     </div>

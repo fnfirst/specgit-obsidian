@@ -1,13 +1,16 @@
+import { noteLive } from "./follow-rename";
 import { Decoration, type DecorationSet, type EditorView } from "@codemirror/view";
 import { editorInfoField } from "obsidian";
 import { CaretLayer, type PeerCaret, redrawCarets } from "../cursors/carets";
 import { onLines } from "../cursors/reading";
 import { type DocumentRef, noteName } from "../mapping";
+import { wordFor } from "../status";
 import type { Room } from "../room/room";
 import type { RoomSteps } from "../token-source";
 import type { Binding } from "./binding";
 import { type Join, tooLargeDoc } from "./join";
-import { type BackgroundParkController, type BoundSession, buildNoteStatus, keepConnecting, LocalHoldTimer, notifyGiveUp, type PhaseFocusController, syncPausedOffline } from "./note-editor-helpers";
+import { syncLink } from "./link-lost";
+import { type BackgroundParkController, type BoundSession, buildNoteStatus, keepConnecting, LocalHoldTimer, notifyGiveUp, type PhaseFocusController, serverSaidNo, syncPausedOffline } from "./note-editor-helpers";
 import type { NoteEditor } from "./note-editor";
 import { JOIN_PATIENCE_MS, SAID } from "./note-words";
 import { type Phase, setDeleted, setReader } from "./phase";
@@ -50,6 +53,7 @@ export abstract class NoteEditorBase {
   protected baseOpened = false;
   protected readonly localHold = new LocalHoldTimer();
   protected localFallback = false;
+  protected toldComingBack = false;
   protected reconnectingFromFallback = false;
   protected pausedFromLive = false;
   protected patienceTimedOut = false;
@@ -176,6 +180,8 @@ export abstract class NoteEditorBase {
     if (current && current === this.file) this.filePath = current.path;
   }
 
+  protected get comingBack(): boolean { return this.phase === "local" && this.localFallback && this.localHold.active && !serverSaidNo(this.room); }
+
   protected get left(): boolean { return this.phase === "blocked" || this.phase === "locked"; }
 
   protected leads(): boolean {
@@ -185,11 +191,12 @@ export abstract class NoteEditorBase {
 
   protected setAll(phase: Phase): void { for (const editor of this.registry.editorsOf(this.path)) editor.moveTo(phase); }
 
-  protected isPausedOffline(): boolean { return this.phase === "local" && !this.background.parked && this.ref !== null && this.services.stayOn?.() === true && this.services.connections.isDisconnected(this.ref); }
+  protected isPausedOffline(): boolean { return this.phase === "local" && !this.background.parked && this.ref !== null && this.services.stayOn?.() === true && this.services.connections.isDisconnected(this.ref) && !this.services.connections.isAsked(this.ref); }
 
   protected moveTo(phase: Phase, joiningEditable = false): void {
     const editable = phase === "joining" && joiningEditable;
     if (phase !== "joining") this.clearPatience();
+    if (phase === "live" && this.file && this.ref) noteLive(this.file, this.ref);
     this.phaseFocus.transition({
       prevPhase: this.phase,
       prevEditable: this.joiningEditable,
@@ -208,7 +215,14 @@ export abstract class NoteEditorBase {
     const conflictChoice = this.services.hasConflictChoice?.(this.path) === true;
     this.lastReportedPaused = paused; this.lastReportedConflictChoice = conflictChoice;
     syncPausedOffline(this.view, paused, () => this.destroyed);
-    this.services.report(this.path, buildNoteStatus({ phase: this.phase, room: this.localFallback ? null : this.room, paused, choosing: this.choosing !== "none", choosingBehind: this.choosing === "github", documentDeleted: this.documentDeleted, behind: this.behind, suppressBehind: conflictChoice, patienceTimedOut: this.patienceTimedOut, blockedForSize: this.phase === "blocked" && tooLargeDoc(this.view.state.doc), capParked: this.background.parked && this.phase === "offline", stayOn: this.services.stayOn?.() === true }));
+    const status = buildNoteStatus({ phase: this.phase, room: this.localFallback ? null : this.room, returning: this.registry.editorsOf(this.path).find((editor) => editor.comingBack)?.room ?? null, paused, choosing: this.choosing !== "none" || (this.phase === "local" && this.ref !== null && this.services.connections.isAsked(this.ref)), choosingBehind: this.choosing === "github", documentDeleted: this.documentDeleted, behind: this.behind, suppressBehind: conflictChoice, patienceTimedOut: this.patienceTimedOut, blockedForSize: this.phase === "blocked" && tooLargeDoc(this.view.state.doc), capParked: this.background.parked && this.phase === "offline", shut: this.phase === "joining" && !this.joiningEditable, stayOn: this.services.stayOn?.() === true });
+    const word = wordFor(status);
+    syncLink(this.view, word === "Reconnecting…" ? "lost" : status.following === true && word === "Connecting…" ? "following" : null, () => this.destroyed);
+    this.services.report(this.path, status);
+    if (this.toldComingBack === this.comingBack) return;
+    this.toldComingBack = this.comingBack;
+    const panes: readonly NoteEditorBase[] = this.registry.editorsOf(this.path);
+    for (const pane of panes) if (pane !== this && pane.phase === "local") pane.report();
   }
 
   constructor(

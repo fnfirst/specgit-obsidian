@@ -8,6 +8,7 @@ import { type Draft, draftKey } from "./draft-state";
 import { changeKey, hasOwnOrAgreedRow, isEdit } from "./outbound";
 import type { StayData, StayState } from "./state";
 import { STATUS_HELD_REASONS } from "../shared/review-flow";
+import { RENAMING_WORDS } from "../changes/words";
 import { DRAFT_SAID, STAY_HELD } from "./words";
 
 export type HoldReason = NonNullable<StayData["heldWhy"]>[string];
@@ -30,6 +31,8 @@ export interface HoldPorts {
   now(): number;
   documentFor(path: string): DocumentRef | null;
   disconnected(doc: DocumentRef): boolean;
+  isMoving?(path: string): boolean;
+  movedTo?(path: string): boolean;
   nameHeld?(path: string): boolean;
   holdsChanged?(): void;
   hashAlgorithm?(): HashAlgorithm;
@@ -54,6 +57,7 @@ const LAUNCH_HOLD_REASONS: ReadonlySet<string> = new Set(["closed", "baseline", 
 
 export class StayHolds {
   private static readonly EMPTY_SET: ReadonlySet<string> = new Set();
+  private readonly quietRemovals = new Map<string, number>();
   private batching = 0;
   private dirty = false;
   private readonly rowIndexes = new WeakMap<Looked["rows"], { length: number; newOrRenamed: Map<string, ChangeRow>; edited: Set<string> }>();
@@ -373,6 +377,23 @@ export class StayHolds {
     this.setFlurryUntil(path, null);
     this.noteChanged();
     return !already;
+  }
+
+  private quietWords(path: string): string {
+    return this.ports.isMoving?.(path) === true || this.ports.movedTo?.(path) === true ? RENAMING_WORDS : STAY_HELD.github;
+  }
+
+  quietSince(path: string): number | undefined {
+    return this.quietRemovals.get(path);
+  }
+
+  holdRemovedQuietly(looked: Looked, path: string, now: number): void {
+    if (!this.quietRemovals.has(path)) this.quietRemovals.set(path, now);
+    this.holdRemovedOnBranch(looked, path);
+  }
+
+  endQuiet(path: string): boolean {
+    return this.quietRemovals.delete(path);
   }
 
   holdReopenedDeleted(path: string): boolean {
@@ -777,6 +798,7 @@ export class StayHolds {
 
   clearEditHold(path: string): void {
     const { data } = this.state;
+    this.quietRemovals.delete(path);
     if (data.editsHeld?.[path] === undefined) return;
     delete data.editsHeld[path];
     if (data.heldWhy && !data.held.some((key) => heldKeyForPath(key, path))) delete data.heldWhy[path];
@@ -867,7 +889,9 @@ export class StayHolds {
       !syncedOwn && held !== undefined && reason !== undefined && entry?.sha === held
         ? reason === "closedElsewhere" && draft !== undefined && !this.isStaleClosedDraft(looked, path, draft)
           ? STAY_HELD.closedElsewhereNew
-          : STAY_HELD[reason]
+          : reason === "removedOnBranch" && this.quietRemovals.has(path)
+            ? this.quietWords(path)
+            : STAY_HELD[reason]
         : null;
     const row = own === null ? nrRow : undefined;
     const onGithub = row !== undefined && (hasOwnOrAgreedRow(row, looked, this.ports.login()) || (row.review?.pr?.number ?? 0) > 0);

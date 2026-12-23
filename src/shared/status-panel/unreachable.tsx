@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { STATUS_OFFLINE, STATUS_OFFLINE_READ_ONLY, STATUS_RETRY, STATUS_UNREACHABLE } from "../review-flow";
+import { STATUS_GITHUB_LOST, STATUS_OFFLINE, STATUS_OFFLINE_READ_ONLY, STATUS_RECONNECT, STATUS_RETRY, STATUS_UNREACHABLE } from "../review-flow";
 import { SLOW_LOOK_MS, type Band, type Retry } from "./bands";
+import { useSay } from "./say";
 import { ActionBtn, cx } from "./shared";
 import type { StatusPanelModel } from "./types";
 
@@ -31,22 +32,35 @@ export function useUnreachable(model: StatusPanelModel): { model: StatusPanelMod
   return { model: { ...rest, offline: true, ...(model.items.length === 0 ? { loadFailed: true } : {}) }, slow: false };
 }
 
+function OfflineBand({ model, retry, last }: { model: StatusPanelModel; retry: Retry; last: boolean }) {
+  const say = useSay();
+  return model.githubLost ? (
+    <div className={cx("sp-band sp-offline sp-unreachable", last && "sp-band-last")} role="status" data-testid="sp-github-lost">
+      <span className="sp-unreachable-text">{say(STATUS_GITHUB_LOST)}</span>
+      <ActionBtn className="sp-link" off={false} onPress={() => model.githubLost?.reconnect()}>
+        {say(STATUS_RECONNECT)}
+      </ActionBtn>
+    </div>
+  ) : model.unreachable && !model.accessLost ? (
+    <div className={cx("sp-band sp-offline sp-unreachable", last && "sp-band-last")} role="status" data-testid="sp-unreachable">
+      <span className="sp-unreachable-text">{say(STATUS_UNREACHABLE)}</span>
+      {model.loadFailed ? null : (
+        <ActionBtn className="sp-link" off={retry.off} onPress={() => retry.press()}>
+          {say(STATUS_RETRY)}
+        </ActionBtn>
+      )}
+    </div>
+  ) : (
+    <div className={cx("sp-band sp-offline", last && "sp-band-last")} role="status" data-testid={model.accessLost ? "sp-access-lost" : undefined}>
+      {say(model.accessLost ?? (model.offlineReadOnly ? STATUS_OFFLINE_READ_ONLY : STATUS_OFFLINE))}
+    </div>
+  );
+}
+
+const onlyOffline = (model: StatusPanelModel): boolean => !(model.offlineReadOnly || model.accessLost || model.githubLost || model.unreachable);
+
 export const offlineBand = (model: StatusPanelModel, retry: Retry): Band<"offline"> => ({
   key: "offline",
-  shown: !!(model.offline || model.accessLost || model.unreachable),
-  draw: (last) =>
-    model.unreachable && !model.accessLost ? (
-      <div className={cx("sp-band sp-offline sp-unreachable", last && "sp-band-last")} role="status" data-testid="sp-unreachable">
-        <span className="sp-unreachable-text">{STATUS_UNREACHABLE}</span>
-        {model.loadFailed ? null : (
-          <ActionBtn className="sp-link" off={retry.off} onPress={() => retry.press()}>
-            {STATUS_RETRY}
-          </ActionBtn>
-        )}
-      </div>
-    ) : (
-      <div className={cx("sp-band sp-offline", last && "sp-band-last")} role="status" data-testid={model.accessLost ? "sp-access-lost" : undefined}>
-        {model.accessLost ?? (model.offlineReadOnly ? STATUS_OFFLINE_READ_ONLY : STATUS_OFFLINE)}
-      </div>
-    ),
+  shown: !!(model.offline || model.accessLost || model.unreachable) && !(model.offlineSaidAbove && onlyOffline(model)),
+  draw: (last) => <OfflineBand model={model} retry={retry} last={last} />,
 });

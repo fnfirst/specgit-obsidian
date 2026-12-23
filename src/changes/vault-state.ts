@@ -109,6 +109,32 @@ export interface VaultFile {
   added?: boolean;
 }
 
+export function canBringIn(file: VaultFile | undefined): file is VaultFile & { sha: string } {
+  const compared = file && comparedOf(file.state);
+  return compared?.kind === "github" && compared.change === "updated" && file?.sha !== null;
+}
+
+export function broughtIn(file: VaultFile): VaultFile {
+  if (file.state.kind === "leftOut" || file.repoSha === null) return file;
+  const same: Compared = { kind: "same" };
+  return { ...file, sha: file.repoSha, base: file.repoSha, state: file.state.kind === "live" || file.state.kind === "theirs" ? { ...file.state, file: same } : same };
+}
+
+export interface Landed {
+  over: string | null;
+  sha: string | null;
+}
+
+export function withLanded(states: VaultStates, landed: ReadonlyMap<string, Landed>): VaultStates {
+  if (landed.size === 0) return states;
+  const files = new Map(states.files);
+  for (const [path, { over, sha }] of landed) {
+    const file = files.get(path);
+    if (file && file.sha === over && file.repoSha === sha) files.set(path, broughtIn(file));
+  }
+  return { ...states, files };
+}
+
 export function rebasedOnto(file: VaultFile, sha: string): VaultFile {
   const under = comparedOf(file.state);
   const onBothSides = under?.kind === "both" && under.here === "edited" && under.github === "edited";

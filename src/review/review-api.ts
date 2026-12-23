@@ -53,8 +53,8 @@ function parseChecks(raw: unknown): { failed: string[]; running: boolean } | nul
   return { failed: failed.filter((name): name is string => typeof name === "string"), running: running === true };
 }
 
-function parseDetail(one: PrInfo & { reviewers?: unknown; behind?: unknown; behindFiles?: unknown }): PrDetail {
-  const { reviewers, behind, behindFiles, reviewPolicy, ...rest } = one;
+function parseDetail(one: PrInfo & { reviewers?: unknown; behind?: unknown; behindFiles?: unknown; emptyDiff?: unknown; openThreads?: unknown }): PrDetail {
+  const { reviewers, behind, behindFiles, reviewPolicy, emptyDiff, openThreads, ...rest } = one;
   const people: DetailReviewer[] = Array.isArray(reviewers)
     ? reviewers.flatMap((person: unknown) => {
         const { login, avatarUrl, state, body } = (person ?? {}) as { login?: unknown; avatarUrl?: unknown; state?: unknown; body?: unknown };
@@ -68,7 +68,17 @@ function parseDetail(one: PrInfo & { reviewers?: unknown; behind?: unknown; behi
   const checks = parseChecks(policy?.checks);
   const kept = typeof policy === "object" && policy !== null && typeof policy.approvals === "number" ? { reviewPolicy: { reviewDecision: typeof policy.reviewDecision === "string" && DECISIONS.includes(policy.reviewDecision) ? policy.reviewDecision : null, approvals: policy.approvals, requiredApprovals: typeof policy.requiredApprovals === "number" ? policy.requiredApprovals : null, requiresCodeOwnerReview: policy.requiresCodeOwnerReview === true, ...(checks ? { checks } : {}) } } : {};
   const parsedBehindFiles = strings(behindFiles) ? behindFiles : undefined;
-  return { ...rest, ...kept, reviewers: people, behind: behind === true, ...(parsedBehindFiles !== undefined ? { behindFiles: parsedBehindFiles } : {}) };
+  const parsedEmptyDiff = typeof emptyDiff === "boolean" ? emptyDiff : undefined;
+  const parsedOpenThreads = typeof openThreads === "number" && Number.isInteger(openThreads) && openThreads >= 0 ? openThreads : undefined;
+  return {
+    ...rest,
+    ...kept,
+    reviewers: people,
+    behind: behind === true,
+    ...(parsedBehindFiles !== undefined ? { behindFiles: parsedBehindFiles } : {}),
+    ...(parsedEmptyDiff !== undefined ? { emptyDiff: parsedEmptyDiff } : {}),
+    ...(parsedOpenThreads !== undefined ? { openThreads: parsedOpenThreads } : {}),
+  };
 }
 
 function parseSaverStatus(raw: unknown): SaverStatus | undefined {
@@ -110,7 +120,12 @@ function parsePublishQuota(raw: unknown): PublishQuota | undefined {
   };
 }
 
-export const factsOf = (detail: PrDetail): ReviewFacts => factsFromDetail({ ...detail, behindFiles: detail.behindFiles ?? null, emptyDiff: false });
+export const factsOf = (detail: PrDetail): ReviewFacts =>
+  factsFromDetail({
+    ...detail,
+    behindFiles: detail.behindFiles ?? null,
+    emptyDiff: detail.emptyDiff === true && detail.openThreads !== undefined,
+  });
 
 export const reviewIsOpen = (status: ReviewStatus): boolean => {
   if (status.ended === "discarded" || status.ended === "merged" || status.prClosed === true) return false;
@@ -121,7 +136,7 @@ export const reviewIsOpen = (status: ReviewStatus): boolean => {
 export type GroupsRead = (
   | { kind: "groups"; overviews: Record<string, GroupOverview>; base: string; locked: boolean }
   | { kind: "off" }
-  | { kind: "unknown" }
+  | { kind: "unknown"; notFound?: true }
   | { kind: "rate_limited"; retryAfterMs?: number; by?: PauseCause }
 ) & {
   paths?: InFlightMap;
@@ -155,7 +170,7 @@ const isOverview = (value: unknown): value is GroupOverview => {
 export const isLostAnswerResult = (result: StepResult): boolean => !result.ok && result.status === 0 && result.code === "network";
 
 export const MAIN_MOVED = "main_moved";
-export const ROOM_BEHIND = "room_behind";
+export { ROOM_BEHIND } from "./codes";
 export const deletedAtOf = (result: StepResult): number | null => {
   if (result.ok || result.status !== 410 || result.code !== DOCUMENT_DELETED_CODE) return null;
   const at = result.body?.deletedAt ?? (typeof result.body?.error === "object" && result.body.error !== null ? (result.body.error as { deletedAt?: unknown }).deletedAt : undefined);
@@ -449,6 +464,7 @@ export class ReviewApi {
         }
         return cached.snapshot;
       }
+      if (answer.status === 404 && answer.code === "not_found") return { kind: "unknown", notFound: true };
       if (answer.status !== 200 || !answer.body) return { kind: "unknown" };
       const groups = answer.body.groups;
       const found = answer.body.paths;
@@ -672,6 +688,10 @@ export class ReviewApi {
 
   catchUp(doc: DocumentRef, expectMain: string | null, branch?: string): Promise<StepResult> {
     return this.mutate(doc.repo, () => this.send("/api/docs/catch-up", doc, { expectMain, ...(branch === undefined ? {} : { branch }) }));
+  }
+
+  keepRemoved(doc: DocumentRef): Promise<StepResult> {
+    return this.mutate(doc.repo, () => this.send("/api/docs/catch-up", doc, { removed: "keep" }));
   }
 
   mergePreview(doc: DocumentRef, ours: string, theirs: string, holds?: string, signal?: AbortSignal): Promise<StepResult> {

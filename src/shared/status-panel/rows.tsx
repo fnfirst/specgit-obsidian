@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useId, useRef, useState } from "react";
 import {
   GROUP_BUSY_WORDS,
   GROUP_CARD,
@@ -34,16 +34,19 @@ import {
   type OperationKind,
 } from "../review-flow";
 import { controlFor, entityBlocked, entityLabelOf } from "./command-state";
+import { BringInButton } from "./folds";
 import { ChevronIcon } from "./icons";
 import { inNote } from "./doing";
+import { useSay } from "./say";
 import { ActionBtn, authorOf, boxesWait, Check, cx, Edge, Faces, LiveWho, MoreButton, noteDoing, Pill, pillTip, savingNow, StepPill, stepMenu, type Ctx, type PillStep } from "./shared";
 import { DRAW_LIMIT, loginsOf, pillRepeatsChip, type Entry, type Layout, type Selection } from "./logic";
 import type { CheckKind, GroupAction, Lane, PanelAction, StatusDoc, StatusGroup, StatusGroupMember, StatusItem, StatusPanelModel, StatusRowButton } from "./types";
 
-const ROW_MENU_ORDER: readonly StatusRowMenuItem[] = ["open", "show-changes", "see-github", "see-difference", "submit-only", "publish-only", "add-reviewer", "move-back", "discard", "stop-review", "view-on-github", "bring-in"];
+const ROW_MENU_ORDER: readonly StatusRowMenuItem[] = ["open", "bring-back", "show-changes", "see-github", "see-difference", "submit-only", "publish-only", "delete-everyone", "add-reviewer", "move-back", "discard", "stop-review", "view-on-github", "bring-in"];
 const VIEW_ONLY_MENU: readonly StatusRowMenuItem[] = ["open", "show-changes", "see-github", "see-difference", "view-on-github"];
 
 function menuFor(doc: StatusDoc): readonly StatusRowMenuItem[] {
+  if (doc.deletedHere) return ["bring-back", ...(doc.check ? (["delete-everyone"] as const) : [])];
   const withReview: readonly StatusRowMenuItem[] = doc.hasReview ? [...(doc.noStopReview ? [] : (["stop-review"] as const)), "view-on-github"] : [];
   if (doc.teammate) return ["open", ...(doc.bringIn ? (["bring-in"] as const) : []), ...(doc.hasReview ? (["view-on-github"] as const) : [])];
   if (doc.asksYou) return ["open", "show-changes", "view-on-github"];
@@ -59,7 +62,9 @@ function ownMenu(doc: StatusDoc, withReview: readonly StatusRowMenuItem[]): read
     case "changes-requested":
       return ["open", "show-changes", "add-reviewer", "move-back", "discard", "stop-review", "view-on-github"];
     case "out-of-date":
-      return doc.draft ? ["open", "show-changes", "discard", ...withReview] : ["open", "show-changes", "add-reviewer", "move-back", "discard", "stop-review", "view-on-github"];
+      return doc.draft
+        ? ["open", "show-changes", ...(doc.check === "submit" ? (["submit-only"] as const) : []), "discard", ...withReview]
+        : ["open", "show-changes", "add-reviewer", "move-back", "discard", "stop-review", "view-on-github"];
     case "ready":
       return ["open", "show-changes", "publish-only", "add-reviewer", "move-back", "discard", "stop-review", "view-on-github"];
     case "draft":
@@ -115,9 +120,9 @@ export const menuIsWorthDrawing = (items: readonly StatusRowMenuItem[]): boolean
 const isActiveReviewState = (state?: StatusPillState): boolean => state === "in-review" || state === "changes-requested";
 
 export const rowMenuLabel = (item: StatusRowMenuItem, draftEnd: StatusDraftEnd = STATUS_DRAFT_END.web, state?: StatusPillState): string =>
-  item === "stop-review" ? (isActiveReviewState(state) && draftEnd.review ? draftEnd.review : draftEnd.one) : STATUS_ROW_MENU[item];
+  item === "stop-review" ? (isActiveReviewState(state) && draftEnd.review ? draftEnd.review : draftEnd.one) : STATUS_ROW_MENU[item === "publish-only" && state === "deleted" ? "delete-everyone" : item];
 
-export function groupMenuItems(group: Pick<StatusGroup, "state" | "hasReview" | "draft">, ctx: Pick<Ctx, "readOnly">): StatusGroupMenuItem[] {
+export function groupMenuItems(group: Pick<StatusGroup, "state" | "hasReview" | "draft" | "check">, ctx: Pick<Ctx, "readOnly">): StatusGroupMenuItem[] {
   if (ctx.readOnly) return group.hasReview ? ["view-on-github"] : [];
   const withReview: StatusGroupMenuItem[] = group.hasReview ? ["stop-review", "view-on-github"] : [];
   const wanted: StatusGroupMenuItem[] = ["rename"];
@@ -131,6 +136,7 @@ export function groupMenuItems(group: Pick<StatusGroup, "state" | "hasReview" | 
       break;
     case "in-review":
     case "changes-requested":
+      if (group.check === "publish") wanted.push("publish-only");
       wanted.push("add-reviewer", "move-back", "stop-review", "view-on-github");
       break;
     case "out-of-date":
@@ -243,9 +249,10 @@ export function RowButton({ button, id, ctx, group, ending, settle, checking }: 
   const tip = button === "join" ? { picture: "join" as const, name: label, line: STATUS_TIPS.join } : null;
   const key = `${id}:button:${button}`;
   const of: StepOf = { button, id, ctx, ...(group ? { group } : {}), ...(ending ? { ending } : {}), ...(settle ? { settle } : {}), ...(checking ? { checking } : {}) };
+  const say = useSay();
   return (
     <ActionBtn className="sp-btn sp-row-button" off={stepOff(of)} {...(tip ? ctx.tips.bind(key, tip) : {})} onPress={() => (stepOff(of, true) ? undefined : ctx.act(stepAction(of)))}>
-      {label}
+      {say(label)}
     </ActionBtn>
   );
 }
@@ -253,11 +260,11 @@ export function RowButton({ button, id, ctx, group, ending, settle, checking }: 
 const flashClass = (flashing: boolean, flashHeld: boolean): string | false => flashing && (flashHeld ? "sp-flash sp-flash-hold" : "sp-flash");
 
 function Name({ doc, ctx, opening }: { doc: StatusDoc; ctx: Ctx; opening: boolean }) {
-  const was = doc.renamedFrom ? ctx.tips.bind(`${doc.id}:name`, { picture: "changes", name: doc.name, line: STATUS_TIPS.wasNamed(doc.renamedFrom) }) : {};
+  const was = doc.renamedFrom ? ctx.tips.bind(`${doc.id}:name`, { picture: "changes", name: doc.name, ownName: true, line: STATUS_TIPS.wasNamed(doc.renamedFrom) }) : {};
   const button = (
-    <button type="button" className="sp-name sp-name-link" aria-busy={opening ? true : undefined} title={doc.renamedFrom ? undefined : doc.folder ? `${doc.folder}/${doc.name}` : doc.name} {...was} onClick={() => ctx.act({ type: "row", id: doc.id, action: "open" })}>
+    <ActionBtn className="sp-name sp-name-link" aria-busy={opening ? true : undefined} title={doc.renamedFrom ? undefined : doc.folder ? `${doc.folder}/${doc.name}` : doc.name} {...was} onPress={() => ctx.act({ type: "row", id: doc.id, action: doc.deletedHere && !ctx.readOnly ? "bring-back" : "open" })}>
       {doc.name}
-    </button>
+    </ActionBtn>
   );
   if (!doc.folder) return button;
   return (
@@ -305,6 +312,7 @@ interface RowProps {
 
 export const Row = memo(function Row({ entry, ctx, lane, isChecked, otherKind, dimCount, flashing, menuOpen = false }: RowProps) {
   const doc = entry.item as StatusDoc;
+  const say = useSay();
   const menu = rowMenuItems(doc, ctx);
   const doing = noteDoing(ctx, doc.id);
   const rowBlocked = entityBlocked(ctx.operations, [doc.id], false, false);
@@ -319,6 +327,8 @@ export const Row = memo(function Row({ entry, ctx, lane, isChecked, otherKind, d
   const button = fix && !step ? <RowButton button={fix} id={doc.id} ctx={ctx} /> : null;
   const pill = doc.state && (!dropPill || doing !== undefined) ? <Pill state={doc.state} tipPeople={doc.tipPeople} reason={doc.reason} asksYou={doc.asksYou} autoPublish={doc.autoPublish} approved={doc.approved} teammate={doc.teammate} author={authorOf(doc.people)} unassignedReview={doc.unassignedReview} id={doc.id} ctx={ctx} doing={doing} {...(step ? { step } : {})} /> : null;
   const opening = ctx.openingId === doc.id;
+  const nameId = useId();
+  const bring = doc.bringListed && !ctx.readOnly ? <BringInButton id={doc.id} ctx={ctx} nameId={nameId} name={doc.name} words={undefined} busy={doing !== undefined} onPress={() => ctx.act({ type: "fold-item", fold: "not-here", id: doc.id, action: "bring-in" })} /> : null;
   const classes = cx("sp-row", entry.open && "sp-row-open", entry.needs && "sp-row-needs", opening && "sp-row-opening", flashClass(flashing, ctx.flashHeld));
   const conflict = doc.state === "changed-in-both";
   const hasNote = (!step || doc.button === "rename") && Boolean(doc.reason);
@@ -326,7 +336,7 @@ export const Row = memo(function Row({ entry, ctx, lane, isChecked, otherKind, d
   const middle = entry.live ? (
     <LiveWho people={doc.here ?? []} id={doc.id} ctx={ctx} />
   ) : step ? (
-    doc.reason || conflict ? null : (
+    (doc.reason || conflict) && !(conflict && doc.teammate) ? null : (
       <Faces people={doc.people} id={doc.id} kind={doc.asksYou ? (doc.unassignedReview ? "unassigned" : "asked") : "worked"} ctx={ctx} />
     )
   ) : (
@@ -345,18 +355,19 @@ export const Row = memo(function Row({ entry, ctx, lane, isChecked, otherKind, d
       </div>
       {doc.renamedTo ? (
         <div className={cx("sp-line sp-line-note sp-line-renamed", !boxed && "sp-line-flush")}>
-          <span className="sp-reason">{renamedToWords(doc.renamedTo.name)}</span>
+          <span className="sp-reason">{say(renamedToWords(doc.renamedTo.name))}</span>
           <ActionBtn className="sp-btn sp-row-button" onPress={() => ctx.act({ type: "row", id: doc.renamedTo!.id, action: "open" })}>
-            {openRenamedWords(doc.renamedTo.name)}
+            {say(openRenamedWords(doc.renamedTo.name))}
           </ActionBtn>
         </div>
-      ) : hasNote ? (
+      ) : hasNote || bring ? (
         <div className={cx("sp-line sp-line-note", !boxed && "sp-line-flush")}>
-          <span className="sp-reason">{statusClipReason(doc.reason!)}</span>
+          {hasNote ? <span className="sp-reason">{statusClipReason(say(doc.reason!))}</span> : null}
+          {bring}
         </div>
       ) : doc.renamedFrom && !doc.reason ? (
         <div className={cx("sp-line sp-line-note", !boxed && "sp-line-flush")}>
-          <span className="sp-reason">{renamedFromWords(doc.renamedFrom)}</span>
+          <span className="sp-reason">{say(renamedFromWords(doc.renamedFrom))}</span>
         </div>
       ) : null}
     </li>
@@ -370,6 +381,7 @@ function GroupNameInput({ group, ctx }: { group: Pick<StatusGroup, "id" | "name"
   const inputRef = useRef<HTMLInputElement | null>(null);
   const winRef = useRef<Window | null>(null);
   const committed = useRef(false);
+  const say = useSay();
   const pointerActive = useRef(false);
   const lastTouchEnd = useRef(0);
   const pendingName = useRef<string | null>(null);
@@ -502,7 +514,7 @@ function GroupNameInput({ group, ctx }: { group: Pick<StatusGroup, "id" | "name"
   return (
     <input
       className="sp-name sp-name-input"
-      aria-label={GROUP_CARD.name}
+      aria-label={say(GROUP_CARD.name)}
       defaultValue={group.name}
       ref={(el) => {
         inputRef.current = el;
@@ -545,8 +557,16 @@ function GroupNameInput({ group, ctx }: { group: Pick<StatusGroup, "id" | "name"
   );
 }
 
+const toggleFromRow = (toggle: () => void) => (event: { currentTarget: HTMLElement; target: EventTarget | null }) => {
+  if (!event.currentTarget.contains(event.target as Node)) return;
+  if ((event.target as Element).closest("button, a, input, label, .sp-pill-slot, .sp-who, .sp-live-who, .sp-edge")) return;
+  if (window.getSelection()?.toString()) return;
+  toggle();
+};
+
 export const GroupCard = memo(function GroupCard({ entry, ctx, lane, isChecked, otherKind, dimCount, flashing, menuOpen = false }: RowProps) {
   const group = entry.item as StatusGroup;
+  const say = useSay();
   const hasMembers = group.members.length > 0;
   const [open, setOpen] = useState(ctx.openGroups.has(group.id));
   const toggleOpen = () => {
@@ -582,6 +602,7 @@ export const GroupCard = memo(function GroupCard({ entry, ctx, lane, isChecked, 
     }),
   });
   const listId = `${group.id}-members`;
+  const memberIds = useId();
   const count = statusGroupCount(group.members.length, ctx.noun);
   const doingOps = group.ending ? ctx.operations.filter((op) => op.kind !== "group-ungroup") : ctx.operations;
   const doing =
@@ -597,11 +618,11 @@ export const GroupCard = memo(function GroupCard({ entry, ctx, lane, isChecked, 
   );
   return (
     <li className={cx("sp-group", entry.open && "sp-row-open", entry.live && "sp-row-live", flashClass(flashing, ctx.flashHeld))} data-row-id={group.id}>
-      <div className={cx("sp-row sp-group-row", hasSecondLine ? "sp-row-two" : "sp-row-one")}>
+      <div className={cx("sp-row sp-group-row", hasSecondLine ? "sp-row-two" : "sp-row-one", hasMembers && !group.editing && "sp-group-opens")} onClick={hasMembers && !group.editing ? toggleFromRow(toggleOpen) : undefined}>
         <div className={cx("sp-line", group.editing && "sp-row-editing", showPill && "sp-group-has-pill", doing !== undefined && "sp-line-doing", !boxed && "sp-line-flush")}>
           <Check item={group} ctx={ctx} checked={isChecked} otherKind={otherKind} dimCount={dimCount} wait={groupCheckWait} />
           {hasMembers ? (
-            <button type="button" className={cx("sp-twisty", open && "sp-twisty-open")} aria-expanded={open} aria-controls={listId} aria-label={count} onClick={toggleOpen}>
+            <button type="button" className={cx("sp-twisty", open && "sp-twisty-open")} aria-expanded={open} aria-controls={listId} aria-label={say(count)} onClick={toggleOpen}>
               <ChevronIcon />
             </button>
           ) : null}
@@ -612,7 +633,7 @@ export const GroupCard = memo(function GroupCard({ entry, ctx, lane, isChecked, 
               <span className="sp-name" title={group.name}>
                 {group.name}
               </span>
-              {hasMembers ? <span className="sp-group-count">{statusGroupMark(group.members.length)}</span> : null}
+              {hasMembers ? <span className="sp-group-count">{say(statusGroupMark(group.members.length))}</span> : null}
             </>
           )}
           {middle}
@@ -625,21 +646,23 @@ export const GroupCard = memo(function GroupCard({ entry, ctx, lane, isChecked, 
         </div>
         {notes.map((line) => (
           <div key={line} className={cx("sp-line sp-line-note", !boxed && "sp-line-flush")}>
-            <span className="sp-reason">{line}</span>
+            <span className="sp-reason">{say(line)}</span>
           </div>
         ))}
       </div>
       {open && hasMembers ? (
-        <ul className={cx("sp-members", !boxed && "sp-members-flush")} id={listId} aria-label={STATUS_LABELS.files(group.name, ctx.noun)}>
-          {group.members.slice(0, shown).map((member) => {
+        <ul className={cx("sp-members", !boxed && "sp-members-flush")} id={listId} aria-label={say(STATUS_LABELS.files(group.name, ctx.noun))}>
+          {group.members.slice(0, shown).map((member, at) => {
             const memberOpening = ctx.openingId === member.id;
+            const nameId = `${memberIds}-${at}`;
+            const bring = member.bringListed && !ctx.readOnly ? <BringInButton id={member.id} ctx={ctx} nameId={nameId} name={member.name} words={noteDoing(ctx, member.id)} busy={false} onPress={() => ctx.act({ type: "fold-item", fold: "not-here", id: member.id, action: "bring-in" })} /> : null;
             return (
-              <li key={member.id} className={cx("sp-member", member.deletedHere && "sp-member-deleted", memberOpening && "sp-row-opening")} data-opening={memberOpening ? "true" : undefined} aria-busy={memberOpening ? true : undefined}>
+              <li key={member.id} className={cx("sp-member", member.deletedHere && "sp-member-deleted", bring !== null && "sp-member-bring", memberOpening && "sp-row-opening")} data-opening={memberOpening ? "true" : undefined} aria-busy={memberOpening ? true : undefined}>
                 <button type="button" className="sp-name-link" aria-busy={memberOpening ? true : undefined} onClick={() => ctx.act({ type: "row", id: member.id, action: "open" })}>
                   {member.name}
                 </button>
                 {memberOpening ? <span className="sp-opening-spin" aria-hidden="true" /> : null}
-                {resolvable(member) ? null : member.deletedHere || member.reason ? <span className="sp-member-note">{statusClipReason(member.reason ?? STATUS_GROUP_MEMBER_DELETED)}</span> : null}
+                {resolvable(member) ? null : bring ? bring : member.deletedHere || member.reason ? <span className="sp-member-note">{statusClipReason(say(member.reason ?? STATUS_GROUP_MEMBER_DELETED))}</span> : null}
                 {resolvable(member) ? <StepPill className="sp-pill-held sp-member-resolve" text={STATUS_PILL_WORDS.held} step={memberStep(member)} ctx={ctx} /> : null}
                 {!ctx.readOnly && (member.bringIn === true || !member.noTakeOut) ? <MoreButton id={memberMenuId(member.id)} name={member.name} ctx={ctx} disabled={entityBlocked(ctx.operations, [group.id, member.id], ctx.offline, ctx.readOnly)} open={(anchor) => ctx.memberMenuFor(group.id, member.id, anchor)} /> : null}
               </li>
@@ -648,7 +671,7 @@ export const GroupCard = memo(function GroupCard({ entry, ctx, lane, isChecked, 
           {rest > 0 ? (
             <li className="sp-more-row">
               <button type="button" className="sp-link sp-show-more" onClick={() => setAll(true)}>
-                {statusShowMore(rest)}
+                {say(statusShowMore(rest))}
               </button>
             </li>
           ) : null}
