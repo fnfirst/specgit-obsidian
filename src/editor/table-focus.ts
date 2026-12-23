@@ -222,7 +222,7 @@ export function rowsKept(focus: CellFocus | null, before: Text, changes: readonl
   return gone?.cut === true && gone.left.trim() !== "" ? changes : byRows(before, changes);
 }
 
-function dropOldTap(win: Window & typeof globalThis): void {
+function dropOldTap(win: NonNullable<Document["defaultView"]>): void {
   const taken = new win.MouseEvent("click", { cancelable: true });
   taken.preventDefault();
   win.dispatchEvent(taken);

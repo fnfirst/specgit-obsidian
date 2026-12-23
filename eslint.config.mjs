@@ -2,7 +2,7 @@ import { defineConfig } from "eslint/config";
 import obsidianmd from "eslint-plugin-obsidianmd";
 
 export default defineConfig([
-  { ignores: ["main.js", "node_modules/**", "coverage/**", "esbuild.config.mjs", "vitest.config.ts", "vitest.gc.config.ts", "scripts/vendor-shared.mjs", "scripts/public-mirror.mjs"] },
+  { ignores: ["main.js", "node_modules/**", "coverage/**", "esbuild.config.mjs", "eslint.store.config.mjs", "lint-store.mjs", "vitest.config.ts", "vitest.gc.config.ts", "scripts/vendor-shared.mjs", "scripts/public-mirror.mjs"] },
   ...obsidianmd.configs.recommended,
   {
     languageOptions: {

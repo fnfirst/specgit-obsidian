@@ -113,7 +113,8 @@ function formatStatusText(payload: ReturnType<typeof statusPayload>): string {
 }
 
 export function registerSpecgitCli(plugin: Plugin, deps: CliDeps): void {
-  if (!requireApiVersion("1.12.2") || typeof plugin.registerCliHandler !== "function") return;
+  const canRegister = requireApiVersion("1.12.2") && typeof plugin.registerCliHandler === "function";
+  if (!canRegister) return;
   const register = (
     command: string,
     description: string,
@@ -121,7 +122,7 @@ export function registerSpecgitCli(plugin: Plugin, deps: CliDeps): void {
     handler: Parameters<Plugin["registerCliHandler"]>[3],
   ): void => {
     try {
-      plugin.registerCliHandler(command, description, flags, handler);
+      if (requireApiVersion("1.12.2")) plugin.registerCliHandler(command, description, flags, handler);
     } catch {
       return;
     }
