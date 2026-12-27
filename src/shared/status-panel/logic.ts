@@ -14,6 +14,12 @@ export const loginsOf = (people: readonly (string | StatusPerson)[] | undefined)
 
 export const shownName = (one: StatusPerson): string => (one.name !== undefined && one.name.trim() !== "" ? one.name : one.login);
 
+export const shownPeopleOf = (people: readonly (string | StatusPerson)[] | undefined): string[] =>
+  (people ?? []).flatMap((one) => {
+    if (typeof one === "string") return one === "you" ? [] : [one];
+    return one.login === "you" ? [] : [shownName(one)];
+  });
+
 export function laneOf(item: { lane?: Lane; check?: CheckKind; state?: StatusDoc["state"]; asksYou?: boolean; teammate?: boolean; draft?: boolean; hasReview?: boolean; here?: readonly unknown[] }): Lane {
   if (item.lane) return item.lane;
   if (item.check) return LANE_OF_KIND[item.check];
@@ -42,11 +48,12 @@ export function pinnedCheck(pinned: StatusPinned): CheckKind | undefined {
   if (pinned.check) return pinned.check;
   const reviewable = pinned.state === "in-review" || pinned.state === "changes-requested";
   const canReview = Boolean(pinned.asksYou || (pinned.canApprove && (!pinned.teammate || pinned.viewerRequestedChanges)));
-  if (pinned.nothingToSend) return reviewable && canReview ? "approve" : undefined;
+  const queued = reviewable && canReview && !pinned.answered;
+  if (pinned.nothingToSend) return queued ? "approve" : undefined;
   const unsent = pinned.state === "draft" || pinned.state === "edited" || (pinned.state === "out-of-date" && pinned.draft === true && !pinned.group);
   if (unsent && pinned.propose) return undefined;
   if (unsent) return "submit";
-  if (reviewable && canReview) return "approve";
+  if (queued) return "approve";
   if (pinned.state === "ready") return "publish";
   return undefined;
 }
@@ -96,7 +103,14 @@ const numberOf = (entry: Entry): number => (entry.item.kind === "group" ? (entry
 export type GroupPlaces = ReadonlyMap<string, number>;
 const byChange = (entries: readonly Entry[], places?: GroupPlaces): Entry[] => {
   const changed = ({ item }: Entry): number => places?.get(item.id) ?? item.changed ?? 0;
-  return [...entries].sort((a, b) => Number(b.needs) - Number(a.needs) || Number(isHeldDoc(b)) - Number(isHeldDoc(a)) || changed(b) - changed(a) || numberOf(b) - numberOf(a));
+  return [...entries].sort(
+    (a, b) =>
+      Number(b.needs) - Number(a.needs) ||
+      Number(isHeldDoc(b)) - Number(isHeldDoc(a)) ||
+      changed(b) - changed(a) ||
+      numberOf(b) - numberOf(a) ||
+      (changed(a) > 0 ? (a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0) : 0),
+  );
 };
 
 export function groupPlaces(items: readonly StatusItem[], before: GroupPlaces): GroupPlaces {
@@ -142,6 +156,7 @@ export function layoutOf(model: StatusPanelModel, under?: ReadonlyMap<string, st
         name: pinned.name,
         ...(matchingDoc?.folder ? { folder: matchingDoc.folder } : {}),
         ...(matchingDoc?.renamedFrom ? { renamedFrom: matchingDoc.renamedFrom } : {}),
+        ...(matchingDoc?.movedFrom !== undefined ? { movedFrom: matchingDoc.movedFrom } : {}),
         ...(matchingDoc?.renamedTo ? { renamedTo: matchingDoc.renamedTo } : {}),
         state: pinned.state,
         people: pinned.people,
@@ -154,6 +169,7 @@ export function layoutOf(model: StatusPanelModel, under?: ReadonlyMap<string, st
         lane: pinned.lane,
         hasChanges: pinned.hasChanges,
         hasReview: pinned.hasReview,
+        ...(pinned.noDiscard ? { noDiscard: true } : {}),
         ...(matchingDoc?.noStopReview ? { noStopReview: true } : {}),
         ...(matchingDoc?.bringIn ? { bringIn: true } : {}),
         ...(matchingButton ? { button: matchingButton } : {}),
@@ -208,7 +224,7 @@ export function checkablesOf(layout: Layout, chip: StatusChipKey): Map<string, C
       documents: item.kind === "group" ? Math.max(1, item.members.length) : 1,
       isGroup: item.kind === "group",
       isDraft: item.kind === "doc" && (item.state === "draft" || item.state === "edited"),
-      hasChanges: !!item.hasChanges,
+      hasChanges: !!item.hasChanges && !(item.kind === "doc" && item.noDiscard),
       isOpen: entry.open,
     });
   }

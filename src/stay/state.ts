@@ -2,8 +2,9 @@ import type { LocalState } from "../disk/bases";
 import { type HashAlgorithm, isGitOid, isOidForAlgorithm, parseHashAlgorithm } from "../changes/blob-sha";
 import type { Looked } from "../changes/model-types";
 import { hashText } from "../hash";
+import { type MovedReview, readMovedReviews } from "./moved-reviews";
 
-export const HOLD_REASONS = ["closed", "stopped", "ended", "closedElsewhere", "removedOnBranch", "reopenedAfterDelete", "flurry", "github", "tries", "deleted", "baseline"] as const;
+const HOLD_REASONS = ["closed", "stopped", "ended", "closedElsewhere", "removedOnBranch", "reopenedAfterDelete", "flurry", "github", "tries", "deleted", "baseline", "caseCollision"] as const;
 
 export type StayHoldReason = (typeof HOLD_REASONS)[number];
 
@@ -27,7 +28,7 @@ export interface StayData {
   burst: string[];
   heldShas?: Record<string, string>;
   editsHeld?: Record<string, string>;
-  endedOwn?: Record<string, { sent: string; ended: "published" | "discarded"; base?: string | null }>;
+  endedOwn?: Record<string, { sent: string; ended: "published" | "discarded"; base?: string | null; closedByMe?: boolean }>;
   typed?: Record<string, { sha: string; at: number }>;
   roomWrote?: Record<string, string[]>;
   ownBlobs?: Record<string, string[]>;
@@ -44,6 +45,7 @@ export interface StayData {
   renameTold?: Record<string, number>;
   conflictTold?: Record<string, string>;
   foreignOrigins?: string[];
+  movedReviews?: MovedReview[];
 }
 
 export const ATTACHMENTS_KEPT = 100;
@@ -113,9 +115,10 @@ function read(stored: unknown): StayData {
         one !== null &&
         typeof (one as { sent?: unknown }).sent === "string" &&
         ((one as { ended?: unknown }).ended === "published" || (one as { ended?: unknown }).ended === "discarded") &&
-        ((one as { base?: unknown }).base === undefined || (one as { base?: unknown }).base === null || typeof (one as { base?: unknown }).base === "string"),
+        ((one as { base?: unknown }).base === undefined || (one as { base?: unknown }).base === null || typeof (one as { base?: unknown }).base === "string") &&
+        ((one as { closedByMe?: unknown }).closedByMe === undefined || typeof (one as { closedByMe?: unknown }).closedByMe === "boolean"),
     )
-      ? { endedOwn: ended as Record<string, { sent: string; ended: "published" | "discarded"; base?: string | null }> }
+      ? { endedOwn: ended as Record<string, { sent: string; ended: "published" | "discarded"; base?: string | null; closedByMe?: boolean }> }
       : {};
   const typedAt = record.typed;
   const typed =
@@ -166,7 +169,7 @@ function read(stored: unknown): StayData {
   const parsedAlgo = parseHashAlgorithm(record.hashAlgorithm);
   const hashAlgorithm = parsedAlgo !== undefined ? { hashAlgorithm: parsedAlgo } : {};
   const out: StayData = { v: 1, baseline: isStrings(record.baseline) ? record.baseline : null, seen, guessed: isStrings(record.guessed) ? record.guessed : [], committed: isStrings(record.committed) ? record.committed : [], held: isStrings(record.held) ? record.held : [], kept: isStrings(record.kept) ? record.kept : [], burst: isStrings(record.burst) ? record.burst : [] };
-  Object.assign(out, hashAlgorithm, baselinePending, heldShas, editsHeld, endedOwn, typed, roomWrote, ownBlobs, heldWhy, flurryUntil, deletedAt, deletedLocally, offerTold, offerDismissed, closedElsewhereMeta, caseHeld, attachments, gitMark, renameTold, conflictTold, foreignOrigins);
+  Object.assign(out, hashAlgorithm, baselinePending, heldShas, editsHeld, endedOwn, typed, roomWrote, ownBlobs, heldWhy, flurryUntil, deletedAt, deletedLocally, offerTold, offerDismissed, closedElsewhereMeta, caseHeld, attachments, gitMark, renameTold, conflictTold, foreignOrigins, readMovedReviews(record.movedReviews));
   return out;
 }
 

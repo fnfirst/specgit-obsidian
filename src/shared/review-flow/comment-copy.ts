@@ -44,6 +44,7 @@ export function commentWords(noun: Noun = "document") {
   resolveFailedTitle: "Couldn't resolve the comment",
   reopenFailedTitle: "Couldn't reopen the comment",
   unknownAuthor: "unknown",
+  wholeFile: `On the whole ${noun}`,
   wholeNote: "On the whole note",
   reopenedEarlierNote: "Someone reopened an earlier copy of this conversation on GitHub. Replies here continue it on the current revision.",
   resolvedIn: (pr: number): string => `Resolved in #${pr}`,

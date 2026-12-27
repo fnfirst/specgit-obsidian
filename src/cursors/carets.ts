@@ -22,6 +22,9 @@ export interface CaretFields {
 
 export const BRIDGE_LAG_GRACE_MS = 500;
 
+export const CARET_HIT_TARGETS =
+  ".specgit-caret, .specgit-caret-nub, .specgit-caret.is-active .specgit-caret-chip, .specgit-caret.is-hovered .specgit-caret-chip, .specgit-caret:focus-within .specgit-caret-chip";
+
 const sameVisual = (a: CaretFields, b: CaretFields): boolean => a.color === b.color && a.label === b.label && a.initials === b.initials && a.photo === b.photo;
 
 export const sameFields = (a: CaretFields, b: CaretFields): boolean => sameVisual(a, b) && a.placed === b.placed;
@@ -30,6 +33,7 @@ export function drawCaret(fields: CaretFields, onPictureError?: () => void): HTM
   const { color, label, initials, photo } = fields;
   const caret = createSpan({ cls: "specgit-caret" });
   caret.setCssProps({ "--specgit-peer": color });
+  caret.createSpan({ cls: "specgit-caret-nub" });
   const chip = caret.createSpan({ cls: "specgit-caret-chip" });
   fillChip(chip, initials, photo, () => {
     const img = createEl("img");
@@ -148,7 +152,7 @@ export class CaretLayer {
     const agentMap = doc.getMap(AGENT_ROOT);
     const onAgent = (): void => this.schedule();
     agentMap.observeDeep(onAgent);
-    this.names = watchCaretChips(view.dom, { chip: ".specgit-caret-chip", caret: ".specgit-caret" });
+    this.names = watchCaretChips(view.dom, { chip: CARET_HIT_TARGETS, caret: ".specgit-caret" });
     this.stops.push(
       () => view.contentDOM.removeEventListener("focusin", onFocusIn),
       () => view.contentDOM.removeEventListener("focusout", onFocusOut),
@@ -221,6 +225,7 @@ export class CaretLayer {
     this.stops.forEach((stop) => stop());
     if (this.pending !== null) window.clearTimeout(this.pending);
     if (this.graceTimer !== null) window.clearTimeout(this.graceTimer);
+    for (const caret of this.view.dom.querySelectorAll<HTMLElement>(".specgit-caret")) forgetCaretName(caret);
     this.lastPlaced.clear();
     this.withdraw();
   }
@@ -289,7 +294,15 @@ export class CaretLayer {
 
       if (typeof state?.changeId === "string" && state.changeId.length > 0) {
         const record = readAgentRecord(this.doc, state.changeId);
-        const resolved = record ? resolveInFragment(this.doc, record) : null;
+        let resolved: ReturnType<typeof resolveInFragment> = null;
+        if (record) {
+          const recordState = record.state;
+          if (recordState === "rejected" || recordState === "undone" || recordState === "accepted") {
+            this.lastPlaced.delete(client);
+            return;
+          }
+          resolved = resolveInFragment(this.doc, { ...record, state: recordState });
+        }
         if (resolved && resolved.status === "current") {
           alignment ??= this.alignment();
           const anchorAt =

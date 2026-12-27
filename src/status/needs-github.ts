@@ -1,6 +1,6 @@
 import type { PanelAction } from "../shared/status-panel";
 
-const READS_ONLY_ROW = new Set(["resolve", "open", "review", "show-changes", "see-github", "see-difference", "view-on-github"]);
+const READS_ONLY_ROW = new Set(["resolve", "open", "open-web", "review", "show-changes", "see-github", "see-difference", "view-on-github"]);
 const READS_ONLY_GROUP = new Set(["rename", "open-web", "view-on-github"]);
 const READS_ONLY_PINNED = new Set(["open-in-specgit", "copy-link", "disconnect", "view-on-github"]);
 

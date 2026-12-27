@@ -5,19 +5,21 @@ import { clientPollOffset, createPollGateFor, GROUP_PRO_ONLY, type LiveEvent, ty
 import { Platform, type Plugin, TFile } from "obsidian";
 import { addBringNoteCommand } from "./bring-note";
 import type { SpecgitApi } from "../api";
-import { isDefaultServer, normalizeServer, NOTE_BRANCH } from "../auth/config";
+import { isDefaultServer, normalizeServer } from "../auth/config";
+import { noteBranch } from "../auth/note-branch";
+import type { Learners } from "../mapping-switch";
 import { RoomPool } from "../room/pool";
 import { openExternalUrl } from "../links";
 import { accessActions } from "../status/access-actions";
 import { baseBelongsToRepo, type BaseStore } from "../disk/bases";
-import { guardedVault } from "../disk/guarded-vault";
+import { forwardBaseVault, guardedVault, type GuardedVaultOptions, processWithBaseHooks } from "../disk/guarded-vault";
 import { hashVaultBinary, readVaultBinaryBlob } from "../disk/vault-binary";
 import { trashOption } from "../disk/obsidian-config";
 import type { NotePhase, NoteStatus } from "../status";
 import { changesBetween } from "../disk/merge";
 import { cameInWords, changesIn } from "../disk/regions";
 import { stripBom, toLf } from "../disk/line-endings";
-import { type DocumentRef, fileFor, LISTED_FILE, type MappingSettings, normalizeFolder, underMappingFolder } from "../mapping";
+import { type DocumentRef, fileFor, hadCommits, LISTED_FILE, type MappingSettings, normalizeFolder, placeKeyOf, underMappingFolder } from "../mapping";
 import { pageSignals } from "../comments/setup";
 import { showNoticeWithAction, showProgress } from "../notices";
 import { renameHeldNote } from "./name-hold-notices";
@@ -33,7 +35,6 @@ import { copyListed, type BroughtDraft, type BroughtNewer } from "./bring-in";
 import { chooseWhatToKeep, showChanges } from "../review/modals";
 import { ReviewApi } from "../review/review-api";
 import type { BranchFile, MainFile } from "../auth/git-copy";
-import { gitBlobShaOfText, hashAlgorithmOfOid } from "./blob-sha";
 import { isDefaultTemplateUntitled } from "./default-template";
 import { DirtyCheck } from "./clean-check";
 import { GitHubTextCheck } from "./github-text";
@@ -54,15 +55,15 @@ import { FILES_PER_BATCH } from "./copy-in";
 import { collectAttachments } from "./collect-attachments";
 import { attachmentRenamed, RENAME_LOOKS_AFTER_MS } from "./attachment-rename";
 import { deferDuringUntitled, isFreshUntitled, isPluginOwnWrite, registerPluginOwnWrites, untitledCreateRemainingMs } from "./local-new";
-
 export { registerPluginOwnWrites };
+import type { OfflineLocalRenamePort } from "../connect/offline-local-rename";
 import { LiveFiles } from "./live-files";
 import { type Attachment, AttachmentMemory } from "./attachment-memory";
 import { MirrorClient } from "./mirror";
 import type { OwnLinks } from "./own-links";
 import { ReviewEvents } from "./review-events";
 import type { ReviewKey } from "./review-key";
-import { BLOB_CACHE_MAX, BlobCache, cleanFileTexts, sameAsRepo } from "./same-text";
+import { BLOB_CACHE_MAX, BlobCache, matchesCleanFile, sameAsRepo } from "./same-text";
 import { sentBaseFor, type SentRecord } from "./sent-memory";
 import { CHECK_EVERY_MS, restingSignals, Watch, watchSignature } from "./watch";
 import { ChangesModel } from "./model";
@@ -74,6 +75,8 @@ export interface ChangesSetup {
   api: SpecgitApi;
   binary?: Pick<SpecgitBinaryFetch, "uploadAttachment">;
   settings: () => MappingSettings;
+  learnBranch?: Learners["learnBranch"];
+  learnRepo?: Learners["learnRepo"];
   bases: BaseStore;
   gitCopy: (doc: DocumentRef) => Promise<string | null>;
   gitFile: (doc: DocumentRef) => Promise<MainFile>;
@@ -108,7 +111,7 @@ export interface ChangesSetup {
   touchNote?: (path: string) => void;
   bringFor?: (path: string, text: string) => Promise<void>;
   attachmentProblems?: (path: string, problems: ReadonlyArray<{ name: string; why: string }>) => void;
-  heldWhy?: (path: string) => string | null;
+  heldWhy?: (path: string) => string | null; caseHeldPaths?: () => readonly string[];
   hydratingDraftsCount?: () => number;
   stayLooked?: () => boolean;
   copyProgress?: () => CopyProgress | null;
@@ -134,7 +137,8 @@ export interface ChangesSetup {
   bringInDraft?: (path: string) => Promise<BroughtDraft>;
   ownLinks?: OwnLinks;
   githubStatus?: GithubStatusReader;
-  isOwnWrite?: (path: string) => boolean;
+  isOwnWrite?: (path: string) => boolean; baseVault?: () => GuardedVaultOptions | undefined;
+  offlineLocalRenames?: OfflineLocalRenamePort; watchRoom?: (doc: DocumentRef) => import("../room/room-seen").RoomWatch;
   onAuth?: (listener: (event: { kind: string; over?: boolean }) => void) => () => void;
 }
 export const LOOK_DEBOUNCE_MS = 1_500;
@@ -145,12 +149,6 @@ export const RESUME_FLOOR_MS = 30_000;
 const UPGRADE_REFRESH_WINDOW_MS = 15 * 60_000;
 const UPGRADE_REFRESH_COOLDOWN_MS = 3_000;
 
-function matchesCleanFile(text: string, repoSha: string, diskSha: string | null): boolean {
-  const algo = hashAlgorithmOfOid(repoSha);
-  const same = (sha: string): boolean => sha === repoSha || (diskSha !== null && sha === diskSha);
-  for (const candidate of cleanFileTexts(text)) if (same(gitBlobShaOfText(candidate, algo))) return true;
-  return false;
-}
 const base64Of = (buffer: ArrayBuffer): string => {
   let binary = "";
   const bytes = new Uint8Array(buffer);
@@ -181,7 +179,7 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
   const dirtyPaths = new Set<string>();
   const forgottenOnSwitch = new Set<string>();
   const heldCommits = new Set<string>();
-  const placeKey = (): string => `${repo()}\n${folder()}`;
+  const placeKey = (): string => placeKeyOf(deps.settings());
   let lookedAt = placeKey();
   let current: { key: string; cacheKey: string; cache: FileCache; mirror: MirrorClient; attachments: AttachmentMemory } | null = null;
   const placed = (): { cache: FileCache; mirror: MirrorClient; attachments: AttachmentMemory } => {
@@ -197,7 +195,7 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
       if (left) for (const path of dirtyPaths) forgottenOnSwitch.add(path);
       dirtyPaths.clear();
       heldCommits.clear();
-      const mirror = new MirrorClient(deps.api, repo(), folder(), localState, undefined, localState);
+      const mirror = new MirrorClient(deps.api, repo(), folder(), localState, undefined, localState, { key, hadCommits: (id) => hadCommits(deps.settings(), id) });
       const knownAlgo = mirror.knownHashAlgorithm();
       const cache = new FileCache(key, localState, undefined, undefined, undefined, repoIdentity, knownAlgo);
       const algo = knownAlgo ?? cache.hashAlgorithm();
@@ -279,6 +277,8 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
       return placed().mirror;
     },
     place: () => placeKey(),
+    learnBranch: deps.learnBranch,
+    learnRepo: deps.learnRepo,
     review,
     groups: (options) => review.groups(repo(), options),
     presence: () => review.presence(repo()),
@@ -378,7 +378,7 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
       text,
     );
   };
-  const vault = guardedVault(app);
+  const baseVault = forwardBaseVault(() => deps.baseVault?.()); const vault = guardedVault(app, baseVault);
   const since = new SinceView();
   const settleText = async (path: string): Promise<void> => {
     const saves: Array<Promise<unknown>> = [];
@@ -416,12 +416,12 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
     model,
     dialogs: deps.dialogs,
     readText: (path) => vault.read(path),
-    writeText: async (path, text, expected) => {
+    writeText: async (path, text, expected, refused) => {
       const file = app.vault.getFileByPath(path);
       if (!(file instanceof TFile)) return false;
       const before = stripBom(toLf((await vault.read(path)) ?? ""));
       let written = "";
-      if (!(await writeIfHolds((edit) => app.vault.process(file, edit), expected, text, (saved) => void (written = saved)))) return false;
+      if (!(await writeIfHolds((edit) => processWithBaseHooks(app.vault, file, edit, baseVault), expected, text, (saved) => void (written = saved), refused))) return false;
       const shown = changesBetween(before, stripBom(toLf(written)));
       if (shown) showNoticeWithAction(cameInWords(changesIn(shown)), "See changes", () => showChanges(app, shown));
       return written;
@@ -476,11 +476,11 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
     },
     notifyDeleteWithUndo: (message, actionLabel, run) => showNoticeWithAction(message, actionLabel, run),
     showProgress,
-    keepRoom: (doc) => RoomPool.keepFor(doc),
+    keepRoom: (doc) => RoomPool.keepFor(doc), ...(deps.watchRoom ? { watchRoom: deps.watchRoom } : {}),
     settleText,
     liveText,
     openNote: (path) => openNote(app, path),
-    publishedBranch: NOTE_BRANCH,
+    publishedBranch: noteBranch,
     ...(deps.stopped ? { stopped: deps.stopped } : {}),
     ...(deps.deleted ? { deleted: deps.deleted } : {}),
     ...(deps.deletedAt ? { deletedAt: deps.deletedAt } : {}),
@@ -489,6 +489,7 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
     ...(deps.chose ? { chose: deps.chose } : {}),
     ...(deps.onSavedHeld ? { onSavedHeld: deps.onSavedHeld } : {}),
     ...(deps.isPaused ? { isPausedOffline: deps.isPaused } : {}),
+    ...(deps.offlineLocalRenames ? { offlineLocalRenames: deps.offlineLocalRenames } : {}),
     activePath,
     onActivePathChange: (listener) => {
       const ref = app.workspace.on("active-leaf-change", () => listener(activePath()));
@@ -512,7 +513,6 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
     ...(deps.offered ? { offered: deps.offered } : {}),
     ...(deps.addOffered ? { addOffered: deps.addOffered } : {}),
   };
-
   const host = nativeHost(app);
   const sitePreview = new SitePreviewStore({
     ask: (named, prs, page) => review.previews(named, prs, page),
@@ -573,7 +573,7 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
     bringInDraft: (path) => deps.bringInDraft?.(path) ?? Promise.resolve({ kind: "none" as const }),
     inVault: (path) => app.vault.getFileByPath(path) !== null,
     deletesForGood: () => trashOption(app) === "none",
-    ...(deps.hydratingDraftsCount ? { hydratingDraftsCount: deps.hydratingDraftsCount } : {}),
+    ...(deps.hydratingDraftsCount ? { hydratingDraftsCount: deps.hydratingDraftsCount } : {}), ...(deps.caseHeldPaths ? { caseHeldPaths: deps.caseHeldPaths } : {}),
     ...(deps.stayLooked ? { stayLooked: deps.stayLooked } : {}),
     differsFromGitHub: (path) => githubText.read(path),
     ...(deps.copyProgress ? { copyProgress: deps.copyProgress } : {}),
@@ -896,7 +896,6 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
       return true;
     },
   });
-
   addBringNoteCommand(plugin, () => model.missingFiles().map((file) => file.path), (path) => void copyListed(model, deps, [path]));
   const sentBase = (path: string, doc: DocumentRef, since?: number, signal?: AbortSignal): Promise<string | null> | null =>
     sentBaseFor(
@@ -910,7 +909,7 @@ export function setUpChanges(plugin: Plugin & { liveEventsReaction?: () => { hea
         },
         review,
         gitBlob: deps.gitBlob,
-        publishedBranch: NOTE_BRANCH,
+        publishedBranch: noteBranch,
         forget: (one) => {
           if (repo() !== doc.repo) return;
           flows.forgetSent(one);

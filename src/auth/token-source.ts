@@ -4,7 +4,8 @@ import { positiveSeconds } from "../room/bridge-requests";
 import type { DocumentRef } from "../mapping";
 import type { AskedStep, RoomSteps, RoomToken, TokenSource } from "../token-source";
 import { type Bearer, withBearer } from "./bearer";
-import { GIT_PROVIDER, HASH_ALGORITHMS_HEADER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, SUPPORTED_HASH_ALGORITHMS, VERSION_HEADER } from "./config";
+import { GIT_PROVIDER, HASH_ALGORITHMS_HEADER, normalizeServer, PLUGIN_OUTDATED_CODE, SUPPORTED_HASH_ALGORITHMS, VERSION_HEADER } from "./config";
+import { noteBranch } from "./note-branch";
 import { DELETED_WORDS, DOCUMENT_DELETED_CODE } from "../deleted-words";
 import { AuthError, GITHUB_RECONNECT_CODE, GITHUB_RECONNECT_MESSAGE, NETWORK_MESSAGE, ROOM_ENDED_MESSAGE, SIGNED_OUT_MESSAGE } from "./errors";
 import { jsonObject, type Transport } from "./transport";
@@ -160,7 +161,7 @@ export class SpecgitTokenSource implements TokenSource {
     const create = joinedAt === undefined && kept === null && (options.create === true || this.isRetired(key));
     const asked = (this.options.pendingSteps?.(doc) ?? []).slice(-MOST_STEPS).map(({ id, sent }) => ({ id, sent }));
     const session = joinedAt !== undefined && asked.length > 0 && options.session ? { session: options.session } : {};
-    const body = { provider: GIT_PROVIDER, owner, repo, branch: NOTE_BRANCH, path: doc.path, ...(joinedAt === undefined ? {} : { joinedAt }), ...(create ? { create: true } : {}), ...(asked.length === 0 ? {} : { steps: asked.map((step) => step.id) }), ...session, ...(options.active === true ? { active: true } : {}), ...this.visibility(doc, options.visible) };
+    const body = { provider: GIT_PROVIDER, owner, repo, branch: noteBranch(doc.repo), path: doc.path, ...(joinedAt === undefined ? {} : { joinedAt }), ...(create ? { create: true } : {}), ...(asked.length === 0 ? {} : { steps: asked.map((step) => step.id) }), ...session, ...(options.active === true ? { active: true } : {}), ...this.visibility(doc, options.visible) };
     const answer = await withBearer(this.options.auth, (token) => this.ask(token, body));
     if (answer.status !== 200) {
       this.noteRenamed(doc, answer);
@@ -177,7 +178,7 @@ export class SpecgitTokenSource implements TokenSource {
     const key = SpecgitTokenSource.keyOf(doc);
     const joinedAt = this.joinedAt.get(key);
     const asked = (this.options.pendingSteps?.(doc) ?? []).slice(-MOST_STEPS).map(({ id, sent }) => ({ id, sent }));
-    const body = { provider: GIT_PROVIDER, owner, repo, branch: NOTE_BRANCH, path: doc.path, ...(joinedAt === undefined ? {} : { joinedAt }), ...(asked.length === 0 ? {} : { steps: asked.map((step) => step.id) }), ...(joinedAt !== undefined && asked.length > 0 && options.session ? { session: options.session } : {}), ...(options.active === true ? { active: true } : {}), ...this.visibility(doc, options.visible), bridgeAsk: true };
+    const body = { provider: GIT_PROVIDER, owner, repo, branch: noteBranch(doc.repo), path: doc.path, ...(joinedAt === undefined ? {} : { joinedAt }), ...(asked.length === 0 ? {} : { steps: asked.map((step) => step.id) }), ...(joinedAt !== undefined && asked.length > 0 && options.session ? { session: options.session } : {}), ...(options.active === true ? { active: true } : {}), ...this.visibility(doc, options.visible), bridgeAsk: true };
     const answer = await withBearer(this.options.auth, (token) => this.ask(token, body));
     if (answer.status !== 200) {
       this.noteRenamed(doc, answer);

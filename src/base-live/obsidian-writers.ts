@@ -44,7 +44,7 @@ export class ObsidianBaseWriters implements BaseWriters {
   private readonly inputs = new Map<string, number>();
   private readonly listeners = new Map<string, Set<() => void>>();
   private readonly paneListeners = new Set<() => void>();
-  private readonly opened = new Set<Surface | null>();
+  private readonly changed = new Set<Surface | null>();
   private readonly pending = new Set<Surface>();
   private readonly uncommitted = new Set<Surface>();
   private commitTimer: number | null = null;
@@ -130,16 +130,19 @@ export class ObsidianBaseWriters implements BaseWriters {
 
   private leaves(): WorkspaceLeaf[] {
     const leaves: WorkspaceLeaf[] = [];
-    this.plugin.app.workspace.iterateAllLeaves((leaf) => void leaves.push(leaf));
+    this.plugin.app.workspace?.iterateAllLeaves?.((leaf) => void leaves.push(leaf));
     return leaves;
   }
 
   private docs(): Set<Document> {
-    return new Set(this.leaves().map((leaf) => rootOf(leaf).ownerDocument));
+    return new Set(this.leaves().flatMap((leaf) => {
+      const doc = rootOf(leaf)?.ownerDocument;
+      return doc ? [doc] : [];
+    }));
   }
 
   private baseLeaves(): WorkspaceLeaf[] {
-    return this.plugin.app.workspace.getLeavesOfType("bases");
+    return this.plugin.app.workspace?.getLeavesOfType?.("bases") ?? [];
   }
 
   private paneLeaves(path: string): WorkspaceLeaf[] {
@@ -153,7 +156,7 @@ export class ObsidianBaseWriters implements BaseWriters {
   }
 
   private leafAround(el: Element): WorkspaceLeaf | undefined {
-    return this.leaves().find((leaf) => rootOf(leaf).contains(el));
+    return this.leaves().find((leaf) => rootOf(leaf)?.contains?.(el) === true);
   }
 
   private embedSurface(embed: Element): Surface {
@@ -176,7 +179,7 @@ export class ObsidianBaseWriters implements BaseWriters {
   }
 
   private surfaces(): Surface[] {
-    const panes = this.baseLeaves().filter((leaf) => paneFile(leaf) !== null).map((leaf) => this.paneSurface(leaf));
+    const panes = this.baseLeaves().filter((leaf) => paneFile(leaf) !== null && rootOf(leaf) !== undefined).map((leaf) => this.paneSurface(leaf));
     return [...this.embeds(), ...panes];
   }
 
@@ -192,7 +195,7 @@ export class ObsidianBaseWriters implements BaseWriters {
   private surfaceAt(target: Element): Surface | null {
     const embed = target.closest(EMBED);
     if (embed !== null) return this.embedSurface(embed);
-    const leaf = this.baseLeaves().find((one) => paneFile(one) !== null && rootOf(one).contains(target));
+    const leaf = this.baseLeaves().find((one) => paneFile(one) !== null && rootOf(one)?.contains?.(target) === true);
     return leaf === undefined ? null : this.paneSurface(leaf);
   }
 
@@ -209,30 +212,31 @@ export class ObsidianBaseWriters implements BaseWriters {
 
   private reconcile(): void {
     const now = Date.now();
+    const docs = this.docs();
     const open = new Set<Element>();
-    for (const doc of this.docs()) {
+    for (const doc of docs) {
       for (const menu of doc.querySelectorAll(TOOLBAR_MENU)) this.observe(menu, { childList: true, subtree: true });
       for (const { menu, form } of openBoxes(doc)) {
         open.add(form);
         if (this.boxes.has(form)) continue;
         const owner = this.ownerOf(menu);
         this.boxes.set(form, { id: `field-${++this.made}`, menu, owner, openedAt: now, lastKeyAt: now });
-        this.opened.add(owner);
+        if (this.listeners.size > 0) this.changed.add(owner);
       }
     }
     for (const [form, box] of this.boxes) {
       if (open.has(form)) continue;
       this.boxes.delete(form);
       this.closed.set(box.owner?.path ?? null, now);
+      if (this.listeners.size > 0) this.changed.add(box.owner);
     }
-    const docs = this.docs();
     for (const menu of this.owners.keys()) if (!menu.isConnected || !docs.has(menu.ownerDocument)) this.owners.delete(menu);
     this.reconcileUnwatched(docs, now);
     for (const times of [this.closed, this.inputs]) for (const [path, at] of times) if (now - at > KEPT_MS) times.delete(path);
   }
 
   private reconcileUnwatched(docs: Set<Document>, now: number): void {
-    if (this.unwatched.size === 0 && [...docs].every((doc) => markedIn(doc.body) === null)) return;
+    if (this.unwatched.size === 0 && [...docs].every((doc) => doc.body === null || markedIn(doc.body) === null)) return;
     const marked = new Set<string | Element>();
     for (const owner of this.surfaces()) {
       const button = markedIn(owner.el);
@@ -242,7 +246,7 @@ export class ObsidianBaseWriters implements BaseWriters {
       this.observe(button, { attributeFilter: ["class"] });
       if (this.unwatched.has(key) || !showsNoMenu(owner.el.ownerDocument)) continue;
       this.unwatched.set(key, { id: `field-${++this.made}`, owner, openedAt: now, lastKeyAt: now });
-      this.opened.add(owner);
+      if (this.listeners.size > 0) this.changed.add(owner);
     }
     for (const { owner } of this.boxes.values()) if (owner !== null) this.unwatched.delete(keyOf(owner));
     for (const [key, { owner }] of this.unwatched) {
@@ -251,7 +255,10 @@ export class ObsidianBaseWriters implements BaseWriters {
       this.closed.set(owner.path, now);
       if (owner.path !== null) this.inputs.set(owner.path, now);
       this.pending.add(owner);
-      if (this.listeners.size > 0) this.later();
+      if (this.listeners.size > 0) {
+        this.later();
+        this.afterCommit(owner);
+      }
     }
   }
 
@@ -265,7 +272,7 @@ export class ObsidianBaseWriters implements BaseWriters {
     if (this.watching !== null) return;
     const observer = new MutationObserver(() => {
       this.reconcile();
-      this.fire(this.openedSurfaces());
+      this.fire(this.changedSurfaces());
     });
     const { workspace } = this.plugin.app;
     const closing = workspace.on("window-close", (_window, win) => {
@@ -293,12 +300,12 @@ export class ObsidianBaseWriters implements BaseWriters {
     if (this.commitTimer !== null) window.clearTimeout(this.commitTimer);
     this.commitTimer = null;
     this.lastSurface = null;
-    for (const kept of [this.owners, this.boxes, this.unwatched, this.closed, this.inputs, this.opened, this.pending, this.uncommitted]) kept.clear();
+    for (const kept of [this.owners, this.boxes, this.unwatched, this.closed, this.inputs, this.changed, this.pending, this.uncommitted]) kept.clear();
   }
 
   private renamed({ path }: TAbstractFile, from: string): void {
     const held = [...this.boxes.values(), ...this.unwatched.values()].map((box) => box.owner);
-    for (const surface of [...held, ...this.owners.values(), ...this.pending, ...this.uncommitted, this.lastSurface]) if (surface?.path === from) surface.path = path;
+    for (const surface of [...held, ...this.owners.values(), ...this.changed, ...this.pending, ...this.uncommitted, this.lastSurface]) if (surface?.path === from) surface.path = path;
     for (const times of [this.closed, this.inputs]) {
       const at = times.get(from);
       if (at === undefined) continue;
@@ -338,7 +345,7 @@ export class ObsidianBaseWriters implements BaseWriters {
     this.timer = window.setTimeout(() => {
       this.timer = null;
       this.reconcile();
-      const surfaces = [...this.pending, ...this.openedSurfaces()];
+      const surfaces = [...this.pending, ...this.changedSurfaces()];
       this.pending.clear();
       this.fire(surfaces);
     }, 0);
@@ -355,9 +362,9 @@ export class ObsidianBaseWriters implements BaseWriters {
     }, COMMITTED_AFTER_MS);
   }
 
-  private openedSurfaces(): Surface[] {
-    const surfaces = [...this.opened].flatMap((owner) => (owner === null ? this.embeds() : [owner]));
-    this.opened.clear();
+  private changedSurfaces(): Surface[] {
+    const surfaces = [...this.changed].flatMap((owner) => (owner === null ? this.surfaces() : [owner]));
+    this.changed.clear();
     return surfaces;
   }
 

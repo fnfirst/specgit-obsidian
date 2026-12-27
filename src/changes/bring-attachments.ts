@@ -1,4 +1,3 @@
-import { NOTE_BRANCH } from "../auth/config";
 import type { AttachmentFile } from "../auth/git-copy";
 import type { CommitScope, StreamCreateResult, StreamReplaceResult } from "../disk/vault-binary";
 import { isVaultTarget, normalizeFolder } from "../mapping";
@@ -29,6 +28,7 @@ function normalizePlacement(raw: AttachmentPlacement | string | null, repoPath: 
 }
 
 export interface BringPorts {
+  publishedBranch: string;
   configDir?: string;
   now(): number;
   resolve(link: string, notePath: string): { path: string; mtime: number; size: number } | null;
@@ -49,12 +49,12 @@ export interface BringPorts {
   publishedSha?(vaultPath: string): string | null | undefined;
 }
 
-export function draftSourceOf(branch: string): string | undefined {
-  return branch === NOTE_BRANCH ? undefined : branch;
+function draftSourceOf(branch: string, published: string): string | undefined {
+  return branch === published ? undefined : branch;
 }
 
-export function branchBeatsOwner(incoming: string, owner: string): boolean {
-  return incoming !== NOTE_BRANCH && incoming < owner;
+function branchBeatsOwner(incoming: string, owner: string, published: string): boolean {
+  return incoming !== published && incoming < owner;
 }
 
 function ownerForSha(sha: string, source: string | undefined, published: string | null | undefined): string | undefined {
@@ -192,7 +192,7 @@ export class AttachmentLooks {
     if (recheck) this.looked.set(notePath, { at: now, embeds });
     let both: string | null = null;
     let outside = false;
-    const source = draftSourceOf(branch);
+    const source = draftSourceOf(branch, ports.publishedBranch);
     for (const link of links) {
       const here = ports.resolve(link, notePath);
       if (here !== null) {
@@ -204,7 +204,7 @@ export class AttachmentLooks {
           if (agreed === undefined) return "ok";
           const owner = memory!.sourceOf(repoPath);
           const ownerActive = owner !== undefined && (ports.branchActive ? ports.branchActive(owner) : true);
-          if (ownerActive && owner !== branch && branch === NOTE_BRANCH) return "ok";
+          if (ownerActive && owner !== branch && branch === ports.publishedBranch) return "ok";
           const read = await ports.draftAttachment(repoPath, agreed);
           if (read.kind === "unreadable" && read.outage === true) return "outage";
           const published = ports.publishedSha?.(here.path);
@@ -233,7 +233,7 @@ export class AttachmentLooks {
               return "ok";
             }
             const beatsMainBaseline = published !== undefined && published !== null && vaultSha === published && resolved.sha !== published;
-            if (!beatsMainBaseline && !branchBeatsOwner(branch, owner)) {
+            if (!beatsMainBaseline && !branchBeatsOwner(branch, owner, ports.publishedBranch)) {
               await cancelIfStream(resolved.read);
               both = ATTACHMENT_BOTH(attachmentName(repoPath));
               return "ok";

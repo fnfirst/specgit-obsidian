@@ -9,9 +9,11 @@ export function extractSuggestionReplacement(body: string): string | null {
 }
 
 export function extractSuggestionFromComments(
-  comments: ReadonlyArray<{ body: string }>,
+  comments: ReadonlyArray<{ body: string; pending?: boolean }>,
+  options?: { includePending?: boolean },
 ): string | null {
   for (const comment of comments) {
+    if (comment.pending && !options?.includePending) continue;
     const replacement = extractSuggestionReplacement(comment.body);
     if (replacement !== null) return replacement;
   }

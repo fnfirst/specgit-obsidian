@@ -2,8 +2,9 @@ import { YAMLMap, YAMLSeq, isMap, isNode, isPair, isScalar, isSeq, parseDocument
 import { applyBaseEdit, baseProblem, baseView, keepOnKeyLine, writtenLike } from "./base";
 import { columnMerge, rewriteColumns, weaveColumns, type ColumnMerge } from "./base-columns";
 import { keepEndComments } from "./base-end-comments";
-import { serializeNewBase } from "./base-patch";
-import { setViewFilters, setViewList } from "./base-patch-filters";
+import { keepWrittenParts, serializeNewBase } from "./base-patch";
+import { appendNotes, emptyDocComments, handDownFrom, handDownWithin, prependNotes, putBelow, putBelowRemoved, removeAt, removeSetting, restoreTail, setViewFilters, setViewList, takeBelow, takeCommentsBelow, type Neighbours, type TrailingNotes } from "./base-patch-filters";
+import { collectNotes, commentLines, commentsInRanges, createSaidNotes, droppedComment, extractYamlComments, yamlComments } from "./base-patch-notes";
 import { readBase, saidBase, saidLeaves, type BaseSaidPath } from "./base-said";
 import { BASE_CHART_KEYS, chartWordOf, filterNodeToYamlData, holdChartWord, parseBaseDocument, viewConfigToYamlData, type BaseDocumentSpec, type BasePropertyConfig, type BaseViewConfig } from "./base-schema";
 
@@ -79,13 +80,17 @@ function semanticMeaning(text: string): string | null {
   }
 }
 
-export function walkCommentsUp(text: string, start: number, floor: number): number {
+export function walkCommentsUp(text: string, start: number, floor: number, maxIndent = Infinity, allowAfterBlank = false): number {
   let pos = start;
+  let [sawBlank, sawNote] = [false, false];
   while (pos > floor) {
     const above = pos <= 1 ? 0 : text.lastIndexOf("\n", pos - 2) + 1;
     if (above < floor) break;
     const line = text.slice(above, pos - 1);
-    if (line.trim() !== "" && !line.trimStart().startsWith("#")) break;
+    const trimmed = line.trimStart();
+    if (trimmed === "") { if (!sawNote) sawBlank = true; }
+    else if (!trimmed.startsWith("#") || (line.length - trimmed.length > maxIndent && !(allowAfterBlank && sawBlank))) break;
+    else sawNote = true;
     pos = above;
   }
   return pos;
@@ -97,28 +102,33 @@ function topStarts(text: string, doc: Document): number[] | null {
   for (const pair of doc.contents.items) {
     const keyStart = isScalar(pair.key) ? pair.key.range?.[0] : undefined;
     if (keyStart === undefined || text.lastIndexOf("\n", keyStart - 1) + 1 !== keyStart) return null;
-    starts.push(starts.length === 0 ? 0 : walkCommentsUp(text, keyStart, 0));
+    starts.push(starts.length === 0 ? 0 : walkCommentsUp(text, keyStart, 0, 0));
   }
   return starts;
 }
 
-function seqStarts(text: string, seq: YAMLSeq, floor: number, ceil: number): number[] | null {
+function seqBounds(text: string, seq: YAMLSeq, floor: number, ceil: number, allowAfterBlank = false): { starts: number[]; end: number } | null {
   if (seq.flow || seq.items.length === 0) return null;
   const starts: number[] = [];
+  let [lastRange, lastIndent] = [floor, 0];
   for (const item of seq.items) {
     const rangeStart = isNode(item) ? item.range?.[0] : undefined;
     if (rangeStart === undefined) return null;
     const lineStart = text.lastIndexOf("\n", rangeStart - 1) + 1;
-    if (!/^[ \t]*-[ \t]*$/.test(text.slice(lineStart, rangeStart))) return null;
-    const start = walkCommentsUp(text, lineStart, floor);
+    const prefix = text.slice(lineStart, rangeStart);
+    if (!/^[ \t]*-[ \t]*$/.test(prefix)) return null;
+    const indent = prefix.indexOf("-");
+    const start = walkCommentsUp(text, lineStart, floor, starts.length === 0 ? Infinity : indent, allowAfterBlank && starts.length > 0);
     if (start < floor || start > ceil) return null;
     starts.push(start);
+    [lastRange, lastIndent] = [rangeStart, indent];
   }
-  return starts;
+  const end = ceil <= lastRange ? ceil : text[ceil - 1] === "\n" ? walkCommentsUp(text, ceil, lastRange, lastIndent) : Math.min(ceil, walkCommentsUp(`${text.slice(0, ceil)}\n`, ceil + 1, lastRange, lastIndent));
+  return { starts, end };
 }
 
 interface PairSlice { pair: Pair; key: string; says: string; bytes: string; }
-interface ViewsSnap { prefix: string; items: Array<{ node: unknown; says: string; bytes: string }>; }
+interface ViewsSnap { prefix: string; suffix: string; items: Array<{ node: unknown; says: string; bytes: string }>; }
 
 function restoreTrailing(candidate: string, original: string): string {
   const body = candidate.replace(/\n+$/, "");
@@ -127,7 +137,7 @@ function restoreTrailing(candidate: string, original: string): string {
   return body + "\n".repeat(original.length - original.replace(/\n+$/, "").length);
 }
 
-function preserveUntouched(original: string, origFields: PairSlice[] | null, origViews: ViewsSnap | null, doc: Document, written: string): string {
+function preserveUntouched(original: string, origFields: PairSlice[] | null, origViews: ViewsSnap | null, doc: Document, written: string, notes: TrailingNotes): string {
   const expected = semanticMeaning(written);
   if (!origFields || !isMap(doc.contents)) return restoreTrailing(written, original);
   const again = parseDocument(written);
@@ -139,22 +149,25 @@ function preserveUntouched(original: string, origFields: PairSlice[] | null, ori
   const byPair = new Map(origFields.map((f) => [f.pair, f]));
   const byViewNode = origViews ? new Map(origViews.items.map((item) => [item.node, item])) : null;
   for (const nested of [true, false]) {
+    const said = createSaidNotes();
     const candidate = joinLines(wPieces.map((wPiece, idx) => {
       const mp = (doc.contents as YAMLMap).items[idx]!;
       const was = byPair.get(mp);
-      if (was && was.says === pairSig(mp)) return was.bytes;
+      if (was && was.says === pairSig(mp)) return said.keep(was.bytes, wPiece);
       const ap = (again.contents as YAMLMap).items[idx];
       if (nested && was && was.key === "views" && origViews && byViewNode && isSeq(mp.value) && ap && isSeq(ap.value)) {
-        const wSeqStarts = seqStarts(written, ap.value, wStarts[idx]!, wStarts[idx + 1] ?? wLimit);
-        if (wSeqStarts && wSeqStarts.length === mp.value.items.length) {
-          const wSeqPieces = sliceByStarts(written, wSeqStarts, wStarts[idx + 1] ?? wLimit);
-          return origViews.prefix + joinLines(wSeqPieces.map((wBytes, vi) => {
-            const origItem = byViewNode.get(mp.value instanceof YAMLSeq ? mp.value.items[vi] : undefined);
-            return origItem && origItem.says === nodeSig((mp.value as YAMLSeq).items[vi]) ? origItem.bytes : wBytes;
-          }));
+        const wSeq = seqBounds(written, ap.value, wStarts[idx]!, wStarts[idx + 1] ?? wLimit);
+        if (wSeq && wSeq.starts.length === mp.value.items.length) {
+          const wSeqPieces = sliceByStarts(written, wSeq.starts, wSeq.end);
+          return said.keep(origViews.prefix + joinLines(wSeqPieces.map((wBytes, vi) => {
+            const view = (mp.value as YAMLSeq).items[vi];
+            const origItem = byViewNode.get(view);
+            if (origItem && origItem.says === nodeSig(view)) return appendNotes(prependNotes(origItem.bytes, notes.rescued?.get(view)), notes.appended?.get(view));
+            return origItem ? restoreTail(wBytes, origItem.bytes, notes.views?.get(view)?.comments) : wBytes;
+          })) + origViews.suffix, wPiece);
         }
       }
-      return wPiece;
+      return was ? restoreTail(wPiece, was.bytes, notes.sections?.get(mp)?.comments) : said.once(wPiece);
     }));
     if (expected !== null && semanticMeaning(candidate) === expected) return restoreTrailing(candidate, original);
   }
@@ -176,6 +189,13 @@ function findPairByKeyName(map: YAMLMap, name: string): Pair | undefined {
   return undefined;
 }
 
+function remade(doc: Document, map: YAMLMap, was: unknown, value: unknown): unknown {
+  const made = doc.createNode(value);
+  handDownFrom(map, was);
+  keepWrittenParts(was, made);
+  return made;
+}
+
 function syncMapKeys(doc: Document, map: YAMLMap, prev: Record<string, unknown>, next: Record<string, unknown>, skipKey?: (key: string) => boolean): boolean {
   let changed = false;
   for (let i = map.items.length - 1; i >= 0; i--) {
@@ -184,7 +204,7 @@ function syncMapKeys(doc: Document, map: YAMLMap, prev: Record<string, unknown>,
     const k = keyNameOf(pair.key);
     if (k === null || skipKey?.(k)) continue;
     if (!isSafeKey(k) || !hasOwn(next, k)) {
-      map.items.splice(i, 1);
+      if (!removeSetting(map, k, doc)) map.items.splice(i, 1);
       changed = true;
     }
   }
@@ -196,7 +216,7 @@ function syncMapKeys(doc: Document, map: YAMLMap, prev: Record<string, unknown>,
     if (v !== null && typeof v === "object" && !Array.isArray(v) && isMap(cur) && prev[k] && typeof prev[k] === "object" && !Array.isArray(prev[k])) {
       if (syncMapKeys(doc, cur, prev[k] as Record<string, unknown>, v as Record<string, unknown>)) changed = true;
     } else if (existingPair !== undefined) {
-      existingPair.value = doc.createNode(cloneSafe(v));
+      existingPair.value = remade(doc, map, cur, cloneSafe(v));
       changed = true;
     } else {
       map.set(k, doc.createNode(cloneSafe(v)));
@@ -210,7 +230,7 @@ function syncSection(doc: Document, root: YAMLMap, key: "formulas" | "properties
   if (canonicalJson(prev) === canonicalJson(next)) return false;
   const clean: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(next)) if (isSafeKey(k)) clean[k] = v;
-  if (Object.keys(clean).length === 0) return root.delete(key);
+  if (Object.keys(clean).length === 0) return removeSetting(root, key, doc);
   const existing = root.get(key, true);
   const map = isMap(existing) ? existing : new YAMLMap();
   if (!isMap(existing)) root.set(key, map);
@@ -228,22 +248,19 @@ function viewFieldYaml(view: BaseViewConfig, field: (typeof VIEW_FIELDS)[number]
   return cloneSafe(val);
 }
 
-const filled = (list: unknown): boolean => isSeq(list) && list.items.length > 0;
-
 function patchViewMap(doc: Document, map: YAMLMap, prev: BaseViewConfig, next: BaseViewConfig): void {
   if (canonicalJson(prev) === canonicalJson(next)) return;
   for (const field of VIEW_FIELDS) {
     if (canonicalJson(prev[field]) === canonicalJson(next[field])) continue;
-    const sizes = field === "columnSize" ? map.get(field, true) : undefined;
-    if (isMap(sizes) && next.columnSize) {
-      syncMapKeys(doc, sizes, prev.columnSize ?? {}, next.columnSize);
-      continue;
+    if ((field === "columnSize" || field === "summaries") && next[field]) {
+      const nested = map.get(field, true);
+      if (isMap(nested)) { syncMapKeys(doc, nested, prev[field] ?? {}, next[field]); continue; }
     }
     const val = viewFieldYaml(next, field);
     if (val === undefined) {
-      if (!CHART_KEYS.has(field) || next.extra?.[field] === undefined) map.delete(field);
+      if (!CHART_KEYS.has(field) || next.extra?.[field] === undefined) removeSetting(map, field, doc);
     } else if (field === "filters") setViewFilters(doc, map, val);
-    else if (!Array.isArray(val) || !filled(map.get(field, true)) || setViewList(doc, map, field, val) === null) map.set(field, doc.createNode(val));
+    else if (!Array.isArray(val) || setViewList(doc, map, field, val) === null) map.set(field, remade(doc, map, map.get(field, true), val));
   }
   const unread = (k: string) => CHART_KEYS.has(k) && next[k as keyof BaseViewConfig] === undefined && (prev.extra?.[k] !== undefined || next.extra?.[k] !== undefined);
   syncMapKeys(doc, map, prev.extra ?? {}, next.extra ?? {}, (k) => KNOWN_VIEW_KEYS.has(k) && !unread(k));
@@ -317,7 +334,7 @@ function likeness(one: NamedView, other: NamedView): { same: number; sure: boole
   return same === 1 ? { same, sure: false } : null;
 }
 
-function editedInPlace(one: NamedView, other: NamedView): boolean {
+export function editedInPlace(one: NamedView, other: NamedView): boolean {
   const [was, now] = [settingsOf(one), settingsOf(other)];
   if (was.type !== now.type) return false;
   const keys = [...new Set([...Object.keys(was), ...Object.keys(now)])].filter((key) => key !== "type");
@@ -330,8 +347,12 @@ function mostColumnsKept(was: unknown, now: unknown): boolean {
   return was.filter((column) => now.includes(column)).length * 2 >= Math.max(was.length, now.length);
 }
 
-function pairRenamedViews(prev: readonly BaseViewConfig[], next: readonly BaseViewConfig[]) {
+function pairRenamedViews(prev: readonly BaseViewConfig[], next: readonly BaseViewConfig[], newNames: ReadonlyMap<string, string> = new Map()) {
   const { matched, used, claim } = matchByName(prev, next);
+  prev.forEach((view, i) => {
+    const at = used.has(i) ? -1 : next.findIndex((one, j) => matched[j] === null && one.name === newNames.get(view.name));
+    if (at >= 0) claim(at, i);
+  });
   const gone = prev.flatMap((_view, i) => (used.has(i) ? [] : [i]));
   const fresh = next.flatMap((_view, j) => (matched[j] === null ? [j] : []));
   const pairs = gone.flatMap((i) => fresh.flatMap((j) => {
@@ -355,7 +376,7 @@ const matchRenamedViews: ViewMatch = (prev, next) => pairRenamedViews(prev, next
 function syncViewsSection(doc: Document, root: YAMLMap, prev: readonly BaseViewConfig[], next: readonly BaseViewConfig[], match: ViewMatch): boolean {
   const existing = root.get("views", true);
   if (canonicalJson(prev) === canonicalJson(next) && ((next.length === 0 && !root.has("views")) || (isSeq(existing) && existing.items.length === prev.length))) return false;
-  if (next.length === 0) return root.delete("views");
+  if (next.length === 0) return removeSetting(root, "views", doc);
   const seq = isSeq(existing) ? existing : new YAMLSeq();
   if (!isSeq(existing)) root.set("views", seq);
   seq.flow = false;
@@ -427,22 +448,42 @@ function writeSpec(raw: string, next: BaseDocumentSpec, alsoWrite?: (doc: Docume
   const limit = trimmedEnd === 0 ? shown.length : Math.min(shown.length, trimmedEnd + 1);
   const origFields: PairSlice[] | null = starts ? sliceByStarts(shown, starts, limit).map((bytes, i) => ({ pair: root.items[i]!, key: keyNameOf(root.items[i]!.key) ?? "", says: pairSig(root.items[i]!), bytes })) : null;
   let origViews: ViewsSnap | null = null;
+  let viewsIdx = -1;
   if (origFields && starts) {
-    const idx = origFields.findIndex((f) => f.key === "views" && isSeq(f.pair.value));
-    if (idx >= 0) {
-      const seq = origFields[idx]!.pair.value as YAMLSeq;
-      const vStarts = seqStarts(shown, seq, starts[idx]!, starts[idx + 1] ?? limit);
-      if (vStarts && vStarts.length > 0) {
-        const vPieces = sliceByStarts(shown, vStarts, starts[idx + 1] ?? limit);
-        origViews = { prefix: shown.slice(starts[idx], vStarts[0]), items: seq.items.map((node, i) => ({ node, says: nodeSig(node), bytes: vPieces[i]! })) };
+    viewsIdx = origFields.findIndex((f) => f.key === "views" && isSeq(f.pair.value));
+    if (viewsIdx >= 0) {
+      const seq = origFields[viewsIdx]!.pair.value as YAMLSeq;
+      const vSectionEnd = starts[viewsIdx + 1] ?? limit;
+      const vBounds = seqBounds(shown, seq, starts[viewsIdx]!, vSectionEnd, true);
+      if (vBounds && vBounds.starts.length > 0) {
+        const vPieces = sliceByStarts(shown, vBounds.starts, vBounds.end);
+        origViews = { prefix: shown.slice(starts[viewsIdx], vBounds.starts[0]), suffix: shown.slice(vBounds.end, vSectionEnd), items: seq.items.map((node, i) => ({ node, says: nodeSig(node), bytes: vPieces[i]! })) };
       }
     }
   }
+  const sections: Neighbours<Pair> = {
+    value: (pair) => pair.value,
+    above: (pair) => pair.key,
+    bytes: (pair) => origFields?.find((one) => one.pair === pair)?.bytes ?? "",
+    take: (pair) => {
+      if (origViews && pair === viewsPair && isSeq(pair.value)) {
+        const comment = pair.value.comment;
+        pair.value.comment = null;
+        return comment ? [comment] : [];
+      }
+      return takeCommentsBelow(pair.value);
+    },
+  };
+  const viewsIn: Neighbours<unknown> = { value: (view) => view, above: (view) => view, bytes: (view) => origViews?.items.find((one) => one.node === view)?.bytes ?? "" };
+  const afterViews = viewsIdx >= 0 && origFields?.[viewsIdx + 1] ? { node: origFields[viewsIdx + 1]!.pair.key, bytes: origFields[viewsIdx + 1]!.bytes } : undefined;
+  const belowViews = origViews && isSeq(viewsPair?.value) ? takeBelow(viewsPair.value.items, viewsIn, { after: afterViews, suffix: origViews.suffix, holder: viewsPair.value }) : null;
+  const belowSections = origFields ? takeBelow(root.items, sections) : null;
+  if (belowSections) for (const pair of root.items) (pair === viewsPair && isSeq(pair.value) ? pair.value.items : [pair.value]).forEach(handDownWithin);
   const mapProps = (props: Record<string, BasePropertyConfig>): Record<string, unknown> => Object.fromEntries(Object.entries(props).filter(([k]) => isSafeKey(k)).map(([k, cfg]) => [k, propertyData(cfg)]));
   let mutated = false;
   if (canonicalJson(parsed.spec.filters) !== canonicalJson(next.filters)) {
-    if (next.filters === undefined) mutated = root.delete("filters") || mutated;
-    else { root.set("filters", doc.createNode(filterNodeToYamlData(next.filters))); mutated = true; }
+    if (next.filters === undefined) mutated = removeSetting(root, "filters", doc) || mutated;
+    else mutated = setViewFilters(doc, root, filterNodeToYamlData(next.filters)) || mutated;
   }
   if (syncSection(doc, root, "formulas", parsed.spec.formulas, next.formulas)) mutated = true;
   if (syncSection(doc, root, "properties", mapProps(parsed.spec.properties), mapProps(next.properties))) mutated = true;
@@ -451,8 +492,11 @@ function writeSpec(raw: string, next: BaseDocumentSpec, alsoWrite?: (doc: Docume
   if (canonicalJson(parsed.spec.extra ?? {}) !== canonicalJson(next.extra ?? {}) && syncMapKeys(doc, root, parsed.spec.extra ?? {}, next.extra ?? {}, (k) => KNOWN_TOP_KEYS.has(k))) mutated = true;
   if (alsoWrite?.(doc)) mutated = true;
   if (!mutated) return raw;
-  if (root.items.length === 0) return baseProblem(applyBaseEdit(raw, "")) === null ? applyBaseEdit(raw, "") : "";
-  const out = applyBaseEdit(raw, preserveUntouched(shown, origFields, origViews, doc, writtenLike(shown, doc)));
+  let [rescuedViews, appendedViews]: [Map<unknown, string[]> | null, Map<unknown, string[]> | null] = [null, null];
+  if (belowViews && isSeq(viewsPair?.value)) { const kept = root.items.includes(viewsPair) ? viewsPair.value.items : []; appendedViews = putBelow(belowViews, kept, viewsIn.value); rescuedViews = putBelowRemoved(belowViews, kept, viewsIn.above, kept.length > 0 ? viewsPair.value : root, doc); }
+  if (belowSections) { putBelow(belowSections, root.items, sections.value); putBelowRemoved(belowSections, root.items, sections.above, root, doc); }
+  if (root.items.length === 0) { const empty = emptyDocComments(doc, root); return baseProblem(applyBaseEdit(raw, empty)) === null ? applyBaseEdit(raw, empty) : empty; }
+  const out = applyBaseEdit(raw, preserveUntouched(shown, origFields, origViews, doc, writtenLike(shown, doc), { sections: belowSections, views: belowViews, rescued: rescuedViews, appended: appendedViews }));
   return baseProblem(out) === null ? out : fallback();
 }
 
@@ -546,10 +590,10 @@ export function viewNamesMoved(base: readonly NamedView[], side: readonly NamedV
   return taken || shuffled;
 }
 
-function alignSide(baseViews: readonly BaseViewConfig[], views: readonly BaseViewConfig[], notes: readonly string[] | null) {
+function alignSide(baseViews: readonly BaseViewConfig[], views: readonly BaseViewConfig[], notes: readonly string[] | null, newNames?: ReadonlyMap<string, string>) {
   const matched = new Set<number>();
   const toSide: Array<number | null> = new Array<number | null>(baseViews.length).fill(null);
-  const pairs = pairRenamedViews(baseViews, views);
+  const pairs = pairRenamedViews(baseViews, views, newNames);
   pairs.matched.forEach((bi, si) => {
     if (bi === null) return;
     toSide[bi] = si;
@@ -571,10 +615,10 @@ function touched(base: readonly BaseViewConfig[], baseNotes: readonly string[], 
   return changed(base, side, bi) || (at !== null && at !== undefined && side.notes !== null && (side.notes[at] ?? "") !== (baseNotes[bi] ?? ""));
 }
 
-interface ViewNotes { base: readonly string[]; ours: readonly string[] | null; theirs: readonly string[] | null; }
+interface ViewNotes { base: readonly string[]; ours: readonly string[] | null; theirs: readonly string[] | null; theirNames?: ReadonlyMap<string, string> | undefined; ourNames?: ReadonlyMap<string, string> | undefined; }
 
 function alignViews(base: readonly BaseViewConfig[], oursViews: readonly BaseViewConfig[], theirsViews: readonly BaseViewConfig[], notes: ViewNotes) {
-  const sides: [AlignedSide, AlignedSide] = [alignSide(base, oursViews, notes.ours), alignSide(base, theirsViews, notes.theirs)];
+  const sides: [AlignedSide, AlignedSide] = [alignSide(base, oursViews, notes.ours, notes.ourNames), alignSide(base, theirsViews, notes.theirs, notes.theirNames)];
   const [ours, theirs] = sides;
   const newName = (side: AlignedSide, bi: number): string | null => {
     const at = side.toSide[bi];
@@ -607,7 +651,7 @@ function alignViews(base: readonly BaseViewConfig[], oursViews: readonly BaseVie
   return sides;
 }
 
-type ViewPlace = { [side in MergePrefer]?: number } & { revived?: boolean };
+type ViewPlace = { [side in MergePrefer]?: number } & { base?: number; revived?: boolean };
 
 function mergeViews(baseViews: readonly BaseViewConfig[], oursViews: readonly BaseViewConfig[], theirsViews: readonly BaseViewConfig[], conflicts: BaseMergeConflict[], prefer: MergePrefer, notes: ViewNotes, columns: ColumnMerge): { views: BaseViewConfig[]; places?: ViewPlace[]; pairs?: { [side in MergePrefer]: ViewMatch } } {
   const [start, ourList, theirList] = [canonicalJson(baseViews), canonicalJson(oursViews), canonicalJson(theirsViews)];
@@ -631,7 +675,7 @@ function mergeViews(baseViews: readonly BaseViewConfig[], oursViews: readonly Ba
         if (prefer !== "ours") {
           const kept = cloneSafe(t);
           origins.set(kept, { was: b.name, theirs: t.name });
-          places.set(kept, { theirs: ti!, revived: true });
+          places.set(kept, { base: bi, theirs: ti!, revived: true });
           resolved.set(ti!, kept);
           theirsToBase.set(ti!, bi);
         }
@@ -644,7 +688,7 @@ function mergeViews(baseViews: readonly BaseViewConfig[], oursViews: readonly Ba
         if (prefer === "ours") {
           const kept = cloneSafe(o);
           origins.set(kept, { was: b.name, ours: o.name });
-          places.set(kept, { ours: oi!, revived: true });
+          places.set(kept, { base: bi, ours: oi!, revived: true });
           extraOurs.push(kept);
         }
       }
@@ -652,7 +696,7 @@ function mergeViews(baseViews: readonly BaseViewConfig[], oursViews: readonly Ba
     }
     const both = mergeViewFields(b, o!, t!, conflicts, prefer, columns);
     origins.set(both, { was: b.name, ours: o!.name, theirs: t!.name });
-    places.set(both, { ours: oi!, theirs: ti! });
+    places.set(both, { base: bi, ours: oi!, theirs: ti! });
     resolved.set(ti!, both);
     theirsToBase.set(ti!, bi);
     oursToBase.set(oi!, bi);
@@ -732,33 +776,6 @@ function mergeViews(baseViews: readonly BaseViewConfig[], oursViews: readonly Ba
   return { views, places: views.map((view) => places.get(view)!), pairs: { ours: pairing(oursAlign), theirs: pairing(theirsAlign) } };
 }
 
-function collectNotes(node: unknown, out: string[]): void {
-  const push = (comment: string | null | undefined) => {
-    if (typeof comment === "string" && comment.length > 0) out.push(comment);
-  };
-  if (!node || typeof node !== "object") return;
-  if (isNode(node)) push(node.commentBefore);
-  if (isMap(node)) {
-    for (const pair of node.items) {
-      if (!isPair(pair)) continue;
-      collectNotes(pair.key, out);
-      collectNotes(pair.value, out);
-    }
-  } else if (isSeq(node)) {
-    for (const item of node.items) collectNotes(item, out);
-  }
-  if (isNode(node)) push(node.comment);
-}
-
-function extractYamlComments(raw: string): string {
-  const doc = parseDocument(baseView(raw));
-  const out: string[] = [];
-  if (doc.commentBefore) out.push(doc.commentBefore);
-  collectNotes(doc.contents, out);
-  if (doc.comment) out.push(doc.comment);
-  return JSON.stringify(out);
-}
-
 interface ViewPieces { shown: string; starts: number[]; end: number; pieces: string[]; }
 
 function viewPieces(raw: string): ViewPieces | null {
@@ -770,32 +787,36 @@ function viewPieces(raw: string): ViewPieces | null {
   const seq = doc.contents.items[top]?.value;
   if (!isSeq(seq)) return null;
   const end = tops[top + 1] ?? shown.length;
-  const starts = seqStarts(shown, seq, tops[top]!, end);
-  return starts && starts.length > 0 ? { shown, starts, end, pieces: sliceByStarts(shown, starts, end) } : null;
+  const bounds = seqBounds(shown, seq, tops[top]!, end);
+  return bounds && bounds.starts.length > 0 ? { shown, starts: bounds.starts, end: bounds.end, pieces: sliceByStarts(shown, bounds.starts, bounds.end) } : null;
 }
 
 const commentsIn = (text: string): string[] => text.split("\n").map((line) => line.trim()).filter((line) => line.startsWith("#"));
+const viewCommentLists = (raw: string): string[][] | null => { const side = viewPieces(raw); return side ? commentsInRanges(side.shown, side.starts, side.end) : null; };
 
 function viewNotes(raw: string): string[] {
-  const read = viewPieces(raw);
-  if (read) return read.pieces.map((piece) => commentsIn(piece).sort().join("\n"));
+  if (!raw.includes("#")) return [];
+  const lists = viewCommentLists(raw);
+  if (lists) return lists.map((list) => list.sort().join("\n"));
   const seq = parseDocument(baseView(raw)).get("views", true);
   if (!isSeq(seq)) return [];
   return seq.items.map((item) => {
     const out: string[] = [];
     collectNotes(item, out);
-    return out.join("\n");
+    return out.flatMap((text) => text.split("\n").map((line) => `#${line}`.trimEnd())).sort().join("\n");
   });
 }
 
 function dropRepeatedNotes(source: string, [base, ours, theirs]: readonly [string, string, string], places: readonly ViewPlace[], carriedNotes: ReadonlyMap<string, number>): string {
-  const read = viewPieces(source);
+  const read = source.includes("#") ? viewPieces(source) : null;
   if (!read || read.pieces.length !== places.length) return source;
   const { shown, starts, pieces } = read;
+  const whole = commentsIn(shown);
+  if (whole.length === 0) return source;
   const times = (list: readonly string[], line: string): number => list.filter((one) => one === line).length;
-  const files = [base, ours, theirs].map((raw) => commentsIn(baseView(raw)));
-  const [mine, other] = [viewPieces(ours), viewPieces(theirs)];
-  const held = (side: ViewPieces | null, at: number | undefined): string[] => (at === undefined ? [] : commentsIn(side?.pieces[at] ?? ""));
+  const files = [base, ours, theirs].map((raw) => yamlComments(baseView(raw)).map((comment) => comment.text));
+  const [mine, other] = [viewCommentLists(ours), viewCommentLists(theirs)];
+  const held = (side: string[][] | null, at: number | undefined): string[] => (at === undefined ? [] : (side?.[at] ?? []));
   const owned = places.map((place) => [held(mine, place.ours), held(other, place.theirs)] as const);
   const above = (piece: string): string => piece.slice(0, Math.max(0, piece.search(/^[ \t]*-/m)));
   const lines = shown.split("\n");
@@ -812,7 +833,7 @@ function dropRepeatedNotes(source: string, [base, ours, theirs]: readonly [strin
     });
   });
   const drop = new Set<number>();
-  for (const comment of new Set(commentsIn(shown))) {
+  for (const comment of new Set(whole)) {
     const at = lines.flatMap((line, index) => (line.trim() === comment ? [index] : []));
     const written = Math.max(...files.map((list) => times(list, comment)));
     const views = owned.reduce((sum, [a, b]) => sum + Math.max(times(a, comment), times(b, comment)), 0);
@@ -824,8 +845,6 @@ function dropRepeatedNotes(source: string, [base, ours, theirs]: readonly [strin
   const out = lines.filter((_line, index) => !drop.has(index)).join("\n");
   return semanticMeaning(out) === semanticMeaning(shown) ? applyBaseEdit(source, out) : source;
 }
-
-const commentLines = (raw: string): string => (JSON.parse(extractYamlComments(raw)) as string[]).sort().join("\n");
 
 function writeAsSaid(source: string, merged: BaseDocumentSpec, sides: ReadonlyArray<{ raw: string; said: BaseDocumentSpec }>): string {
   const parsed = parseBaseDocument(source).spec;
@@ -845,7 +864,7 @@ function writeAsSaid(source: string, merged: BaseDocumentSpec, sides: ReadonlyAr
       const [to, from] = [want.get(key), have.get(key)];
       if (to && from && canonicalJson(to[1]) === canonicalJson(from[1])) continue;
       const node = to ? written.get(kind(to[0], to[1])) : undefined;
-      if (!to) doc.deleteIn(from![0]);
+      if (!to) removeAt(doc, from![0]);
       else if (isNode(node)) doc.setIn(to[0], node.clone());
       else continue;
       changed = true;
@@ -863,7 +882,7 @@ function mergeWholeFiles(raws: readonly [string, string, string], specs: Record<
   return { ok: true, spec: specs[side ?? prefer], source, conflicts, changed: source !== raws[2] };
 }
 
-export function mergeBase(baseRaw: string, oursRaw: string, theirsRaw: string, opts?: { prefer?: MergePrefer }): BaseMergeResult {
+export function mergeBase(baseRaw: string, oursRaw: string, theirsRaw: string, opts?: { prefer?: MergePrefer; theirNames?: ReadonlyMap<string, string>; ourNames?: ReadonlyMap<string, string> }): BaseMergeResult {
   if (baseProblem(baseRaw) !== null || baseProblem(oursRaw) !== null || baseProblem(theirsRaw) !== null) return { ok: false };
   const [baseParsed, oursParsed, theirsParsed] = [parseBaseDocument(baseRaw), parseBaseDocument(oursRaw), parseBaseDocument(theirsRaw)];
   if (!baseParsed.ok || !oursParsed.ok || !theirsParsed.ok) return { ok: false };
@@ -888,7 +907,7 @@ export function mergeBase(baseRaw: string, oursRaw: string, theirsRaw: string, o
   const properties = mergeRecord("properties", base.properties, ours.properties, theirs.properties, conflicts, prefer);
   const summaries = mergeRecord("summaries", base.summaries, ours.summaries, theirs.summaries, conflicts, prefer);
   const extra = mergeRecord("extra", base.extra, ours.extra, theirs.extra, conflicts, prefer);
-  const notes: ViewNotes = { base: viewNotes(baseRaw), ours: oursBare ? null : viewNotes(oursRaw), theirs: theirsBare ? null : viewNotes(theirsRaw) };
+  const notes: ViewNotes = { base: viewNotes(baseRaw), ours: oursBare ? null : viewNotes(oursRaw), theirs: theirsBare ? null : viewNotes(theirsRaw), theirNames: opts?.theirNames, ourNames: opts?.ourNames };
   const columns = columnMerge([baseRaw, oursRaw, theirsRaw]);
   const { views, places, pairs } = mergeViews(base.views, ours.views, theirs.views, conflicts, prefer, notes, columns);
   const said: BaseDocumentSpec = { ...(filters !== undefined ? { filters } : {}), formulas, properties, summaries, views, ...(Object.keys(extra).length > 0 ? { extra } : {}) };
@@ -923,31 +942,35 @@ export function mergeBase(baseRaw: string, oursRaw: string, theirsRaw: string, o
     };
     return writeSpec(raw, readBase(said, { ...there, views: from.map((at) => (at === null ? undefined : there.views[at])) }), bring, () => from);
   };
-  const oursEditedComments = extractYamlComments(oursRaw) !== extractYamlComments(writeSpec(baseRaw, oursParsed.spec, undefined, pairs?.ours ?? matchRenamedViews));
-  const theirsEditedComments = extractYamlComments(theirsRaw) !== extractYamlComments(writeSpec(baseRaw, theirsParsed.spec, undefined, pairs?.theirs ?? matchRenamedViews));
+  const project = (side: BaseDocumentSpec, match: ViewMatch): string => {
+    const empty = baseParsed.spec.views.length > 0 && side.views.length === 0 && spec.views.length > 0;
+    const from = empty ? [null] : match(baseParsed.spec.views, side.views);
+    return writeSpec(baseRaw, empty ? { ...side, views: [{ type: "table", name: "" }] } : side, (doc) => carryFirstComment(doc, from), () => from);
+  };
   let source: string;
   if (oursBare !== theirsBare) {
     source = oursBare ? write(theirsRaw, "theirs") : write(oursRaw, "ours");
-  } else if (oursEditedComments && !theirsEditedComments) {
-    source = write(oursRaw, "ours");
-  } else if (!oursEditedComments && theirsEditedComments) {
-    source = write(theirsRaw, "theirs");
-  } else if (oursEditedComments && theirsEditedComments) {
-    const oursOut = write(oursRaw, "ours");
-    const theirsOut = write(theirsRaw, "theirs");
-    if (extractYamlComments(oursOut) !== extractYamlComments(theirsOut)) {
-      conflicts.push({ path: "source", kind: "field" });
-      source = prefer === "ours" ? oursOut : theirsOut;
-    } else {
-      source = theirsOut;
-    }
   } else {
-    source = write(theirsRaw, "theirs");
+    const oursEditedComments = extractYamlComments(oursRaw) !== extractYamlComments(writeSpec(baseRaw, oursParsed.spec, undefined, pairs?.ours ?? matchRenamedViews));
+    const theirsEditedComments = extractYamlComments(theirsRaw) !== extractYamlComments(writeSpec(baseRaw, theirsParsed.spec, undefined, pairs?.theirs ?? matchRenamedViews));
+    if (oursEditedComments && !theirsEditedComments) source = write(oursRaw, "ours");
+    else if (!oursEditedComments && theirsEditedComments) source = write(theirsRaw, "theirs");
+    else if (oursEditedComments && theirsEditedComments) {
+      const [oursOut, theirsOut] = [write(oursRaw, "ours"), write(theirsRaw, "theirs")];
+      if (extractYamlComments(oursOut) !== extractYamlComments(theirsOut) || viewNotes(oursOut).join("\0") !== viewNotes(theirsOut).join("\0")) {
+        conflicts.push({ path: "source", kind: "field" });
+        source = prefer === "ours" ? oursOut : theirsOut;
+      } else source = theirsOut;
+    } else source = prefer === "ours" && conflicts.length > 0 ? write(oursRaw, "ours") : write(theirsRaw, "theirs");
   }
   source = writeAsSaid(source, said, [{ raw: theirsRaw, said: theirs }, { raw: oursRaw, said: ours }, { raw: baseRaw, said: base }]);
   if (places) source = dropRepeatedNotes(source, [baseRaw, oursRaw, theirsRaw], places, columns.carried);
   const wrote = saidBase(source, parseBaseDocument(source).spec);
   if (wrote === null || canonicalJson(wrote) !== canonicalJson(said)) conflicts.push({ path: "source", kind: "field" });
+  else if (conflicts.length === 0 && (baseNotes !== "" || oursNotes !== "" || theirsNotes !== "")) {
+    const [oRaw, tRaw] = [oursBare && !theirsBare ? project(oursParsed.spec, pairs?.ours ?? matchRenamedViews) : oursRaw, theirsBare && !oursBare ? project(theirsParsed.spec, pairs?.theirs ?? matchRenamedViews) : theirsRaw];
+    if (droppedComment([baseView(baseRaw), baseView(oRaw), baseView(tRaw)], baseView(source), [Boolean(oursBare), Boolean(theirsBare)], places)) conflicts.push({ path: "source", kind: "field" });
+  }
   const asked = [...new Map(conflicts.map((conflict) => [`${conflict.kind}:${conflict.path}`, conflict])).values()];
   return { ok: true, spec, source, conflicts: asked, changed: source !== theirsRaw };
 }

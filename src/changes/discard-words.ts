@@ -1,4 +1,5 @@
 import { CLOSE_DRAFT, type PauseCause, slowedBy, STATUS_CARD, STATUS_DOING, statusDiscardExcludedOpen } from "../shared/review-flow";
+import { listedNames } from "./aware";
 import type { DialogWords, Point } from "./flow-deps";
 import type { ChangesPhase } from "./model";
 
@@ -39,6 +40,8 @@ export interface DiscardCounts {
   roomed: number;
   others: number;
   roomedNew: number;
+  teammateNames?: readonly string[];
+  teammateNotes?: number;
 }
 
 export interface LeftAlone {
@@ -68,6 +71,7 @@ export function discardAsk(counts: DiscardCounts, world: DiscardWorld, left: rea
   const one = counts.edited + counts.renamed + counts.added + counts.deleted === 1;
   const points: Point[] = one ? [] : restOfMany(counts, world);
   if (counts.roomed > 0 && counts.others > 0) points.push({ icon: ICON.people, text: peopleLine(counts, one) });
+  if (counts.teammateNames && counts.teammateNames.length > 0) points.push({ icon: ICON.people, text: teammateCommitsLine(counts, one) });
   const closing = counts.reviews - counts.grouped;
   if (closing > 0) points.push({ icon: ICON.review, text: one ? "Its review on GitHub will be closed" : `${plural(closing, "review", "reviews")} on GitHub will be closed` });
   if (counts.grouped > 0) points.push({ icon: ICON.group, text: one ? "It will be removed from its group" : `${plural(counts.grouped, "note", "notes")} will be removed from ${counts.grouped === 1 ? "its group" : "their groups"}` });
@@ -136,6 +140,13 @@ function peopleLine(counts: DiscardCounts, one: boolean): string {
   return `${plural(counts.others, "other person is", "other people are")} editing ${what} right now, and will get the GitHub version too`;
 }
 
+function teammateCommitsLine(counts: DiscardCounts, one: boolean): string {
+  const names = listedNames(counts.teammateNames ?? []);
+  const notes = counts.teammateNotes ?? 1;
+  const what = one ? "this note" : notes === 1 ? "1 of these notes" : `${notes} of these notes`;
+  return `Changes by ${names} on ${what} will be discarded too`;
+}
+
 export const SKIPPED: Record<SkipReason, { why: string; next?: string }> = {
   changed: { why: "it was edited after you were asked", next: "Discard again if you still want to." },
   held: { why: "Obsidian hasn't saved the latest typing in it yet", next: "Try again in a moment." },
@@ -166,6 +177,7 @@ export interface Skipped {
   pr?: number;
   elsewhere?: boolean;
   grouped?: boolean;
+  keptLocal?: boolean;
 }
 
 export interface DiscardResult {
@@ -184,7 +196,7 @@ export function discardedWords(result: DiscardResult, world: DiscardWorld): { ti
   if (result.reviewsClosed > 0) done.push(`${plural(result.reviewsClosed, "review was", "reviews were")} closed`);
   const description = done.length ? `${listed(done)}.` : "";
   const did = result.restored + result.trashed + result.broughtBack > 0;
-  const unchanged = result.skipped.some((one) => !replaced(one.why));
+  const unchanged = result.skipped.some((one) => one.keptLocal === true || !replaced(one.why));
   const title = !unchanged ? "Discarded your changes" : did ? "Discarded some of your changes" : "Nothing was discarded";
   return { title, description, points: result.skipped.map((one) => ({ icon: replaced(one.why) ? ICON.review : ICON.left, text: sentence(one, world.stayConnected !== false) })) };
 }
@@ -198,7 +210,7 @@ const replaced = (why: SkipReason): boolean => why === "review" || why === "revi
 function sentence(one: Skipped, stayConnected = true): string {
   const { why } = SKIPPED[one.why];
   const next = one.why === "stuck" ? `Click ${stayConnected ? STATUS_CARD.workOffline : STATUS_CARD.disconnect}, then try again.` : SKIPPED[one.why].next;
-  if (one.why === "reviewChanged") return `${one.name}: ${why}.`;
+  if (one.why === "reviewChanged") return one.keptLocal ? `${one.name} wasn't changed: ${why}.` : `${one.name}: ${why}.`;
   if (one.why === "keptTyping") return `${one.name} was replaced with the version in GitHub. ${next}`;
   if (replaced(one.why) && one.grouped) {
     const step = stillGrouped(one.elsewhere === true);

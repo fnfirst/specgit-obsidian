@@ -5,6 +5,7 @@ import type { Dialogs } from "../changes/flow-deps";
 import { MARK_ICON } from "../brand/mark";
 import { adminBriefUrl, giveAccessUrl, openExternalUrl } from "../links";
 import { isRepoName, type MappingSettings, otherRepoFolderOwner } from "../mapping";
+import type { Mapping } from "../mapping-switch";
 import { showNotice, showNoticeWithAction } from "../notices";
 import { bringForward, openDialogs } from "../brand/modal";
 import { PublicRepoConfirmModal } from "../brand/public-repo-modal";
@@ -25,7 +26,7 @@ export interface PickDeps {
   signedIn: () => boolean;
   signIn: () => Promise<void>;
   settings: () => MappingSettings & { login: string };
-  apply: (mapping: { repo: string; folder: string }, options?: { fromLink?: boolean }) => Promise<void>;
+  apply: (mapping: Mapping, options?: { fromLink?: boolean }) => Promise<void>;
   unsent: () => Promise<number | null>;
   copyIn: (files: readonly CopyInFile[], skipped?: readonly string[]) => Promise<void>;
   onCopyProgress?: (progress: CopyInProgressState | null) => void;
@@ -36,20 +37,21 @@ export interface PickDeps {
 }
 
 export async function readRepoInfo(api: Pick<SpecgitApi, "call">, repo: string): Promise<RepoInfo> {
+  const unread: RepoInfo = { files: null, isPrivate: null, branch: null };
   const named = splitRepo(repo);
-  if (!named) return { files: null, isPrivate: null };
+  if (!named) return unread;
   try {
     const answer = await api.call("GET", `/api/repos/${GIT_PROVIDER}/${named.owner}/${named.repo}/docs`);
-    if (answer.status !== 200 || answer.body === null) return { files: null, isPrivate: null };
+    if (answer.status !== 200 || answer.body === null) return unread;
     const docs = answer.body.docs;
     const files = Array.isArray(docs)
       ? docs.flatMap((doc: unknown) => (typeof doc === "object" && doc !== null && typeof (doc as { path?: unknown }).path === "string" ? [(doc as { path: string }).path] : []))
       : null;
     const meta = answer.body.repo;
     const isPrivate = typeof meta === "object" && meta !== null && typeof (meta as { private?: unknown }).private === "boolean" ? (meta as { private: boolean }).private : null;
-    return { files, isPrivate };
+    return { files, isPrivate, branch: typeof answer.body.branch === "string" ? answer.body.branch : null };
   } catch {
-    return { files: null, isPrivate: null };
+    return unread;
   }
 }
 

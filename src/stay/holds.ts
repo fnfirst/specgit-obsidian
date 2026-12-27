@@ -2,14 +2,14 @@ import { gitBlobShaOfText, type HashAlgorithm } from "../changes/blob-sha";
 import { agreedOf, type CacheEntry } from "../changes/cache";
 import type { ChangeRow, Looked } from "../changes/model";
 import type { GuardedVault } from "../disk/guarded-vault";
-import { CasePathIndex, type DocumentRef, lookedNoticeName } from "../mapping";
+import { CasePathIndex, casePathKey, type DocumentRef, lookedNoticeName, uniqueNoteName } from "../mapping";
 import type { Activity } from "./activity";
 import { type Draft, draftKey } from "./draft-state";
 import { changeKey, hasOwnOrAgreedRow, isEdit } from "./outbound";
 import type { StayData, StayState } from "./state";
 import { STATUS_HELD_REASONS } from "../shared/review-flow";
 import { RENAMING_WORDS } from "../changes/words";
-import { DRAFT_SAID, STAY_HELD } from "./words";
+import { DRAFT_SAID, STAY_HELD, caseCollisionWords } from "./words";
 
 export type HoldReason = NonNullable<StayData["heldWhy"]>[string];
 
@@ -20,7 +20,23 @@ const hasPendingDraft = (looked: Looked, path: string): boolean => {
   return draft !== undefined && draft.blob !== null && base !== null && draft.blob !== base;
 };
 
-export const caseCollisionWords = (name: string): string => `${name} on GitHub differs from a note here only in capital letters, so it was not copied in.`;
+export function caseCollisionNotice(looked: Looked | null, path: string, existingPath: string | null, extra?: Iterable<string>): string {
+  const key = casePathKey(path);
+  let twin = existingPath;
+  if (looked !== null && (twin === null || casePathKey(twin) !== key)) {
+    for (const candidate of looked.files.keys()) {
+      if (candidate !== path && casePathKey(candidate) === key) {
+        twin = candidate;
+        break;
+      }
+    }
+  }
+  const peers = [path, ...(twin ? [twin] : []), ...(extra ?? [])];
+  const folderHit = twin !== null && casePathKey(path).startsWith(`${casePathKey(twin)}/`);
+  const name = folderHit ? uniqueNoteName(path) : lookedNoticeName(looked, path, peers);
+  const existing = twin === null ? undefined : folderHit ? twin : lookedNoticeName(looked, twin, peers);
+  return caseCollisionWords(name, existing);
+}
 
 export const vaultCaseIndex = (looked: Looked, vault: Pick<GuardedVault, "loadedEntries">): CasePathIndex =>
   CasePathIndex.fromPaths(looked.files.keys(), vault.loadedEntries?.());
@@ -31,6 +47,7 @@ export interface HoldPorts {
   now(): number;
   documentFor(path: string): DocumentRef | null;
   disconnected(doc: DocumentRef): boolean;
+  vault?: Pick<GuardedVault, "loadedEntries">;
   isMoving?(path: string): boolean;
   movedTo?(path: string): boolean;
   nameHeld?(path: string): boolean;
@@ -65,6 +82,8 @@ export class StayHolds {
   private burstCache: { ref: readonly string[]; length: number; set: Set<string> } | null = null;
   private baselineCache: { ref: readonly string[]; length: number; set: Set<string> } | null = null;
   private readonly pausedRenames = new Map<string, string>();
+  private readonly toldDeletions = new Map<string, number>();
+  private readonly madeAgain = new Set<string>();
   private readonly pendingRenameTargets = new Map<string, { from: string; paused: boolean }>();
   private readonly pendingMoves = new Map<string, { to: string; since: number; landedAt: number | null }>();
   private readonly verdictMoves = new Map<string, { from: string | null; since: number }>();
@@ -446,7 +465,8 @@ export class StayHolds {
       (data.heldWhy ??= {})[path] = "deleted";
     }
     this.setFlurryUntil(path, null);
-    const newlyTold = data.deletedAt?.[path] === undefined;
+    const newlyTold = data.deletedAt?.[path] === undefined && this.toldDeletions.get(path) !== deletedAt;
+    this.toldDeletions.set(path, deletedAt);
     (data.deletedAt ??= {})[path] = deletedAt;
     this.noteChanged();
     return newlyTold;
@@ -544,6 +564,25 @@ export class StayHolds {
     this.setFlurryUntil(path, null);
     this.state.save();
     this.noteChanged();
+  }
+
+  releaseMadeAgain(looked: Looked): void {
+    const { data } = this.state;
+    this.madeAgain.clear();
+    if (!data.seen) return;
+    for (const [path, why] of Object.entries(data.heldWhy ?? {})) {
+      if (why !== "deleted" || !looked.repo.has(path) || data.seen[path] !== undefined) continue;
+      const mine = looked.files.get(path)?.sha;
+      this.restored(path);
+      if (mine === undefined || mine === looked.repo.get(path)) continue;
+      (data.editsHeld ??= {})[path] = mine;
+      this.madeAgain.add(path);
+      this.noteChanged();
+    }
+  }
+
+  isMadeAgain(path: string): boolean {
+    return this.madeAgain.has(path);
   }
 
   isStaleClosedDraft(looked: Looked | null, path: string, draft: Draft | undefined): boolean {
@@ -834,8 +873,31 @@ export class StayHolds {
     return { closedEdits, atStartNew, arrived, pendingDraft };
   }
 
+  private caseTwin(looked: Looked | null, path: string): string | null {
+    if (this.state.data.caseHeld?.[path] === undefined) return null;
+    const loaded = this.ports.vault?.loadedEntries?.();
+    if (looked === null && !loaded) return null;
+    return CasePathIndex.fromPaths(looked?.files.keys() ?? [], loaded).collision(path);
+  }
+
+  caseHeldPaths(looked: Looked | null): string[] {
+    const held = this.state.data.caseHeld;
+    if (!held) return [];
+    const keys = Object.keys(held);
+    if (keys.length === 0) return [];
+    const loaded = this.ports.vault?.loadedEntries?.();
+    if (looked === null && !loaded) return [];
+    const index = CasePathIndex.fromPaths(looked?.files.keys() ?? [], loaded);
+    return keys.filter(
+      (path) =>
+        index.collision(path) !== null &&
+        (looked === null || (!looked.files.has(path) && (looked.repo.has(path) || looked.drafts === undefined || looked.drafts.byPath.has(path)))),
+    );
+  }
+
   whyWhileOff(looked: Looked | null, path: string): string | null {
     if (this.ports.nameHeld?.(path) === true) return STATUS_HELD_REASONS.needsNewName;
+    if (this.caseTwin(looked, path) !== null) return STATUS_HELD_REASONS.caseCollision;
     const { data } = this.state;
     const entry = looked?.files.get(path);
     const draft = looked?.drafts?.byPath.get(path);
@@ -846,14 +908,15 @@ export class StayHolds {
     const newWhy = data.heldWhy?.[path];
     if (row !== undefined) {
       const key = changeKey(row.change);
-      if (this.burstSet().has(key) || (this.heldSet().has(key) && (newWhy === "flurry" || newWhy === undefined))) {
+      if (this.burstSet().has(key) || (this.heldSet().has(key) && (newWhy === "flurry" || newWhy === "caseCollision" || newWhy === undefined))) {
         return newWhy !== undefined ? STAY_HELD[newWhy] : this.burstSet().has(key) ? STAY_HELD.flurry : STAY_HELD.held;
       }
-    } else if (looked === null && (data.burst.some((key) => heldKeyForPath(key, path)) || (data.held.some((key) => heldKeyForPath(key, path)) && newWhy === "flurry"))) {
+    } else if (looked === null && (data.burst.some((key) => heldKeyForPath(key, path)) || (data.held.some((key) => heldKeyForPath(key, path)) && (newWhy === "flurry" || newWhy === "caseCollision")))) {
       return newWhy !== undefined ? STAY_HELD[newWhy] : STAY_HELD.flurry;
     }
-    if (this.editHoldReason(path) === "flurry" && (looked === null || entry?.sha === data.editsHeld?.[path])) {
-      return STAY_HELD.flurry;
+    const editWhy = this.editHoldReason(path);
+    if ((editWhy === "flurry" || editWhy === "caseCollision") && (looked === null || entry?.sha === data.editsHeld?.[path])) {
+      return STAY_HELD[editWhy];
     }
     return null;
   }
@@ -867,6 +930,9 @@ export class StayHolds {
       return attachmentNote !== null ? `${base} ${attachmentNote}` : base;
     }
     if (this.ports.nameHeld?.(path) === true) return STATUS_HELD_REASONS.needsNewName;
+    if (this.caseTwin(looked, path) !== null) {
+      return attachmentNote !== null ? `${STATUS_HELD_REASONS.caseCollision} ${attachmentNote}` : STATUS_HELD_REASONS.caseCollision;
+    }
     const { data } = this.state;
     if (data.heldWhy?.[path] === "reopenedAfterDelete" && !looked?.files.has(path) && looked?.drafts?.byPath.has(path) === true) {
       return attachmentNote !== null ? `${STAY_HELD.reopenedAfterDelete} ${attachmentNote}` : STAY_HELD.reopenedAfterDelete;

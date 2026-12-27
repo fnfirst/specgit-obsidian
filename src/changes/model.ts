@@ -1,10 +1,11 @@
 import { POSSIBLE_MOVE_MS, PossibleMoves } from "./possible-moves";
 import { ALL_SELECTED, applyPending, AskAgain, CHANGE_GRACE_MS, type ChangeSetEntry, type GroupOverview, type InFlightChange, type InFlightResponse, isGroupBranch, isSelected, mergeHoldingInFlight, type OperationHandle, OperationLedger, type OperationKind, type PendingChange, type PublishQuota, sameLogin, stillPending, expectArrival, forgetJoined, freshSelectionMemory, keepSelection, reviewSections, reviewStage, selectableUnits, selectAllKeys, selectionUnits, settleArrivals, type SavesTo, type SelectionMemory, withSelection, selectKeys, selectOnlyKey, type StatusGroup, statusUnits, unitKey } from "../shared/review-flow";
-import { isHiddenPath, LISTED_FILE } from "../mapping";
+import { isHiddenPath, LISTED_FILE, repoOfPlaceKey } from "../mapping";
 import type { GroupsRead, PresenceRead, ReviewStatus } from "../review/review-api";
 import { Awareness, awareLayout, type AwareLine, type HeldDeletes, type NoteChoice, withChoice } from "./awareness";
 import { type HashAlgorithm, hashAlgorithmOfOid, isGitOid } from "./blob-sha";
 import { agreedOf, type CacheEntry, type FileCache } from "./cache";
+import { unchangedHere } from "./unchanged-here";
 import { matchesClosedDraftGuard, type DoomedDraftInfo, type DoomedDraftRef } from "./draft-lifecycle-store";
 
 export type { AwareLine, NoteChoice };
@@ -15,8 +16,8 @@ import type { StatusPerson, StatusRunning } from "../shared/status-panel";
 import { specFromDoing } from "../status/op-wiring";
 
 import { type BatchReview, draftOf, removalsByBranch, reviewFromInFlight, teammateReviews } from "./batch-reviews";
-import { draftKey, draftWriter, type Draft } from "../stay/draft-state";
-import { hasOwnOrAgreedDraft } from "../stay/outbound";
+import type { Draft } from "../stay/draft-state";
+import { carriedFrom, draftRenamedPaths, localRenameBaseOf, localRenamePreShaOf, LocalRenames, type LocalRenameEntry } from "./local-renames";
 import { changeOf, type LocalChange, type LocalChangeKind, localChanges } from "./plan";
 import type { CopyInFile, CopyInOptions } from "./copy-in";
 import { isAttachmentPath, type NameProblem, pauseCauseOf, type PauseCause } from "../shared/review-flow";
@@ -30,7 +31,7 @@ import { isAnotherAuthor } from "./review-owner";
 import { nameHoldOf, RenamedFromGithub } from "./name-hold";
 import { isBlankUntitledContent, isLocalOnlyNew as checkLocalOnlyNew, isUntitledPath, repoLowerSet } from "./local-new";
 import { RoomPool } from "../room/pool";
-import { bindLookedInboundRename, filterDoomedFlightEntries, hasOtherWriterEntry, hasSoleViewerDraftEntry, inboundRetiredRef, isOpenDraftEntry, isSoleViewerDraftEntry, sanitizeDoomedReviewStatus, type LateRetiredClose } from "./draft-lifecycle";
+import { bindLookedInboundRename, draftReviewSnapshotOf, type DraftReviewSnapshot, filterDoomedFlightEntries, hasOtherWriterEntry, hasSoleViewerDraftEntry, inboundRetiredRef, isOpenDraftEntry, isSoleViewerDraftEntry, sanitizeDoomedReviewStatus, type LateRetiredClose } from "./draft-lifecycle";
 
 const utf8Decoder = new TextDecoder("utf-8");
 
@@ -102,10 +103,10 @@ interface VerifyTarget {
   downgraded?: boolean;
 }
 
-type Flight = { paths: NonNullable<GroupsRead["paths"]>; stale: boolean; unscanned?: number; overviews: ReadonlyMap<string, GroupOverview>; saves?: SavesTo; asOf?: number };
+type Flight = { paths: NonNullable<GroupsRead["paths"]>; stale: boolean; unscanned?: number; overviews: ReadonlyMap<string, GroupOverview>; saves?: SavesTo; asOf?: number; names?: Readonly<Record<string, string>> };
 
 function flightOf(groups: GroupsRead): Flight | null {
-  return groups.kind !== "unknown" && groups.kind !== "rate_limited" && groups.paths ? { paths: groups.paths, stale: groups.stale === true, ...(groups.unscanned !== undefined ? { unscanned: groups.unscanned } : {}), overviews: new Map(groups.kind === "groups" ? Object.entries(groups.overviews) : []), ...(groups.saves ? { saves: groups.saves } : {}), ...(groups.asOf === undefined ? {} : { asOf: groups.asOf }) } : null;
+  return groups.kind !== "unknown" && groups.kind !== "rate_limited" && groups.paths ? { paths: groups.paths, stale: groups.stale === true, ...(groups.unscanned !== undefined ? { unscanned: groups.unscanned } : {}), overviews: new Map(groups.kind === "groups" ? Object.entries(groups.overviews) : []), ...(groups.saves ? { saves: groups.saves } : {}), ...(groups.asOf === undefined ? {} : { asOf: groups.asOf }), ...(groups.names ? { names: groups.names } : {}) } : null;
 }
 
 const nameOf =(path: string) => path.split("/").pop() ?? path;
@@ -222,6 +223,7 @@ export class ChangesModel {
   private readonly landedWhileLooking = new Map<string, Landed>();
   private again: { scheduled: boolean; fresh: boolean } | null = null;
   private reading: AbortController | null = null;
+  private scanGen = 0;
   private readonly lookListeners = new Set<(looked: Looked | null) => void>();
   private readonly firstLookListeners = new Set<(looked: Looked) => void>();
   private readonly draftListeners = new Set<(prNumber: number, isDraft: boolean, requestedReviewers?: readonly string[]) => void>();
@@ -229,6 +231,7 @@ export class ChangesModel {
   private states: VaultStates | null = null;
   private repoFiles: ReadonlyMap<string, string> | null = null;
   private readonly possibleMoves = new PossibleMoves();
+  private readonly localRenames = new LocalRenames();
   private rawFlight: ReturnType<typeof flightOf> = null;
   private cachedVisibleFlight: { raw: ReturnType<typeof flightOf>; stamp: string; value: ReturnType<typeof flightOf> } | null = null;
   private readonly lateRetiredCloses = new Map<string, DoomedDraftRef>();
@@ -300,9 +303,8 @@ export class ChangesModel {
     }, ms);
   }
 
-  state(): ChangesState {
-    return this.current;
-  }
+  state(): ChangesState { return this.current; }
+  scanGeneration(): number { return this.scanGen; }
 
   onLooked(listener: (looked: Looked | null) => void): () => void {
     this.lookListeners.add(listener);
@@ -319,9 +321,7 @@ export class ChangesModel {
     return () => this.draftListeners.delete(listener);
   }
 
-  private emitDraftMoved(prNumber: number, isDraft: boolean, requestedReviewers?: readonly string[]): void {
-    this.draftListeners.forEach((listener) => listener(prNumber, isDraft, requestedReviewers));
-  }
+  private emitDraftMoved(prNumber: number, isDraft: boolean, requestedReviewers?: readonly string[]): void { this.draftListeners.forEach((listener) => listener(prNumber, isDraft, requestedReviewers)); }
 
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener);
@@ -334,7 +334,7 @@ export class ChangesModel {
       paths: flight?.paths ?? {},
       ...(flight === null ? { pathsKnown: false as const } : {}),
       ...(flight?.saves ? { saves: flight.saves } : {}),
-      ...(this.groupsRead.on ? { groups: this.groupsRead.overviews } : {}),
+      ...(flight?.names ? { names: flight.names } : {}), ...(this.groupsRead.on ? { groups: this.groupsRead.overviews } : {}),
     };
     this.pending = stillPending(answer, this.pending, this.now());
     return applyPending(answer, this.pending);
@@ -508,8 +508,10 @@ export class ChangesModel {
     const remaining = this.groupsLimitedUntil - this.now();
     if (remaining > 0) return { kind: "rate_limited", retryAfterMs: remaining, by: this.groupsLimitedBy };
     this.groupsLimitedUntil = 0;
+    const repo = repoOfPlaceKey(this.deps.place?.() ?? "");
     const read = await this.deps.groups(fresh || signal !== undefined ? { ...(fresh ? { fresh: true } : {}), ...(signal === undefined ? {} : { signal }) } : undefined);
     if (read.kind === "rate_limited") this.groupsLimitedBy = read.by ?? "github";
+    if (read.branch !== undefined) await this.deps.learnBranch?.(repo, read.branch);
     return read;
   }
 
@@ -545,11 +547,11 @@ export class ChangesModel {
       this.holding = false;
       return next;
     }
-    const asResponse =(one: Flight): InFlightResponse => ({ base: "", paths: one.paths, groups: Object.fromEntries(one.overviews), stale: one.stale, ...(one.unscanned === undefined ? {} : { unscanned: one.unscanned }) });
+    const asResponse =(one: Flight): InFlightResponse => ({ base: "", paths: one.paths, ...(one.names ? { names: one.names } : {}), groups: Object.fromEntries(one.overviews), stale: one.stale, ...(one.unscanned === undefined ? {} : { unscanned: one.unscanned }) });
     const { merged, holding } = mergeHoldingInFlight(asResponse(prev), asResponse(next));
     this.holding = holding;
     if (!holding) return next;
-    return { ...next, paths: merged.paths, overviews: new Map(Object.entries(merged.groups ?? {})) };
+    return { ...next, paths: merged.paths, ...(merged.names ? { names: merged.names } : {}), overviews: new Map(Object.entries(merged.groups ?? {})) };
   }
 
   async checkNow(about: { added?: number } = {}): Promise<void> {
@@ -877,7 +879,13 @@ export class ChangesModel {
   remember(rows: readonly ChangeRow[]): void {
     this.cachedVisibleFlight = null;
     for (const row of rows) {
-      this.overlay.set(row.change.path, { sha: row.change.kind === "deleted" ? null : row.change.sha, before: row.change.repoSha, sent: this.deps.cache.get(row.change.path)?.sent ?? null });
+      this.localRenames.delete(row.change.path);
+      const sent = this.deps.cache.get(row.change.path)?.sent ?? null;
+      if (row.unchanged) {
+        if (sent !== null) this.overlay.set(row.change.path, { sha: sent, before: this.repoFiles?.get(row.change.path) ?? null, sent });
+        continue;
+      }
+      this.overlay.set(row.change.path, { sha: row.change.kind === "deleted" ? null : row.change.sha, before: row.change.repoSha, sent });
       if (row.change.from) {
         const fromBefore = this.repoFiles?.get(row.change.from) ?? this.deps.cache.deleted().find((gone) => gone.path === row.change.from)?.sha ?? row.change.sha;
         this.overlay.set(row.change.from, { sha: null, before: fromBefore, sent: null });
@@ -935,7 +943,7 @@ export class ChangesModel {
       this.deps.cache.lifecycle.clearTransient();
       this.cachedVisibleFlight = null;
       this.liveSeenPaths.clear();
-      this.presentFiles.clear();
+      this.presentFiles.clear(); this.localRenames.clear();
       this.discardingPaths.clear();
       this.flight = null;
       this.held = null;
@@ -990,7 +998,7 @@ export class ChangesModel {
       this.detailsLimitedUntil = 0;
       this.lookListeners.forEach((listener) => listener(null));
       this.states = null;
-      this.repoFiles = null;
+      this.repoFiles = null; this.localRenames.clear();
       this.cachedVisibleFlight = null;
       return this.set({ phase: "signed-out", rows: [], aware: null, retryAfterMs: null, rateLimitedUntil: null });
     }
@@ -1004,6 +1012,7 @@ export class ChangesModel {
         return;
       }
     }
+    const scanGen = ++this.scanGen;
     const everyFile = this.deps.listFiles();
     const listed = everyFile.filter((file) => this.deps.documentFor(file.path) !== null);
     if (this.current.phase !== "ready" && this.current.phase !== "offline" && this.current.phase !== "rate-limited") this.set({ phase: "loading" });
@@ -1013,12 +1022,16 @@ export class ChangesModel {
     this.reading = reads;
     const [initialScanned, repo, groups] = await Promise.all([
       this.deps.cache.scan(listed, (path) => this.deps.readBytes(path), undefined, this.deps.sliceClock),
-      this.deps.mirror.read({ ...(fresh ? { fresh: true } : {}), signal: reads.signal }),
+      this.deps.mirror.read({ ...(fresh ? { fresh: true } : {}), signal: reads.signal, deferSave: true }),
       this.readGroups(fresh, reads.signal),
       this.deps.refreshIgnore?.(),
     ]);
+    if (repo.kind === "files" && repo.repoId !== undefined && !reads.signal.aborted && !this.movedFrom(place)) {
+      await this.deps.learnRepo?.(repoOfPlaceKey(place), { id: repo.repoId, noCommits: repo.headSha === null });
+    }
     if (this.reading === reads) this.reading = null;
     if (reads.signal.aborted || this.movedFrom(place)) return;
+    this.deps.mirror.flushSave?.();
     let scanned = initialScanned;
     if (repo.kind === "files") {
       let repoAlgo: HashAlgorithm | undefined = repo.hashAlgorithm;
@@ -1260,24 +1273,10 @@ export class ChangesModel {
     cache.save();
     const theirs = this.theirReviews();
     if (theirs) this.theirs = theirs;
-    const renamed = new Map<string, string>();
-    if (drafts) {
-      for (const [to, draft] of drafts.byPath) {
-        const directFrom = draft.renamedFrom ?? (draft.removes ? [...draft.removes].find(([, target]) => target === to)?.[0] : undefined);
-        if (directFrom === undefined) continue;
-        const entry = scanned.files.get(to);
-        if (!entry) continue;
-        const key = draftKey(draft);
-        const matchingEntry = entry.sentTo !== undefined && key !== null && entry.sentTo !== key ? undefined : entry;
-        const related =
-          login === "" ||
-          hasOwnOrAgreedDraft(matchingEntry, draft, login) ||
-          sameLogin(draftWriter(draft), login) ||
-          (draft.blob !== null && entry.sha === draft.blob);
-        if (!related) continue;
-        renamed.set(to, directFrom);
-      }
-    }
+    const renamed = draftRenamedPaths(drafts?.byPath, scanned.files, login);
+    this.localRenames.prune((path) => this.vaultHas(path), repoFiles, (path) => this.sentSha(path) !== null, scanned.files);
+    const localRenamed = new Set<string>();
+    this.localRenames.mergeInto(renamed, localRenamed, scanned.files, repoFiles);
     const isIgnored = this.deps.isIgnored;
     const leftOut = isIgnored ? (path: string): boolean => !repoFiles.has(path) && (scanned.files.get(path)?.base ?? null) === null && isIgnored(path) : undefined;
     const visibleDeleted = cache.deleted().filter((gone) => !gone.localOnly || this.hasPendingDraftDelete(gone.path));
@@ -1287,7 +1286,7 @@ export class ChangesModel {
       overlapBefore.set(path, value);
       return value;
     };
-    const stateFacts = { files: scanned.files, repo: repoFiles, added: repo.added, deleted: visibleDeleted, foreign: cache.foreignFiles(), keptFromMain: (path: string) => this.deps.deletedOnMain?.(path) === true, theirs, overlapping, ...(leftOut ? { leftOut } : {}), ...(renamed.size > 0 ? { renamed } : {}) };
+    const stateFacts = { files: scanned.files, repo: repoFiles, added: repo.added, deleted: visibleDeleted, foreign: cache.foreignFiles(), keptFromMain: (path: string) => this.deps.deletedOnMain?.(path) === true, theirs, overlapping, ...(leftOut ? { leftOut } : {}), ...(renamed.size > 0 ? { renamed } : {}), ...(localRenamed.size > 0 ? { localRenamed } : {}) };
     let states = withLanded(vaultStates(stateFacts), this.landedWhileLooking);
     const arrived = [...(repo.added ?? [])];
     const newestFirst = new Set([...arrived.reverse(), ...states.missing.copy]);
@@ -1351,7 +1350,8 @@ export class ChangesModel {
       return true;
     });
     const foreignOrigins = typeof this.deps.cache.foreignOrigins === "function" ? this.deps.cache.foreignOrigins() : undefined;
-    const looked: Looked = { files: scanned.files, repo: repoFiles, deleted: lookedDeleted, rows, hashAlgorithm: this.algo, ...(foreignOrigins && foreignOrigins.size > 0 ? { foreign: foreignOrigins } : {}), ...(drafts ? { drafts } : {}) };
+    const followed = this.followedAndLeft(scanned.files, repoFiles, drafts);
+    const looked: Looked = { files: scanned.files, repo: repoFiles, deleted: lookedDeleted, rows, hashAlgorithm: this.algo, scanGen, ...(foreignOrigins && foreignOrigins.size > 0 ? { foreign: foreignOrigins } : {}), ...(drafts ? { drafts: this.renamedFromHere(scanned.files, drafts) } : {}), ...(followed.size > 0 ? { followed } : {}) };
     bindLookedInboundRename(looked, (from, to) => this.noteInboundDraftRename(from, to));
     try {
       this.firstLookListeners.forEach((listener) => listener(looked));
@@ -1435,9 +1435,10 @@ export class ChangesModel {
 
   async draftAuthor(path: string, again = 1_500): Promise<string | null> {
     const viewer = this.deps.viewerLogin?.() ?? null;
+    const place = this.deps.place?.() ?? "";
     for (let attempt = 0; attempt < 2; attempt++) {
       const read = await this.readGroups();
-      if (read.kind === "rate_limited") return null;
+      if (read.kind === "rate_limited" || (this.deps.place?.() ?? "") !== place) return null;
       if (read.kind !== "unknown" && read.paths) {
         const overviews = new Map(read.kind === "groups" ? Object.entries(read.overviews) : []);
         const by = teammateReviews(read.paths, viewer, overviews, read.saves, (file) => this.deps.vaultPath?.(file) ?? file).get(path)?.by ?? null;
@@ -1456,7 +1457,7 @@ export class ChangesModel {
     return this.states;
   }
 
-  isLocalOnlyNew(path: string): boolean {
+  isLocalOnlyNew(path: string, confirmedOnly = false): boolean {
     return checkLocalOnlyNew({
       path,
       place: this.place,
@@ -1470,10 +1471,11 @@ export class ChangesModel {
       documentFor: (one) => this.deps.documentFor(one),
       ...(this.deps.deletedOnMain ? { deletedOnMain: (one: string) => this.deps.deletedOnMain?.(one) === true } : {}),
       vaultPathFor: (repoPath) => this.vaultPathFor(repoPath),
-    });
+    }, confirmedOnly);
   }
 
   private readonly renamedFromGithub = new RenamedFromGithub();
+  readonly blobBeforeRename = (path: string): string | null => this.deps.cache.origins.of(path);
 
   githubLacks(path: string): boolean {
     if (!this.draftsKnown() || this.repoFiles === null || this.deps.deletedOnMain?.(path) === true) return false;
@@ -1495,6 +1497,8 @@ export class ChangesModel {
 
   noteDeleted(path: string): void {
     this.renamedFromGithub.forget(path);
+    this.localRenames.delete(path);
+    this.deps.cache.unfollow(path);
   }
 
   isOwnWrite(path: string): boolean {
@@ -1539,12 +1543,12 @@ export class ChangesModel {
     return entries !== undefined && entries.some((one) => one.isReviewBranch && one.changedStatus !== "removed");
   }
 
-  canTypeWhileJoining(path: string, locallyCreated = false): boolean {
+  canTypeWhileJoining(path: string, locallyCreated = false, emptyDoc = false): boolean {
     if (this.place !== null && this.place !== (this.deps.place?.() ?? "")) return false;
     if (this.deps.documentFor(path) === null) return false;
     if (this.deps.deletedOnMain?.(path) === true) return false;
     if (this.hasRepoFile(path) || this.hasForeignDraft(path)) return false;
-    if (locallyCreated || this.isLocalOnlyNew(path)) return true;
+    if (locallyCreated || this.isLocalOnlyNew(path, true) || (emptyDoc && this.isLocalOnlyNew(path))) return true;
     const cached = this.deps.cache.get(path);
     if (cached === undefined || cached.base !== null || this.repoFiles === null) return false;
     return !this.hasUnagreedRemoteDraft(path);
@@ -1596,6 +1600,13 @@ export class ChangesModel {
     return hasOtherWriterEntry(entries, this.deps.viewerLogin?.() ?? "", prNumber);
   }
 
+  draftReviewSnapshot(path: string, prNumber: number | null = null, branch: string | null = null): DraftReviewSnapshot {
+    const doc = this.deps.documentFor(path);
+    const activeFlight = this.rawFlight ?? this.flight;
+    const entries = activeFlight && doc ? activeFlight.paths[doc.path] : undefined;
+    return draftReviewSnapshotOf(entries, this.deps.viewerLogin?.() ?? "", prNumber, branch, this.awareness.names(), activeFlight?.names ?? this.flight?.names);
+  }
+
   private isNonSupersedableSource(path: string): boolean {
     if (this.hasRepoFile(path) || this.hasForeignDraft(path)) return true;
     if (this.hasOtherWriterInDraft(path)) return true;
@@ -1634,9 +1645,11 @@ export class ChangesModel {
   }
 
   noteLocalCreate(path: string): void {
+    this.localRenames.noteCreated(path);
+    this.deps.cache.unfollow(path);
     if (this.isRestoringUndoCheck?.(path) === true) return;
     this.presentFiles.add(path);
-    this.deps.cache.clearLocallyDeleted(path);
+    this.deps.cache.createdHere(path);
     const armedLiveDelete = this.deps.cache.doomedFor(path);
     let notified = false;
     if (armedLiveDelete?.kind === "live-delete" && armedLiveDelete.armed) {
@@ -1656,7 +1669,61 @@ export class ChangesModel {
     if (!notified) this.onLocalCreateListener?.(path, false);
   }
 
+  noteFollowedRename(from: string, to: string): void {
+    if (from === to || this.deps.documentFor(from) === null || this.deps.documentFor(to) === null) return;
+    this.localRenames.delete(from); this.localRenames.delete(to);
+    this.deps.cache.carry(from, to);
+    this.deps.cache.follow(from, to);
+  }
+
+  noteFollowedCopy(from: string, to: string): void {
+    this.deps.cache.follow(from, to);
+  }
+
+  followedFrom(path: string): string | undefined {
+    return this.deps.cache.followedNames().get(path);
+  }
+
+  private renamedFromHere(files: Looked["files"], drafts: NonNullable<Looked["drafts"]>): NonNullable<Looked["drafts"]> {
+    const here = new Map([...this.deps.cache.followedNames()].filter(([name, there]) => files.has(name) && !files.has(there) && !drafts.byPath.has(name)).map(([name, there]) => [there, name]));
+    if (here.size === 0) return drafts;
+    const named = [...drafts.byPath].map(([to, draft]) => {
+      const name = files.has(to) ? undefined : here.get(carriedFrom(to, draft) ?? "");
+      return [to, name === undefined ? draft : { ...draft, renamedFrom: name }] as const;
+    });
+    return { ...drafts, byPath: new Map(named) };
+  }
+
+  private followedAndLeft(files: Looked["files"], repo: Looked["repo"], drafts: Looked["drafts"]): ReadonlyMap<string, string> {
+    const left = new Map<string, string>();
+    const flight = (this.rawFlight ?? this.flight)?.paths;
+    const carriedTo = new Map([...(drafts?.byPath ?? [])].map(([to, draft]) => [carriedFrom(to, draft), to] as const));
+    const login = this.deps.viewerLogin?.() ?? "";
+    for (const [here, draft] of drafts?.byPath ?? []) {
+      const there = draft.renamedFrom;
+      const entry = files.get(here);
+      if (there === undefined || !entry || (files.has(there) && agreedOf(entry) !== entry.sha) || !repo.has(there) || !draft.by || login === "" || sameLogin(draft.by, login)) continue;
+      if (!this.deps.cache.followedNames().has(here)) this.deps.cache.follow(there, here);
+    }
+    for (const [here, there] of [...this.deps.cache.followedNames()]) {
+      const entry = files.get(here);
+      const doc = this.deps.documentFor(here);
+      if (repo.has(here) || doc === null || !(this.deps.vaultHas?.(here) ?? entry !== undefined)) {
+        this.deps.cache.unfollow(here);
+        continue;
+      }
+      const isListed = drafts?.byPath.has(here) === true || flight?.[doc.path]?.some((one) => one.isReviewBranch && one.changedStatus !== "removed") === true || this.groupOf(here) !== undefined;
+      if (!entry || isListed || (!repo.has(there) && drafts?.byPath.has(there) !== true)) continue;
+      const now = carriedTo.get(there) ?? there;
+      if (now !== there && !files.has(now)) continue;
+      if (files.has(now) && agreedOf(entry) !== entry.sha && !unchangedHere(entry)) continue;
+      left.set(here, now);
+    }
+    return left;
+  }
+
   noteLocalRename(oldPath: string, newPath: string): void {
+    this.deps.cache.renamedHere(oldPath, newPath, this.repoFiles === null || this.hasRepoFile(oldPath));
     const oldDoc = this.deps.documentFor(oldPath);
     const newDoc = this.deps.documentFor(newPath);
     if (oldPath === newPath || oldDoc === null || newDoc === null) return;
@@ -1714,6 +1781,7 @@ export class ChangesModel {
       !hasOwnKnownDraft &&
       !hasUnlistedOwnSent &&
       !this.savingDraftPaths.has(oldPath);
+    if (!isFreshUntitledRecreate) this.localRenames.record(oldPath, newPath, localRenameBaseOf(cachedOld, this.deps.cache.getRemoved(oldPath), this.repoFiles?.get(oldPath) ?? null), localRenamePreShaOf(cachedOld, this.deps.cache.getRemoved(oldPath)), this.now());
     if (!isCycleReclaim) {
       const armedLiveDelete = this.deps.cache.doomedFor(newPath);
       if (isFreshUntitledRecreate && armedLiveDelete?.kind === "live-delete" && armedLiveDelete.armed) {
@@ -1782,14 +1850,14 @@ export class ChangesModel {
   noteInboundDraftRename(from: string, to: string): void {
     if (from === "" || from === to || this.hasRepoFile(from)) return;
     const fromDoc = this.deps.documentFor(from);
+    const alreadyRetired = this.deps.cache.retiredSources().has(from);
     const doomed = inboundRetiredRef(this.deps.cache.get(from), fromDoc ? (this.rawFlight ?? this.flight)?.paths[fromDoc.path] : undefined, this.deps.viewerLogin?.() ?? "");
     this.presentFiles.delete(from);
-    if (to !== "") this.presentFiles.add(to);
-    if (to !== "") this.deps.cache.forgetDraftRenameSource(to, from);
-    this.deps.cache.clearActiveLifecycle(from);
+    if (to !== "") { this.presentFiles.add(to); this.deps.cache.forgetDraftRenameSource(to, from); }
+    if (!alreadyRetired) this.deps.cache.clearActiveLifecycle(from);
     this.liveSeenPaths.delete(from);
     this.deps.cache.dropped(from);
-    if (doomed !== null) this.deps.cache.retireDraftSource(from, doomed, true);
+    if (doomed !== null) this.deps.cache.retireDraftSource(from, doomed, !alreadyRetired);
     this.statuses.delete(from);
     this.learnedAt.delete(from);
     this.cachedVisibleFlight = null;
@@ -2918,6 +2986,7 @@ export class ChangesModel {
   }
 
   learnSame(path: string, sha: string, repoSha: string, by?: "server"): void {
+    this.localRenames.confirmOnRepo(path);
     this.deps.cache.sameAs(path, sha, repoSha, by);
     this.deps.cache.save();
   }
@@ -2989,9 +3058,16 @@ export class ChangesModel {
 
   settledDelete(path: string): void {
     this.presentFiles.delete(path);
+    this.localRenames.delete(path);
     this.liveSeenPaths.delete(path);
     this.deps.cache.dropped(path);
   }
+  localRenameOf(path: string): LocalRenameEntry | null { return this.localRenames.get(path); }
+  clearLocalRename(path: string, from?: string): void { if (from === undefined) this.localRenames.delete(path); else this.localRenames.settled(from, path); }
+  noteLocalRenameLanded(from: string, to: string): string | null { return this.localRenames.landed(from, to); }
+  hasPendingLocalRenameFrom(from: string): boolean { return this.localRenames.hasPendingFrom(from, this.now(), (to) => this.sentSha(to) !== null, (path) => this.vaultHas(path)); }
+  removedEntry(path: string): { sha: string; base: string | null } | null { return this.deps.cache.getRemoved(path) ?? null; }
+  repoShaOf(path: string): string | null { return this.repoFiles?.get(path) ?? null; }
 
   row(path: string): ChangeRow | undefined {
     return this.lookups().rows.get(path);
@@ -3088,6 +3164,6 @@ export class ChangesModel {
       const here = this.vaultPathFor(path);
       if (this.deps.documentFor(here) !== null && !isHiddenPath(here)) paths[here] = shown.paths[path]!;
     }
-    return { base: "", paths, groups: this.toVaultOverviews(shown.groups) ?? {}, ...(flight.stale ? { stale: true } : {}), ...((flight.unscanned ?? 0) > 0 ? { unscanned: flight.unscanned } : {}) };
+    return { base: "", paths, ...(flight.names ? { names: flight.names } : {}), groups: this.toVaultOverviews(shown.groups) ?? {}, ...(flight.stale ? { stale: true } : {}), ...((flight.unscanned ?? 0) > 0 ? { unscanned: flight.unscanned } : {}) };
   }
 }

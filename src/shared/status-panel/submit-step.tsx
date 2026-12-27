@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { STATUS_SUBMIT_STEP, statusOpenComments } from "../review-flow";
 import { controlFor, entityBlocked, expandEntities } from "./command-state";
 import { CloseIcon } from "./icons";
@@ -13,6 +13,8 @@ const asElement = (target: EventTarget | null): HTMLElement | null =>
 export function SubmitStep({
   ids,
   reviewers,
+  askAgain = [],
+  askAgainPending = false,
   documents,
   groupName,
   openComments,
@@ -22,14 +24,37 @@ export function SubmitStep({
 }: {
   ids: readonly string[];
   reviewers: readonly StatusReviewer[];
+  askAgain?: readonly string[];
+  askAgainPending?: boolean;
   documents: number;
   groupName?: string;
   openComments: number;
   ctx: Ctx;
   onBack: () => void;
-  onSubmit: () => void;
+  onSubmit: (asked: { reviewers: readonly string[]; notAgain: readonly string[] }) => void;
 }) {
   const say = useSay();
+  const [dropped, setDropped] = useState<readonly string[]>([]);
+  const [atOpen] = useState(askAgain);
+  const [reserved] = useState(askAgainPending);
+  const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  const again = askAgain.filter((login) => !dropped.some((one) => same(one, login)) && !reviewers.some((one) => same(one.login, login)));
+  const beforeAdd: readonly StatusReviewer[] = [...again.filter((login) => atOpen.some((one) => same(one, login))).map((login) => ({ login })), ...reviewers];
+  const afterAdd: readonly StatusReviewer[] = again.filter((login) => !atOpen.some((one) => same(one, login))).map((login) => ({ login }));
+  const notAgain = askAgain.filter((login) => dropped.some((one) => same(one, login)) && !reviewers.some((one) => same(one.login, login)));
+  const remove = (login: string) => {
+    if (askAgain.some((one) => same(one, login))) setDropped((now) => [...now, login]);
+    ctx.act({ type: "remove-reviewer", login });
+  };
+  const renderChip = (one: StatusReviewer) => (
+    <span key={one.login} className="sp-chip">
+      <Face login={one.login} url={one.avatarUrl} />
+      <span>{one.login}</span>
+      <ActionBtn className="sp-icon-button" aria-label={say(STATUS_SUBMIT_STEP.remove(one.login))} off={stepLocked} onPress={() => remove(one.login)}>
+        <CloseIcon />
+      </ActionBtn>
+    </span>
+  );
   const warning = statusOpenComments(openComments, documents, ctx.noun);
   const stepEntities = expandEntities(ids, ctx.groupMembers);
   const submitState = controlFor(ctx.operations, { kind: "submit", scope: "note", entities: stepEntities, targets: ["step"], offline: ctx.offline, readOnly: ctx.readOnly });
@@ -73,15 +98,7 @@ export function SubmitStep({
       {warning ? <p className="sp-step-warning">{say(warning)}</p> : null}
       <div className="sp-label">{say(STATUS_SUBMIT_STEP.reviewers)}</div>
       <div className="sp-chips">
-        {reviewers.map((one) => (
-          <span key={one.login} className="sp-chip">
-            <Face login={one.login} url={one.avatarUrl} />
-            <span>{one.login}</span>
-            <ActionBtn className="sp-icon-button" aria-label={say(STATUS_SUBMIT_STEP.remove(one.login))} off={stepLocked} onPress={() => ctx.act({ type: "remove-reviewer", login: one.login })}>
-              <CloseIcon />
-            </ActionBtn>
-          </span>
-        ))}
+        {beforeAdd.map(renderChip)}
         {addingReviewer ? (
           <DoingPill words={addingReviewer} />
         ) : (
@@ -89,12 +106,20 @@ export function SubmitStep({
             {say(STATUS_SUBMIT_STEP.add)}
           </ActionBtn>
         )}
+        {afterAdd.map(renderChip)}
       </div>
+      {again.length > 0 ? (
+        <p className="sp-step-note">{say(STATUS_SUBMIT_STEP.askedForChanges(again))}</p>
+      ) : reserved ? (
+        <p className="sp-step-note" aria-hidden="true">
+          {"\u00a0"}
+        </p>
+      ) : null}
       <div className="sp-footer-buttons">
         <ActionBtn className="sp-btn" off={backLocked} onPress={onBack}>
           {say(STATUS_SUBMIT_STEP.back)}
         </ActionBtn>
-        <DoBtn className="sp-btn sp-primary" doing={submitState.label ?? doingFor(ctx, "step")} disabled={submitState.disabled} onPress={onSubmit}>
+        <DoBtn className="sp-btn sp-primary" doing={submitState.label ?? doingFor(ctx, "step")} disabled={submitState.disabled} onPress={() => onSubmit({ reviewers: reviewers.map((one) => one.login), notAgain })}>
           {say(STATUS_SUBMIT_STEP.submit)}
         </DoBtn>
       </div>

@@ -40,6 +40,7 @@ export interface InFlightResponse {
   base: string;
   paths: InFlightMap;
   commentPrs?: InFlightMap;
+  names?: Readonly<Record<string, string>>;
   pathsKnown?: false;
   groups?: Record<string, GroupOverview>;
   groupsLocked?: true;
@@ -106,6 +107,18 @@ export interface FileReviewPick {
   group: { entry: InFlightBranch; overview: GroupOverview } | null;
   own: InFlightBranch | null;
   branch: string | null;
+}
+
+export function liveInFlightEntries<T extends { changedStatus?: string }>(
+  entries: readonly T[] | null | undefined,
+): T[] {
+  return (entries ?? []).filter((entry) => entry.changedStatus !== "removed");
+}
+
+export function hasLiveInFlight(
+  entries: readonly { changedStatus?: string }[] | null | undefined,
+): boolean {
+  return liveInFlightEntries(entries).length > 0;
 }
 
 export function pickFileReview(entries: readonly InFlightBranch[] | undefined, viewerLogin: string | null, groups: ReadonlyMap<string, GroupOverview>, saves?: SavesTo): FileReviewPick {

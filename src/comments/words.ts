@@ -13,7 +13,7 @@ export const TOOLBAR_OFFER = {
 
 export const NOT_A_NOTE: Partial<Record<FileKind, string>> = {
   board: "Comments on a board are in specgit. Open it there to read and write them.",
-  base: "Bases files don't have comments.",
+  base: "Comments on a Bases file are in specgit. Open it there to read and write them.",
 };
 
 export const COMMENT_BUTTON = {

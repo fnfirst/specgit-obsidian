@@ -1,4 +1,5 @@
-import { DEFAULT_SERVER, GIT_PROVIDER, isLoopbackHost, NOTE_BRANCH, normalizeServer } from "./auth/config";
+import { DEFAULT_SERVER, GIT_PROVIDER, isLoopbackHost, normalizeServer } from "./auth/config";
+import { noteBranch } from "./auth/note-branch";
 import type { DocumentRef } from "./mapping";
 
 function hasControlChars(value: string): boolean {
@@ -52,6 +53,10 @@ export function openExternalUrl(raw: string, server?: string): boolean {
   return true;
 }
 
+export function openPluginPage(id: string): void {
+  window.open(`obsidian://show-plugin?id=${encodeURIComponent(id)}`);
+}
+
 export function safeRealtimeUrl(raw: string, server: string): string | null {
   if (typeof raw !== "string" || hasControlChars(raw)) return null;
   const trimmed = raw.trim();
@@ -70,7 +75,7 @@ export function safeRealtimeUrl(raw: string, server: string): string | null {
 
 export function noteUrl(server: string, doc: DocumentRef): string {
   const [owner = "", repo = ""] = doc.repo.split("/");
-  const query = new URLSearchParams({ provider: GIT_PROVIDER, owner, repo, branch: NOTE_BRANCH, path: doc.path });
+  const query = new URLSearchParams({ provider: GIT_PROVIDER, owner, repo, branch: noteBranch(doc.repo), path: doc.path });
   return `${normalizeServer(server)}/doc?${query.toString()}`;
 }
 

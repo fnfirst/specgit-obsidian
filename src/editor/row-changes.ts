@@ -108,15 +108,23 @@ const cellOf = (piece: string): string => /^((?:\\[^]|[^|\\])*)\|?$/.exec(piece)
 
 function surplus(now: string, was: string, own: (at: number) => boolean): number[] | null {
   if (now.length * was.length > MOST_PAIRS) return null;
+  const trimmed = now.trim();
+  if (trimmed.length <= was.length) return trimmed === was ? [] : null;
+  const memo = new Array<boolean | undefined>(now.length);
+  const isOwn = (i: number): boolean => (memo[i] ??= own(i));
   const outer = (i: number, j: number): boolean => (j === 0 || j === was.length) && /\s/.test(now[i]!);
   const fits = Array.from({ length: now.length + 1 }, () => new Array<boolean>(was.length + 1).fill(false));
   fits[now.length]![was.length] = true;
-  for (let i = now.length - 1; i >= 0; i--) for (let j = was.length; j >= 0; j--) fits[i]![j] = ((outer(i, j) || own(i)) && fits[i + 1]![j]!) || (now[i] === was[j] && fits[i + 1]![j + 1]!);
+  for (let i = now.length - 1; i >= 0; i--) {
+    for (let j = was.length; j >= 0; j--) {
+      fits[i]![j] = (now[i] === was[j] && fits[i + 1]![j + 1]!) || (fits[i + 1]![j]! && (outer(i, j) || isOwn(i)));
+    }
+  }
   if (!fits[0]![0]) return null;
   const out: number[] = [];
   for (let [i, j] = [0, 0]; i < now.length; i++) {
     if (outer(i, j) && fits[i + 1]![j]) continue;
-    if (own(i) && fits[i + 1]![j]) out.push(i);
+    if (fits[i + 1]![j] && isOwn(i)) out.push(i);
     else j++;
   }
   return out;
@@ -158,11 +166,12 @@ export function carriedOver(before: Text, after: Text, changes: ChangeSet, ownRo
     was,
     now.map((line) => line.text),
   );
+  if (pairs.length === 0) return [];
   const unpaired = now.filter((_, j) => !pairs.some(([, paired]) => paired === j));
-  if (unpaired.some((line) => surplusInRow(mine.text, line.text, () => true) !== null)) return [];
+  if (unpaired.some((line) => surplusInRow(mine.text, line.text, () => true) !== null || surplusInRow(line.text, mine.text, (k) => own(line.from + k)) !== null)) return [];
   return pairs.flatMap(([i, j]) => {
-    const { from, length, text } = now[j]!;
-    if (!Array.from({ length }, (_, k) => from + k).some(own)) return [];
+    const { from, text } = now[j]!;
+    if (text === was[i]! || (RULE.test(was[i]!) && RULE.test(text))) return [];
     return (surplusInRow(text, was[i]!, (k) => own(from + k)) ?? []).map((k) => from + k);
   });
 }

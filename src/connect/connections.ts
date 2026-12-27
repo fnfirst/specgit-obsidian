@@ -1,3 +1,4 @@
+import type { App } from "obsidian";
 import { type DocumentRef, docKey as keyOf } from "../mapping";
 import { PressClaim } from "./press";
 
@@ -5,6 +6,16 @@ export interface DisconnectedStore {
   load(): string[];
   save(keys: string[]): void;
 }
+
+const DISCONNECTED_KEY = "specgit-disconnected";
+
+export const disconnectedStore = (app: Pick<App, "loadLocalStorage" | "saveLocalStorage">): DisconnectedStore => ({
+  load: () => {
+    const stored = app.loadLocalStorage(DISCONNECTED_KEY) as unknown;
+    return Array.isArray(stored) ? stored.filter((key): key is string => typeof key === "string") : [];
+  },
+  save: (keys) => app.saveLocalStorage(DISCONNECTED_KEY, keys),
+});
 
 export class Connections {
   private readonly chosen = new Map<string, boolean>();

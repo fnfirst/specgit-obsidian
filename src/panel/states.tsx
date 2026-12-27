@@ -1,9 +1,9 @@
 import { useRef } from "preact/hooks";
-import { TAGLINE } from "../brand/mark";
-import { EmptyState, Mark, Wordmark } from "../brand/parts";
+import { TAGLINE, WELCOME_REASSURANCE } from "../brand/mark";
+import { EmptyState, Icon, Mark, Wordmark } from "../brand/parts";
 import { Tip, useTipOpen, useTipTouch } from "../brand/tip";
 import type { OnboardState } from "../onboard/flow";
-import { CONTINUE, FREE, ONBOARD, ONBOARD_TIP, SHOW, STOPPED, underWay } from "../onboard/words";
+import { CONTINUE, FREE, ONBOARD, ONBOARD_TIP, SHOW, STOPPED, STOPPED_FOLDER, underWay } from "../onboard/words";
 import { copyingWords, NO_REPOSITORY_WORDS } from "../pick/words";
 
 export interface OnboardActions {
@@ -18,7 +18,7 @@ function Onboarding({ state, actions }: { state: OnboardState; actions: OnboardA
   if (state.kind === "stopped") {
     return (
       <>
-        <EmptyState icon="upload">{STOPPED}</EmptyState>
+        <EmptyState icon="upload">{state.folder ? STOPPED_FOLDER : STOPPED}</EmptyState>
         <button type="button" class="specgit-button is-primary" data-testid="onboard-stopped" onClick={actions.continueUpload}>
           {CONTINUE}
         </button>
@@ -57,10 +57,10 @@ function Onboarding({ state, actions }: { state: OnboardState; actions: OnboardA
 
 const primaryUnless = (onboarding: OnboardState): string => (onboarding.kind === "stopped" ? "specgit-button" : "specgit-button is-primary");
 
-export function OnboardProgress({ phase, done, total, show }: { phase: "reading" | "uploading"; done: number; total: number; show: () => void }) {
+export function OnboardProgress({ phase, done, total, folder, show }: { phase: "reading" | "uploading"; done: number; total: number; folder?: string; show: () => void }) {
   return (
     <div class="specgit-welcome">
-      <EmptyState icon="upload">{underWay(phase, done, total)}</EmptyState>
+      <EmptyState icon="upload">{underWay(phase, done, total, folder)}</EmptyState>
       <button type="button" class="specgit-button" data-testid="onboard-progress" onClick={show}>
         {SHOW}
       </button>
@@ -109,6 +109,16 @@ export function Welcome({
         {unkeptSessionEnded ? "Turn on Keep me signed in in settings to stay signed in between sessions." : "You sign in with GitHub."}
       </p>
       {!mapped && <Onboarding state={onboarding} actions={actions} />}
+      <ul class="specgit-welcome-trust" data-testid="welcome-reassurance">
+        {WELCOME_REASSURANCE.map((item) => (
+          <li key={item} class="specgit-welcome-trust-item">
+            <span class="specgit-welcome-trust-icon" aria-hidden="true">
+              <Icon name="check" />
+            </span>
+            <span>{item}</span>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

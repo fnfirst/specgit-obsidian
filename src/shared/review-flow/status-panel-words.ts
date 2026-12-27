@@ -100,6 +100,7 @@ export const statusOtherStepLine = (row: StatusStep, chosen: StatusStep, checked
   `You checked ${checked === 1 ? "one" : checked} to ${STEP_VERB[chosen]}. To ${STEP_VERB[row]} this, uncheck ${checked === 1 ? "it" : "them"} first.`;
 export const STATUS_NO_STEP = {
   teammate: { name: "Someone else's", line: (who: string, step: "submit" | "publish"): string => `Only ${who || "the person who wrote it"} can ${step} it.` },
+  teammateReady: (noun: StatusNoun): string => `Open this ${noun} to publish it.`,
   notInVault: { name: "Not in this vault", line: "Open the ⋯ menu and choose Bring into this vault to submit it here." },
   propose: { name: "Propose instead", line: (repo: string): string => `Propose this to ${repo} from the card above.` },
   inReview: { name: "In review", line: "You can publish this once it's approved." },
@@ -227,6 +228,7 @@ export const STATUS_HELD_REASONS = {
   changedWhileClosed: "Changed while closed",
   couldntSave: "Couldn't save",
   needsNewName: "Needs a new name",
+  caseCollision: "Same name with different capitals. Rename one of them.",
   closingDraft: "Closing draft…",
   copyingToVault: "Copying to this vault…",
   workingOffline: "You're working offline on this note.",
@@ -360,11 +362,17 @@ export const STATUS_SUBMIT_STEP = {
   reviewers: "Reviewers",
   add: "+ Add",
   remove: (login: string): string => `Don't ask ${login}`,
+  askedForChanges: (logins: readonly string[]): string => `${formatStatusWho(logins)} asked for changes, so Submit asks again.`,
+  notAsked: (logins: readonly string[]): string => `GitHub couldn't ask ${formatStatusWho(logins)} to review again.`,
   back: "Back",
   submit: "Submit",
 } as const;
 export const statusOpenComments = (comments: number, documents: number, noun: StatusNoun): string | null =>
   comments === 0 ? null : documents === 1 ? openCommentsWarning(comments, noun === "Base" ? "base" : noun) : `${comments} open ${comments === 1 ? "comment" : "comments"} on these ${statusPlural(noun, 2)}.`;
+
+export const STATUS_NEEDS_APPROVAL = "Needs an approval";
+
+export const STATUS_ADMIN_MAY_PUBLISH = "As an admin you can publish without it.";
 
 export const STATUS_PINNED = {
   showChanges: "Unpublished changes",

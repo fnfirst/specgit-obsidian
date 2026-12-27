@@ -144,15 +144,6 @@ function NoteThreads({ env, note }: { env: CommentsTabEnv; note: NoteComments })
 
       {!env.phone && env.toolbar && <ToolbarOfferLine env={env} offer={env.toolbar} />}
 
-      {!env.phone && offersResolveAll({ canWrite: true, available: true, openCount }) && (
-        <div class="specgit-bulk">
-          <span>{COMMENT_WORDS.openLine(openCount)}</span>
-          <button type="button" class="specgit-button" onClick={() => env.openInSpecgit(note.path)}>
-            {PLUGIN_COMMENT_WORDS.resolveAllInSpecgit}
-          </button>
-        </div>
-      )}
-
       <div
         class="specgit-thread-list"
         ref={listRef}
@@ -188,6 +179,15 @@ function NoteThreads({ env, note }: { env: CommentsTabEnv; note: NoteComments })
         ))}
         {historyPending(filter, historyLoaded, revisions) && <p class="specgit-comments-note">{COMMENT_WORDS.historyLoading}</p>}
       </div>
+
+      {!env.phone && offersResolveAll({ canWrite: true, available: true, openCount }) && (
+        <div class="specgit-bulk">
+          <span>{COMMENT_WORDS.openLine(openCount)}</span>
+          <button type="button" class="specgit-button" onClick={() => env.openInSpecgit(note.path)}>
+            {PLUGIN_COMMENT_WORDS.resolveAllInSpecgit}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -384,12 +384,12 @@ interface CardProps {
 }
 
 function beforeWords(thread: AnchoredThreadView): string {
-  const suggests = extractSuggestionFromComments(thread.displayComments) !== null;
+  const suggests = extractSuggestionFromComments(thread.displayComments, { includePending: thread.pending === true }) !== null;
   return suggests && thread.anchor?.quotedText ? thread.anchor.quotedText : anchorWords(thread.anchor);
 }
 
 function Card({ env, note, thread, filter, selected, applying, waiting, offline, revisions, compact, screen }: CardProps) {
-  const [reply, setReply] = useState(() => note.replyDraft(thread.id));
+  const reply = useWatch(note.subscribe, () => note.replyDraft(thread.id));
   const [replying, setReplying] = useState(false);
   const [confirming, setConfirming] = useState<null | "resolve" | "reopen">(null);
   const [leaving, setLeaving] = useState(false);
@@ -410,7 +410,7 @@ function Card({ env, note, thread, filter, selected, applying, waiting, offline,
 
   const quote = beforeWords(thread);
   const carried = carriedChip(thread);
-  const suggests = extractSuggestionFromComments(thread.displayComments) !== null;
+  const suggests = extractSuggestionFromComments(thread.displayComments, { includePending: thread.pending === true }) !== null;
   const toggle = (): void => {
     if (confirming || offline) return;
     const action = thread.resolved ? "reopen" : "resolve";
@@ -431,16 +431,14 @@ function Card({ env, note, thread, filter, selected, applying, waiting, offline,
 
   const send = async (): Promise<void> => {
     if (sending.current || offline) return;
-    const body = reply;
+    const body = note.replyDraft(thread.id);
     if (body.trim() === "") return;
     sending.current = true;
-    setReply("");
     note.clearReplyDraft(thread.id);
     setReplying(true);
     try {
       await note.postReply(thread.id, body);
     } catch (error) {
-      setReply(body);
       note.setReplyDraft(thread.id, body);
       env.error(COMMENT_WORDS.replyFailedTitle, failureWords(error));
     } finally {
@@ -458,7 +456,7 @@ function Card({ env, note, thread, filter, selected, applying, waiting, offline,
         {(thread.resolved || confirming === "resolve") && <span class="specgit-chip is-success">{resolvedBadge(thread)}</span>}
         {carried && <span class="specgit-chip is-muted">{carried}</span>}
         {thread.reanchorStatus === "outdated" && <span class="specgit-chip is-warning">{COMMENT_WORDS.outdated}</span>}
-        {subjectChip(thread) && <span class="specgit-chip is-muted">{subjectChip(thread)}</span>}
+        {subjectChip(thread, "note") && <span class="specgit-chip is-muted">{subjectChip(thread, "note")}</span>}
         {thread.pending && <span class="specgit-chip is-muted">{COMMENT_WORDS.sendingBadge}</span>}
       </div>
       {quote && suggests && <p class="specgit-suggestion-label">{PLUGIN_COMMENT_WORDS.before}</p>}
@@ -537,7 +535,7 @@ function Card({ env, note, thread, filter, selected, applying, waiting, offline,
       {!compact && (
         <div class="specgit-thread-actions" onClick={(event) => event.stopPropagation()}>
           {offersApply(thread, env.canApply(note.path)) && (
-            <button type="button" class="specgit-button" disabled={applying || offline} onClick={() => void note.applySuggestion(thread.id)}>
+            <button type="button" class="specgit-button" disabled={applying || thread.pending || offline} onClick={() => void note.applySuggestion(thread.id)}>
               {applying ? COMMENT_WORDS.applying : COMMENT_WORDS.apply}
             </button>
           )}
@@ -568,9 +566,7 @@ function Card({ env, note, thread, filter, selected, applying, waiting, offline,
             placeholder={replying ? COMMENT_WORDS.replySending : COMMENT_WORDS.replyPlaceholder}
             disabled={replying}
             onInput={(event) => {
-              const text = (event.target as HTMLTextAreaElement).value;
-              setReply(text);
-              note.setReplyDraft(thread.id, text);
+              note.setReplyDraft(thread.id, (event.target as HTMLTextAreaElement).value);
             }}
             onClick={() => note.select(thread.id, "field")}
             onFocus={(event) => {

@@ -2,7 +2,8 @@ import type { BurstFile, CatchUpPreview, GroupAction, GroupOverview, InFlightMap
 import { factsFromDetail, type ReviewFacts } from "../shared/status-panel";
 import { type ApiAnswer, docParams, splitRepo, type SpecgitApi } from "../api";
 import type { SpecgitBinaryFetch } from "../auth/binary-fetch";
-import { GIT_PROVIDER, NOTE_BRANCH } from "../auth/config";
+import { GIT_PROVIDER } from "../auth/config";
+import { noteBranch } from "../auth/note-branch";
 import { NETWORK_MESSAGE } from "../auth/errors";
 import { drawableAvatar, GITHUB_UNAVAILABLE_CODE, type LagRefusal, pauseCauseOfReason, type PauseCause, READ_DEADLINE_MS, refusalFacts, safeText, sitePreviewUrl, TRY_AGAIN, withLagRetry } from "../shared/review-flow";
 import { DOCUMENT_DELETED_CODE } from "../deleted-words";
@@ -31,6 +32,8 @@ export interface ReviewStatus {
   pending?: boolean;
   ended?: "discarded" | "merged";
   prClosed?: boolean;
+  discardedAt?: number;
+  discardedAs?: string;
   saver?: SaverStatus;
 }
 
@@ -141,12 +144,14 @@ export type GroupsRead = (
 ) & {
   paths?: InFlightMap;
   commentPrs?: InFlightMap;
+  names?: Readonly<Record<string, string>>;
   stale?: true;
   unscanned?: number;
   asOf?: number;
   saves?: SavesTo;
   canPush?: boolean;
   publishQuota?: PublishQuota;
+  branch?: string;
 };
 
 type GroupsSnapshot = Extract<GroupsRead, { kind: "groups" | "off" }>;
@@ -202,6 +207,19 @@ export interface Reviewer {
 const isPathsMap = (value: unknown): boolean =>
   value === undefined || (typeof value === "object" && value !== null && !Array.isArray(value) && Object.values(value).every(Array.isArray));
 
+function parseNamesMap(raw: unknown): Record<string, string> | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [login, value] of Object.entries(raw as Record<string, unknown>)) {
+    const shown = safeText(value, 40);
+    if (!login || shown === "") continue;
+    out[login.toLowerCase()] = shown;
+    count += 1;
+  }
+  return count > 0 ? out : undefined;
+}
+
 const GROUPS_CACHE_VERSION = 2;
 
 function isPersistedGroupsEntry(value: unknown): value is { v: typeof GROUPS_CACHE_VERSION; etag: string; snapshot: GroupsSnapshot } {
@@ -211,6 +229,7 @@ function isPersistedGroupsEntry(value: unknown): value is { v: typeof GROUPS_CAC
   if (typeof record.etag !== "string" || record.etag === "" || typeof record.snapshot !== "object" || record.snapshot === null) return false;
   const snap = record.snapshot as Partial<GroupsSnapshot>;
   if (snap.stale === true || (typeof snap.unscanned === "number" && snap.unscanned > 0)) return false;
+  if (snap.names !== undefined && parseNamesMap(snap.names) === undefined) return false;
   if (snap.kind === "off") return isPathsMap(snap.paths);
   if (snap.kind !== "groups") return false;
   if (typeof snap.base !== "string" || typeof snap.locked !== "boolean") return false;
@@ -307,9 +326,11 @@ export class ReviewApi {
     return this.sendRaw(path, params && { ...params, ...extra }, fallback);
   }
 
-  private async fetchDetails(owner: string, repo: string, numbers: readonly number[]): Promise<DetailsResult> {
+  private async fetchDetails(owner: string, repo: string, numbers: readonly number[], fresh = false): Promise<DetailsResult> {
     try {
-      const answer = await this.api.call("POST", "/api/docs/pr/details", { body: { provider: GIT_PROVIDER, owner, repo, numbers } });
+      const answer = await this.api.call("POST", "/api/docs/pr/details", {
+        body: { provider: GIT_PROVIDER, owner, repo, numbers, ...(fresh ? { fresh: true } : {}) },
+      });
       if (answer.status === 404 || answer.status === 405 || answer.status === 501) return null;
       if (answer.status === 429 || answer.code === "rate_limited") return { limited: true, ...(answer.retryAfterMs === undefined ? {} : { retryAfterMs: answer.retryAfterMs }), ...pausedBy(answer.body) };
       if (answer.status === 503 || answer.code === GITHUB_UNAVAILABLE_CODE || answer.fastFail) {
@@ -327,7 +348,7 @@ export class ReviewApi {
     }
   }
 
-  async details(repo: string, numbers: readonly number[]): Promise<DetailsResult> {
+  async details(repo: string, numbers: readonly number[], options?: { fresh?: boolean }): Promise<DetailsResult> {
     const named = splitRepo(repo);
     if (!named || numbers.length === 0) return new Map();
     const repoKey = `${named.owner}/${named.repo}`;
@@ -339,6 +360,8 @@ export class ReviewApi {
         unique.push(n);
       }
     }
+    const fresh = options?.fresh === true;
+    if (fresh) this.invalidateDetails(repo, unique);
     const now = this.now();
     const cached = new Map<number, PrDetail>();
     const reused = new Set<Promise<DetailsResult>>();
@@ -361,7 +384,7 @@ export class ReviewApi {
     let ownPromise: Promise<DetailsResult> | null = null;
     if (needed.length > 0) {
       const gen = this.detailsGen.get(repoKey) ?? 0;
-      const run = this.fetchDetails(named.owner, named.repo, needed).then((result) => {
+      const run = this.fetchDetails(named.owner, named.repo, needed, fresh).then((result) => {
         if (result instanceof Map && (this.detailsGen.get(repoKey) ?? 0) === gen) {
           let cache = this.detailsCache.get(repoKey);
           if (!cache) {
@@ -432,6 +455,8 @@ export class ReviewApi {
         ...(answer.body.pending === true ? { pending: true } : {}),
         ...(ended ? { ended } : {}),
         ...(answer.body.prClosed === true ? { prClosed: true } : {}),
+        ...(typeof answer.body.discardedAt === "number" ? { discardedAt: answer.body.discardedAt } : {}),
+        ...(typeof answer.body.discardedAs === "string" ? { discardedAs: answer.body.discardedAs } : {}),
         ...(saver ? { saver } : {}),
       };
     } catch {
@@ -442,13 +467,13 @@ export class ReviewApi {
   async groups(repo: string, options: { fresh?: boolean; signal?: AbortSignal } = {}): Promise<GroupsRead> {
     const named = splitRepo(repo);
     if (!named) return { kind: "unknown" };
-    const branch = NOTE_BRANCH;
+    const branch = noteBranch(repo);
     const cacheKey = `${named.owner}/${named.repo}\0${branch}`;
     const fresh = options.fresh === true;
     const cached = fresh ? undefined : this.loadGroupsCache(cacheKey);
     try {
       const answer = await this.api.call("GET", `/api/repos/${GIT_PROVIDER}/${named.owner}/${named.repo}/in-flight`, {
-        query: { branch, ...(fresh ? { fresh: "1" } : {}) },
+        ...(fresh ? { query: { fresh: "1" } } : {}),
         ...(cached ? { etag: cached.etag } : {}),
         ...(options.signal === undefined ? {} : { signal: options.signal }),
         timeoutMs: READ_DEADLINE_MS,
@@ -471,6 +496,8 @@ export class ReviewApi {
       const paths = typeof found === "object" && found !== null && !Array.isArray(found) ? { paths: found as InFlightMap } : {};
       const foundComments = answer.body.commentPrs;
       const commentPrs = typeof foundComments === "object" && foundComments !== null && !Array.isArray(foundComments) ? { commentPrs: foundComments as InFlightMap } : {};
+      const parsedNames = parseNamesMap(answer.body.names);
+      const namesField = parsedNames ? { names: parsedNames } : {};
       const said = answer.body.saves;
       const saves: { saves?: SavesTo } = said === "shared" || said === "own" ? { saves: said } : {};
       const publishQuota = parsePublishQuota(answer.body.publishQuota);
@@ -482,14 +509,15 @@ export class ReviewApi {
       const asOf = typeof age === "number" && Number.isFinite(age) && age >= 0 ? { asOf: this.now() - age } : {};
       const unscanned = typeof answer.body.unscanned === "number" && Number.isFinite(answer.body.unscanned) && answer.body.unscanned > 0 ? answer.body.unscanned : 0;
       const stale = answer.body.stale === true || unscanned > 0;
-      const rest = { ...paths, ...commentPrs, ...saves, ...known, ...asOf, ...(stale ? { stale: true as const } : {}), ...(unscanned > 0 ? { unscanned } : {}) };
+      const readOn = typeof answer.body.base === "string" ? { branch: answer.body.base } : {};
+      const rest = { ...paths, ...commentPrs, ...namesField, ...saves, ...known, ...asOf, ...readOn, ...(stale ? { stale: true as const } : {}), ...(unscanned > 0 ? { unscanned } : {}) };
       let snapshot: GroupsSnapshot;
       if (groups === undefined) {
         snapshot = { kind: "off", ...rest };
       } else {
         if (typeof groups !== "object" || groups === null) return { kind: "unknown" };
         const overviews = Object.fromEntries(Object.entries(groups).filter(([, one]) => isOverview(one))) as Record<string, GroupOverview>;
-        snapshot = { kind: "groups", overviews, base: typeof answer.body.base === "string" ? answer.body.base : NOTE_BRANCH, locked: answer.body.groupsLocked === true, ...rest };
+        snapshot = { kind: "groups", overviews, base: readOn.branch ?? branch, locked: answer.body.groupsLocked === true, ...rest };
       }
       if (answer.etag) {
         const entry = { etag: answer.etag, snapshot };
@@ -585,7 +613,7 @@ export class ReviewApi {
 
   group(repo: string, action: GroupAction, body: { id?: string; paths?: readonly string[]; name?: string; resolve?: "mine" | "theirs"; discard?: boolean; unsent?: readonly { path: string; sha: string }[]; dryRun?: boolean; upload?: { uploadId: string; last: boolean; files: readonly BurstFile[]; attachments?: readonly { filePath: string; sha: string; size: number; base64?: string }[] } }): Promise<StepResult> {
     const named = splitRepo(repo);
-    const post = () => this.sendRaw("/api/docs/group", named && { provider: GIT_PROVIDER, ...named, branch: NOTE_BRANCH, action, ...body });
+    const post = () => this.sendRaw("/api/docs/group", named && { provider: GIT_PROVIDER, ...named, branch: noteBranch(repo), action, ...body });
     const sentAgain = async (): Promise<StepResult> => {
       let last: StepResult | undefined;
       const reply = await withLagRetry(async () => (last = await post()), lagRefusalOf, this.unloaded.signal);
@@ -599,12 +627,12 @@ export class ReviewApi {
     return this.mutate(doc.repo, () => this.send("/api/docs/save", doc, { source, ...claim(expectMain), ...(options.toExistingReview ? { toExistingReview: true } : {}), ...(options.afresh ? { afresh: true } : {}), ...(options.expectBranch === undefined ? {} : { expectBranch: options.expectBranch }), ...(options.attachments && options.attachments.length > 0 ? { attachments: options.attachments } : {}), ...(options.attachmentsKeepGoing ? { attachmentsKeepGoing: true } : {}), ...(options.createOver === undefined ? {} : { createOver: options.createOver }) }));
   }
 
-  share(doc: DocumentRef): Promise<StepResult> {
-    return this.mutate(doc.repo, () => this.send("/api/docs/share", doc));
+  share(doc: DocumentRef, notAgain: readonly string[] = []): Promise<StepResult> {
+    return this.mutate(doc.repo, () => this.send("/api/docs/share", doc, notAgain.length > 0 ? { notAgain } : {}));
   }
 
-  requestReview(doc: DocumentRef, reviewers: readonly string[]): Promise<StepResult> {
-    return this.mutate(doc.repo, () => this.send("/api/docs/request-review", doc, { reviewers }));
+  requestReview(doc: DocumentRef, reviewers: readonly string[], notAgain: readonly string[] = []): Promise<StepResult> {
+    return this.mutate(doc.repo, () => this.send("/api/docs/request-review", doc, { reviewers, ...(notAgain.length > 0 ? { notAgain } : {}) }));
   }
 
   unsubmit(doc: DocumentRef): Promise<StepResult> {
@@ -619,8 +647,8 @@ export class ReviewApi {
     return this.mutate(doc.repo, () => this.send("/api/docs/review", doc, { verdict, ...(note === undefined ? {} : { note }) }, GITHUB_DID_NOT_ACCEPT_REVIEW));
   }
 
-  abandon(doc: DocumentRef, step?: string, expectPr?: number, options: { onlyIfLastCommitMine?: boolean; renamedTo?: string } = {}): Promise<StepResult> {
-    return this.mutate(doc.repo, () => this.send("/api/docs/abandon", doc, { ...(step === undefined ? {} : { step }), ...(expectPr === undefined ? {} : { expectPr }), ...(options.onlyIfLastCommitMine ? { onlyIfLastCommitMine: true } : {}), ...(options.renamedTo === undefined ? {} : { renamedTo: options.renamedTo }) }));
+  abandon(doc: DocumentRef, step?: string, expectPr?: number, options: { onlyIfLastCommitMine?: boolean; renamedTo?: string; expectHeadSha?: string } = {}): Promise<StepResult> {
+    return this.mutate(doc.repo, () => this.send("/api/docs/abandon", doc, { ...(step === undefined ? {} : { step }), ...(expectPr === undefined ? {} : { expectPr }), ...(options.onlyIfLastCommitMine ? { onlyIfLastCommitMine: true } : {}), ...(options.renamedTo === undefined ? {} : { renamedTo: options.renamedTo }), ...(options.expectHeadSha === undefined ? {} : { expectHeadSha: options.expectHeadSha }) }));
   }
 
   reopen(doc: DocumentRef, closed: { prNumber: number; reviewBranch: string; tipSha: string }): Promise<StepResult> {
@@ -637,12 +665,12 @@ export class ReviewApi {
 
   moves(repo: string, set: { moves: readonly { path: string; newPath: string; expectMain: string | null }[]; deletes: readonly { path: string; expectMain: string | null }[] }): Promise<StepResult> {
     const named = splitRepo(repo);
-    return this.mutate(repo, () => this.sendRaw("/api/docs/moves", named && { provider: GIT_PROVIDER, ...named, branch: NOTE_BRANCH, ...set }));
+    return this.mutate(repo, () => this.sendRaw("/api/docs/moves", named && { provider: GIT_PROVIDER, ...named, branch: noteBranch(repo), ...set }));
   }
 
   movesKnown(repo: string, set: { moves: readonly { path: string; newPath: string; expectMain: string | null }[] }): Promise<StepResult> {
     const named = splitRepo(repo);
-    return this.sendRaw("/api/docs/moves/known", named && { provider: GIT_PROVIDER, ...named, branch: NOTE_BRANCH, path: set.moves[0]?.path });
+    return this.sendRaw("/api/docs/moves/known", named && { provider: GIT_PROVIDER, ...named, branch: noteBranch(repo), path: set.moves[0]?.path });
   }
 
   attachment(note: DocumentRef, filePath: string, base64: string, expectSha?: string | null): Promise<StepResult> {

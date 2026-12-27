@@ -9,7 +9,7 @@ import {
   createLocalIntents,
   extractSuggestionFromComments,
   failureWords,
-  findConversation,
+  findConversation, holdsSuggestion,
   concernsDocument,
   createPollGateFor,
   type LiveEvent,
@@ -26,6 +26,8 @@ import type { CommentsHost } from "./host";
 import type { ApplyStatus, MarkThread } from "./marks";
 import { copyOfWords, findLines, placeMark, type Span } from "./place";
 import { type AppliedSuggestion, isAppliedPresent } from "./applied";
+import { clearStoredKept, moveStoredKept } from "./kept";
+import { ReplyDrafts } from "./reply-drafts";
 import { aroundOf, findByAround, suggestionFor, typedIn, whyNoSuggestion } from "./suggest";
 import { SaveCancelled, SaveTimedOut, SaveWait, SuggestRefused } from "./waits";
 import { PLUGIN_COMMENT_WORDS } from "./words";
@@ -75,6 +77,12 @@ export interface KeptComment {
   around?: Draft["around"];
 }
 
+export interface KeptReply {
+  threadId: string;
+  body: string;
+  sendId?: string;
+}
+
 const SUGGEST_DRAFT = "suggest-draft";
 
 function newSendId(now: number): string {
@@ -88,6 +96,8 @@ function normalizeWords(text: string): string {
 export interface KeptStore {
   read(doc: DocumentRef): KeptComment[];
   write(doc: DocumentRef, items: KeptComment[]): boolean;
+  readReplies?(doc: DocumentRef): KeptReply[];
+  writeReplies?(doc: DocumentRef, items: KeptReply[]): boolean;
 }
 
 export class NoteComments {
@@ -95,8 +105,7 @@ export class NoteComments {
   private ui: NoteUi = { selectedId: null, openId: null, draft: null, draftBody: "", posting: false, focusRequests: 0, waiting: false, waitingIds: [], applyingId: null, why: null };
   private readonly listeners = new Set<() => void>();
   private readonly applied = new Map<string, AppliedSuggestion>();
-  private readonly replyDrafts = new Map<string, string>();
-  private readonly replyRetries = new Map<string, { body: string; sendId: string }>();
+  private readonly replies: ReplyDrafts;
   private inFlight = 0;
   private readonly waitingFor = new Map<string, SaveWait>();
   private readonly held: HeldDraft[] = [];
@@ -121,6 +130,12 @@ export class NoteComments {
     store: ThreadsStore,
   ) {
     this.store = store;
+    this.replies = new ReplyDrafts(
+      doc,
+      host.kept,
+      () => this.tellNotKept(),
+      () => this.listeners.forEach((listener) => listener()),
+    );
     store.subscribe(() => {
       if (!this.applying) {
         const threads = this.store.getState().threads;
@@ -292,22 +307,12 @@ export class NoteComments {
     const { suggest: _suggest, around: _around, ...words } = draft;
     this.watch(null);
     this.patch({ draft: words, draftBody: draftBody === draft.quote ? "" : draftBody, why: null, focusRequests: this.ui.focusRequests + 1 });
+    this.followBoxKept();
   }
 
-  replyDraft(threadId: string): string {
-    return this.replyDrafts.get(threadId) ?? "";
-  }
-
-  setReplyDraft(threadId: string, text: string): void {
-    const retry = this.replyRetries.get(threadId);
-    if (retry && retry.body !== text) this.replyRetries.delete(threadId);
-    if (text === "") this.replyDrafts.delete(threadId);
-    else this.replyDrafts.set(threadId, text);
-  }
-
-  clearReplyDraft(threadId: string): void {
-    this.replyDrafts.delete(threadId);
-  }
+  replyDraft = (threadId: string): string => this.replies.get(threadId);
+  setReplyDraft = (threadId: string, text: string): void => this.replies.set(threadId, text);
+  clearReplyDraft = (threadId: string): void => this.replies.clear(threadId);
 
   open(id: string): void {
     this.patch({ selectedId: id, ...(this.host.phone?.() === true ? { openId: id } : {}) });
@@ -410,13 +415,17 @@ export class NoteComments {
     this.keptChanged.add(id);
   }
 
+  private tellNotKept(): void {
+    if (this.notKeptTold) return;
+    this.notKeptTold = true;
+    this.host.error(PLUGIN_COMMENT_WORDS.notKept.title, PLUGIN_COMMENT_WORDS.notKept.description);
+  }
+
   private persist(): void {
     const store = this.host.kept;
     if (!store || this.noteGone) return;
     const stored = this.keptMovedTo === null ? store.write(this.doc, [...this.kept.values()]) : this.writeMoved(store, this.keptMovedTo);
-    if (stored !== false || this.kept.size === 0 || this.notKeptTold) return;
-    this.notKeptTold = true;
-    this.host.error(PLUGIN_COMMENT_WORDS.notKept.title, PLUGIN_COMMENT_WORDS.notKept.description);
+    if (stored === false && this.kept.size > 0) this.tellNotKept();
   }
 
   private writeMoved(store: KeptStore, to: DocumentRef): boolean {
@@ -428,6 +437,7 @@ export class NoteComments {
     this.keptMovedTo = to;
     this.keptChanged.clear();
     this.kept.clear();
+    this.replies.moveTo(to);
   }
 
   noteDeleted(): void {
@@ -435,6 +445,7 @@ export class NoteComments {
     this.keptChanged.clear();
     this.kept.clear();
     this.held.length = 0;
+    this.replies.deleted();
   }
 
   private restoreKept(): void {
@@ -442,6 +453,7 @@ export class NoteComments {
       this.setKept(item);
       this.held.push({ draft: { quote: item.quote, from: 0, to: 0, lineStart: item.lineStart, lineEnd: item.lineEnd, ...(item.suggest ? { suggest: true, around: item.around } : {}) }, body: item.body, key: null, id: item.id, ...(item.sendId ? { sendId: item.sendId } : {}) });
     }
+    this.replies.restore();
     this.bringBack();
   }
 
@@ -453,30 +465,33 @@ export class NoteComments {
   }
 
   private followBoxKept(): void {
-    const item = this.boxKept === null ? undefined : this.kept.get(this.boxKept);
-    if (!item) return;
-    if (this.ui.draft ? !typedIn(this.ui.draft, this.ui.draftBody) : this.ui.draftBody.trim() === "") {
+    const { draft, draftBody } = this.ui;
+    if (draft ? !typedIn(draft, draftBody) : draftBody.trim() === "") {
       this.boxSendId = null;
       this.dropBoxKept();
-    } else {
-      const changed = this.ui.draftBody !== item.body;
-      if (changed) this.boxSendId = null;
-      this.setKept({
-        id: item.id,
-        quote: item.quote,
-        lineStart: item.lineStart,
-        lineEnd: item.lineEnd,
-        body: this.ui.draftBody,
-        ...(item.suggest ? { suggest: item.suggest, around: item.around } : {}),
-        ...(!changed && item.sendId ? { sendId: item.sendId } : {}),
-      });
-      this.persist();
+      return;
     }
+    const item = this.boxKept === null ? undefined : this.kept.get(this.boxKept);
+    if (!item) {
+      if (!draft) return;
+      const id = this.newKeptId();
+      this.boxKept = id;
+      this.boxSendId = null;
+      this.setKept({ id, quote: draft.quote, lineStart: draft.lineStart, lineEnd: draft.lineEnd, body: draftBody, ...(draft.suggest ? { suggest: true as const, ...(draft.around ? { around: draft.around } : {}) } : {}) });
+      this.persist();
+      return;
+    }
+    const changed = draftBody !== item.body;
+    if (changed) this.boxSendId = null;
+    this.setKept({ id: item.id, quote: item.quote, lineStart: item.lineStart, lineEnd: item.lineEnd, body: draftBody, ...(item.suggest ? { suggest: item.suggest, around: item.around } : {}), ...(!changed && item.sendId ? { sendId: item.sendId } : {}) });
+    this.persist();
   }
 
   private reconcileLandedKept(): void {
     const state = this.store.getState();
-    if (state.loading || state.error !== null || this.kept.size === 0) return;
+    if (state.loading || state.error !== null) return;
+    this.replies.reconcileLanded(state.threads);
+    if (this.kept.size === 0) return;
     const landedSendIds = new Set<string>();
     for (const thread of state.threads) {
       if (thread.pending) continue;
@@ -659,12 +674,14 @@ export class NoteComments {
     this.boxKept = null;
     this.boxSendId = null;
     const beforeIds = new Set(this.store.getState().threads.filter((t) => !t.pending).map((t) => t.id));
-    const keepWords = (): void => {
-      if (keptId !== null) return;
-      keptId = this.newKeptId();
-      this.setKept({ id: keptId, quote: draft.quote, lineStart: draft.lineStart, lineEnd: draft.lineEnd, body: typed, ...(made ? { suggest: true as const, around: draft.around } : {}), sendId });
+    const saveKept = (id: string): void => {
+      this.setKept({ id, quote: draft.quote, lineStart: draft.lineStart, lineEnd: draft.lineEnd, body: typed, ...(made ? { suggest: true as const, around: draft.around } : {}), sendId });
       this.persist();
     };
+    const keepWords = (): void => {
+      if (keptId === null) saveKept((keptId = this.newKeptId()));
+    };
+    if (keptId !== null) saveKept(keptId);
     this.inFlight += 1;
     this.patch({ draft: null, draftBody: "", why: null, posting: true });
     let sendingId: string | null = null;
@@ -689,22 +706,22 @@ export class NoteComments {
   }
 
   async postReply(threadId: string, body: string): Promise<void> {
-    const retry = this.replyRetries.get(threadId);
-    const matched = retry && retry.body === body ? retry.sendId : undefined;
-    if (matched) this.replyRetries.delete(threadId);
-    const sendId = matched ?? newSendId(this.host.now?.() ?? Date.now());
-    const again = matched !== undefined;
+    const { sendId, again } = this.replies.beginSend(threadId, body, () => newSendId(this.host.now?.() ?? Date.now()));
     const beforeThread = findConversation(this.store.getState().threads, threadId);
     const beforeIds = new Set((beforeThread?.displayComments ?? []).filter((c) => !c.pending).map((c) => c.id));
     try {
       await this.store.reply(threadId, body, { key: sendId, again });
+      this.replies.finishSend(threadId, sendId);
     } catch (error) {
       if (isAmbiguousCommentsError(error)) {
         await this.store.reload();
         if (this.store.getState().error === null && this.findLandedReply(threadId, sendId, body, beforeIds)) {
+          this.replies.finishSend(threadId, sendId);
           return;
         }
-        this.replyRetries.set(threadId, { body, sendId });
+        this.replies.failSend(threadId, body, sendId, true);
+      } else {
+        this.replies.failSend(threadId, body, sendId, false);
       }
       throw error;
     }
@@ -712,10 +729,11 @@ export class NoteComments {
 
   async applySuggestion(id: string): Promise<void> {
     if (this.applying) return;
+    const thread = findConversation(this.store.getState().threads, id);
+    if (thread && (thread.pending || (thread.displayComments.some((c) => c.pending) && !holdsSuggestion(thread)))) return;
     this.applying = true;
     this.patch({ applyingId: id });
     try {
-      const thread = findConversation(this.store.getState().threads, id);
       const key = thread?.id ?? id;
       const currentText = this.host.marks.text(this.path);
       const existing = this.applied.get(key) ?? this.applied.get(id);
@@ -948,9 +966,7 @@ export class CommentsHub {
     note?.noteDeleted();
     if (store) {
       const docs = [note?.doc, this.host.documentFor(path)].filter((doc): doc is DocumentRef => !!doc);
-      for (const doc of new Map(docs.map((one) => [docKey(one), one])).values()) {
-        if (store.read(doc).length > 0) store.write(doc, []);
-      }
+      for (const doc of new Map(docs.map((one) => [docKey(one), one])).values()) clearStoredKept(store, doc);
     }
     this.forget(path);
   }
@@ -961,14 +977,9 @@ export class CommentsHub {
     const oldDoc = note?.doc ?? this.host.documentFor(from);
     const newDoc = this.host.documentFor(to);
     if (!store || !oldDoc || !newDoc || docKey(oldDoc) === docKey(newDoc)) return;
-    const moving = store.read(oldDoc);
-    if (moving.length > 0) {
-      const there = store.read(newDoc);
-      const taken = new Set(there.map((one) => one.id));
-      if (store.write(newDoc, [...there, ...moving.filter((one) => !taken.has(one.id))]) === false) return;
-      store.write(oldDoc, []);
-      if (this.notes.has(to)) this.drop(to);
-    }
+    const moved = moveStoredKept(store, oldDoc, newDoc);
+    if (moved === "failed") return;
+    if (moved === "moved" && this.notes.has(to)) this.drop(to);
     note?.moveKept(newDoc);
   }
 

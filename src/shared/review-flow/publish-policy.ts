@@ -104,6 +104,16 @@ export function publishWarningOf(
   return publishAnywayQuestion(whole(named)).length <= SENTENCE_MOST ? whole(named) : whole(counted);
 }
 
+export const PUBLISH_WHEN_APPROVED = "Publish when approved";
+
+export const waitsOnApproval = (pr: { mergeableState?: PrMergeableState | null; reviewDecision?: PrReviewDecision | null; autoMergeEnabled?: boolean | null }): boolean =>
+  pr.reviewDecision === "review_required" && pr.mergeableState !== "clean" && pr.autoMergeEnabled !== true;
+
+type ApprovalOffer = "publish" | "arm" | "wait";
+
+export const approvalOffer = (policy: Pick<PrReviewPolicy, "viewerCanMergeAsAdmin" | "viewerCanEnableAutoMerge"> | null | undefined): ApprovalOffer =>
+  policy?.viewerCanMergeAsAdmin === true ? "publish" : policy?.viewerCanEnableAutoMerge === true ? "arm" : "wait";
+
 const UNKNOWN_BLOCK: PublishBlock = {
   kind: "unknown",
   label: PUBLISH_BLOCK_LABEL.unknown,
@@ -249,4 +259,33 @@ export function canOverrideChangesRequested(source: OverrideEligibilitySource | 
   if (source.reviewDecision === "changes_requested" || source.reviewDecision === "review_required") return false;
   if (source.reviewPolicy?.reviewDecision === "changes_requested" || source.reviewPolicy?.reviewDecision === "review_required") return false;
   return reviewRulesEnforced(source) !== true;
+}
+
+export interface ChangesNoteIdentity {
+  login: string;
+  body?: string;
+  file?: string;
+  target?: string;
+}
+
+const changesNoteKey = (note: ChangesNoteIdentity): string =>
+  `${(note.target ?? note.file ?? "").trim()}\0${note.login.trim().toLowerCase()}\0${(note.body ?? "").replace(/\s+/g, " ").trim()}`;
+
+export function hasUnacknowledgedChangesNotes(
+  acknowledged: readonly ChangesNoteIdentity[],
+  current: readonly ChangesNoteIdentity[],
+): boolean {
+  if (current.length === 0) return false;
+  const counts = new Map<string, number>();
+  for (const note of acknowledged) {
+    const key = changesNoteKey(note);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  for (const note of current) {
+    const key = changesNoteKey(note);
+    const left = counts.get(key) ?? 0;
+    if (left === 0) return true;
+    counts.set(key, left - 1);
+  }
+  return false;
 }

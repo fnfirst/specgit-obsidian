@@ -1,6 +1,8 @@
 import { Platform, type Plugin, setIcon, setTooltip } from "obsidian";
 import { MARK_ICON } from "./brand/mark";
 import { deferDuringUntitled } from "./changes/local-new";
+import { isBasePath } from "./mapping";
+import { forBase } from "./shared/review-flow";
 import { type NotePhase, phaseOf, shownPhaseOf, type StatusBoard, statusText, statusTip, wordFor } from "./status";
 
 export interface StatusBarPorts {
@@ -23,9 +25,10 @@ export function showStatusBar(plugin: Plugin, ports: StatusBarPorts): void {
   const read = (): { words: string; tip: string; live: boolean } => {
     const active = plugin.app.workspace.getActiveFile()?.path ?? "";
     const status = active && isRemoteDeleted(active) ? { phase: "locked" as const, online: false, readOnly: false, others: 0, why: "deleted" as const } : board.get(active);
-    const joins = active !== "" && joinsByItself(active, phaseOf(status));
+    const asks = isBasePath(active) && status?.choosing === true;
+    const joins = active !== "" && !asks && joinsByItself(active, phaseOf(status));
     const words = statusText(status, joins);
-    const tip = words === "" ? "" : statusTip(joins && shownPhaseOf(status) === "local" ? { phase: "joining" } : (status ?? { phase: "local" }));
+    const tip = words === "" ? "" : forBase(statusTip(joins && shownPhaseOf(status) === "local" ? { phase: "joining" } : (status ?? { phase: "local" })), isBasePath(active));
     const live = !joins && status !== undefined && wordFor(status) === "Live" && !status.readOnly;
     if (joins && expiry === null) expiry = window.setTimeout(() => ((expiry = null), show()), 1_000);
     return { words, tip, live };

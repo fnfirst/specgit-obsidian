@@ -1,25 +1,42 @@
 import type { Looked } from "../changes/model";
-import { type DocumentRef, fileName, lookedNoticeName } from "../mapping";
+import { type DocumentRef, fileName } from "../mapping";
 import { ACTION_MS } from "../notices";
 import type { DraftContext } from "./draft-inbound";
 import { holdsOpenDeletedNote, leftToOpenEditor } from "./draft-batch";
 import { heldDeletesWords, trashedWords } from "./inbound";
 import { BURST_FILES } from "./limits";
+import { tellDeletedKept } from "./kept-deleted";
 import { changeKey } from "./outbound";
-import { DRAFT_SAID } from "./words";
 
 export interface DeleteHost {
   wait(path: string): void;
   settled(path: string): void;
   forgetEnded(path: string): void;
+  forgetSeen?(path: string): void;
   holdDeleted(looked: Looked, path: string, deletedAt: number): boolean;
+  holdClosedElsewhere?(looked: Looked, path: string, closedMeta?: { pr?: string; blob?: string }): boolean;
   noteRemoved(path: string): void;
   isLiveDeleted?(path: string): boolean;
 }
 
+interface TrashItem {
+  sha: string;
+  name: string;
+  reason: "deleted" | "discarded";
+  closedMeta?: { pr?: string; blob?: string };
+}
+
+const discardedTrashedWords = (names: readonly string[]): string =>
+  names.length === 1
+    ? `Moved ${names[0]!} to the trash. That draft was discarded.`
+    : `Moved ${names.length} notes to the trash. Those drafts were discarded.`;
+
+const heldDiscardedDeletesWords = (count: number): string =>
+  `${count} drafts were discarded at once, so none was moved to the trash.`;
+
 export class DraftDeletes {
   private readonly known = new Map<string, number>();
-  private readonly toTrash = new Map<string, { sha: string; name: string }>();
+  private readonly toTrash = new Map<string, TrashItem>();
   private readonly released = new Set<string>();
   private announced = 0;
   private readonly keptNow: string[] = [];
@@ -30,11 +47,56 @@ export class DraftDeletes {
     private readonly host: DeleteHost,
   ) {}
 
-  dropGone(looked: Looked): void {
-    for (const path of [...this.toTrash.keys()]) if (!looked.files.has(path) || looked.repo.has(path)) this.toTrash.delete(path);
+  isPendingTrash(path: string): boolean {
+    return this.toTrash.has(path);
   }
 
-  async absentMain(path: string, doc: DocumentRef, sha: string, looked: Looked, kind: "settle" | "restore" | "end-own", published = false): Promise<void> {
+  private dropTrash(path: string): void {
+    this.toTrash.delete(path);
+    this.released.delete(path);
+  }
+
+  private holdDiscarded(looked: Looked, path: string, closedMeta?: { pr?: string; blob?: string }): void {
+    const { ports } = this.ctx;
+    if (this.host.holdClosedElsewhere) this.host.holdClosedElsewhere(looked, path, closedMeta);
+    else this.ctx.holds?.holdClosedElsewhere(looked, path, closedMeta);
+    ports.agreed(path, null);
+    this.ctx.clearOwnBlobs?.(path);
+    this.host.forgetEnded(path);
+    this.host.settled(path);
+  }
+
+  dropGone(looked: Looked): void {
+    for (const path of [...this.known.keys()]) if (looked.repo.has(path)) this.known.delete(path);
+    for (const [path, one] of [...this.toTrash]) {
+      if (!looked.files.has(path) || looked.repo.has(path)) {
+        this.dropTrash(path);
+        this.host.settled(path);
+        continue;
+      }
+      if (one.reason === "discarded") {
+        if (looked.drafts?.byPath.has(path)) {
+          this.dropTrash(path);
+          this.host.settled(path);
+        } else if (looked.files.get(path)?.sha !== one.sha) {
+          this.dropTrash(path);
+          this.holdDiscarded(looked, path, one.closedMeta);
+        }
+      }
+    }
+  }
+
+  async absentMain(
+    path: string,
+    doc: DocumentRef,
+    sha: string,
+    looked: Looked,
+    kind: "settle" | "restore" | "end-own",
+    published = false,
+    options?: { closedByMe?: boolean; level?: boolean; closedMeta?: { pr?: string; blob?: string } },
+  ): Promise<void> {
+    const existing = this.toTrash.get(path);
+    if (existing !== undefined && existing.sha === sha) return;
     const { ports } = this.ctx;
     const gone = await this.ask(path, doc);
     if (!this.ctx.current()) return;
@@ -43,18 +105,39 @@ export class DraftDeletes {
       return;
     }
     if (gone !== null) {
-      if (kind !== "end-own") this.toTrash.set(path, { sha, name: fileName(path) });
-      else this.keep(looked, path, gone.deletedAt);
+      if (kind !== "end-own") {
+        this.toTrash.set(path, { sha, name: fileName(path), reason: "deleted" });
+        this.host.forgetSeen?.(path);
+      } else this.keep(looked, path, gone.deletedAt);
       return;
     }
     if (published) {
       this.host.wait(path);
       return;
     }
-    ports.agreed(path, null);
-    this.ctx.clearOwnBlobs?.(path);
-    this.host.forgetEnded(path);
-    this.host.settled(path);
+    const canTrashDiscarded =
+      kind === "restore" &&
+      options?.closedByMe !== true &&
+      options?.level === true &&
+      ports.deletesForGood?.() !== true;
+    if (canTrashDiscarded) {
+      this.toTrash.set(path, {
+        sha,
+        name: fileName(path),
+        reason: "discarded",
+        ...(options?.closedMeta ? { closedMeta: options.closedMeta } : {}),
+      });
+      this.host.forgetSeen?.(path);
+      return;
+    }
+    if (kind === "end-own" && this.ctx.isFollowedEditLetGo?.(path) === true) {
+      ports.agreed(path, null);
+      this.ctx.clearOwnBlobs?.(path);
+      this.host.forgetEnded(path);
+      this.host.settled(path);
+      return;
+    }
+    this.holdDiscarded(looked, path, options?.closedMeta);
   }
 
   async ask(path: string, doc: DocumentRef): Promise<{ deletedAt: number } | null | "unknown"> {
@@ -88,14 +171,34 @@ export class DraftDeletes {
     const looked = this.keptLooked;
     this.keptLooked = null;
     if (paths.length === 0) return;
-    const extra = paths.length > 1 && looked ? undefined : paths;
-    for (const path of paths) this.ctx.ports.notify(DRAFT_SAID.deletedKept(lookedNoticeName(looked, path, extra)));
+    tellDeletedKept(this.ctx.ports, looked, paths);
   }
 
   async flush(looked: Looked): Promise<number> {
     const { ports, state, activity } = this.ctx;
-    if (this.toTrash.size === 0) return 0;
     const permanent = ports.deletesForGood?.() === true;
+    for (const [path, one] of [...this.toTrash]) {
+      if (!looked.files.has(path)) {
+        this.dropTrash(path);
+        this.host.settled(path);
+        continue;
+      }
+      if (one.reason !== "discarded") continue;
+      if (looked.repo.has(path) || looked.drafts?.byPath.has(path)) {
+        this.dropTrash(path);
+        this.host.settled(path);
+      } else if (permanent || looked.files.get(path)?.sha !== one.sha) {
+        this.dropTrash(path);
+        this.holdDiscarded(looked, path, one.closedMeta);
+      }
+    }
+    if (this.toTrash.size === 0) {
+      if (this.announced !== 0) {
+        this.announced = 0;
+        ports.heldDeletes?.(null);
+      }
+      return 0;
+    }
     for (const path of this.released) if (!this.toTrash.has(path)) this.released.delete(path);
     const asked = [...this.toTrash.keys()].filter((path) => !this.released.has(path));
     let allowed = [...this.toTrash.keys()];
@@ -108,18 +211,28 @@ export class DraftDeletes {
           ports.heldDeletes?.(null);
           ports.lookAgain();
         };
-        const words = heldDeletesWords(asked.length, permanent);
+        const allDiscarded = asked.every((path) => this.toTrash.get(path)?.reason === "discarded");
+        const words = allDiscarded && !permanent ? heldDiscardedDeletesWords(asked.length) : heldDeletesWords(asked.length, permanent);
         if (ports.aware()) {
           ports.heldDeletes?.({ count: asked.length, move: release });
           ports.notify(words, { label: "Show them", run: () => ports.openStatus?.() }, { lasting: true });
         } else ports.notify(words, { label: permanent ? "Delete them permanently" : "Move them to the trash", run: release });
       }
+    } else if (this.announced !== 0) {
+      this.announced = 0;
+      ports.heldDeletes?.(null);
     }
-    const names: string[] = [];
+    const level = looked.drafts?.level === true;
+    const deletedNames: string[] = [];
+    const discardedNames: string[] = [];
     let removedCount = 0;
     for (const path of allowed) {
       if (!this.ctx.current()) break;
       const one = this.toTrash.get(path)!;
+      if (one.reason === "discarded" && !level) {
+        this.host.wait(path);
+        continue;
+      }
       if (holdsOpenDeletedNote(ports, path) || (await leftToOpenEditor(ports, path, one.sha))) {
         this.host.wait(path);
         continue;
@@ -127,12 +240,12 @@ export class DraftDeletes {
       activity.ownTrash(path);
       if (!(await ports.vault.trash(path, one.sha))) {
         activity.notWritten(path);
-        this.toTrash.delete(path);
-        this.host.wait(path);
+        this.dropTrash(path);
+        if (one.reason === "discarded") this.holdDiscarded(looked, path, one.closedMeta);
+        else this.host.wait(path);
         continue;
       }
-      this.toTrash.delete(path);
-      this.released.delete(path);
+      this.dropTrash(path);
       this.host.noteRemoved(path);
       if (!looked.repo.has(path)) ports.forgetDelete(path);
       ports.agreed(path, null);
@@ -144,14 +257,21 @@ export class DraftDeletes {
       data.kept = data.kept.filter((one) => one !== path);
       if (data.deletedAt) delete data.deletedAt[path];
       removedCount++;
-      if (permanent || this.host.isLiveDeleted?.(path) !== true) names.push(one.name);
+      if (one.reason === "discarded") {
+        if (this.host.isLiveDeleted?.(path) !== true) discardedNames.push(one.name);
+      } else if (permanent || this.host.isLiveDeleted?.(path) !== true) {
+        deletedNames.push(one.name);
+      }
     }
-    if (names.length > 0) {
+    if (deletedNames.length > 0) {
       ports.notify(
-        trashedWords(names, { permanent, ...(permanent ? { source: "specgit" as const } : {}) }),
+        trashedWords(deletedNames, { permanent, ...(permanent ? { source: "specgit" as const } : {}) }),
         undefined,
         permanent ? { lasting: true, pinned: true } : { durationMs: ACTION_MS },
       );
+    }
+    if (discardedNames.length > 0) {
+      ports.notify(discardedTrashedWords(discardedNames), undefined, { durationMs: ACTION_MS });
     }
     return removedCount;
   }

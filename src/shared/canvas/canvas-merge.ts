@@ -203,15 +203,27 @@ const pub = <T extends CanvasItem>(item: T | undefined): T | null => (item ? wit
 
 const takesTheirs = (ctx: MergeCtx, id: string, field: string): boolean => getOwn(ctx.choices, `${ctx.kind}:${id}:${field}`) === "theirs";
 
+const ARROW_KEYS = ["fromNode", "fromSide", "fromEnd", "toNode", "toSide", "toEnd"];
+
+function sameArrow(ctx: MergeCtx, o: Raw, t: Raw): boolean {
+  return ctx.kind === "edge" && ARROW_KEYS.every((key) => keyValueEqual(key, getOwn(o, key), getOwn(t, key)));
+}
+
+function whatBothSay(o: Raw, t: Raw): Raw {
+  const both: Raw = {};
+  for (const key of Object.keys(o)) if (keyValueEqual(key, getOwn(o, key), getOwn(t, key))) setOwn(both, key, o[key]);
+  return both;
+}
+
 function mergeOne<T extends CanvasItem>(ctx: MergeCtx, b: T | undefined, o: T | undefined, t: T | undefined): T | null {
   const id = (o ?? t ?? b)?.id ?? "";
   if (!b) {
-    if (o && t) {
-      if (itemsEquivalent(o, t)) return o;
-      itemConflict(ctx, id, "both_changed", { base: undefined, ours: o, theirs: t });
-      return takesTheirs(ctx, id, "*") ? t : o;
-    }
-    return o ?? t ?? null;
+    if (!o || !t) return o ?? t ?? null;
+    if (itemsEquivalent(o, t)) return o;
+    const [ro, rt] = [canvasItemJson(o), canvasItemJson(t)];
+    if (sameArrow(ctx, ro, rt)) return mergeFields(ctx, id, whatBothSay(ro, rt), o, t);
+    itemConflict(ctx, id, "both_changed", { base: undefined, ours: o, theirs: t });
+    return takesTheirs(ctx, id, "*") ? t : o;
   }
   if (!o && !t) return null;
   if (!o) {
@@ -224,7 +236,10 @@ function mergeOne<T extends CanvasItem>(ctx: MergeCtx, b: T | undefined, o: T | 
     itemConflict(ctx, id, "deleted_vs_edited", { base: b, ours: o, theirs: undefined });
     return takesTheirs(ctx, id, "*") ? null : o;
   }
-  const rb = canvasItemJson(b);
+  return mergeFields(ctx, id, canvasItemJson(b), o, t);
+}
+
+function mergeFields<T extends CanvasItem>(ctx: MergeCtx, id: string, rb: Raw, o: T, t: T): T {
   const ro = canvasItemJson(o);
   const rt = canvasItemJson(t);
   const merged: Raw = { ...ro };

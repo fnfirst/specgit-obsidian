@@ -1,4 +1,5 @@
 import {
+  isCollection,
   Document,
   YAMLMap,
   YAMLSeq,
@@ -27,7 +28,7 @@ import {
   type BaseViewConfig,
   type BaseViewType,
 } from "./base-schema";
-import { setViewFilters, setViewList } from "./base-patch-filters";
+import { emptyDocComments, handCommentsDown, handDownFrom, handDownViews, inlineEmptyFlow, matchSeqItems, removeSetting, setViewFilters, setViewList } from "./base-patch-filters";
 import { createSaidNotes } from "./base-patch-notes";
 
 export interface BaseViewPatch {
@@ -536,10 +537,14 @@ export function editBaseDocument(raw: string, mutate: (doc: Document.Parsed, roo
   }
 
   const root = doc.contents as YAMLMap;
+  if (origFields) {
+    handCommentsDown(root.items);
+    handDownViews(root.get("views", true));
+  }
   const mutated = mutate(doc, root);
   if (!mutated) return raw;
 
-  const written = writtenLike(shown, doc);
+  const written = root.items.length === 0 ? emptyDocComments(doc, root) : writtenLike(shown, doc);
   if (beforeMeaning !== null && semanticMeaning(written) === beforeMeaning) {
     return raw;
   }
@@ -548,17 +553,20 @@ export function editBaseDocument(raw: string, mutate: (doc: Document.Parsed, roo
   return applyBaseEdit(raw, finalShown);
 }
 
-function keepWrittenParts(existing: unknown, next: unknown): void {
+export function keepWrittenParts(existing: unknown, next: unknown): void {
+  if (isCollection(existing) && isCollection(next) && (existing.items.length > 0 || inlineEmptyFlow(existing))) next.flow = existing.flow;
   if (isScalar(existing) && isScalar(next)) {
-    next.comment = existing.comment;
-    next.commentBefore = existing.commentBefore;
+    Object.assign(next, { comment: existing.comment, commentBefore: existing.commentBefore });
+    if (typeof existing.value === "string" && typeof next.value === "string" && existing.type?.startsWith("QUOTE")) next.type = existing.type;
   } else if (isSeq(existing) && isSeq(next)) {
-    const pool = [...existing.items];
-    next.items = next.items.map((item) => {
-      const at = pool.findIndex((old) => nodeSignature(old) === nodeSignature(item));
-      return at < 0 ? item : pool.splice(at, 1)[0]!;
+    Object.assign(next, { comment: existing.comment, commentBefore: existing.commentBefore });
+    next.items = matchSeqItems(next.items, existing.items, (item, old) => {
+      if (old) keepWrittenParts(old, item);
+      return item;
     });
   } else if (isMap(existing) && isMap(next)) {
+    Object.assign(next, { comment: existing.comment, commentBefore: existing.commentBefore });
+    handCommentsDown(existing.items);
     const keyOf = (key: unknown) => String(isScalar(key) ? key.value : key);
     next.items = next.items.map((pair) => {
       const old = existing.items.find((item) => keyOf(item.key) === keyOf(pair.key));
@@ -574,15 +582,14 @@ function keepWrittenParts(existing: unknown, next: unknown): void {
 function setOrDeleteMapField(doc: Document, map: YAMLMap, key: string, value: unknown): boolean {
   if (value === undefined) return false;
   if (value === null) {
-    if (!map.has(key)) return false;
-    map.delete(key);
-    return true;
+    return removeSetting(map, key, doc);
   }
   const existing = map.get(key, true);
   const nextNode = doc.createNode(value);
   if (existing !== undefined && nodeSignature(existing) === nodeSignature(nextNode)) {
     return false;
   }
+  handDownFrom(map, existing);
   keepWrittenParts(existing, nextNode);
   map.set(key, nextNode);
   return true;
@@ -591,7 +598,7 @@ function setOrDeleteMapField(doc: Document, map: YAMLMap, key: string, value: un
 function editMapInPlace(doc: Document, map: YAMLMap, entry: Record<string, unknown>): boolean {
   let changed = false;
   for (const key of map.items.map((pair) => String(isScalar(pair.key) ? pair.key.value : pair.key))) {
-    if (!Object.prototype.hasOwnProperty.call(entry, key) && map.delete(key)) changed = true;
+    if (!Object.prototype.hasOwnProperty.call(entry, key) && removeSetting(map, key, doc)) changed = true;
   }
   for (const [key, value] of Object.entries(entry)) {
     if (value !== null && setOrDeleteMapField(doc, map, key, value)) changed = true;
@@ -603,6 +610,11 @@ function applyViewPatchToMap(doc: Document, map: YAMLMap, patch: BaseViewPatch):
   let changed = false;
   const apply = (key: string, value: unknown) => {
     if (setOrDeleteMapField(doc, map, key, value)) changed = true;
+  };
+  const applyList = (key: string, values: readonly unknown[] | null | undefined) => {
+    const listed = values ? setViewList(doc, map, key, values) : null;
+    if (listed === null) apply(key, values);
+    else if (listed) changed = true;
   };
   apply("type", patch.type);
   apply("name", patch.name);
@@ -616,12 +628,10 @@ function applyViewPatchToMap(doc: Document, map: YAMLMap, patch: BaseViewPatch):
     apply("subGroupBy", patch.subGroupBy === null ? null : { property: patch.subGroupBy.property, direction: patch.subGroupBy.direction });
   }
   apply("groupLists", patch.groupLists);
-  apply("groupOrder", patch.groupOrder);
-  const listed = patch.order ? setViewList(doc, map, "order", patch.order) : null;
-  if (listed === null) apply("order", patch.order);
-  else if (listed) changed = true;
+  applyList("groupOrder", patch.groupOrder);
+  applyList("order", patch.order);
   if (patch.sort !== undefined) {
-    apply("sort", patch.sort === null ? null : patch.sort.map((s) => ({ property: s.property, direction: s.direction })));
+    applyList("sort", patch.sort === null ? null : patch.sort.map((s) => ({ property: s.property, direction: s.direction })));
   }
   apply("summaries", patch.summaries);
   apply("image", patch.image);
@@ -650,7 +660,7 @@ function applyViewPatchToMap(doc: Document, map: YAMLMap, patch: BaseViewPatch):
         node.value = v;
       } else if (setOrDeleteMapField(doc, sizes, k, v)) changed = true;
     }
-    if (sizes.items.length === 0) map.delete("columnSize");
+    if (sizes.items.length === 0) removeSetting(map, "columnSize", doc);
   } else apply("columnSize", patch.columnSize);
   apply("rowHeight", patch.rowHeight);
   if (patch.extra) {
@@ -662,23 +672,9 @@ function applyViewPatchToMap(doc: Document, map: YAMLMap, patch: BaseViewPatch):
   return changed;
 }
 
-function removeKeepingNotesAbove(doc: Document, map: YAMLMap, name: string): boolean {
-  const at = map.items.findIndex((pair) => keyNameOf(pair.key) === name);
-  if (at < 0) return false;
-  const [removed] = map.items.splice(at, 1);
-  const above = isNode(removed!.key) ? removed!.key.commentBefore : null;
-  if (!above) return true;
-  const next = map.items[at];
-  const holder = next ? (isNode(next.key) ? next.key : null) : map;
-  if (holder === null) doc.commentBefore = [doc.commentBefore, above].filter(Boolean).join("\n");
-  else if (holder === map) map.comment = [map.comment, above].filter(Boolean).join("\n");
-  else holder.commentBefore = [above, holder.commentBefore].filter(Boolean).join("\n");
-  return true;
-}
-
 export function patchBaseFilters(raw: string, filters: BaseFilterNode | null): string {
   return editBaseDocument(raw, (doc, root) =>
-    filters === null ? removeKeepingNotesAbove(doc, root, "filters") : setViewFilters(doc, root, filterNodeToYamlData(filters)),
+    filters === null ? removeSetting(root, "filters", doc) : setViewFilters(doc, root, filterNodeToYamlData(filters)),
   );
 }
 
@@ -810,7 +806,12 @@ export function upsertBaseView(
       if (!isSeq(existingViews)) return false;
       const targetIndex = findViewIndexInSeq(existingViews, view.name, options);
       if (targetIndex < 0) return false;
-      existingViews.items.splice(targetIndex, 1);
+      const [removed] = existingViews.items.splice(targetIndex, 1);
+      if (isNode(removed) && removed.commentBefore) {
+        const nextView = existingViews.items[targetIndex];
+        if (isNode(nextView)) nextView.commentBefore = [removed.commentBefore, nextView.commentBefore].filter(Boolean).join("\n");
+        else existingViews.comment = [existingViews.comment, removed.commentBefore].filter(Boolean).join("\n");
+      }
       return true;
     }
     let seq: YAMLSeq;
@@ -832,12 +833,11 @@ export function upsertBaseView(
           if (isMap(sizes) && wanted) {
             for (const pair of [...sizes.items]) {
               const key = String(isScalar(pair.key) ? pair.key.value : pair.key);
-              if (!Object.prototype.hasOwnProperty.call(wanted, key) && sizes.delete(pair.key)) changed = true;
+              if (!Object.prototype.hasOwnProperty.call(wanted, key) && removeSetting(sizes, isNode(pair.key) ? pair.key : key, doc)) changed = true;
             }
           }
           for (const optKey of OPTIONAL_VIEW_KEYS) {
-            if (!Object.prototype.hasOwnProperty.call(payload, optKey) && existing.has(optKey)) {
-              existing.delete(optKey);
+            if (!Object.prototype.hasOwnProperty.call(payload, optKey) && removeSetting(existing, optKey, doc)) {
               changed = true;
             }
           }
@@ -874,7 +874,7 @@ export function patchBaseDocument(raw: string, patch: BaseDocumentPatch): string
         if (setOrDeleteMapField(doc, formulaMap, k, v)) changed = true;
       }
       if (formulaMap.items.length === 0) {
-        root.delete("formulas");
+        removeSetting(root, "formulas", doc);
       }
     }
     if (patch.properties) {
@@ -906,7 +906,7 @@ export function patchBaseDocument(raw: string, patch: BaseDocumentPatch): string
         }
       }
       if (propMap.items.length === 0) {
-        root.delete("properties");
+        removeSetting(root, "properties", doc);
       }
     }
     if (patch.summaries) {
@@ -923,7 +923,7 @@ export function patchBaseDocument(raw: string, patch: BaseDocumentPatch): string
         if (setOrDeleteMapField(doc, sumMap, k, v)) changed = true;
       }
       if (sumMap.items.length === 0) {
-        root.delete("summaries");
+        removeSetting(root, "summaries", doc);
       }
     }
     return changed;

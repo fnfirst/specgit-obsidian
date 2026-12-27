@@ -87,11 +87,28 @@ function createPanelUpdater(plugin: Plugin, run: () => void): { immediate: () =>
   return { immediate, deferred };
 }
 
+function isLayoutReady(workspace: Plugin["app"]["workspace"]): boolean {
+  return (workspace as { layoutReady?: boolean }).layoutReady !== false;
+}
+
+function restoredActivePath(plugin: Plugin): string | null {
+  const { workspace, vault } = plugin.app;
+  const leaf = typeof workspace.getMostRecentLeaf === "function" ? workspace.getMostRecentLeaf() : null;
+  const file = (leaf?.getViewState?.()?.state as { file?: unknown } | undefined)?.file;
+  if (typeof file === "string" && file !== "" && vault?.getAbstractFileByPath?.(file) != null) return file;
+  return null;
+}
+
 export function setUpPanel(plugin: Plugin, deps: PanelDeps, actions: PanelActions, comments: PanelComments): PanelHandle {
   const { workspace } = plugin.app;
   trackFreshLocalNotes(plugin);
+  const layoutReady = deps.layoutReady ?? (() => isLayoutReady(workspace));
+  const activeNote = (): string | null =>
+    (typeof deps.activeNote === "function" ? deps.activeNote() : null) ?? (!layoutReady() ? restoredActivePath(plugin) : null);
   const model = new PanelModel({
     ...deps,
+    activeNote,
+    layoutReady,
     isLocalOnlyNew: deps.isLocalOnlyNew ?? ((path) => isPluginLocalOnlyNew(plugin, path)),
   });
   const guardedComments: PanelComments = comments.tabs ? { ...comments, tabs: guardTabSubscribe(plugin, comments.tabs) } : comments;
@@ -114,7 +131,7 @@ export function setUpPanel(plugin: Plugin, deps: PanelDeps, actions: PanelAction
   plugin.addRibbonIcon(MARK_ICON, OPEN_PANEL, () => void show());
   plugin.addCommand({ id: "show-panel", name: OPEN_PANEL, aliases: ["status", "review", "publish", "sync", "github", "diff", "changes"], icon: MARK_ICON, callback: () => void show() });
 
-  const readActive = (): string | null => (typeof deps.activeNote === "function" ? deps.activeNote() : null);
+  const readActive = (): string | null => activeNote();
   let lastActive: string | null = readActive();
   const updater = createPanelUpdater(plugin, () => {
     lastActive = readActive();
@@ -125,6 +142,9 @@ export function setUpPanel(plugin: Plugin, deps: PanelDeps, actions: PanelAction
   plugin.registerEvent(workspace.on("active-leaf-change", updater.immediate));
   plugin.registerEvent(workspace.on("file-open", updater.immediate));
   plugin.registerEvent(workspace.on("layout-change", updater.immediate));
+  if (typeof workspace.onLayoutReady === "function") {
+    workspace.onLayoutReady(updater.immediate);
+  }
   if (plugin.app.vault && typeof plugin.app.vault.on === "function") {
     plugin.registerEvent(
       plugin.app.vault.on("rename", (file, oldPath) => {

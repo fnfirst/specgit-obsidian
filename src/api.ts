@@ -1,5 +1,6 @@
 import { type Bearer, withBearer } from "./auth/bearer";
-import { GIT_PROVIDER, HASH_ALGORITHMS_HEADER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, SUPPORTED_HASH_ALGORITHMS, VERSION_HEADER } from "./auth/config";
+import { GIT_PROVIDER, HASH_ALGORITHMS_HEADER, normalizeServer, PLUGIN_LATEST_HEADER, PLUGIN_OUTDATED_CODE, SUPPORTED_HASH_ALGORITHMS, VERSION_HEADER } from "./auth/config";
+import { noteBranch } from "./auth/note-branch";
 import { headerOf, parseApiAnswer, type Transport } from "./auth/transport";
 import { bounded } from "./api/bounded";
 import { isFastFailResponse, retryAfterFromResponse } from "./api/retry-after";
@@ -29,6 +30,7 @@ export interface ApiOptions {
   onGithubHealthy?: () => void;
   onOutdated?: (message: string) => void;
   onWriteRefused?: () => void;
+  onUpdateAvailable?: (version: string) => void;
 }
 
 export function splitRepo(repo: string): { owner: string; repo: string } | null {
@@ -38,7 +40,7 @@ export function splitRepo(repo: string): { owner: string; repo: string } | null 
 
 export function docParams(doc: DocumentRef): Record<string, string> | null {
   const named = splitRepo(doc.repo);
-  return named ? { provider: GIT_PROVIDER, ...named, branch: NOTE_BRANCH, path: doc.path } : null;
+  return named ? { provider: GIT_PROVIDER, ...named, branch: noteBranch(doc.repo), path: doc.path } : null;
 }
 
 export class SpecgitApi {
@@ -80,6 +82,9 @@ export class SpecgitApi {
     const answer = parseApiAnswer(response.status, response.text);
     if (answer.status === 426 || answer.code === PLUGIN_OUTDATED_CODE) {
       this.onOutdated?.(answer.message ?? PLUGIN_OUTDATED_BANNER);
+    } else {
+      const latest = headerOf(response, PLUGIN_LATEST_HEADER);
+      if (latest !== undefined) this.options.onUpdateAvailable?.(latest);
     }
     if (method === "POST" && (answer.code === "forbidden" || answer.code === "read_only" || answer.code === "not_found")) this.onWriteRefused?.();
     const fastFail = isFastFailResponse(response.headers, answer.body);

@@ -117,6 +117,38 @@ export function renamedViews(before: string, after: string): ViewRename[] {
   });
 }
 
+export function viewsToLeave(before: string, after: string): ViewRename[] {
+  const [was, is] = [read(before), read(after)];
+  const first = is?.views[0];
+  if (was === null || is === null || first === undefined) return [];
+  const pairs = pairViews(was.views, is.views);
+  return was.views.flatMap((view, i) => (pairs.has(i) || is.views.some((one) => one.name === view.name) ? [] : [{ from: view.name, to: first.name }]));
+}
+
+function formulasIn(one: Read): Map<string, string> {
+  return new Map([...one.top].flatMap(([key, value]) => (stepsOf(key)[0] === "formulas" ? [[stepsOf(key)[1]!, value] as const] : [])));
+}
+
+function renamedFormulas(before: Read, after: Read): Array<[from: string, to: string]> {
+  const [was, is] = [formulasIn(before), formulasIn(after)];
+  const fresh = [...is].filter(([name]) => !was.has(name));
+  return [...was].flatMap(([name, value]) => {
+    const same = is.has(name) ? [] : fresh.filter(([, one]) => one === value);
+    return same.length === 1 ? [[name, same[0]![0]] as [string, string]] : [];
+  });
+}
+
+export function followFormulaNames(texts: readonly [from: string, saved: string], room: string): readonly [from: string, saved: string] {
+  const [was, is, now] = [read(texts[0]), read(texts[1]), read(room)];
+  if (was === null || is === null || now === null) return texts;
+  const names = renamedFormulas(was, now);
+  if (names.length === 0) return texts;
+  const renamed = (json: string): string => names.reduce((out, [from, to]) => out.replaceAll(JSON.stringify(`formula.${from}`), JSON.stringify(`formula.${to}`)), json);
+  const under = (key: string): string => names.reduce((out, [from, to]) => (out === path("formulas", from) ? path("formulas", to) : out), renamed(key));
+  const [first, second] = [was, is].map((one) => written(new Map([...flat(one.top, one.views)].map(([key, value]) => [under(key), renamed(value)]))));
+  return [first!, second!];
+}
+
 export function renamesToShow(writes: readonly ViewRename[][], current: string): ViewRename[] {
   let moved = new Map<string, string>();
   for (const renames of writes) {

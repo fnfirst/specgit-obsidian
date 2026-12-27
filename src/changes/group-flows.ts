@@ -2,7 +2,7 @@ import { type Attachment, withBytes } from "./attachment-memory";
 import { carriesAttachments } from "./attachment-links";
 import { noteName, pathKind } from "../mapping";
 import { limitOf, REVIEW_UNCHECKED, REVIEW_UNCHECKED_TITLE } from "./flow-helpers";
-import { asGitHubWrites } from "./base-as-github";
+import { asGitHubWrites, baseBeforeRename } from "./base-as-github";
 import type { PauseCause } from "../shared/review-flow";
 import { toLf } from "../disk/line-endings";
 import { isTextOfBytes } from "./blob-sha";
@@ -231,10 +231,10 @@ export class GroupFlows {
     const rewritten = new Map<string, string>();
     const compare = send.map((pick, i) => async (): Promise<void> => {
       const text = texts[i] ?? null;
-      if (text === null || pick.base === null || pathKind(pick.row.change.path) !== "base") return;
-      const main = await this.host.deps.gitFile(pick.row.doc);
-      if (main.kind !== "file" || main.sha !== pick.base) return;
-      const kept = toLf(asGitHubWrites(pick.row.change.path, toLf(text), main.text));
+      if (text === null || pathKind(pick.row.change.path) !== "base") return;
+      const main = pick.base === null ? null : await this.host.deps.gitFile(pick.row.doc);
+      const onGitHub = main === null ? await baseBeforeRename(pick.row, this.host.deps) : main.kind === "file" && main.sha === pick.base ? main.text : undefined;
+      const kept = toLf(asGitHubWrites(pick.row.change.path, toLf(text), onGitHub));
       if (kept !== toLf(text)) rewritten.set(pick.row.change.path, kept);
     });
     await runConcurrent(compare, BRANCH_READ_CONCURRENCY);

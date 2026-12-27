@@ -1,11 +1,12 @@
 import { draftWorkItems, inFlightEntries, isGroupBranch, isSomeoneElses, mergedInFlightMap, sameLogin, STATUS_PINNED, type ChangeSetEntry, type InFlightBranch, type InFlightResponse, type PrInfo } from "../shared/review-flow";
-import type { DocExtra, ReviewFacts, StatusFold, StatusPerson, StatusPinned } from "../shared/status-panel";
+import { cameFrom, type DocExtra, type ReviewFacts, type StatusFold, type StatusPerson, type StatusPinned } from "../shared/status-panel";
 import { writersOf } from "../changes/aware";
 import { withViewerSavePaths } from "../changes/batch-reviews";
 import { draftEntry, type ChangeRow, type ChangesState } from "../changes/model";
 import { noteName, pathKind, type DocumentRef } from "../mapping";
 import { shownIn } from "../presence";
 import { type NoteStatus, shownPhaseOf } from "../status";
+import { isOfflineHold, offlineRenamedFromOf } from "./held-rows";
 import type { PanelInput } from "./panel-model";
 
 export interface Drawn {
@@ -127,7 +128,7 @@ export function fromChangeOf(ctx: FromChangeContext, row: ChangeRow, fileBehind?
       changedInBoth: state.choices.has(path) || both.has(path) || (unsent && row.change.mainMoved),
       ...(told === null ? {} : { reason: told }),
       ...(fileBehind === undefined ? {} : { fileBehind }),
-      ...(row.change.kind === "renamed" && from ? { renamedFrom: noteName(from) } : {}),
+      ...(row.change.kind === "renamed" && from ? cameFrom(from, path) : {}),
       ...(row.unchanged ? {} : { hasChanges: true }),
       ...(mtime !== undefined && mtime > 0 ? { changed: mtime } : {}),
     },
@@ -174,4 +175,37 @@ export function cardNameOf(path: string, own: { name: string } | undefined): { n
   const kind = pathKind(path);
   const name = (own && own.name.includes(".") ? own.name : noteName(path)).replace(/\.(base|canvas)$/i, "");
   return kind === "base" ? { name, noun: "Base" } : kind === "board" ? { name, noun: "board" } : { name };
+}
+
+export function resolvePausedRenameSource(
+  input: Pick<PanelInput, "linked" | "vaultHas" | "isPaused" | "holdOf">,
+  targetPath: string,
+  renamedFrom: string | undefined,
+  listedHold: string | null,
+): string | null {
+  const candidates: string[] = [];
+  const linked = input.linked.replace(/^\/+|\/+$/g, "");
+  if (renamedFrom) {
+    candidates.push(renamedFrom);
+    if (linked) {
+      if (renamedFrom.startsWith(`${linked}/`)) candidates.push(renamedFrom.slice(linked.length + 1));
+      else candidates.push(`${linked}/${renamedFrom}`);
+    }
+  }
+  const oldName = offlineRenamedFromOf(listedHold);
+  if (oldName) {
+    const slash = targetPath.lastIndexOf("/");
+    const dir = slash >= 0 ? targetPath.slice(0, slash + 1) : "";
+    const base = slash >= 0 ? targetPath.slice(slash + 1) : targetPath;
+    const dot = base.lastIndexOf(".");
+    const ext = dot > 0 ? base.slice(dot) : "";
+    if (ext && !oldName.endsWith(ext)) candidates.push(`${dir}${oldName}${ext}`);
+    candidates.push(`${dir}${oldName}`);
+  }
+  for (const candidate of candidates) {
+    if (input.vaultHas(candidate) && (input.isPaused?.(candidate) === true || isOfflineHold(input.holdOf(candidate)))) {
+      return candidate;
+    }
+  }
+  return null;
 }

@@ -26,6 +26,11 @@ interface DatedView {
 
 const propertyIdOf = (name: string): string => (/^(note|file|formula)\./.test(name) ? name : `note.${name}`);
 const bareKey = (name: string): string => name.replace(/^note\./, "");
+const isEmptyValue = (value: unknown): boolean =>
+  value === null ||
+  value === undefined ||
+  (typeof value === "string" && value.trim() === "") ||
+  (Array.isArray(value) && value.length === 0);
 
 export function dayOf(value: string | null): string | null {
   const found = value === null ? null : /^(\d{4})-(\d{2})-(\d{2})/.exec(value.trim());
@@ -68,12 +73,19 @@ export function* datedView(kind: "calendar" | "timeline", set: { date: unknown; 
   const undated: DatedView["undated"] = [];
   for (const row of rows) {
     yield;
-    const start = date === null ? null : dayOf(row.read(propertyIdOf(date)));
+    const rawStart = date === null ? null : row.read(propertyIdOf(date));
+    const start = dayOf(rawStart);
+    const last = end === null ? null : dayOf(row.read(propertyIdOf(end)));
     if (start === null) {
+      const startEmpty = date === null || (isEmptyValue(rawStart) && isEmptyValue(row.properties[bareKey(date)]));
+      if (startEmpty && last !== null) {
+        const late = !isFinishedNote(row.properties) && end !== null && BASE_DUE_KEYS.has(end.toLowerCase()) && last < today;
+        items.push({ path: row.path, name: row.name, start: last, end: null, late });
+        continue;
+      }
       undated.push({ path: row.path, name: row.name });
       continue;
     }
-    const last = end === null ? null : dayOf(row.read(propertyIdOf(end)));
     const early = kind === "timeline" && last !== null && last < start;
     const from = early ? last : start;
     const until = last !== null && last > start ? last : early ? start : null;
@@ -91,7 +103,7 @@ export function* datedView(kind: "calendar" | "timeline", set: { date: unknown; 
     if (months.at(-1)?.month !== month) months.push({ month, items: [] });
     months.at(-1)!.items.push(item);
   }
-  return { property: date, months, undated };
+  return { property: date ?? (items.length > 0 ? end : null), months, undated };
 }
 
 interface ChartBar {

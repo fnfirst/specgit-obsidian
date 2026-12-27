@@ -432,13 +432,15 @@ export class DraftLifecycleStore {
     if (path === "") return false;
     if (isPresent) return this.clearActive(path);
     const rec = this.ensure(path);
+    const prev = rec.active;
     const prevDoomed =
-      rec.active?.kind === "superseded" || rec.active?.kind === "live-delete" || rec.active?.kind === "retired"
-        ? (rec.active.doomed ?? null)
+      prev?.kind === "superseded" || prev?.kind === "live-delete" || prev?.kind === "retired"
+        ? (prev.doomed ?? null)
         : null;
     const mergedDoomed = mergeDoomed(prevDoomed, doomed);
-    const target = rec.active?.kind === "superseded" || rec.active?.kind === "retired" ? rec.active.target : undefined;
-    rec.active = { kind: "retired", at: this.now(), ...(mergedDoomed ? { doomed: mergedDoomed } : {}), ...(inbound ? { inbound: true } : {}), ...(target ? { target } : {}) };
+    const target = prev?.kind === "superseded" || prev?.kind === "retired" ? prev.target : undefined;
+    const keepInbound = inbound && (prev?.kind !== "retired" || prev.inbound === true);
+    rec.active = { kind: "retired", at: this.now(), ...(mergedDoomed ? { doomed: mergedDoomed } : {}), ...(keepInbound ? { inbound: true } : {}), ...(target ? { target } : {}) };
     return true;
   }
 

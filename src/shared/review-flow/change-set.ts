@@ -1,6 +1,7 @@
 import { sameLogin } from "./people";
 import type { InFlightMergeableState, PrInfo, PrMergeableState, PrReviewPolicy, PrReviewer } from "./pr-info";
 import { changesRequestedReviewersOf, describePublishBlock, type PublishBlock } from "./publish-policy";
+import type { StatusPillState } from "./status-panel-words";
 
 export const REVIEW_STAGES = ["conflicts", "in_progress", "waiting", "auto_publish", "in_review"] as const;
 export type ReviewStage = (typeof REVIEW_STAGES)[number];
@@ -169,6 +170,36 @@ export function viewerRequestedOn(requestedReviewers: readonly string[] | undefi
   return Boolean(requestedReviewers && requestedReviewers.some((r) => sameLogin(r, viewerLogin)));
 }
 
+export function viewerAnswered(
+  review: {
+    requestedReviewers?: readonly string[];
+    reviewPolicy?: PrReviewPolicy | null;
+    reviewers?: readonly { login: string; state: PrReviewer["state"] }[];
+  },
+  viewerLogin: string,
+): boolean {
+  if (viewerRequestedOn(review.requestedReviewers, viewerLogin)) return false;
+  const verdicts = [...(review.reviewPolicy?.reviewers ?? []), ...(review.reviewers ?? [])];
+  return verdicts.some((one) => one.state !== "requested" && sameLogin(one.login, viewerLogin));
+}
+
+export function askAgainOf(
+  reviewers: readonly { login: string; state: PrReviewer["state"] }[],
+  skip: { author?: string | null; viewer?: string; notAgain?: readonly string[] } = {},
+): string[] {
+  const left = [skip.author ?? "", skip.viewer ?? "", ...(skip.notAgain ?? [])].filter(Boolean);
+  const out: string[] = [];
+  for (const one of reviewers) {
+    if (one.state !== "changes_requested" || left.some((login) => sameLogin(login, one.login)) || out.some((login) => sameLogin(login, one.login))) continue;
+    out.push(one.login);
+  }
+  return out;
+}
+
+export function withAskedAgain(chosen: readonly string[], again: readonly string[]): string[] {
+  return [...chosen, ...again.filter((login) => !chosen.some((one) => sameLogin(one, login)))];
+}
+
 export function waitsOnViewer(
   e: {
     stage: ReviewStage;
@@ -199,10 +230,13 @@ export const canTakeBack = (authorLogin: string | null | undefined, viewerLogin:
 
 export const canMoveBackToDraft = (entry: Pick<ChangeSetEntry, "isDraft" | "authorLogin" | "group">, viewerLogin: string): boolean => !entry.isDraft && (entry.group !== undefined || canTakeBack(entry.authorLogin, viewerLogin));
 
+export const mayPublish = (state: StatusPillState | undefined, authorLogin: string | null | undefined, viewerLogin: string): boolean =>
+  state === "ready" || ((state === "in-review" || state === "changes-requested") && canTakeBack(authorLogin, viewerLogin));
+
 export function nextAction(entries: readonly ChangeSetEntry[], viewerLogin: string): NextAction {
   const drafts = entries.filter((e) => e.next === "submit");
   if (drafts.length) return { kind: "submit", targets: drafts };
-  const toApprove = entries.filter((e) => waitsOnViewer(e, viewerLogin));
+  const toApprove = entries.filter((e) => waitsOnViewer(e, viewerLogin) && !viewerAnswered(e, viewerLogin));
   if (toApprove.length) return { kind: "approve", targets: toApprove };
   const ready = publishable(entries);
   return ready.length ? { kind: "publish", targets: ready } : { kind: "none", targets: [] };

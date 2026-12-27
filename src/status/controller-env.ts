@@ -41,6 +41,7 @@ export interface StatusEnv {
   inVault: (path: string) => boolean;
   deletesForGood?: () => boolean;
   hydratingDraftsCount?: () => number;
+  caseHeldPaths?: () => readonly string[];
   copyProgress?: () => CopyProgress | null;
   wasEverInVault?: (path: string) => boolean;
   isRetiredRenameSource?: (path: string) => boolean;

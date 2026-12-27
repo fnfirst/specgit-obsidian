@@ -8,7 +8,8 @@ export const VAULT_PACK_MAX_META_BYTES = 1_048_576;
 export const VAULT_FILE_MAX_BYTES = MAX_ATTACHMENT_BYTES;
 export const VAULT_MAX_TOTAL_BYTES = 5_000_000_000;
 export const VAULT_MAX_FILES = 100_000;
-export const GITHUB_TEMPLATE_FILES: readonly string[] = ["README.md", "LICENSE", ".gitignore"];
+export const VAULT_STARTER_FILE = ".gitkeep";
+export const GITHUB_TEMPLATE_FILES: readonly string[] = ["README.md", "LICENSE", ".gitignore", VAULT_STARTER_FILE];
 
 export type VaultFile = { path: string; text: string } | { path: string; base64: string } | { path: string; delete: true };
 

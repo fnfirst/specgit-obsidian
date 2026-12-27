@@ -1,5 +1,6 @@
 import { type Bearer, withBearer } from "../auth/bearer";
-import { GIT_PROVIDER, HASH_ALGORITHMS_HEADER, NOTE_BRANCH, normalizeServer, SUPPORTED_HASH_ALGORITHMS, VERSION_HEADER } from "../auth/config";
+import { GIT_PROVIDER, HASH_ALGORITHMS_HEADER, normalizeServer, SUPPORTED_HASH_ALGORITHMS, VERSION_HEADER } from "../auth/config";
+import { noteBranch } from "../auth/note-branch";
 import { GITHUB_RECONNECT_CODE, NETWORK_MESSAGE, SIGNED_OUT_MESSAGE } from "../auth/errors";
 import { STATUS_GITHUB_LOST } from "../shared/review-flow";
 import { jsonObject, type Transport } from "../auth/transport";
@@ -48,7 +49,7 @@ export class CommentsApi implements CommentsPort {
   private fields(doc: DocumentRef): Record<string, string> | null {
     const [owner, repo, ...rest] = doc.repo.split("/");
     if (!owner || !repo || rest.length > 0) return null;
-    return { provider: GIT_PROVIDER, owner, repo, branch: NOTE_BRANCH, path: doc.path };
+    return { provider: GIT_PROVIDER, owner, repo, branch: noteBranch(doc.repo), path: doc.path };
   }
 
   private async call(path: string, init: { method: "GET" | "POST"; body?: unknown }, fallback: string): Promise<Record<string, unknown>> {

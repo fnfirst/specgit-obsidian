@@ -2,6 +2,7 @@ import type { CopyInFile } from "../changes/copy-in";
 import { missingNotes } from "../changes/missing-notes";
 import { leftOutKinds } from "../changes/left-out";
 import { isHiddenPath, isRepoName, LISTED_FILE, normalizeFolder } from "../mapping";
+import type { Mapping } from "../mapping-switch";
 import { proposeFolder } from "./folder";
 import type { CopyInQuestion, FolderAnswer, FolderQuestion, SwitchQuestion } from "./folder-modals";
 import { CHOOSE_A_REPOSITORY_FIRST, linked, SETUP_BAD_LINK, SETUP_SIGN_IN, SIGN_IN, STILL_WORKING } from "./words";
@@ -14,6 +15,7 @@ export interface PickedRepo {
 export interface RepoInfo {
   files: string[] | null;
   isPrivate: boolean | null;
+  branch: string | null;
 }
 
 export interface PickerUi {
@@ -36,7 +38,7 @@ export interface CopyInProgressState {
 export interface PickerDeps {
   ui: PickerUi;
   settings(): { repo: string; folder: string };
-  apply(mapping: { repo: string; folder: string }, options?: { fromLink?: boolean }): Promise<void>;
+  apply(mapping: Mapping, options?: { fromLink?: boolean }): Promise<void>;
   repoInfo(repo: string): Promise<RepoInfo>;
   listing?(repo: string): Promise<{ commit: string | null; files: ReadonlyMap<string, string> } | null>;
   vaultPaths(): string[];
@@ -51,6 +53,8 @@ export interface PickerDeps {
   notify(message: string): void;
   notifyWithAction(message: string, label: string, run: () => void): void;
 }
+
+const mappingOf = (repo: string, { folder, branch }: { folder: string; branch: string | null }): Mapping => ({ repo, folder, ...(branch === null ? {} : { branch }) });
 
 export class RepoPicker {
   private busy = false;
@@ -73,7 +77,7 @@ export class RepoPicker {
       try {
         const settled = await this.folderFor(repo, this.deps.repoInfo(repo));
         if (settled === null) return;
-        await this.deps.apply({ repo, folder: settled.folder });
+        await this.deps.apply(mappingOf(repo, settled));
         applied = true;
         await this.offerCopy(repo, settled);
       } finally {
@@ -127,8 +131,8 @@ export class RepoPicker {
       const settled = await this.folderFor(repo, prefetched ?? this.deps.repoInfo(repo));
       if (settled === null) return;
       if (!confirmedPublic && settled.isPrivate === false && !(await this.deps.ui.confirmPublic(repo))) return;
-      if (options?.fromLink) await this.deps.apply({ repo, folder: settled.folder }, { fromLink: true });
-      else await this.deps.apply({ repo, folder: settled.folder });
+      if (options?.fromLink) await this.deps.apply(mappingOf(repo, settled), { fromLink: true });
+      else await this.deps.apply(mappingOf(repo, settled));
       applied = true;
       await this.offerCopy(repo, settled);
     } finally {
@@ -140,24 +144,24 @@ export class RepoPicker {
     this.deps.notify(linked(repo));
   }
 
-  private async folderFor(repo: string, source: Promise<RepoInfo>): Promise<{ folder: string; files: string[] | null; isPrivate: boolean | null } | null> {
-    const read = source.then(({ files, isPrivate }) => {
+  private async folderFor(repo: string, source: Promise<RepoInfo>): Promise<(RepoInfo & { folder: string }) | null> {
+    const read = source.then(({ files, isPrivate, branch }) => {
       const hidden = files?.filter((path) => LISTED_FILE.test(path) && isHiddenPath(path)).length ?? 0;
       const documents = files?.filter((path) => LISTED_FILE.test(path) && !isHiddenPath(path)) ?? null;
       const proposal = files === null ? null : proposeFolder(files, this.deps.vaultPaths());
       const question: FolderQuestion = { repo, proposal, unread: files === null, total: documents?.length ?? 0, hidden };
-      return { files, isPrivate, proposal, question };
+      return { files, isPrivate, branch, proposal, question };
     });
     let known: Promise<FolderQuestion> = read.then(({ question }) => question);
     for (;;) {
       const answer = await this.deps.ui.confirmFolder(known);
       if (answer === null) return null;
-      const { files, isPrivate, proposal, question } = await read;
+      const { files, isPrivate, branch, proposal, question } = await read;
       known = Promise.resolve(question);
-      if (answer === "whole") return { folder: "", files, isPrivate };
-      if (answer === "use") return { folder: proposal === null ? "" : normalizeFolder(proposal.folder), files, isPrivate };
+      if (answer === "whole") return { folder: "", files, isPrivate, branch };
+      if (answer === "use") return { folder: proposal === null ? "" : normalizeFolder(proposal.folder), files, isPrivate, branch };
       const chosen = await this.deps.ui.pickFolder();
-      if (chosen !== null) return { folder: normalizeFolder(chosen), files, isPrivate };
+      if (chosen !== null) return { folder: normalizeFolder(chosen), files, isPrivate, branch };
     }
   }
 

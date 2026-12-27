@@ -13,7 +13,7 @@ import {
   type PauseCause,
   vaultWeight,
 } from "../shared/review-flow";
-import { type VaultPlan, packBinaryParts, packParts, planVault, sendAs } from "./plan";
+import { type VaultPlan, cleanFolder, packBinaryParts, packParts, planVault, sendAs, stripFolderPrefix } from "./plan";
 
 export type UploadProgress =
   | { kind: "reading"; done: number; total: number }
@@ -27,7 +27,7 @@ export interface UploadDeps {
   call(action: string, body: Record<string, unknown>): Promise<ApiAnswer>;
   listed(): Array<{ path: string; size: number }>;
   config(): Promise<Array<{ path: string; size: number }>>;
-  ownGitignore(): Promise<string | null>;
+  ownGitignore(folder?: string): Promise<string | null>;
   read(path: string): Promise<Uint8Array>;
   blobSha(bytes: Uint8Array, algo?: HashAlgorithm): Promise<string>;
   hashFile?(path: string, size: number, algo?: HashAlgorithm): Promise<string>;
@@ -38,6 +38,7 @@ export interface UploadDeps {
   isCurrent(): boolean;
   progress(state: UploadProgress): void;
   configDir: string;
+  folder?: string;
   expectPrivate?: boolean;
   hashAlgorithm?: HashAlgorithm;
 }
@@ -89,6 +90,8 @@ async function hashPayload(
 
 export class VaultUpload {
   private readonly entries = new Map<string, Entry>();
+  private readonly diskPaths = new Map<string, string>();
+  private readonly scope: string;
   private offlineSince: number | null = null;
   private offlineCount = 0;
   private packUnsupported = false;
@@ -96,7 +99,12 @@ export class VaultUpload {
   private algo: HashAlgorithm;
 
   constructor(private readonly deps: UploadDeps) {
+    this.scope = cleanFolder(deps.folder ?? "");
     this.algo = deps.hashAlgorithm ?? "sha1";
+  }
+
+  private diskPathOf(repoPath: string): string {
+    return this.diskPaths.get(repoPath) ?? (this.scope === "" ? repoPath : `${this.scope}/${repoPath}`);
   }
 
   private usePack(): boolean {
@@ -118,8 +126,23 @@ export class VaultUpload {
   }
 
   private async plan(): Promise<VaultPlan> {
-    const { deps } = this;
-    return planVault(deps.listed(), await deps.config(), deps.configDir, await deps.ownGitignore());
+    const { deps, scope, diskPaths } = this;
+    const listed = deps.listed();
+    const nextDisk = new Map<string, string>();
+    for (const file of listed) {
+      const repoPath = stripFolderPrefix(file.path, scope);
+      if (repoPath !== null && !nextDisk.has(repoPath)) nextDisk.set(repoPath, file.path);
+    }
+    const config = scope === "" ? await deps.config() : [];
+    if (scope === "") {
+      for (const file of config) {
+        const repoPath = stripFolderPrefix(file.path, "");
+        if (repoPath !== null && !nextDisk.has(repoPath)) nextDisk.set(repoPath, file.path);
+      }
+    }
+    diskPaths.clear();
+    for (const [repoPath, vaultPath] of nextDisk) diskPaths.set(repoPath, vaultPath);
+    return planVault(listed, config, deps.configDir, await deps.ownGitignore(scope), scope);
   }
 
   private async sync(): Promise<VaultPlan | "again" | "ended"> {
@@ -150,14 +173,14 @@ export class VaultUpload {
 
   private async hashEntry(path: string, size: number, plan: VaultPlan): Promise<Entry> {
     if (this.deps.hashFile && path !== ".gitignore") {
-      return { sha: await this.deps.hashFile(path, size, this.algo), size };
+      return { sha: await this.deps.hashFile(this.diskPathOf(path), size, this.algo), size };
     }
     return (await this.measure(path, plan)).entry;
   }
 
   private async measure(path: string, plan: VaultPlan): Promise<{ bytes: Uint8Array; entry: Entry }> {
-    const bytes = path === ".gitignore" ? new TextEncoder().encode(plan.gitignore) : await this.deps.read(path);
-    const kind = sendAs(path, bytes, this.deps.configDir);
+    const bytes = path === ".gitignore" ? new TextEncoder().encode(plan.gitignore) : await this.deps.read(this.diskPathOf(path));
+    const kind = sendAs(path, bytes, this.deps.configDir, this.scope === "");
     return { bytes, entry: { sha: await this.deps.blobSha(bytes, this.algo), size: bytes.length, kind, weight: vaultWeight(kind, bytes.length) } };
   }
 
@@ -289,7 +312,8 @@ export class VaultUpload {
         }
         let blob: Blob | Uint8Array;
         try {
-          blob = path === ".gitignore" ? new TextEncoder().encode(plan.gitignore) : deps.readBlob ? await deps.readBlob(path) : await deps.read(path);
+          const diskPath = this.diskPathOf(path);
+          blob = path === ".gitignore" ? new TextEncoder().encode(plan.gitignore) : deps.readBlob ? await deps.readBlob(diskPath) : await deps.read(diskPath);
         } catch (error) {
           if (!deps.isCurrent()) return this.stopped();
           return this.leftOrFailed(path, error);

@@ -1,4 +1,5 @@
 import { DEFAULT_SERVER, normalizeServer } from "./auth/config";
+import { keptBranch } from "./auth/note-branch";
 
 export interface DocumentRef {
   repo: string;
@@ -12,7 +13,22 @@ export interface MappingSettings {
   folder: string;
   server?: string;
   repoFolders?: Readonly<Record<string, string>>;
+  knownRepos?: KnownRepos;
 }
+
+export interface KnownRepo {
+  branch?: string;
+  turn?: number;
+  id?: number;
+  hadCommits?: true;
+}
+
+export interface GithubRepo {
+  id: number;
+  noCommits: boolean;
+}
+
+export type KnownRepos = Readonly<Record<string, KnownRepo>>;
 
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
@@ -49,9 +65,8 @@ export function uniqueNoteName(path: string, maxLength = MAX_UNIQUE_NOTE_NAME): 
 
 function noticeNoteName(path: string, peers: Iterable<string>): string {
   const base = noteName(path).toLowerCase();
-  const self = path.toLowerCase();
   for (const other of peers) {
-    if (other.toLowerCase() !== self && noteName(other).toLowerCase() === base) {
+    if (other !== path && noteName(other).toLowerCase() === base) {
       return uniqueNoteName(path);
     }
   }
@@ -84,10 +99,9 @@ function basenameIndexFor(looked: KnownNoticeLook): Map<string, string | null> {
   const index = new Map<string, string | null>();
   const add = (path: string): void => {
     const base = noteName(path).toLowerCase();
-    const self = path.toLowerCase();
     const prev = index.get(base);
-    if (prev === undefined) index.set(base, self);
-    else if (prev !== self) index.set(base, null);
+    if (prev === undefined) index.set(base, path);
+    else if (prev !== path) index.set(base, null);
   };
   for (const path of looked.files.keys()) add(path);
   for (const path of looked.repo.keys()) add(path);
@@ -102,10 +116,9 @@ export const lookedNoticeName = (
   extra?: Iterable<string>,
 ): string => {
   const base = noteName(path).toLowerCase();
-  const self = path.toLowerCase();
   if (looked) {
     const hit = basenameIndexFor(looked).get(base);
-    if (hit === null || (hit !== undefined && hit !== self)) return uniqueNoteName(path);
+    if (hit === null || (hit !== undefined && hit !== path)) return uniqueNoteName(path);
   }
   if (extra) return noticeNoteName(path, extra);
   return noteName(path);
@@ -124,7 +137,7 @@ export const LISTED_FILE = /\.(md|canvas|base)$/i;
 
 const KIND_OF: Record<string, "note" | "board" | "base"> = { md: "note", canvas: "board", base: "base" };
 
-export type RepoFile = NoteFile | { kind: "board" | "base"; doc: DocumentRef };
+type RepoFile = NoteFile | { kind: "board" | "base"; doc: DocumentRef; live?: true };
 
 export type NoteFile = { kind: "note"; doc: DocumentRef };
 
@@ -135,6 +148,12 @@ export type PathKind = "note" | FileKind;
 export type Place = RepoFile | { kind: "other" | "unlinked" } | { kind: "outside"; file: PathKind; owner?: { repo: string; folder: string } };
 
 export const isRepoFile = (place: Place): place is RepoFile => "doc" in place;
+
+export type LivePlace = NoteFile | { kind: "base"; doc: DocumentRef; live: true };
+
+export const goesLive = (place: Place): place is LivePlace => place.kind === "note" || (isRepoFile(place) && place.live === true);
+
+export const isBasePath = (path: string | null | undefined): boolean => typeof path === "string" && pathKind(path) === "base";
 
 export const pathKind = (vaultPath: string): PathKind => KIND_OF[LISTED_FILE.exec(vaultPath)?.[1]?.toLowerCase() ?? ""] ?? "other";
 
@@ -170,6 +189,41 @@ export function withRepoFolder(
   return next;
 }
 
+const isKeyOf = (key: string, repo: string, server: string): boolean => {
+  const parsed = parseRepoFolderEntry(key);
+  return parsed !== null && parsed.server === normalizeServer(server) && parsed.repo.toLowerCase() === repo.trim().toLowerCase();
+};
+
+export function withKnownRepo(current: KnownRepos | undefined, repo: string, known: KnownRepo, server = DEFAULT_SERVER): KnownRepos {
+  const others = Object.entries(current ?? {}).filter(([key]) => !isKeyOf(key, repo, server));
+  return Object.fromEntries(isRepoName(repo.trim()) ? [...others, [repoFolderKey(repo, server), known]] : others);
+}
+
+export const knownRepoOf = (settings: Pick<MappingSettings, "knownRepos" | "server">, repo: string): KnownRepo | undefined =>
+  Object.entries(settings.knownRepos ?? {}).find(([key]) => isKeyOf(key, repo, settings.server ?? DEFAULT_SERVER))?.[1];
+
+const nextTurn = (known: KnownRepo | undefined): { turn: number } => ({ turn: (known?.turn ?? 0) + 1 });
+
+export function onBranch(known: KnownRepo | undefined, branch: string): KnownRepo {
+  const { branch: _left, ...rest } = known ?? {};
+  const kept = keptBranch(branch);
+  return { ...rest, ...(kept === undefined ? {} : { branch: kept }), ...(known === undefined ? {} : nextTurn(known)) };
+}
+
+export function asRepo(known: KnownRepo | undefined, { id, noCommits }: GithubRepo): { known: KnownRepo; moved: boolean; replaced: boolean } | null {
+  const hadCommits = noCommits ? {} : { hadCommits: true as const };
+  if (known?.id === id) return noCommits || known.hadCommits === true ? null : { known: { ...known, ...hadCommits }, moved: false, replaced: false };
+  const { hadCommits: _old, ...rest } = known ?? {};
+  const replaced = known?.id !== undefined;
+  const moved = replaced || noCommits;
+  return { known: { ...rest, id, ...hadCommits, ...(moved ? nextTurn(known) : {}) }, moved, replaced };
+}
+
+export function hadCommits(settings: MappingSettings, id: number | undefined): boolean {
+  const known = knownRepoOf(settings, settings.repo);
+  return known?.id !== undefined && known.id === id && known.hadCommits === true;
+}
+
 export function otherRepoFolderOwner(settings: MappingSettings, vaultPath: string): { repo: string; folder: string } | null {
   if (!isRepoName(settings.repo) || !settings.repoFolders) return null;
   const activeServer = normalizeServer(settings.server ?? DEFAULT_SERVER);
@@ -203,7 +257,7 @@ export function underMappingFolder(settings: MappingSettings, vaultPath: string)
   return underFolder(normalizeFolder(settings.folder), vaultPath);
 }
 
-export function placeOf(settings: MappingSettings, vaultPath: string): Place {
+export function placeOf(settings: MappingSettings, vaultPath: string, liveBases = false): Place {
   if (!isRepoName(settings.repo)) return { kind: "unlinked" };
   const folder = normalizeFolder(settings.folder);
   const kind = pathKind(vaultPath);
@@ -211,8 +265,17 @@ export function placeOf(settings: MappingSettings, vaultPath: string): Place {
   if (path === null) return { kind: "outside", file: kind };
   const owner = otherRepoFolderOwner(settings, vaultPath);
   if (owner !== null) return { kind: "outside", file: kind, owner };
-  return kind === "other" ? { kind: "other" } : { kind, doc: { repo: settings.repo, path } };
+  if (kind === "other") return { kind: "other" };
+  return { kind, doc: { repo: settings.repo, path }, ...(kind === "base" && liveBases ? { live: true as const } : {}) };
 }
+
+export function placeKeyOf(settings: MappingSettings): string {
+  const { branch, turn } = knownRepoOf(settings, settings.repo) ?? {};
+  const parts = [settings.repo, normalizeFolder(settings.folder), ...(branch === undefined && turn === undefined ? [] : [branch ?? ""]), ...(turn === undefined ? [] : [String(turn)])];
+  return parts.join("\n");
+}
+
+export const repoOfPlaceKey = (key: string): string => key.split("\n")[0] ?? "";
 
 export const isHiddenPath = (path: string): boolean => path.startsWith(".") || path.includes("/.");
 
@@ -401,9 +464,9 @@ export class CasePathIndex {
   }
 }
 
-export function documentFor(settings: MappingSettings, vaultPath: string): DocumentRef | null {
-  const place = placeOf(settings, vaultPath);
-  return place.kind === "note" ? place.doc : null;
+export function documentFor(settings: MappingSettings, vaultPath: string, liveBases = false): DocumentRef | null {
+  const place = placeOf(settings, vaultPath, liveBases);
+  return goesLive(place) ? place.doc : null;
 }
 
 export function fileFor(settings: MappingSettings, vaultPath: string): DocumentRef | null {

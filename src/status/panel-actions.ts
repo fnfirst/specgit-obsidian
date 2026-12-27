@@ -10,6 +10,7 @@ import type { Reviewer } from "../review/review-api";
 import { ACCESS_LOST_WORDS, BUSY_WORDS, sameLogin } from "../shared/review-flow";
 import { comparedOf, type VaultFile } from "../changes/vault-state";
 import { noteName } from "../mapping";
+import { caseCollisionNotice } from "../stay/holds";
 import { staleClosedReviewWords } from "../changes/words";
 import { classifyLocalHold, type HeldResolveKind } from "./held-rows";
 import type { AskMeta } from "./op-wiring";
@@ -44,6 +45,7 @@ export type StatusFlows = Pick<
 > & {
   publish: (...args: Parameters<ChangesFlows["publish"]>) => Promise<unknown>;
   isMovingRename?: (path: string) => boolean;
+  theirsToDiscard?: (row: ChangeRow) => boolean;
   closeHeldDraft?: (path: string) => Promise<boolean>;
   startNewDraftAfterClose?: (path: string) => Promise<boolean>;
   saveHeldNow?: (path: string) => Promise<boolean>;
@@ -190,7 +192,8 @@ async function resolveHeldRow(ports: StatusPorts, path: string, kind: HeldResolv
     );
     if (picked === "bring-back") {
       const brought = await ports.bringInDraft(path);
-      if (brought.kind !== "brought" && brought.kind !== "exists") ports.toast(ports.notBrought);
+      if (brought.kind === "case-collision") ports.toast(caseCollisionNotice(null, path, brought.existingPath ?? null));
+      else if (brought.kind !== "brought" && brought.kind !== "exists") ports.toast(ports.notBrought);
     } else if (picked === closeId) {
       const confirmed = await askWhileOpen(
         ports,
@@ -274,16 +277,16 @@ function noticeOf(did: NonNullable<StatusNotice["did"]>, results: ReadonlyArray<
 const keyOf = (row: ChangeRow): string => (row.group ? groupId(row.group.id) : row.change.path);
 
 function isCancelledResult(value: unknown): boolean {
-  return value === false || (typeof value === "object" && value !== null && (value as { cancelled?: unknown }).cancelled === true);
+  return value === false || value === "not-now" || (typeof value === "object" && value !== null && (value as { cancelled?: unknown }).cancelled === true);
 }
 
-async function bulk(ports: StatusPorts, rows: readonly ChangeRow[], step: "submit" | "publish", run: () => Promise<unknown>): Promise<void> {
+async function bulk(ports: StatusPorts, rows: readonly ChangeRow[], step: "submit" | "publish", run: () => Promise<unknown>): Promise<unknown> {
   const before = step === "publish" ? ports.snapshotPublished?.() : undefined;
   const result = await run();
-  if (isCancelledResult(result)) return;
-  if (rows.length < 2) return;
+  if (isCancelledResult(result) || rows.length < 2) return result;
   const did = step === "submit" ? "submitted" : "published";
   ports.setNotice(noticeOf(did, rows.map((row) => ({ id: keyOf(row), ok: ports.done(step, keyOf(row), before) }))));
+  return result;
 }
 
 function groupEntitiesOf(card: ChangeRow): string[] {
@@ -320,8 +323,8 @@ function settleGroup(ports: StatusPorts, card: ChangeRow, mode: "settle" | "catc
 const CHOOSE_MATCHED = "This note already matches GitHub. Nothing to resolve.";
 
 async function chooseForNote(ports: StatusPorts, path: string, row: ChangeRow | undefined): Promise<void> {
-  const choice = ports.stayOn?.() === false ? undefined : ports.choice(path);
-  if (choice) return void (await choice.run());
+  const choice = ports.choice(path);
+  if (choice && (choice.live === true || ports.stayOn?.() !== false)) return void (await choice.run());
   if (row) return void (await ports.flows.settleFromMain(row));
   await ports.refresh();
   ports.toast(CHOOSE_MATCHED);
@@ -348,6 +351,8 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
         case "open":
         case "review":
           return ports.inVault(action.id) ? ports.openNote(action.id) : ports.openInSpecgit(action.id);
+        case "open-web":
+          return ports.openInSpecgit(action.id);
         case "join":
           return void (await ports.join(action.id));
         case "show-changes": {
@@ -375,7 +380,8 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
         }
         case "bring-in": {
           const brought = await ports.bringInDraft(action.id);
-          if (brought.kind !== "brought" && brought.kind !== "exists") ports.toast(ports.notBrought);
+          if (brought.kind === "case-collision") ports.toast(caseCollisionNotice(null, action.id, brought.existingPath ?? null));
+          else if (brought.kind !== "brought" && brought.kind !== "exists") ports.toast(ports.notBrought);
           return;
         }
         case "bring-back": {
@@ -388,13 +394,14 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
           const brought = await ports.bringInDraft(action.id);
           if (brought.kind === "brought") return ports.toast(STATUS_BRING_BACK.done(name));
           if (brought.kind === "exists") return;
+          if (brought.kind === "case-collision") return ports.toast(caseCollisionNotice(null, action.id, brought.existingPath ?? null));
           if (brought.kind !== "none" && ports.draftHasText(action.id)) return ports.toast(ports.notBrought);
           return row ? flows.bringBack(row) : undefined;
         }
         case "delete-everyone":
-          return row ? bulk(ports, [row], "publish", () => flows.publish([row])) : undefined;
+          return row ? void (await bulk(ports, [row], "publish", () => flows.publish([row]))) : undefined;
         case "publish":
-          return row ? bulk(ports, [row], "publish", () => flows.publish([row])) : undefined;
+          return row ? void (await bulk(ports, [row], "publish", () => flows.publish([row]))) : undefined;
         case "choose":
           return chooseForNote(ports, action.id, row);
         case "catch-up":
@@ -414,9 +421,9 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
           return void (await ports.renameHeld?.(action.id));
         case "submit-only":
         case "publish-only":
+        default:
           return;
       }
-      return;
     }
     case "group": {
       const card = units.rows.get(action.id);
@@ -446,9 +453,9 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
         }
         case "submit-only":
         case "publish-only":
+        default:
           return;
       }
-      return;
     }
     case "pinned": {
       const path = ports.active();
@@ -499,9 +506,9 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
         }
         case "view-on-github":
         case "propose":
+        default:
           return;
       }
-      return;
     }
     case "fold":
       switch (action.id) {
@@ -513,8 +520,9 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
           return void (await ports.moveHeldDeletes());
         case "offered":
           return void (await ports.addOffered());
+        default:
+          return;
       }
-      return;
     case "fold-item": {
       if (action.action === "open") return ports.inVault(action.id) ? ports.openNote(action.id) : ports.openInSpecgit(action.id);
       const file = ports.vaultFile(action.id);
@@ -529,7 +537,8 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
     case "submit": {
       const rows = await rowsAfterLook(ports, units, action.ids);
       if (rows.length === 0) return;
-      await bulk(ports, rows, "submit", () => flows.submit(rows, action.reviewers, { asked: true }));
+      const answer = await bulk(ports, rows, "submit", () => flows.submit(rows, action.reviewers, { asked: true, ...(action.notAgain ? { notAgain: action.notAgain } : {}) }));
+      if (answer === "not-now") return { stayed: true };
       ports.setReviewers(() => []);
       return;
     }
@@ -541,7 +550,7 @@ export async function runAction(action: PanelAction, ports: StatusPorts): Promis
     case "publish": {
       const rows = actionRowsOf(ports, units, action.ids);
       const own = rows.length === 1 && action.ids.length === 1 && action.ids[0] === ports.active();
-      return rows.length === 0 ? undefined : bulk(ports, rows, "publish", () => (own ? flows.publish(rows, { document: true }) : flows.publish(rows)));
+      return rows.length === 0 ? undefined : void (await bulk(ports, rows, "publish", () => (own ? flows.publish(rows, { document: true }) : flows.publish(rows))));
     }
     case "discard":
       return action.hasExcludedOpen ? flows.discard(rowsOf(units, action.ids), { excludedOpen: true }) : flows.discard(rowsOf(units, action.ids));

@@ -12,6 +12,7 @@ import {
   heldKind,
   heldWords,
   inFlightEntries,
+  isAnonymousLogin,
   isSomeoneElses,
   mergedInFlightMap,
   openedBy,
@@ -20,6 +21,8 @@ import {
   sameLogin,
   timeAgo,
   unitKey,
+  viewerAnswered,
+  askAgainOf,
   waitsOnViewer,
   withReviewFacts,
   type ChangeSetEntry,
@@ -130,6 +133,7 @@ export const isApprovedFacts = (facts: Pick<ReviewFacts, "reviewDecision" | "rev
 export function changesRequestedNotesOf(
   facts: Pick<ReviewFacts, "reviewers"> | null | undefined,
   viewer: string,
+  names?: ReadonlyMap<string, string>,
 ): StatusReviewNote[] {
   if (!facts) return [];
   const notes: StatusReviewNote[] = [];
@@ -137,7 +141,7 @@ export function changesRequestedNotesOf(
     if (one.state !== "changes_requested") continue;
     const body = one.body?.trim();
     if (!body) continue;
-    notes.push({ login: sameLogin(one.login, viewer) ? "you" : one.login, body });
+    notes.push({ login: tipName(one.login, viewer, names), body });
   }
   return notes;
 }
@@ -188,6 +192,15 @@ export function pillOf(input: PillInput): StatusPillState {
 
 const basename = (path: string): string => path.split("/").pop() ?? path;
 const titleOf = (path: string): string => basename(path).replace(/\.[^./]+$/, "");
+const folderOfPath = (path: string): string => path.slice(0, Math.max(0, path.lastIndexOf("/")));
+
+export function cameFrom(from: string, to: string): { renamedFrom?: string; movedFrom?: string } {
+  const folder = folderOfPath(from);
+  return {
+    ...(titleOf(from) === titleOf(to) ? {} : { renamedFrom: titleOf(from) }),
+    ...(folder === folderOfPath(to) ? {} : { movedFrom: folder }),
+  };
+}
 const folderOf = (path: string): string => {
   const slash = path.lastIndexOf("/");
   return slash > 0 ? path.slice(0, slash) : "";
@@ -199,9 +212,7 @@ export function asksYouOf(entry: ChangeSetEntry, facts: ReviewFacts | null | und
   if (author !== null && sameLogin(author, viewer)) return false;
   if (facts.requestedReviewers.some((login) => sameLogin(login, viewer))) return true;
   if (facts.requestedReviewers.length > 0) return false;
-  if (hasChangesRequestedFacts(facts)) {
-    return facts.reviewers.some((one) => one.state === "changes_requested" && sameLogin(one.login, viewer));
-  }
+  if (viewerAnswered(facts, viewer) || hasChangesRequestedFacts(facts)) return false;
   return waitsOnViewer(withReviewFacts(entry, facts), viewer);
 }
 
@@ -211,17 +222,56 @@ const asYou = (login: string, viewer: string, names?: ReadonlyMap<string, string
   return name && !sameLogin(name, login) ? { login, name } : login;
 };
 const asYous = (logins: readonly string[], viewer: string, names?: ReadonlyMap<string, string>): (string | StatusPerson)[] => logins.map((login) => asYou(login, viewer, names));
+const tipName = (login: string, viewer: string, names?: ReadonlyMap<string, string>): string => {
+  if (sameLogin(login, viewer)) return "you";
+  const name = names?.get(login.toLowerCase());
+  return name && !sameLogin(name, login) ? name : login;
+};
 const withoutViewer = (people: readonly StatusPerson[] | undefined, viewer: string): StatusPerson[] => (people ?? []).filter((one) => one.agent === true || !sameLogin(one.login, viewer));
+const putName = (out: Map<string, string>, login: string | null | undefined, raw: string | null | undefined): void => {
+  const name = raw?.trim();
+  if (!login || !name || isAnonymousLogin(login) || sameLogin(name, login)) return;
+  const key = login.toLowerCase();
+  if (!out.has(key)) out.set(key, name);
+};
 const namesOf = (branches: readonly (InFlightBranch | null | undefined)[], people?: readonly StatusPerson[]): Map<string, string> => {
   const out = new Map<string, string>();
-  const put = (login: string | null | undefined, raw: string | null | undefined) => {
-    const name = raw?.trim();
-    if (!login || !name || sameLogin(name, login)) return;
-    out.set(login.toLowerCase(), name);
-  };
-  for (const one of branches) put(one?.authorLogin, one?.authorName);
-  for (const one of people ?? []) put(one.login, one.name);
+  for (const one of people ?? []) if (!one.agent) putName(out, one.login, one.name);
+  for (const one of branches) putName(out, one?.authorLogin, one?.authorName);
   return out;
+};
+export function repoNamesOf(
+  inFlight: Pick<InFlightResponse, "paths" | "commentPrs" | "names"> | null | undefined,
+  rooms?: ReadonlyMap<string, readonly StatusPerson[]>,
+  extra?: readonly StatusPerson[],
+): Map<string, string> {
+  const out = new Map<string, string>();
+  if (inFlight?.names) {
+    for (const [login, name] of Object.entries(inFlight.names)) putName(out, login, name);
+  }
+  for (const people of rooms?.values() ?? []) for (const one of people) if (!one.agent) putName(out, one.login, one.name);
+  for (const one of extra ?? []) if (!one.agent) putName(out, one.login, one.name);
+  for (const map of [inFlight?.paths, inFlight?.commentPrs]) {
+    if (!map) continue;
+    for (const entries of Object.values(map)) for (const one of entries) putName(out, one.authorLogin, one.authorName);
+  }
+  return out;
+}
+const mergeNames = (base: ReadonlyMap<string, string> | undefined, local: ReadonlyMap<string, string>): ReadonlyMap<string, string> => {
+  if (!base || base.size === 0) return local;
+  if (local.size === 0) return base;
+  const out = new Map(base);
+  for (const [key, value] of local) if (!out.has(key)) out.set(key, value);
+  return out;
+};
+const enrichHere = (people: readonly StatusPerson[], names: ReadonlyMap<string, string>): StatusPerson[] => {
+  if (names.size === 0 || people.length === 0) return [...people];
+  return people.map((one) => {
+    if (one.agent) return one;
+    const known = names.get(one.login.toLowerCase());
+    if (known && !sameLogin(known, one.login)) return one.name === known ? one : { ...one, name: known };
+    return one;
+  });
 };
 
 export interface DocExtra {
@@ -233,6 +283,7 @@ export interface DocExtra {
   behind?: boolean;
   fileBehind?: boolean;
   renamedFrom?: string;
+  movedFrom?: string;
   hasChanges?: boolean;
   bringIn?: boolean;
   reason?: string;
@@ -240,17 +291,24 @@ export interface DocExtra {
   changed?: number;
 }
 
+export function askAgainField(isDraft: boolean, facts: Pick<ReviewFacts, "reviewers"> | null | undefined, author: string | null, viewer: string): { askAgain?: readonly string[] } {
+  if (!isDraft || !facts) return {};
+  const askAgain = askAgainOf(facts.reviewers, { author, viewer });
+  return askAgain.length > 0 ? { askAgain } : {};
+}
+
 export interface DocItemInput {
   entry: ChangeSetEntry;
   branch?: InFlightBranch | null;
   facts?: ReviewFacts | null;
   here?: readonly StatusPerson[];
+  names?: ReadonlyMap<string, string>;
   viewer: string;
   now: number;
   extra?: DocExtra;
 }
 
-export function docItemOf({ entry, branch = null, facts = null, here, viewer, now, extra = {} }: DocItemInput): StatusDoc {
+export function docItemOf({ entry, branch = null, facts = null, here, names, viewer, now, extra = {} }: DocItemInput): StatusDoc {
   const known = facts ?? null;
   const enriched = known ? withReviewFacts(entry, known) : entry;
   const isDraft = known ? known.isDraft : entry.isDraft;
@@ -296,6 +354,7 @@ export function docItemOf({ entry, branch = null, facts = null, here, viewer, no
           without,
         });
   const people = asksYou && author ? [author] : writers;
+  const resolvedNames = mergeNames(names, namesOf([branch], here));
   const canPublishAfterChanges =
     known !== null &&
     state === "changes-requested" &&
@@ -311,14 +370,14 @@ export function docItemOf({ entry, branch = null, facts = null, here, viewer, no
           : undefined;
   const changesRequesters = (known?.reviewers ?? [])
     .filter((one) => one.state === "changes_requested")
-    .map((one) => (sameLogin(one.login, viewer) ? "you" : one.login));
+    .map((one) => tipName(one.login, viewer, resolvedNames));
   const tipPeople =
     state === "changes-requested"
       ? changesRequesters
       : asksYou && author
-        ? [author]
+        ? [tipName(author, viewer, resolvedNames)]
         : state === "in-review"
-          ? [...(known?.requestedReviewers ?? entry.requestedReviewers)]
+          ? (known?.requestedReviewers ?? entry.requestedReviewers).map((login) => tipName(login, viewer, resolvedNames))
           : undefined;
   const ownedByViewer = viewer !== "" && enriched.authorLogin !== null && sameLogin(enriched.authorLogin, viewer);
   const coldMergeable = branch?.prMergeableState ?? null;
@@ -341,13 +400,15 @@ export function docItemOf({ entry, branch = null, facts = null, here, viewer, no
     id: entry.path,
     name: titleOf(entry.path),
     ...(extra.renamedFrom ? { renamedFrom: extra.renamedFrom } : {}),
+    ...(extra.movedFrom !== undefined ? { movedFrom: extra.movedFrom } : {}),
     state,
     ...(whenIso ? { when: timeAgo(whenIso, now, true) } : {}),
     ...(changed !== undefined && changed > 0 ? { changed } : {}),
-    people: asYous(people, viewer, namesOf([branch], here)),
+    people: asYous(people, viewer, resolvedNames),
+    ...askAgainField(isDraft, known, author, viewer),
     asksYou,
     ...(unassignedReview ? { unassignedReview: true } : {}),
-    here: withoutViewer(here, viewer),
+    here: enrichHere(withoutViewer(here, viewer), resolvedNames),
     teammate,
     ...(lane ? { lane } : {}),
     ...(check ? { check } : {}),
@@ -380,6 +441,7 @@ export interface GroupItemInput {
   entries: readonly InFlightBranch[];
   facts?: ReviewFacts | null;
   rooms?: ReadonlyMap<string, readonly StatusPerson[]>;
+  names?: ReadonlyMap<string, string>;
   viewer: string;
   now: number;
   editing?: boolean;
@@ -387,7 +449,7 @@ export interface GroupItemInput {
 
 const GROUP_FIX_BUTTON = { conflict: "choose", absent: "open-web", behind: "catch-up" } as const;
 
-export function groupItemOf({ overview, entries, facts = null, rooms, viewer, now, editing }: GroupItemInput): StatusGroup {
+export function groupItemOf({ overview, entries, facts = null, rooms, names, viewer, now, editing }: GroupItemInput): StatusGroup {
   const unit = groupEntry(overview);
   const overviewAuthor = overview.authorLogin && overview.authorLogin !== "" ? overview.authorLogin : null;
   const entryAuthors = entries.flatMap((one) => [openedBy(one), one.prAuthorLogin ?? null]).filter((login): login is string => login !== null && login !== "");
@@ -426,6 +488,7 @@ export function groupItemOf({ overview, entries, facts = null, rooms, viewer, no
   const people = asksYou && merged?.authorLogin ? [merged.authorLogin] : writers;
   const here = new Map<string, StatusPerson>();
   for (const path of overview.paths) for (const one of rooms?.get(path) ?? []) if (!here.has(one.login.toLowerCase())) here.set(one.login.toLowerCase(), one);
+  const resolvedNames = mergeNames(names, namesOf(entries, [...here.values()]));
   const canPublishAfterChanges =
     merged !== null &&
     state === "changes-requested" &&
@@ -471,7 +534,8 @@ export function groupItemOf({ overview, entries, facts = null, rooms, viewer, no
     ...(button ? { button } : {}),
     ...(fix === "conflict" ? { settle: true as const } : {}),
     ...(overview.ending ? { ending: true } : {}),
-    people: asYous(people, viewer, namesOf(entries, [...here.values()])),
+    people: asYous(people, viewer, resolvedNames),
+    ...askAgainField(merged ? merged.isDraft : overview.isDraft, merged, merged?.authorLogin ?? null, viewer),
     asksYou,
     ...(unassignedReview ? { unassignedReview: true } : {}),
     ...(teammate ? { teammate: true } : {}),
@@ -482,17 +546,17 @@ export function groupItemOf({ overview, entries, facts = null, rooms, viewer, no
     ...((facts ? facts.isDraft : overview.isDraft) ? { draft: true } : {}),
     ...(facts?.autoMergeEnabled === true ? { autoPublish: true } : {}),
     ...(isApprovedFacts(facts) ? { approved: true } : {}),
-    here: withoutViewer([...here.values()], viewer),
+    here: enrichHere(withoutViewer([...here.values()], viewer), resolvedNames),
     ...(state === "changes-requested"
       ? {
           tipPeople: (merged?.reviewers ?? [])
             .filter((one) => one.state === "changes_requested")
-            .map((one) => (sameLogin(one.login, viewer) ? "you" : one.login)),
+            .map((one) => tipName(one.login, viewer, resolvedNames)),
         }
       : asksYou && merged?.authorLogin
-        ? { tipPeople: [merged.authorLogin] }
+        ? { tipPeople: [tipName(merged.authorLogin, viewer, resolvedNames)] }
         : state === "in-review"
-          ? { tipPeople: [...(merged?.requestedReviewers ?? [])] }
+          ? { tipPeople: (merged?.requestedReviewers ?? []).map((login) => tipName(login, viewer, resolvedNames)) }
           : {}),
   };
 }
@@ -509,6 +573,7 @@ export interface ItemsInput {
 
 export function itemsFromInFlight({ inFlight, facts, rooms, viewer, now, exclude, holdOf }: ItemsInput): StatusItem[] {
   const skip = exclude ?? new Set<string>();
+  const names = repoNamesOf(inFlight, rooms);
   const entries = inFlightEntries(inFlight, viewer, inFlight.base);
   const branches = new Map<string, InFlightBranch>();
   for (const { path, entry } of draftWorkItems(mergedInFlightMap(inFlight), viewer, inFlight.base)) if (!branches.has(path)) branches.set(path, entry);
@@ -520,17 +585,18 @@ export function itemsFromInFlight({ inFlight, facts, rooms, viewer, now, exclude
     if (grouped.has(entry.path) || skip.has(entry.path)) continue;
     listed.add(entry.path);
     const held = holdOf?.(entry.path) ?? null;
-    items.push(docItemOf({ entry, branch: branches.get(entry.path), facts: entry.prNumber > 0 ? facts.get(entry.prNumber) : null, here: rooms.get(entry.path), viewer, now, ...(held !== null ? { extra: { held } } : {}) }));
+    items.push(docItemOf({ entry, branch: branches.get(entry.path), facts: entry.prNumber > 0 ? facts.get(entry.prNumber) : null, here: rooms.get(entry.path), names, viewer, now, ...(held !== null ? { extra: { held } } : {}) }));
   }
   for (const [branch, overview] of overviews) {
     const own = overview.paths.flatMap((path) => (inFlight.paths[path] ?? []).filter((one) => one.branch === branch).slice(0, 1));
-    items.push(groupItemOf({ overview, entries: own, facts: facts.get(overview.prNumber), rooms, viewer, now }));
+    items.push(groupItemOf({ overview, entries: own, facts: facts.get(overview.prNumber), rooms, names, viewer, now }));
   }
   for (const [path, people] of rooms) {
     if (listed.has(path) || grouped.has(path) || skip.has(path)) continue;
-    const here = withoutViewer(people, viewer);
+    const here = enrichHere(withoutViewer(people, viewer), names);
     if (here.length === 0) continue;
-    items.push({ kind: "doc", id: path, name: titleOf(path), people: here.map((one) => one.login), here });
+    const peopleOfHere = here.map((one) => (one.agent || (one.name && !sameLogin(one.name, one.login)) ? one : one.login));
+    items.push({ kind: "doc", id: path, name: titleOf(path), people: peopleOfHere, here });
   }
   return disambiguateDocTitles(items);
 }
@@ -547,7 +613,7 @@ export function withRenameLinks(items: readonly StatusItem[], paths: InFlightMap
       const { check: _check, ...rest } = item;
       return { ...rest, renamedTo: { id: to, name: named.get(to) ?? titleOf(to) } };
     }
-    return from !== undefined && !item.renamedFrom ? { ...item, renamedFrom: titleOf(from) } : item;
+    return from !== undefined && item.renamedFrom === undefined && item.movedFrom === undefined ? { ...item, ...cameFrom(from, item.id) } : item;
   });
 }
 

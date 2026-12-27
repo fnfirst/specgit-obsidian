@@ -5,13 +5,14 @@ import { ACCESS_LOST_CODE, ACCESS_LOST_WORDS, isBurstUnavailable, type PauseCaus
 import type { ChangeRow } from "./model";
 import { gitBlobSha, type HashAlgorithm } from "./blob-sha";
 
-export type AutoCommit = "committed" | "held" | "limited" | "retry" | "unsure" | "later" | "conflict" | "deleted";
+export type AutoCommit = "committed" | "bound" | "held" | "limited" | "retry" | "unsure" | "later" | "conflict" | "deleted" | "case-collision";
 
 export interface AutoStepOutcome {
   result: AutoCommit;
   retryAfterMs?: number;
   by?: PauseCause;
   inVault?: false;
+  renamedFrom?: string;
 }
 
 export interface AutoCommitOutcome extends AutoStepOutcome {
@@ -27,9 +28,11 @@ export interface Carried {
 }
 
 export type Sent =
-  | { ok: true; expectMain: string | null; inVault?: false; unchanged?: true; published?: true; attachments?: string; commit?: string }
-  | { ok: false; message: string; moved?: true; carried?: Carried; decide?: true; limited?: true; retryAfterMs?: number; by?: PauseCause; unsure?: true; unreadable?: true; deleted?: number; planLimit?: PlanLimitDetail }
-  | { ok: false; held: true };
+  | { ok: true; expectMain: string | null; inVault?: false; unchanged?: true; published?: true; attachments?: string; commit?: string; renamedFrom?: string }
+  | { ok: false; message: string; moved?: true; carried?: Carried; decide?: true; limited?: true; retryAfterMs?: number; by?: PauseCause; unsure?: true; unreadable?: true; deleted?: number; planLimit?: PlanLimitDetail; caseCollision?: true }
+  | { ok: false; held: true; bound?: true };
+
+export const BOUND: Sent = { ok: false, held: true, bound: true };
 
 export const limitOf = (from: { retryAfterMs?: number | undefined; by?: PauseCause | undefined }): { retryAfterMs?: number; by?: PauseCause } => ({
   ...(from.retryAfterMs === undefined ? {} : { retryAfterMs: from.retryAfterMs }),
@@ -40,6 +43,9 @@ export const MOVED_ATTEMPTS = 3;
 export const MOVED_AGAIN = (name: string): string => `${name} kept changing on GitHub. Nothing was lost. Try again in a moment.`;
 export const isLimited = (result: Extract<StepResult, { ok: false }>): boolean => result.status === 429 || result.code === "rate_limited";
 export const isDenied = (result: Extract<StepResult, { ok: false }>): boolean => result.status === 401 || result.status === 403;
+const CASE_COLLISION_RE = /^A file named .+ already exists \(conflicts on case-insensitive/i;
+export const isCaseCollisionFailure = (result: Extract<StepResult, { ok: false }>): boolean =>
+  result.status === 409 && (result.code === "conflict" || result.code === "already_exists" || result.code === null) && CASE_COLLISION_RE.test(result.message);
 
 export function transientFailure(result: Extract<StepResult, { ok: false }>, fallback: string): Sent | null {
   if (isLostAnswerResult(result)) return { ok: false, unsure: true, message: failure(result, fallback) };
@@ -49,12 +55,19 @@ export function transientFailure(result: Extract<StepResult, { ok: false }>, fal
 }
 
 export function autoOutcome(sent: Sent, options: { conflicted?: boolean; retryMoved?: boolean } = {}): AutoStepOutcome | null {
-  if (sent.ok) return sent.inVault === false ? { result: "committed", inVault: false } : { result: "committed" };
-  if ("held" in sent) return { result: options.conflicted ? "conflict" : "held" };
+  if (sent.ok) {
+    return {
+      result: "committed",
+      ...(sent.inVault === false ? { inVault: false as const } : {}),
+      ...(sent.renamedFrom !== undefined ? { renamedFrom: sent.renamedFrom } : {}),
+    };
+  }
+  if ("held" in sent) return { result: sent.bound ? "bound" : options.conflicted ? "conflict" : "held" };
   if (sent.deleted !== undefined) return { result: "deleted" };
   if (sent.limited) return { result: "limited", ...limitOf(sent) };
   if (sent.unsure) return { result: "unsure" };
   if (sent.unreadable) return { result: "later" };
+  if (sent.caseCollision) return { result: "case-collision" };
   if (sent.decide) return { result: "held" };
   if (options.retryMoved && sent.moved) return null;
   return { result: "retry" };

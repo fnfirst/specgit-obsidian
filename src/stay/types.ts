@@ -8,6 +8,7 @@ import type { AutoCommit, AutoCommitOutcome } from "../changes/flow-helpers";
 import type { Draft, StayDrafts } from "./draft-state";
 import type { DraftTextBatchResult } from "./draft-batch";
 import type { End, ReviewEndsResult } from "./ends";
+import type { LiveGate } from "./live-gate";
 import type { ChangeRow } from "../changes/model";
 import type { CopyInFile, CopyInResult } from "../changes/copy-in";
 import type { ReviewRequest } from "../editor/services";
@@ -27,6 +28,7 @@ export interface SendHooks {
   edit?: true;
   ended?: true;
   policy?: StayDrafts;
+  bound?: (path: string) => boolean;
   notWritten(path: string): void;
   during<T>(paths: string[], run: () => Promise<T>, left?: (result: T) => Readonly<Record<string, string>> | null): Promise<T>;
 }
@@ -47,6 +49,10 @@ export interface StayPorts {
   copyIn(files: readonly CopyInFile[], isCurrent: () => boolean, skipped?: readonly string[]): Promise<CopyInResult>;
   now(): number;
   enabled(): boolean;
+  bound?: (path: string) => boolean;
+  liveBases?: () => boolean;
+  live?: Pick<LiveGate, "owns" | "roomEnded" | "waiting">;
+  discardedInSpecgit?(doc: DocumentRef, prNumber: number | null): Promise<boolean | null>;
   signedIn(): boolean;
   hashAlgorithm?(): HashAlgorithm;
   activePath?(): string | null;
@@ -59,9 +65,13 @@ export interface StayPorts {
   wasDeletedLocally?(path: string): boolean;
   isDoomedDraft?(path: string): boolean;
   isMoving?(path: string): boolean;
+  isRenameCollided?(path: string): boolean;
+  renameOutcome?(from: string): Promise<boolean> | null;
   nameHeld?(path: string): boolean;
   movedAway?(path: string): boolean;
   movedTo?(path: string): boolean;
+  copied?(from: string, to: string): void;
+  followedFrom?(path: string): string | undefined;
   prepareBoilerplate?: () => Promise<void> | void;
   isBoilerplateBlob?: (sha: string) => boolean;
   keptOpenAfterDelete?(path: string, prNumber: number | null): boolean;
@@ -92,6 +102,7 @@ export interface StayPorts {
   wasDeleted(doc: DocumentRef): Promise<{ deletedAt: number } | null | "unknown">;
   renamedTo?(doc: DocumentRef): Promise<RenamedTarget | null | "unknown">;
   reviewEnd(doc: DocumentRef, group?: boolean, knownPr?: number | null): Promise<End | "unknown">;
+  reviewEndDetail?(doc: DocumentRef, group?: boolean, knownPr?: number | null): Promise<{ end: End | "unknown"; closedByMe: boolean }>;
   reviewEnds?(files: ReadonlyArray<{ doc: DocumentRef; number: number; group?: boolean }>): Promise<ReviewEndsResult>;
   agreed(path: string, agreement: Agreement | null): void;
   agreedAs(path: string, agreed: string): void;
@@ -105,6 +116,7 @@ export interface StayPorts {
   notify(message: string, action?: { label: string; run: () => void }, options?: { lasting?: boolean; pinned?: boolean; onDismiss?: () => void; durationMs?: number }): NoticeHandle | void;
   holdsChanged?(): void;
   choice?(path: string, choice: { words: string; label: string; run: () => void | Promise<unknown> } | null): void;
+  onDraftResolved?(path: string): void;
   resolved?(path: string, landing: { head: string }): void;
   heldDeletes?(offer: { count: number; move: () => void | Promise<unknown> } | null): void;
   awareLine?(about: { added: number }): void;

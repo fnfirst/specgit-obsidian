@@ -1,6 +1,7 @@
 import type { DocumentRef } from "../mapping";
 import { type Bearer, withBearer } from "./bearer";
-import { GIT_PROVIDER, HASH_ALGORITHMS_HEADER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, SUPPORTED_HASH_ALGORITHMS, VERSION_HEADER } from "./config";
+import { GIT_PROVIDER, HASH_ALGORITHMS_HEADER, normalizeServer, PLUGIN_OUTDATED_CODE, SUPPORTED_HASH_ALGORITHMS, VERSION_HEADER } from "./config";
+import { noteBranch } from "./note-branch";
 import { jsonObject, parseApiAnswer, type Transport } from "./transport";
 import { PLUGIN_OUTDATED_BANNER } from "../room/outdated";
 
@@ -22,7 +23,7 @@ export class SpecgitRoomPeople {
   async read(doc: DocumentRef): Promise<number | null> {
     const [owner, repo, ...rest] = doc.repo.split("/");
     if (!owner || !repo || rest.length > 0) return null;
-    const query = new URLSearchParams({ provider: GIT_PROVIDER, owner, repo, branch: NOTE_BRANCH, path: doc.path });
+    const query = new URLSearchParams({ provider: GIT_PROVIDER, owner, repo, branch: noteBranch(doc.repo), path: doc.path });
     try {
       const response = await withBearer(this.options.auth, (token) =>
         this.options.transport({

@@ -704,10 +704,10 @@ function parseRootMap(root: YAMLMap<unknown, unknown>, diagnostics: BaseDiagnost
   return spec;
 }
 
-export function parseBaseDocument(raw: string): ParsedBaseDocument {
+export function parseBaseDocumentDoc(raw: string): ParsedBaseDocument & { doc: Document.Parsed | null; text: string } {
   const text = baseView(raw);
   if (text.trim() === "") {
-    return { ok: true, spec: emptySpec(), diagnostics: [] };
+    return { ok: true, spec: emptySpec(), diagnostics: [], doc: null, text };
   }
   let doc: Document.Parsed;
   try {
@@ -718,6 +718,8 @@ export function parseBaseDocument(raw: string): ParsedBaseDocument {
       ok: false,
       spec: emptySpec(),
       diagnostics: [{ severity: "error", message }],
+      doc: null,
+      text,
     };
   }
   const diagnostics: BaseDiagnostic[] = [];
@@ -727,21 +729,26 @@ export function parseBaseDocument(raw: string): ParsedBaseDocument {
     diagnostics.push({ severity: "error", message: reason, line });
   }
   if (doc.errors.length > 0) {
-    return { ok: false, spec: emptySpec(), diagnostics };
+    return { ok: false, spec: emptySpec(), diagnostics, doc, text };
   }
   if (doc.contents === null) {
-    return { ok: true, spec: emptySpec(), diagnostics };
+    return { ok: true, spec: emptySpec(), diagnostics, doc, text };
   }
   if (!isMap(doc.contents)) {
     diagnostics.push({
       severity: "error",
       message: "A base is a YAML mapping of filters, formulas and views. This file holds something else.",
     });
-    return { ok: false, spec: emptySpec(), diagnostics };
+    return { ok: false, spec: emptySpec(), diagnostics, doc, text };
   }
   const spec = parseRootMap(doc.contents, diagnostics);
   const hasErrors = diagnostics.some((d) => d.severity === "error");
-  return { ok: !hasErrors, spec, diagnostics };
+  return { ok: !hasErrors, spec, diagnostics, doc, text };
+}
+
+export function parseBaseDocument(raw: string): ParsedBaseDocument {
+  const { ok, spec, diagnostics } = parseBaseDocumentDoc(raw);
+  return { ok, spec, diagnostics };
 }
 
 export function filterNodeToYamlData(node: BaseFilterNode): unknown {

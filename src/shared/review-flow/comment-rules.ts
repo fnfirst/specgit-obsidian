@@ -8,9 +8,12 @@ export function commenterName(author: { login: string; name?: string | null } | 
   return author?.name?.trim() || author?.login || null;
 }
 
-export function subjectChip(thread: { subjectType: "line" | "file" | "issue"; anchor: { quotedText: string; exactText?: string } | null }): string | null {
+export function subjectChip(
+  thread: { subjectType: "line" | "file" | "issue"; anchor: { quotedText: string; exactText?: string } | null },
+  noun: Noun = "note",
+): string | null {
   if (thread.subjectType === "line") return null;
-  return anchorWords(thread.anchor).trim() === "" ? COMMENT_WORDS.wholeNote : null;
+  return anchorWords(thread.anchor).trim() === "" ? commentWords(noun).wholeFile : null;
 }
 
 const AGENT_BYLINE = /^🤖 \*\*([^\n*]+) for ([A-Za-z0-9-]+)\*\*/u;
@@ -193,11 +196,11 @@ export function canReply(thread: Pick<AnchoredThreadView, "resolved" | "pending"
   return canWrite && !thread.resolved && !thread.pending;
 }
 
-export function holdsSuggestion(thread: Pick<AnchoredThreadView, "displayComments">): boolean {
-  return thread.displayComments.some((comment) => hasSuggestionBody(comment.body));
+export function holdsSuggestion(thread: Pick<AnchoredThreadView, "displayComments" | "pending">): boolean {
+  return thread.displayComments.some((comment) => (thread.pending === true || !comment.pending) && hasSuggestionBody(comment.body));
 }
 
-export function offersApply(thread: Pick<AnchoredThreadView, "displayComments">, canApply: boolean): boolean {
+export function offersApply(thread: Pick<AnchoredThreadView, "displayComments" | "pending">, canApply: boolean): boolean {
   return canApply && thread.displayComments[0] !== undefined && holdsSuggestion(thread);
 }
 

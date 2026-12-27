@@ -43,14 +43,17 @@ export function computeAnchor(
 function repeatsOf(source: string, lines: string[], quotedText: string, start: number, exactText: string | undefined): Repeats | undefined {
   if (quotedText.trim() === "") return undefined;
   const nth = (found: readonly Occurrence[]): Copy | undefined => {
-    const at = found.findIndex((occ) => occ.end >= start);
+    const exact = found.findIndex((occ) => occ.start === start);
+    const at = exact >= 0 ? exact : found.findIndex((occ) => occ.end >= start);
     return found.length > 1 && at >= 0 ? [at, found.length] : undefined;
   };
   const html = HTML_MARKUP.test(quotedText);
   const words = html ? extractHtmlVisible(exactText ?? quotedText).text : readsAs(exactText ?? quotedText);
   const line = nth(findOccurrences(lines, quotedText));
+  const exactFound = exactText ? findExactOccurrences(lines, exactText) : [];
   const said = words === "" ? undefined : nth(findWordOccurrences(source, lines, words, html));
-  return line || said ? { ...(line ? { line } : {}), ...(said ? { words: said } : {}) } : undefined;
+  const exact = exactText ? (nth(exactFound) ?? (said && exactFound.length === 1 ? ([0, 1] as const) : undefined)) : undefined;
+  return line || exact || said ? { ...(line ? { line } : {}), ...(exact ? { exact } : {}), ...(said ? { words: said } : {}) } : undefined;
 }
 
 function repeatsIn(lines: string, words: string, asHtml: boolean): boolean {
@@ -422,8 +425,21 @@ export function reanchor(
 
   const exact = anchor.exactText?.trim();
   const holding = exact ? findExactOccurrences(lines, exact) : [];
-  if (holding.length > 0) return placed(ownPlace(lines, holding, normalizedAnchor, version, anchor.repeats?.words, holdsWholeLine(lines, normalizedAnchor)), 0.8) ?? outdated;
   const { words, html } = quotedWords(normalizedAnchor);
+  if (holding.length > 0) {
+    const exactCopy =
+      anchor.repeats?.exact !== undefined
+        ? anchor.repeats.exact[1] > 1
+          ? anchor.repeats.exact
+          : undefined
+        : anchor.repeats?.words !== undefined &&
+            holding.length === 1 &&
+            words !== "" &&
+            findWordOccurrences(newSource, lines, words, html).length >= anchor.repeats.words[1]
+          ? undefined
+          : anchor.repeats?.words;
+    return placed(ownPlace(lines, holding, normalizedAnchor, version, exactCopy, holdsWholeLine(lines, normalizedAnchor)), 0.8) ?? outdated;
+  }
   const said = words === "" ? [] : findWordOccurrences(newSource, lines, words, html);
   return placed(ownPlace(lines, said, normalizedAnchor, version, anchor.repeats?.words, holdsWholeLine(lines, normalizedAnchor)), 0.8) ?? outdated;
 }

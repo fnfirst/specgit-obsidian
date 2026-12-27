@@ -7,7 +7,7 @@ import type { BridgeReason, RoomTokenAnswer } from "../auth/token-source";
 import type { DocumentRef } from "../mapping";
 import { device } from "../network/device";
 import { type Lease, rejoinDelay, type SocketPool } from "../network/sockets";
-import { ROOM_DELETED_MESSAGE, ROOM_DIVERGED_MESSAGE, ROOM_ENDED_REASON, ROOM_OVER_BUDGET, ROOM_RENAMED_MOVED_MESSAGE, ROOM_TOO_LARGE, sessionSeedClaim } from "../protocol";
+import { ROOM_DELETED_MESSAGE, ROOM_DISCARDED_MESSAGE, ROOM_DIVERGED_MESSAGE, ROOM_ENDED_REASON, ROOM_OVER_BUDGET, ROOM_RENAMED_MOVED_MESSAGE, ROOM_TOO_LARGE, sessionSeedClaim } from "../protocol";
 import type { RoomSteps, RoomToken, TokenSource } from "../token-source";
 import { sameAccount, tokenSub } from "./account";
 import { type BridgeHint, positiveSeconds } from "./bridge-requests";
@@ -25,6 +25,7 @@ export interface Transport {
   readonly synced: boolean;
   readonly acknowledged: boolean;
   readonly startOver: boolean;
+  readonly ending?: boolean;
   readonly stopped: Stop | null;
   readonly following?: boolean;
   readonly outdated?: string | null;
@@ -128,6 +129,7 @@ class ManagedProvider extends GuardedProvider {
 class HocuspocusTransport implements Transport {
   refusal: string | null = null;
   startOver = false;
+  ending = false;
   stopped: Stop | null = null;
   outdated: string | null = null;
   following = false;
@@ -165,6 +167,7 @@ class HocuspocusTransport implements Transport {
       if (!this.probing) this.watchAcknowledgement(event?.number);
     });
     provider.on("synced", () => {
+      this.ending = false;
       this.stopFollowing();
       this.rejoins = 0;
       this.connectOnClose = false;
@@ -201,14 +204,20 @@ class HocuspocusTransport implements Transport {
       if (payload === ROOM_DIVERGED_MESSAGE) this.stop("diverged");
       else if (payload === ROOM_TOO_LARGE) this.stop("too_large");
       else if (payload === ROOM_DELETED_MESSAGE) this.stop("deleted");
-      else if (payload === ROOM_RENAMED_MOVED_MESSAGE) this.expectMove();
+      else if (payload === ROOM_DISCARDED_MESSAGE) {
+        if (this.live && !this.ending) {
+          this.ending = true;
+          this.changed();
+        }
+      } else if (payload === ROOM_RENAMED_MOVED_MESSAGE) this.expectMove();
       else if (payload === ROOM_OVER_BUDGET) {
         this.budgetRefused = true;
         this.changed();
         this.rejoin(true);
       }
     });
-    provider.on("close", () => {
+    provider.on("close", (payload?: { event?: { code?: number; reason?: string } }) => {
+      if ((payload?.event?.code === 4205 || payload?.event?.reason === "Reset Connection") && this.live) this.ending = true;
       this.clearBudgetSettle();
       this.changed();
       if (this.connectOnClose) this.connectIfClosed();

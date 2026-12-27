@@ -1,8 +1,7 @@
 import { parseYaml } from "obsidian";
-import { CST, Lexer } from "yaml";
 import { parseBaseWith } from "../changes/same-base";
-import { baseView } from "../shared/base/base";
 import { mergeColumns } from "../shared/base/base-columns";
+import { holdsCommentsOf } from "../shared/base/base-comments";
 import { mergeBase, patchBaseSpec, viewNamesMoved } from "../shared/base/base-merge";
 import { sameBaseData } from "../shared/review-flow";
 
@@ -108,17 +107,6 @@ function everyChangeKept(sides: Values[], merged: Values): boolean {
   return eachKey([base!, mine!, theirs!, entries(merged)], (key, values) => kept(values, sameUnder(key), () => (key === "views" ? viewsKept(values) : keptInside(values))));
 }
 
-export function commentsOf(text: string): string[] {
-  const tokens = [...new Lexer().lex(baseView(text))];
-  return tokens.filter((token, at) => token.startsWith("#") && tokens[at - 1] !== CST.SCALAR).map((token) => token.trimEnd());
-}
-
-function commentsKept(sides: string[], merged: string): boolean {
-  const have = commentsOf(merged);
-  const times = (list: string[], comment: string): number => list.filter((one) => one === comment).length;
-  return sides.map(commentsOf).every((side) => side.every((comment) => times(side, comment) <= times(have, comment)));
-}
-
 export function mergeBaseSettings(base: string, mine: string, theirs: string): string | null {
   try {
     const sides = [base, mine, theirs].map(parsed);
@@ -126,7 +114,7 @@ export function mergeBaseSettings(base: string, mine: string, theirs: string): s
     if (!sides.every((side) => side !== null) || !result.ok || result.conflicts.some((conflict) => conflict.path !== "source")) return null;
     const fits = (text: string): boolean => {
       const merged = parsed(text);
-      return merged !== null && commentsKept([mine, theirs], text) && everyChangeKept(sides, merged);
+      return merged !== null && [mine, theirs].every((side) => holdsCommentsOf(text, side)) && everyChangeKept(sides, merged);
     };
     if (fits(result.source)) return result.source;
     return [patchBaseSpec(theirs, result.spec), patchBaseSpec(mine, result.spec)].find(fits) ?? null;

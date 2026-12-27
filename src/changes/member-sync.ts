@@ -2,11 +2,12 @@ import { toLf } from "../disk/line-endings";
 import { DELETED_WORDS } from "../deleted-words";
 import { noteName } from "../mapping";
 import { deletedAtOf } from "../review/review-api";
+import type { RoomWatch } from "../room/room-seen";
 import type { BranchFile } from "../auth/git-copy";
 import { COULDNT_FINISH } from "../shared/review-flow";
-import { BRANCH_MOVED_AGAIN, failure, MOVED_ATTEMPTS, type Sent, transientFailure, UNREADABLE } from "./flow-helpers";
+import { BOUND, BRANCH_MOVED_AGAIN, failure, MOVED_ATTEMPTS, type Sent, transientFailure, UNREADABLE } from "./flow-helpers";
 import { asGitHubWrites } from "./base-as-github";
-import { behindOf, levelWith, sendThroughBranch } from "./branch-send";
+import { behindOf, levelWith, saveRoomGuard, sendThroughBranch } from "./branch-send";
 import type { FlowDeps } from "./flow-deps";
 import type { ChangeRow } from "./model";
 import { type MergeBase, mergedWith } from "./note-merge";
@@ -20,6 +21,8 @@ export interface MemberHost {
   readonly memory: SentMemory;
   readonly stopOnBehind?: boolean;
   readonly levelWithMain?: false;
+  readonly bound?: () => boolean;
+  readonly roomWatch?: RoomWatch;
   send(row: ChangeRow): Promise<Sent>;
 }
 
@@ -68,12 +71,13 @@ export class MemberSync {
       await memory.remember(change.path, text, undefined, text);
       return { ok: true, expectMain: null };
     }
-    return sendThroughBranch(this.host, row, text, there, async (body, head, levelledWith) => {
+    return sendThroughBranch(this.host, row, text, there, async (body, head, levelledWith, roomWatch) => {
       const written = asGitHubWrites(change.path, body, head!.text);
       const outgoing = inRepoEndings(written, head!.text);
+      if (this.host.bound?.()) return BOUND;
       const saved = await this.host.backs.save(row.doc, outgoing, await deps.review.save(doc, outgoing, undefined, { toExistingReview: true, expectBranch: head!.sha }));
       if (saved.ok) {
-        const inVault = await memory.accepted(change.path, text, outgoing, levelledWith, saved.body, written === body ? undefined : body);
+        const inVault = await memory.accepted(change.path, text, outgoing, levelledWith, saved.body, written === body ? undefined : body, saveRoomGuard(roomWatch, { there: head, levelledWith }));
         return inVault ? { ok: true, expectMain: null } : { ok: true, expectMain: null, inVault: false };
       }
       const gone = deletedAtOf(saved);
@@ -84,7 +88,7 @@ export class MemberSync {
       const transient = transientFailure(saved, COULDNT_FINISH);
       if (transient !== null) return transient;
       return behindOf(saved, COULDNT_FINISH) ?? { ok: false, message: failure(saved, COULDNT_FINISH) };
-    }, { branch: status?.reviewBranch ?? undefined, ...(this.host.stopOnBehind ? { stopOnBehind: true } : {}), level: this.host.levelWithMain === false ? "level" : async (mine) => levelWith(deps, row, mine, await deps.gitFile(doc)) });
+    }, { branch: status?.reviewBranch ?? undefined, ...(this.host.roomWatch ? { roomWatch: this.host.roomWatch } : {}), ...(this.host.stopOnBehind ? { stopOnBehind: true } : {}), level: this.host.levelWithMain === false ? "level" : async (mine) => levelWith(deps, row, mine, await deps.gitFile(doc)) });
   }
 
   async takeBranchText(row: ChangeRow): Promise<void> {

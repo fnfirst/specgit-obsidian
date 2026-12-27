@@ -3,7 +3,8 @@ import { BLOB_CACHE_MAX, BlobCache } from "../changes/blob-cache";
 import { type HashAlgorithm, parseHashAlgorithm } from "../changes/blob-sha";
 import { type Bearer, withBearer } from "./bearer";
 import { formatIfNoneMatch, parseEtagSha, type SpecgitBinaryFetch } from "./binary-fetch";
-import { GIT_PROVIDER, HASH_ALGORITHMS_HEADER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, SUPPORTED_HASH_ALGORITHMS, VERSION_HEADER } from "./config";
+import { GIT_PROVIDER, HASH_ALGORITHMS_HEADER, normalizeServer, PLUGIN_OUTDATED_CODE, SUPPORTED_HASH_ALGORITHMS, VERSION_HEADER } from "./config";
+import { noteBranch } from "./note-branch";
 import { decodeHeaderPath, headerOf, jsonObject, parseApiAnswer, type Transport } from "./transport";
 import { PLUGIN_OUTDATED_BANNER } from "../room/outdated";
 
@@ -65,7 +66,7 @@ export class SpecgitGitCopy {
     if (signal?.aborted) return { body: null, outage: true };
     const [owner, repo, ...rest] = doc.repo.split("/");
     if (!owner || !repo || rest.length > 0) return { body: null, outage: false };
-    const query = new URLSearchParams({ provider: GIT_PROVIDER, owner, repo, branch: NOTE_BRANCH, path: doc.path, ...which });
+    const query = new URLSearchParams({ provider: GIT_PROVIDER, owner, repo, branch: noteBranch(doc.repo), path: doc.path, ...which });
     try {
       const response = await withBearer(
         this.options.auth,
@@ -182,7 +183,7 @@ export class SpecgitGitCopy {
           method: "POST",
           contentType: "application/json",
           headers: { Authorization: `Bearer ${token}`, [VERSION_HEADER]: this.options.version, [HASH_ALGORITHMS_HEADER]: SUPPORTED_HASH_ALGORITHMS },
-          body: JSON.stringify({ provider: GIT_PROVIDER, owner, repo: name, exist: paths, branch: NOTE_BRANCH }),
+          body: JSON.stringify({ provider: GIT_PROVIDER, owner, repo: name, exist: paths, branch: noteBranch(repo) }),
         }),
       );
       if (response.status === 429 || response.status >= 500) return { kind: "outage" };

@@ -2,6 +2,7 @@ import { groupWrites } from "../changes/burst";
 import { agreedOf } from "../changes/cache";
 import { missingNotes } from "../changes/missing-notes";
 import { type ChangeRow, draftEntry, type Looked } from "../changes/model";
+import { CasePathIndex } from "../mapping";
 import type { NoticeHandle } from "../notices";
 import { GROUP_NOT_ON_WORDS, GROUP_PLAN_WORDS, slowedBy, STATUS_BAR } from "../shared/review-flow";
 import type { Activity } from "./activity";
@@ -278,12 +279,29 @@ export async function runFirstLookBaseline(input: {
     .map((row) => changeKey(row.change));
   state.save();
   input.beginFirstLook();
-  const absent = missingNotes(looked.repo.keys(), looked.files.keys(), looked.deleted.map((gone) => gone.path));
+  const deleted = new Set(looked.deleted.map((gone) => gone.path));
+  const caseIndex = CasePathIndex.fromPaths(looked.files.keys(), ports.vault.loadedEntries?.());
+  let heldCase = false;
+  for (const [path, sha] of looked.repo) {
+    if (looked.files.has(path) || deleted.has(path) || caseIndex.collision(path) === null) continue;
+    delete data.seen[path];
+    if (data.caseHeld?.[path] !== sha) {
+      (data.caseHeld ??= {})[path] = sha;
+      heldCase = true;
+    }
+  }
+  const absent = missingNotes(looked.repo.keys(), looked.files.keys(), deleted);
   const missing = absent.copy.flatMap((path) => {
     const doc = ports.documentFor(path);
     return doc ? [{ path, doc }] : [];
   });
-  if (missing.length === 0) return false;
+  if (missing.length === 0) {
+    if (heldCase) {
+      state.save();
+      ports.holdsChanged?.();
+    }
+    return false;
+  }
   input.markStartedOutbound();
   const copyPaths = new Set([...missing.map(({ path }) => path), ...absent.skipped]);
   input.setCopying({ generation, paths: copyPaths, lower: new Set([...copyPaths].map((path) => path.toLowerCase())) });
@@ -300,7 +318,17 @@ export async function runFirstLookBaseline(input: {
     delete data.seen[path];
     input.clearOwnBlobs(path);
   }
+  for (const path of absent.skipped) {
+    if (ports.vault.exists(path)) continue;
+    delete data.seen[path];
+    const sha = looked.repo.get(path);
+    if (sha !== undefined && data.caseHeld?.[path] !== sha) {
+      (data.caseHeld ??= {})[path] = sha;
+      heldCase = true;
+    }
+  }
   state.save();
+  if (heldCase) ports.holdsChanged?.();
   if (copied.created > 0) {
     ports.lookAgain();
     return true;

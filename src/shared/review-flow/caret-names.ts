@@ -192,7 +192,7 @@ export function watchCaretChips(root: CaretRoot, marks: { chip: string; caret: s
         const caret = chip.closest(marks.caret);
         if (caret !== null) {
           const box = chip.getBoundingClientRect();
-          found.push({ box, caret });
+          if (box.right > box.left && box.bottom > box.top) found.push({ box, caret });
         }
       }
       return found;

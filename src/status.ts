@@ -2,7 +2,7 @@ import { GITHUB_RECONNECT_MESSAGE } from "./auth/errors";
 import { Board } from "./board";
 import type { Here } from "./presence";
 import { PLUGIN_OUTDATED_BANNER } from "./room/outdated";
-import { STATUS_PILL_WORDS } from "./shared/review-flow";
+import { BASE_UNREADABLE, STATUS_PILL_WORDS } from "./shared/review-flow";
 import { NEW_NOTE_JOIN_WINDOW_MS, SAID } from "./editor/note-words";
 import { NOT_LIVE } from "./review/words";
 
@@ -21,7 +21,9 @@ export interface NoteStatus {
   following?: true;
   shut?: true;
   updateWaiting?: true;
-  why?: "read-only" | "revoked" | "github-reconnect" | "unreachable" | "deleted" | "full" | "timeout" | "behind" | "too-large";
+  unreadable?: true;
+  idle?: true;
+  why?: "read-only" | "revoked" | "github-reconnect" | "unreachable" | "deleted" | "full" | "timeout" | "behind" | "too-large" | "not-on-github";
   retryAt?: number;
   bridgeRetryAt?: number;
 }
@@ -72,7 +74,7 @@ export function statusText(status: NoteStatus | undefined, joinsByItself = false
   return word === "Live" && status.readOnly ? "Live, read-only" : word;
 }
 
-export function statusTip(status: { phase: NotePhase; online?: boolean; readOnly?: boolean; paused?: boolean; choosing?: boolean; updateWaiting?: boolean; away?: boolean; following?: boolean; shut?: boolean; why?: NoteStatus["why"] }): string {
+export function statusTip(status: { phase: NotePhase; online?: boolean; readOnly?: boolean; paused?: boolean; choosing?: boolean; updateWaiting?: boolean; unreadable?: boolean; away?: boolean; following?: boolean; shut?: boolean; why?: NoteStatus["why"] }): string {
   if (status.choosing === true) return "specgit: this note changed here and on GitHub. Choose what to keep before reconnecting.";
   if (status.away === true) return `specgit: ${status.readOnly === true || status.shut === true ? NOT_LIVE.reconnecting : SAID.stillPaused}`;
   switch (status.following === true && status.phase === "live" ? "joining" : status.phase) {
@@ -84,10 +86,12 @@ export function statusTip(status: { phase: NotePhase; online?: boolean; readOnly
       return "specgit: connecting this note for live editing. Your edits stay safe in this vault while it connects.";
     case "live":
       if (status.online === false) return "specgit: connection lost. Your edits stay safe here and will sync once you're back online.";
+      if (status.unreadable === true) return `specgit: ${BASE_UNREADABLE}`;
       if (status.updateWaiting === true && status.readOnly !== true) return `specgit: this note is live. ${UPDATE_WAITING}`;
       return status.readOnly === true ? "specgit: this note is live. You can read it as others edit, but you can't change it." : "specgit: this note is live. Everyone editing it sees your changes as you type.";
     case "offline":
     case "blocked":
+      if (status.why === "too-large") return `specgit: ${NOT_LIVE.tooLarge.charAt(0).toLowerCase()}${NOT_LIVE.tooLarge.slice(1)}`;
       return "specgit: this note isn't live right now. Your edits stay in this vault.";
     case "locked":
       if (status.why === "deleted") return "specgit: this note was deleted, so you can't edit it here.";
@@ -114,6 +118,7 @@ export class StatusBoard extends Board<NoteStatus> {
 
   private readonly joiningSince = new Map<string, number>();
   private readonly gaveUp = new Set<string>();
+  basesLive = false;
   stayOn: () => boolean = () => true;
   nameHeld?: (path: string) => boolean;
 

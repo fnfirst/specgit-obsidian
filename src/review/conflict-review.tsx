@@ -1,4 +1,4 @@
-import { useState } from "preact/hooks";
+import { useId, useState } from "preact/hooks";
 import { isValidBaseYaml } from "../changes/same-base";
 import { isValidCanvas } from "../disk/structured-merge";
 import { wordDiff } from "../disk/word-diff";
@@ -195,6 +195,7 @@ interface CardProps {
 }
 
 function Card({ number, total, conflict, choice, pick, words, rule }: CardProps) {
+  const headingId = useId();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const marks = wordDiff(conflict.mine, conflict.theirs);
@@ -204,16 +205,16 @@ function Card({ number, total, conflict, choice, pick, words, rule }: CardProps)
   const title = MERGE.conflictOf(number, total, conflict.property);
   const sides = conflict.property === undefined ? rule.sides : rule.sides.filter((side) => side !== "both");
   return (
-    <section class={`specgit-card${choice !== undefined ? " is-resolved" : ""}`} aria-label={title}>
+    <section class={`specgit-card${choice !== undefined ? " is-resolved" : ""}`} aria-labelledby={headingId}>
       <header class="specgit-card-head">
-        <span>{title}</span>
+        <span id={headingId}>{title}</span>
         {choice !== undefined && <span class="specgit-card-mark">{markOf(choice, words.keeps)}</span>}
       </header>
       <div class="specgit-card-sides">
         <Side label={words.mine} text={conflict.mine} empty={words.mineEmpty} tone={keeps("mine") ? "kept" : undefined} words={marks?.mine} />
         <Side label={words.side} text={conflict.theirs} empty={words.sideEmpty} tone={keeps("theirs") ? "kept" : undefined} words={marks?.theirs} />
       </div>
-      <div class="specgit-card-actions" role="group" aria-label={`Choose for conflict ${number}`}>
+      <div class="specgit-card-actions" role="group" aria-labelledby={headingId}>
         {sides.map((side) => (
           <button key={side} type="button" class="specgit-button" aria-pressed={choice === side} onClick={() => { setEditing(false); pick(side); }}>
             {MERGE.keep(kindOf(side), words.keeps)}

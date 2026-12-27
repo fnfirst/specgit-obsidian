@@ -27,7 +27,7 @@ export interface AgentSuggestion {
 
 interface AgentTextRecord extends AgentSuggestion {
   kind: "suggest" | "edit";
-  state: "suggested" | "applied" | "accepted";
+  state: "suggested" | "applied" | "accepted" | "rejected" | "undone";
 }
 
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -49,7 +49,13 @@ function parseAgentTextRecord(raw: unknown): AgentTextRecord | null {
   const record = value as Record<string, unknown>;
   if (record.v !== 1) return null;
   if (record.kind !== "suggest" && record.kind !== "edit") return null;
-  if (record.state !== "suggested" && record.state !== "applied" && record.state !== "accepted") return null;
+  if (
+    record.state !== "suggested" &&
+    record.state !== "applied" &&
+    record.state !== "accepted" &&
+    record.state !== "rejected" &&
+    record.state !== "undone"
+  ) return null;
   if (typeof record.id !== "string" || record.id.trim() === "") return null;
   const target = record.target as Record<string, unknown> | null | undefined;
   if (!target || target.type !== "text" || typeof target.before !== "string" || typeof target.after !== "string") return null;
@@ -140,6 +146,8 @@ export const TREE_ROOT = "default";
 
 export const CURSOR_FIELD = "cursor";
 
+export const LINGERING_FIELD = "lingering";
+
 export { ACTOR_FIELD, LOGIN_FIELD, OBSIDIAN_ACTOR } from "./shared/review-flow";
 
 export const ROOM_DIVERGED_MESSAGE = "room_diverged";
@@ -150,5 +158,6 @@ export const ROOM_OVER_BUDGET = "over_budget";
 
 export const ROOM_RENAMED_MOVED_MESSAGE = "room_renamed:moved";
 export const ROOM_DELETED_MESSAGE = "room_deleted";
+export const ROOM_DISCARDED_MESSAGE = "room_discarded";
 
 export const ROOM_ENDED_REASON = "room_ended";

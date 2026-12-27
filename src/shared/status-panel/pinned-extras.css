@@ -4,7 +4,7 @@
   line-height: 1.35;
   color: var(--sp-muted);
 }
-
+.sp-review-notes { display: flex; flex-direction: column; gap: 8px; }
 .sp-review-note {
   margin: 2px 0 0;
   padding: 6px 8px;
@@ -15,7 +15,6 @@
   line-height: 1.4;
   color: var(--sp-fg);
 }
-
 .sp-review-note-text {
   margin: 0;
   display: -webkit-box;
@@ -24,12 +23,10 @@
   overflow: hidden;
   word-break: break-word;
 }
-
 .sp-review-note-expanded .sp-review-note-text {
   display: block;
   overflow: visible;
 }
-
 .sp-review-note-who {
   font-weight: 600;
 }
@@ -152,11 +149,9 @@
   border: 0;
   border-top: 1px solid var(--sp-border);
 }
-
 .sp-scope-divider + .sp-scope-heading {
   margin: 0 0 8px;
 }
-
 @media (prefers-reduced-motion: reduce) {
   .sp-control-icon,
   .sp-card .sp-drill-row,
@@ -167,9 +162,37 @@
     translate: none;
   }
 }
-
 @container sp (max-width: 279px) {
   .sp-scope-divider {
     margin-inline: -8px;
   }
+}
+.sp-chip .sp-mark {
+  width: 12px;
+  justify-content: center;
+}
+.sp-pill-slot {
+  display: inline-grid;
+  flex: none;
+  justify-items: end;
+  align-items: center;
+  min-width: 0;
+}
+.sp-pill-slot > * {
+  grid-area: 1 / 1;
+}
+.sp-pill-slot.sp-pill-slot-wrapped {
+  justify-items: start;
+}
+.sp-pinned-head > .sp-pill-slot > :is(.sp-pill-edited, .sp-pill-draft) {
+  justify-self: stretch;
+  text-align: center;
+}
+.sp-pill-room,
+.sp-card-note-room {
+  visibility: hidden;
+}
+.sp-pill-room::before,
+.sp-card-note-room::before {
+  content: attr(data-word);
 }

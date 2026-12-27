@@ -4,6 +4,7 @@ export * from "./undo-copy";
 export * from "./ask-again";
 export * from "./catch-up-copy";
 export * from "./catch-up-protocol";
+export * from "./base-words";
 export * from "./change-set";
 export * from "./client-ids";
 export * from "./comment-copy";

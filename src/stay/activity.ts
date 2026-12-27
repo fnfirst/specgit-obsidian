@@ -28,6 +28,7 @@ export class Activity {
   private readonly ownAt = new Map<string, number>();
   private readonly wrote = new Map<string, { sha: string; at: number }>();
   private readonly pending = new Map<string, Map<number, number>>();
+  private readonly movedOnto = new Map<string, string>();
   private writes = 0;
   listener: ((path: string, deferRead?: boolean, from?: string) => void) | null = null;
   remoteCheck: ((path: string, sha: string | undefined) => boolean) | null = null;
@@ -44,6 +45,15 @@ export class Activity {
       this.own.set(path, until);
       this.ownAt.set(path, this.now());
     }
+  }
+
+  moving(from: string, to: string): void {
+    this.movedOnto.delete(from);
+    this.movedOnto.set(to, from);
+  }
+
+  undoesOwnMove(from: string, to: string): boolean {
+    return this.movedOnto.get(from) === to;
   }
 
   changedByPersonSince(path: string, since: number, mtime: number, typedAt: number | undefined, sha?: string): boolean {
@@ -156,10 +166,13 @@ export class Activity {
 
   renamed(from: string, to: string): void {
     const now = this.now();
-    if ((this.own.get(to) ?? 0) > now || this.writing(to)) {
+    if (((this.own.get(to) ?? 0) > now || this.writing(to)) && !this.undoesOwnMove(from, to)) {
       this.ownAt.set(to, now);
       return;
     }
+    this.clearOwnWrite(from);
+    this.clearOwnWrite(to);
+    this.movedOnto.delete(from);
     if (from !== to) {
       for (const event of this.recent) if (event.path === from) event.path = to;
       for (const event of this.history) if (event.path === from) event.path = to;

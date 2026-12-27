@@ -1,3 +1,4 @@
+import type { MainFile } from "../auth/git-copy";
 import type { DocumentRef } from "../mapping";
 import { type DetailsResult, reviewIsOpen, type ReviewStatus } from "../review/review-api";
 import type { PrInfo } from "../shared/review-flow";
@@ -10,41 +11,81 @@ export type ReviewStatusInput = ReviewStatus & {
   ended?: "discarded" | "merged";
 };
 
-export async function resolveReviewEnd(input: {
+export async function resolveReviewEndDetail(input: {
   doc: DocumentRef;
   status: (doc: DocumentRef) => Promise<ReviewStatusInput | null>;
   details?: (repo: string, numbers: readonly number[]) => Promise<DetailsResult>;
   login: string;
   group?: boolean;
   knownPr?: number | null;
-}): Promise<End | "unknown"> {
+}): Promise<{ end: End | "unknown"; closedByMe: boolean }> {
   const read = await input.status(input.doc);
-  if (read === null) return "unknown";
-  if (read.ended === "merged") return "published";
+  if (read === null) return { end: "unknown", closedByMe: false };
+  if (read.ended === "merged") return { end: "published", closedByMe: false };
   if (read.pr !== null) {
-    if (reviewIsOpen(read)) return "open";
+    if (reviewIsOpen(read)) return { end: "open", closedByMe: false };
     if (read.pr.state === "closed") {
       const got = await input.details?.(input.doc.repo, [read.pr.number]);
       const detail = got instanceof Map ? got.get(read.pr.number) : undefined;
-      return endOf(detail ?? read.pr, input.login, input.group === true || read.pr.group !== undefined);
+      const pr = detail ?? read.pr;
+      return {
+        end: endOf(pr, input.login, input.group === true || read.pr.group !== undefined),
+        closedByMe: closedByMe(pr, input.login),
+      };
     }
-    return endOf(read.pr, input.login, input.group === true);
+    return { end: endOf(read.pr, input.login, input.group === true), closedByMe: false };
   }
   const hasKnownPr = input.knownPr !== undefined && input.knownPr !== null;
   if (hasKnownPr && input.details) {
     const got = await input.details(input.doc.repo, [input.knownPr!]);
     const detail = got instanceof Map ? got.get(input.knownPr!) : undefined;
     if (detail) {
-      if (reviewIsOpen({ reviewBranch: null, pr: detail })) return "open";
-      return endOf(detail, input.login, input.group === true || detail.group !== undefined);
+      if (reviewIsOpen({ reviewBranch: null, pr: detail })) return { end: "open", closedByMe: false };
+      return {
+        end: endOf(detail, input.login, input.group === true || detail.group !== undefined),
+        closedByMe: detail.state === "closed" && closedByMe(detail, input.login),
+      };
     }
   }
-  if (read.ended === "discarded" || read.prClosed === true) return "closedUnnamed";
+  if (read.ended === "discarded" || read.prClosed === true) return { end: "closedUnnamed", closedByMe: false };
   if (read.reviewBranch !== null) {
-    if (hasKnownPr) return "closedUnnamed";
-    return "open";
+    if (hasKnownPr) return { end: "closedUnnamed", closedByMe: false };
+    return { end: "open", closedByMe: false };
   }
-  return "none";
+  return { end: "none", closedByMe: false };
+}
+
+export async function resolveReviewEnd(input: Parameters<typeof resolveReviewEndDetail>[0]): Promise<End | "unknown"> {
+  return (await resolveReviewEndDetail(input)).end;
+}
+
+const CLOCKS_APART_MS = 60_000;
+
+interface Reviews {
+  status(doc: DocumentRef): Promise<ReviewStatus | null>;
+  details?(repo: string, numbers: readonly number[]): Promise<Map<number, PrInfo> | Exclude<DetailsResult, Map<number, unknown>>>;
+}
+
+async function discardOf(doc: DocumentRef, prNumber: number | null, review: Reviews): Promise<{ headSha: string | null; path: string } | false | null> {
+  const read = await review.status(doc);
+  if (read === null) return null;
+  if (read.discardedAt === undefined) return false;
+  const got = prNumber === null ? null : await review.details?.(doc.repo, [prNumber]);
+  const pr = got instanceof Map ? got.get(prNumber!) : undefined;
+  const itsDiscard = typeof pr?.closedAt !== "string" || read.discardedAt >= Date.parse(pr.closedAt) - CLOCKS_APART_MS;
+  return itsDiscard && { headSha: pr?.headSha ?? null, path: read.discardedAs ?? doc.path };
+}
+
+export async function discardedInSpecgit(doc: DocumentRef, prNumber: number | null, review: Reviews): Promise<boolean | null> {
+  const discard = await discardOf(doc, prNumber, review);
+  return discard && true;
+}
+
+export async function readDiscardedDraft(doc: DocumentRef, prNumber: number, review: Reviews, readAt: (doc: DocumentRef, commit: string) => Promise<MainFile>): Promise<string | null> {
+  const discard = await discardOf(doc, prNumber, review);
+  if (!discard || discard.headSha === null) return null;
+  const file = await readAt({ ...doc, path: discard.path }, discard.headSha);
+  return file.kind === "file" ? file.text : null;
 }
 
 const same = (a: string | null | undefined, b: string): boolean => typeof a === "string" && b !== "" && a.toLowerCase() === b.toLowerCase();
@@ -61,7 +102,7 @@ export function endOf(pr: Pick<PrInfo, "state" | "closedBy" | "viewerWrote"> | n
 
 export type ReviewEndsResult =
   | { kind: "unsupported" }
-  | { kind: "answered"; ends: Map<number, End | "unknown">; retryAfterMs?: number };
+  | { kind: "answered"; ends: Map<number, End | "unknown">; closedByMe?: ReadonlySet<number>; retryAfterMs?: number };
 
 export async function readReviewEnds(
   files: ReadonlyArray<{ doc: DocumentRef; number: number; group?: boolean }>,
@@ -72,6 +113,7 @@ export async function readReviewEnds(
   if (files.length === 0) return { kind: "answered", ends: new Map() };
   if (!details) return { kind: "unsupported" };
   const ends = new Map<number, End | "unknown">();
+  const ownCloses = new Set<number>();
   let retryAfterMs: number | undefined;
   const byRepo = new Map<string, number[]>();
   const groups = new Set(files.filter((one) => one.group === true).map((one) => one.number));
@@ -89,11 +131,18 @@ export async function readReviewEnds(
         if (typeof read === "object" && read.retryAfterMs !== undefined) retryAfterMs = read.retryAfterMs;
         break outer;
       }
+      const viewer = login();
       for (const [number, pr] of read) {
         const isOpen = reviewIsOpen({ reviewBranch: null, pr });
-        ends.set(number, isOpen ? "open" : endOf(pr, login(), groups.has(pr.number)));
+        ends.set(number, isOpen ? "open" : endOf(pr, viewer, groups.has(pr.number)));
+        if (!isOpen && pr.state === "closed" && closedByMe(pr, viewer)) ownCloses.add(number);
       }
     }
   }
-  return { kind: "answered", ends, ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };
+  return {
+    kind: "answered",
+    ends,
+    ...(ownCloses.size > 0 ? { closedByMe: ownCloses } : {}),
+    ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+  };
 }

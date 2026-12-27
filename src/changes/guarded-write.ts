@@ -5,11 +5,12 @@ export async function writeIfHolds(
   expected: string,
   text: string,
   onWrite?: (written: string) => void,
+  refused?: () => boolean,
 ): Promise<boolean> {
   let wrote = false;
   let written = "";
   await process((current) => {
-    if (stripBom(toLf(current)) !== stripBom(toLf(expected))) return current;
+    if (refused?.() || stripBom(toLf(current)) !== stripBom(toLf(expected))) return current;
     wrote = true;
     written = stripBom(text) === "" ? "" : current === "" ? text : withBomAndEol(toLf(text), current);
     return written;

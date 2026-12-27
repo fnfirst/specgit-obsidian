@@ -45,7 +45,11 @@ export class MoveFlows {
   constructor(private readonly deps: FlowDeps) {}
 
   renamesFor(others: readonly ChangeRow[], deletes: readonly ChangeRow[]): ChangeRow[] {
-    const renames = others.filter((row) => row.change.kind === "renamed" && row.change.from !== undefined && !row.group && !row.entry && !row.review?.reviewBranch && !row.review?.pr && !row.theirs && this.deps.documentFor(row.change.from) !== null);
+    const renames = others.filter((row) => {
+      if (row.change.kind !== "renamed" || row.change.from === undefined || row.group || row.entry || row.review?.reviewBranch || row.review?.pr || row.theirs || this.deps.documentFor(row.change.from) === null) return false;
+      const fromRepoSha = this.deps.model.repoShaOf(row.change.from);
+      return fromRepoSha === null || fromRepoSha === row.change.sha;
+    });
     return renames.length + deletes.length >= 2 ? renames : [];
   }
 

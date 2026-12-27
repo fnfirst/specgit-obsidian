@@ -10,6 +10,7 @@ const STATUS_ACTION_LABELS = new Set<string>(["Show it", "Show them", OPEN_STATU
 const stacked: HTMLElement[] = [];
 const fading = new WeakSet<HTMLElement>();
 const keyed = new Map<string, Notice>();
+const onClosedByObsidian = new WeakMap<Notice, () => void>();
 let stackWatch: MutationObserver | null = null;
 let stackContainer: HTMLElement | null = null;
 let awareNotices = false;
@@ -56,7 +57,11 @@ function clearMobileSlot(notice?: Notice): void {
 
 function restack(): void {
   for (let i = stacked.length - 1; i >= 0; i--) if (!stacked[i]!.isConnected) stacked.splice(i, 1);
-  for (const [k, notice] of keyed) if (!isLiveNotice(notice)) keyed.delete(k);
+  for (const [k, notice] of keyed) {
+    if (isLiveNotice(notice)) continue;
+    keyed.delete(k);
+    onClosedByObsidian.get(notice)?.();
+  }
   if (mobileSlot && !isLiveNotice(mobileSlot.notice)) mobileSlot = null;
   let lift = 0;
   for (const box of [...stacked].reverse().sort((a, b) => Number(fading.has(a)) - Number(fading.has(b)))) {
@@ -436,7 +441,9 @@ export function showNoticeWithAction(message: string, label: string, run: () => 
     const createVerbatim = (): { notice: Notice; words: HTMLElement | null } => {
       const built = buildSingleActionFragment(text, label, act, lasting, dismiss);
       words = built.words;
-      return { notice: new Notice(built.fragment, duration), words: built.words };
+      const notice = new Notice(built.fragment, duration);
+      if (lasting) onClosedByObsidian.set(notice, dismiss);
+      return { notice, words: built.words };
     };
     const mounted = mountNotice({
       lasting,

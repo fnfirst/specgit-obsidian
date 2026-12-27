@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { pinnedCheck, type Checkable } from "./logic";
-import type { PanelAction, StatusChipKey, StatusPanelModel, StatusPinned } from "./types";
+import type { ActionAnswer, PanelAction, StatusChipKey, StatusPanelModel, StatusPinned } from "./types";
 
 export const OPENING_TIMEOUT_MS = 10_000;
 const NAV_ROW_ACTIONS = new Set<string>(["open", "review", "show-changes", "catch-up", "choose"]);
@@ -66,16 +66,20 @@ export function useRowOpening(activeId: string | undefined): {
   return { openingId, run };
 }
 
-export function useSubmitHold(running: boolean, close: () => void): () => void {
-  const [held, setHeld] = useState(false);
-  const closeRef = useRef(close);
-  closeRef.current = close;
+export function useSubmitHold(running: boolean, close: () => void, stayed: () => void): (answer: unknown) => void {
+  const [sent, setSent] = useState(false);
+  const portsRef = useRef({ close, stayed });
+  portsRef.current = { close, stayed };
   useLayoutEffect(() => {
-    if (!held || running) return;
-    setHeld(false);
-    closeRef.current();
-  }, [held, running]);
-  return () => setHeld(true);
+    if (!sent || running) return;
+    setSent(false);
+    portsRef.current.close();
+  }, [sent, running]);
+  return (answer) => {
+    const hear = (said: ActionAnswer): void => (said?.stayed ? portsRef.current.stayed() : setSent(true));
+    if (typeof (answer as PromiseLike<ActionAnswer> | undefined)?.then === "function") void (answer as PromiseLike<ActionAnswer>).then(hear, () => setSent(true));
+    else hear(answer as ActionAnswer);
+  };
 }
 
 export interface SubmitStepState {

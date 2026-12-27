@@ -6,6 +6,8 @@ import { both, conflictsIn, isConflict, type Region, theirsStanding } from "../d
 import { noteRegions } from "../disk/structured-merge";
 import { type DocumentRef, docKey } from "../mapping";
 import { ROOM_BEHIND } from "../review/codes";
+import { isLostAnswer } from "../shared/review-flow";
+import { DRAFT_SAID } from "../stay/words";
 
 export interface RemoteReviewStatus {
   readonly reviewBranch: string | null;
@@ -52,14 +54,62 @@ export type RemoteBranchOutcome =
       remoteBranch: string | null;
     };
 
+interface ChoiceRefusedOptions {
+  readonly status?: number;
+  readonly retryAfterMs?: number;
+  readonly retryScheduled?: boolean;
+  readonly retryMode?: "online" | "backoff";
+}
+
 export class ChoiceRefused extends Error {
-  constructor(message: string, readonly code: string | null) {
+  readonly status?: number;
+  readonly retryAfterMs?: number;
+  readonly retryScheduled?: boolean;
+  readonly retryMode?: "online" | "backoff";
+
+  constructor(message: string, readonly code: string | null, options: ChoiceRefusedOptions = {}) {
     super(message);
     this.name = "ChoiceRefused";
+    if (options.status !== undefined) this.status = options.status;
+    if (options.retryAfterMs !== undefined) this.retryAfterMs = options.retryAfterMs;
+    if (options.retryScheduled !== undefined) this.retryScheduled = options.retryScheduled;
+    if (options.retryMode !== undefined) this.retryMode = options.retryMode;
   }
 }
 
 export const movedMeanwhile = (error: unknown): boolean => error instanceof ChoiceRefused && error.code === ROOM_BEHIND;
+
+const TRANSIENT_CHOICE_CODES = new Set(["rate_limited", "github_error", "github_unavailable", "unavailable", "timeout"]);
+
+export function isOfflineChoiceError(error: unknown): boolean {
+  if (error instanceof ChoiceRefused) return error.code === "network";
+  if (isLostAnswer(error)) return true;
+  return typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === "network";
+}
+
+export function isTransientChoiceError(error: unknown): boolean {
+  if (isOfflineChoiceError(error) || movedMeanwhile(error)) return false;
+  if (typeof error !== "object" || error === null) return false;
+  const { code, status } = error as { code?: unknown; status?: unknown };
+  if (code === "rate_limited" || code === "timeout") return true;
+  if (typeof status === "number") {
+    if (status === 408 || status === 429) return true;
+    if (status >= 500 && status !== 501) return true;
+    if (status >= 400 && status < 500) return false;
+  }
+  return typeof code === "string" && TRANSIENT_CHOICE_CODES.has(code);
+}
+
+export function choiceFailureNotice(error: unknown, name: string): string {
+  if (movedMeanwhile(error)) return DRAFT_SAID.notApplied(name);
+  if (error instanceof ChoiceRefused && error.retryScheduled === true) {
+    if (error.retryMode === "online") return DRAFT_SAID.choiceWaitingOnline(name);
+    if (error.retryMode === "backoff") return DRAFT_SAID.choiceWaitingRetry(name);
+    if (isOfflineChoiceError(error)) return DRAFT_SAID.choiceWaitingOnline(name);
+    if (isTransientChoiceError(error)) return DRAFT_SAID.choiceWaitingRetry(name);
+  }
+  return DRAFT_SAID.choiceNotSaved(name);
+}
 
 const sameText = (a: string, b: string): boolean => withoutFinalBreaks(a) === withoutFinalBreaks(b);
 

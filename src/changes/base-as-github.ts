@@ -1,7 +1,10 @@
 import { parseYaml, stringifyYaml } from "obsidian";
 import { type Document, isMap, isNode, isScalar, isSeq, type Pair, parseDocument } from "yaml";
-import { pathKind } from "../mapping";
+import { Budget, splitLines } from "../disk/diff";
+import { diff3 } from "../disk/diff3";
+import { type DocumentRef, pathKind } from "../mapping";
 import { baseView } from "../shared/base/base";
+import { commentsOf, holdsCommentsOf, withoutComments } from "../shared/base/base-comments";
 import { patchBaseSpec } from "../shared/base/base-merge";
 import { parseBaseDocument } from "../shared/base/base-schema";
 import { sameBaseData } from "../shared/review-flow";
@@ -9,14 +12,18 @@ import { isValidBaseYaml, sameBaseText } from "./same-base";
 
 type Wrap = (value: unknown) => unknown;
 
-function asObsidianWrites(text: string): boolean {
-  if (!isValidBaseYaml(text)) return false;
+const MERGE_MS = 400;
+
+function inObsidiansStyle(text: string): string | null {
+  if (!isValidBaseYaml(text)) return null;
   try {
-    return stringifyYaml(parseYaml(text)) === text;
+    return stringifyYaml(parseYaml(text));
   } catch {
-    return false;
+    return null;
   }
 }
+
+const asObsidianWrites = (text: string): boolean => inObsidiansStyle(text) === text;
 
 const rewrittenByObsidian = (path: string, mine: string, onGitHub: string): boolean =>
   pathKind(path) === "base" && asObsidianWrites(mine) && !asObsidianWrites(baseView(onGitHub)) && isValidBaseYaml(onGitHub);
@@ -147,8 +154,34 @@ function restored(now: unknown, was: unknown, wrap: Wrap, atTop = false): unknow
   return now;
 }
 
+export async function baseBeforeRename(
+  { change, doc }: { change: { path: string }; doc: DocumentRef },
+  deps: { model: { blobBeforeRename(path: string): string | null }; gitBlob(doc: DocumentRef, sha: string): Promise<string | null> },
+): Promise<string | undefined> {
+  const blob = pathKind(change.path) === "base" ? deps.model.blobBeforeRename(change.path) : null;
+  return blob === null ? undefined : ((await deps.gitBlob(doc, blob)) ?? undefined);
+}
+
+const commentsAbove = (mine: string, theirs: string): string => {
+  const indent = /^ */.exec(theirs)![0];
+  return `${commentsOf(mine).map((comment) => `${indent}${comment}\n`).join("")}${theirs}`;
+};
+
+function besideGitHubsComments(path: string, mine: string, onGitHub: string): string {
+  const own = pathKind(path) === "base" ? commentsOf(mine) : [];
+  if (own.length === 0 || own.some((comment) => holdsCommentsOf(onGitHub, comment))) return mine;
+  const bare = inObsidiansStyle(mine);
+  if (bare === null || withoutComments(mine) !== bare) return mine;
+  const theirs = asGitHubWrites(path, bare, onGitHub);
+  if (theirs === bare) return mine;
+  const chunks = diff3(splitLines(bare), splitLines(mine), splitLines(theirs), new Budget(MERGE_MS));
+  const text = chunks.map((chunk) => (chunk.kind === "merged" ? chunk.tokens.join("") : commentsAbove(chunk.mine.join(""), chunk.theirs.join("")))).join("");
+  return sameBaseText(text, mine) && holdsCommentsOf(text, mine) && holdsCommentsOf(text, theirs) ? text : mine;
+}
+
 export function asGitHubWrites(path: string, mine: string, onGitHub: string | null | undefined): string {
-  if (onGitHub === null || onGitHub === undefined || !rewrittenByObsidian(path, mine, onGitHub)) return mine;
+  if (onGitHub === null || onGitHub === undefined) return mine;
+  if (!rewrittenByObsidian(path, mine, onGitHub)) return besideGitHubsComments(path, mine, onGitHub);
   try {
     if (sameBaseText(onGitHub, mine)) return onGitHub;
     const next = parseBaseDocument(mine);

@@ -2,6 +2,7 @@ export type Copy = readonly [nth: number, of: number];
 
 export interface Repeats {
   line?: Copy;
+  exact?: Copy;
   words?: Copy;
 }
 

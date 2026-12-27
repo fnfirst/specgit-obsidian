@@ -69,6 +69,7 @@ export class BridgeRequests {
   private holdUntil: number | null = null;
   private latestReason: BridgeReason | null = null;
   private startingUntilMs: number | null = null;
+  private generation = 0;
 
   constructor(
     private readonly ask: () => Promise<unknown>,
@@ -76,6 +77,10 @@ export class BridgeRequests {
     private readonly onChange?: () => void,
     private readonly now: () => number = Date.now,
   ) {}
+
+  get isStopped(): boolean {
+    return this.stopped;
+  }
 
   get retryAt(): number | null {
     return this.holdUntil !== null && this.holdUntil > this.now() ? this.holdUntil : null;
@@ -156,6 +161,19 @@ export class BridgeRequests {
     this.startingUntilMs = null;
   }
 
+  reset(): void {
+    this.generation += 1;
+    this.stopped = false;
+    this.asking = false;
+    this.wanted = false;
+    this.tries = 0;
+    this.clear();
+    this.told = 0;
+    this.holdUntil = null;
+    this.latestReason = null;
+    this.startingUntilMs = null;
+  }
+
   private clear(): void {
     if (this.timer !== null) window.clearTimeout(this.timer);
     this.timer = null;
@@ -168,6 +186,7 @@ export class BridgeRequests {
   }
 
   private async run(): Promise<void> {
+    const gen = this.generation;
     this.timer = null;
     this.asking = true;
     this.tries++;
@@ -177,12 +196,14 @@ export class BridgeRequests {
     if (prevHold !== null) this.onChange?.();
     try {
       const answer = await this.ask();
+      if (gen !== this.generation) return;
       this.told = waitFrom(answer);
       this.latestReason = reasonFrom(answer);
       const starting = startingFrom(answer);
       this.startingUntilMs = starting > 0 ? this.now() + starting : null;
       this.holdUntil = this.told > 0 ? this.now() + this.told : null;
     } catch (error) {
+      if (gen !== this.generation) return;
       this.startingUntilMs = null;
       if (isTerminalBridgeError(error)) {
         this.stop();
@@ -193,8 +214,9 @@ export class BridgeRequests {
         this.holdUntil = this.told > 0 ? this.now() + this.told : null;
       }
     } finally {
-      this.asking = false;
+      if (gen === this.generation) this.asking = false;
     }
+    if (gen !== this.generation) return;
     this.onChange?.();
     this.wait();
   }

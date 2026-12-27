@@ -59,7 +59,8 @@ export function setUpNoteBar(plugin: Plugin, deps: NoteBarSetup): void {
               ...(opState.choiceLabel !== undefined ? { buttonLabel: opState.choiceLabel } : {}),
               disabled: opState.choiceDisabled || deps.settling?.(path) === true,
               run: () => {
-                const active = deps.stayOn?.() === false ? undefined : deps.model.state().choices.get(path);
+                const stored = deps.model.state().choices.get(path);
+                const active = stored && (stored.live === true || deps.stayOn?.() !== false) ? stored : undefined;
                 if (active) void active.run();
                 else deps.settleFromMain?.(path);
               },

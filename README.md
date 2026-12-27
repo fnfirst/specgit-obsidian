@@ -1,14 +1,34 @@
 # specgit for Obsidian
 
-**Real-time multiplayer collaboration and GitHub sync for Obsidian notes, Canvas boards, and Bases. Co-edit live with cursors, comment inline, auto-sync your vault, resolve conflicts visually, and review or publish changes to GitHub.**
-
-GitHub is a dependable home for an Obsidian vault: every edit has an author and a history, and engineers already work there. Keeping a vault in step across devices or collaborating as a team is where manual Git workflows break down. Concurrent edits collide in raw Markdown diffs, feedback scatters across tools, and shipping a change means managing branches, commits, and merge conflicts by hand.
-
-[specgit.com](https://specgit.com) already gives individuals and teams a visual editor for Obsidian vaults in the browser, keeping your Markdown, Canvas boards, and Bases files intact. This plugin brings live multiplayer editing and GitHub vault sync inside Obsidian on desktop and phone, connecting everyday actions (saving, commenting, and publishing) directly to how GitHub works (commits, pull request review threads, and merges). Teammates can join you from their own Obsidian app, from a browser on specgit.com, or through a connected agent, while your GitHub repository stays the source of truth.
-
-The plugin is free and open source (MIT), specgit includes a Free plan, and Zero Content Retention means we never keep a copy of your documents or comments.
+Collaborate live and sync your vault or one folder to GitHub across desktop and mobile without learning Git. Teammates join from Obsidian, from any browser on [specgit.com](https://specgit.com) across notes, Canvas boards, and Bases (Table, Kanban, Cards, List, Calendar, and Timeline views), or through a connected agent while your GitHub repository stays the source of truth. The plugin is free and open source (MIT), specgit includes a Free plan, and Zero Content Retention means we never keep a copy of your documents or comments.
 
 ![The specgit panel on the right side of Obsidian, showing the open note card with Submit for review and a list of other changed notes below](docs/images/panel.png)
+
+## Who uses this
+
+- **Share one folder with coworkers who don't use Obsidian.** Map one folder (such as `Work` or `Specs`) to GitHub while every personal note outside it stays local on your device. Teammates on locked-down work laptops or without Obsidian open those notes, `.canvas` boards, and `.base` files (Table, Kanban, Cards, List, Calendar, and Timeline views) by link in any browser on [specgit.com](https://specgit.com) to edit live, comment, and review, and viewing or commenting never uses a paid seat.
+- **Sync a GitHub vault across desktop and phone without `obsidian-git` conflicts.** Turn on **Stay connected** to sync Windows, macOS, Linux, iOS, and Android without Git commands or raw conflict markers, with a card-by-card **Choose what to keep** screen whenever edits overlap. Free on 1 active repository (5 publishes a week, switchable once every 30 days), and **Put this vault on GitHub** is free.
+- **Review and publish a static site (Quartz, Hugo, MkDocs, Astro, GitHub Pages).** Draft in Obsidian, check host preview links straight from the Status card, collect inline comments and approvals in Obsidian or a browser, and bundle related notes into one review with **Group together** (Pro and Pro Plus). Clicking **Publish** merges the pull request in GitHub so your existing pipeline (GitHub Pages, Vercel, Netlify, or GitHub Actions) deploys the site (specgit is not the host or renderer).
+
+## Built for Obsidian's rules
+
+- **Local-first by default.** Every note opens **Local** as an ordinary Markdown file, works offline, and stays on your device until you connect it or turn on **Stay connected**. Notes outside your linked folder stay on disk and are never touched. Zero Content Retention: specgit never keeps a copy of your documents or comments.
+- **No bundled agent or telemetry.** The plugin ships with no bundled agents or language models, and zero client-side analytics or tracking.
+- **Credentials stay out of Git.** Your specgit sign-in token is stored in Obsidian's encrypted SecretStorage (Obsidian 1.11.5+), never in `data.json`. When you run **Put this vault on GitHub**, you can upload the whole vault or a single folder (keeping the rest of your vault and `.obsidian` local), and whole-vault uploads write a `.gitignore` that keeps `.obsidian/plugins/` and community plugin settings off GitHub so other plugins' API keys and passwords stay out of your Git history.
+- **Open source, reproducible builds, and verified fidelity.** The plugin is open source under the MIT license with deterministic, reproducible builds (two clean installs produce an identical `main.js`). specgit's Markdown and Canvas saver is verified by a 4,890-check automated fidelity suite, keeping untouched blocks and syntax from plugins like Templater, Dataview, Tasks, and Linter byte for byte.
+- **Built for every platform and modern GitHub repositories.** Runs on Windows (with CRLF line endings preserved), macOS, Linux, iOS, and Android, and supports both SHA-1 and SHA-256 GitHub repositories end to end (**Put this vault on GitHub** creates SHA-256 repositories by default).
+
+## Get started
+
+1. Install [specgit from Obsidian Community plugins](https://community.obsidian.md/plugins/specgit), or open **Settings → Community plugins**, search for `specgit`, install it, and turn it on.
+2. Open **Settings → specgit** and select **Sign in**. Your browser opens specgit to confirm with GitHub and returns you to Obsidian.
+3. Select **Choose repository** to pick an existing GitHub repository and confirm the matching vault folder, or select **Put this vault on GitHub** and pick **Whole vault** or **One folder** to create a new private SHA-256 repository. Notes outside the linked folder are never touched.
+4. If the repository has notes missing from your vault, select **Copy them in** (existing files are never overwritten).
+5. Open a note and select **Connect Live** in the specgit panel (open it from the ribbon icon or the **Open specgit panel** command).
+
+To try specgit in a browser without an account first, open the playgrounds at [specgit.com/try](https://specgit.com/try) (Markdown editor), [specgit.com/try/canvas](https://specgit.com/try/canvas) (Canvas board), or [specgit.com/try/bases](https://specgit.com/try/bases) (Bases Table, Kanban, Cards, List, Calendar, and Timeline views). You can also swap `github.com` for `specgit.com` in a GitHub file URL (`specgit.com/<owner>/<repo>/blob/...`) to open a Markdown note, Canvas board, or Bases file in specgit.
+
+![The specgit panel before signing in, showing a short welcome and a Sign in button](docs/images/welcome.png)
 
 ## What you can do
 
@@ -52,27 +72,15 @@ You and your teammates can also join your live Obsidian note room from Claude, C
 - **Free:** connected agents can read notes, review them, and participate in inline comments across all repositories, and can co-edit live beside your Obsidian cursor and open the embedded live editor in your 1 active repository (up to 1,000 edits, 100 new or renamed files, and 50 images a month, at 15 writes a minute and 120 an hour; zero specgit agent usage).
 - **Pro and Pro Plus:** unlimited MCP co-editing and embedded live editor across all repositories with no monthly cap (zero specgit agent usage).
 
-### Put a local vault on GitHub, free
+### Put a local vault or folder on GitHub, free
 
-If your vault isn't on GitHub yet, choose **Put this vault on GitHub** from the panel, the repository picker, or the command palette. specgit creates a private GitHub repository (or public, if you switch it) and uploads your vault.
+If your vault (or a folder you want to share) isn't on GitHub yet, choose **Put this vault on GitHub** from the panel, the repository picker, or the command palette. Pick **Whole vault** or **One folder**, and specgit creates a private SHA-256 GitHub repository by default (or public, if you switch it), uploads your chosen files, and links only that scope.
 
 - **Free and unmetered:** creating and uploading the repository doesn't count against your plan limits. After setup, your plan applies as usual (on Free, it becomes your active repository if you don't have one yet, and you can switch active repositories in Billing once every 30 days, with your first switch immediate).
-- **Uploaded:** notes, Canvas boards, Bases files, attachments (up to 100 MB each), Obsidian settings, themes, CSS snippets, and a `.gitignore` file.
-- **Kept local:** community plugins and their settings (so passwords and API keys never leave your device), window layouts, Obsidian's trash, and files over 100 MB (listed before upload starts).
+- **Uploaded:** for **Whole vault**, notes, Canvas boards, Bases files, attachments (up to 100 MB each), Obsidian settings, themes, CSS snippets, and a `.gitignore` file. For **One folder**, only the notes, Canvas boards, Bases files, and attachments (up to 100 MB each) in that folder plus a `.gitignore` file.
+- **Kept local:** on **One folder**, your Obsidian settings and every note outside that folder stay local. On **Whole vault**, community plugins and their settings (so passwords and API keys never leave your device), window layouts, Obsidian's trash, and files over 100 MB (listed before upload starts) stay local.
 - **Scoped permissions:** GitHub asks once to let specgit create repositories on your account. specgit cannot change repository settings, delete a repository, or transfer one.
 - **Resumable:** you can hide the progress view while keeping Obsidian open; if interrupted, **Continue** picks up where it left off.
-
-## Get started
-
-1. Install [specgit from Obsidian Community plugins](https://community.obsidian.md/plugins/specgit), or open **Settings → Community plugins**, search for `specgit`, install it, and turn it on.
-2. Open **Settings → specgit** and select **Sign in**. Your browser opens specgit to confirm with GitHub and returns you to Obsidian.
-3. Select **Choose repository** to pick an existing GitHub repository and confirm the matching vault folder, or select **Put this vault on GitHub** to create a new one. Notes outside the linked folder are never touched.
-4. If the repository has notes missing from your vault, select **Copy them in** (existing files are never overwritten).
-5. Open a note and select **Connect Live** in the specgit panel (open it from the ribbon icon or the **Open specgit panel** command).
-
-To try specgit in a browser without an account first, open the playgrounds at [specgit.com/try](https://specgit.com/try) (Markdown editor) or [specgit.com/try/canvas](https://specgit.com/try/canvas) (Canvas board). You can also swap `github.com` for `specgit.com` in a GitHub file URL (`specgit.com/<owner>/<repo>/blob/...`) to open a Markdown note, Canvas board, or Bases file in specgit.
-
-![The specgit panel before signing in, showing a short welcome and a Sign in button](docs/images/welcome.png)
 
 ## Desktop and mobile
 
@@ -118,7 +126,7 @@ Your notes and comments reach GitHub only through specgit; profile pictures are 
 - **Repository name and note path:** sent without note text when comparing a note against GitHub.
 - **Identity and cursor position:** your name, GitHub login, avatar URL, and cursor position while in a live note.
 - **Comments:** your comment text and selected passage, posted to GitHub as review comments.
-- **Vault files on onboarding:** only when you run **Put this vault on GitHub**; specgit keeps no copy.
+- **Vault or folder files on onboarding:** only the whole vault or single folder you choose when you run **Put this vault on GitHub**; specgit keeps no copy.
 - **Problem reports:** only when you press **Send** in **Report a problem**. You review and edit the text first. With **Include setup details** enabled, it attaches plugin/Obsidian versions, OS and device type, repository name, sign-in state, and whether the active note is Local or Live (never note names, paths, text, or tokens). Signed-out reports are copied locally instead of sent.
 - **Auth token:** stored in Obsidian's encrypted secret storage (Obsidian 1.11.5+), never in your vault files, and cleared on sign-out.
 

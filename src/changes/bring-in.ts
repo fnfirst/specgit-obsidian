@@ -1,5 +1,5 @@
 import type { BlobsAnswer, BranchFile } from "../auth/git-copy";
-import { type DocumentRef, isHiddenPath } from "../mapping";
+import { CasePathIndex, casePathKey, type DocumentRef, isHiddenPath, type VaultPathEntry } from "../mapping";
 import { gitBlobShaOfText, hashAlgorithmOfOid } from "./blob-sha";
 import type { CopyInFile } from "./copy-in";
 import { canBringIn, type VaultFile } from "./vault-state";
@@ -48,23 +48,39 @@ export interface BringInDraftPorts {
   gitBlobsByOid?(repo: string, files: ReadonlyArray<{ sha: string; path: string }>): Promise<BlobsAnswer>;
   branchFile(doc: DocumentRef, branch: string): Promise<BranchFile>;
   vaultPaths(): Iterable<string>;
+  loadedEntries?(): Iterable<VaultPathEntry>;
   create(path: string, text: string): Promise<"created" | "exists" | "failed">;
   bringFor?(path: string, text: string): Promise<void>;
 }
 
-export type BroughtDraft = { kind: "brought" } | { kind: "exists" } | { kind: "none" } | { kind: "unreadable" } | { kind: "failed" };
+export type BroughtDraft =
+  | { kind: "brought" }
+  | { kind: "exists" }
+  | { kind: "case-collision"; existingPath?: string }
+  | { kind: "none" }
+  | { kind: "unreadable" }
+  | { kind: "failed" };
 
 export async function bringInDraft(ports: BringInDraftPorts, path: string): Promise<BroughtDraft> {
   const draft = ports.draftOf(path);
   if (draft === null || isHiddenPath(path)) return { kind: "none" };
-  const key = path.toLowerCase();
-  const here = (): boolean => [...ports.vaultPaths()].some((one) => one.toLowerCase() === key);
-  if (here()) return { kind: "exists" };
+  const key = casePathKey(path);
+  const conflictHere = (): { kind: "exists" } | { kind: "case-collision"; existingPath?: string } | null => {
+    const paths = [...ports.vaultPaths()];
+    if (paths.includes(path)) return { kind: "exists" };
+    const direct = paths.find((one) => casePathKey(one) === key);
+    if (direct !== undefined) return { kind: "case-collision", existingPath: direct };
+    const nested = CasePathIndex.fromPaths(paths, ports.loadedEntries?.()).collision(path);
+    return nested !== null ? { kind: "case-collision", existingPath: nested } : null;
+  };
+  const before = conflictHere();
+  if (before !== null) return before;
   const text = await draftText(ports, draft);
   if (text === null) return { kind: "unreadable" };
-  if (here()) return { kind: "exists" };
+  const afterRead = conflictHere();
+  if (afterRead !== null) return afterRead;
   const made = await ports.create(path, text);
-  if (made === "exists") return { kind: "exists" };
+  if (made === "exists") return conflictHere() ?? { kind: "exists" };
   if (made !== "created") return { kind: "failed" };
   try {
     await ports.bringFor?.(path, text);

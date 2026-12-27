@@ -442,6 +442,7 @@ export class ThreadsStore {
           author: this.author(),
           createdAt: new Date(this.now()).toISOString(),
           isBot: false,
+          pending: true,
         },
       ],
       pending: true,

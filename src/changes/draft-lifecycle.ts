@@ -1,5 +1,6 @@
-import { isGroupBranch } from "../shared/review-flow";
+import { type InFlightBranch, isGroupBranch } from "../shared/review-flow";
 import { reviewIsOpen, type ReviewStatus } from "../review/review-api";
+import { displayNamesOf } from "./aware";
 import { gitBlobShaOfText, hashAlgorithmOfOid, isGitOid } from "./blob-sha";
 import { type ActiveDraftLifecycle, type DoomedDraftInfo, type DoomedDraftRef, RETIRED_DRAFT_TTL_MS } from "./draft-lifecycle-store";
 import type { FlowDeps } from "./flow-deps";
@@ -107,6 +108,54 @@ export function hasOtherWriterEntry(
     if (one.writers !== undefined && one.writers.some((w) => isAnotherAuthor(w, viewer))) return true;
   }
   return false;
+}
+
+export interface DraftReviewSnapshot {
+  otherLogins: string[];
+  otherNames: string[];
+  headSha: string | null;
+}
+
+export function draftReviewSnapshotOf(
+  entries: readonly InFlightBranch[] | undefined,
+  viewer: string,
+  prNumber: number | null,
+  branch: string | null,
+  presenceNames?: Readonly<Record<string, string>>,
+  flightNames?: Readonly<Record<string, string>>,
+): DraftReviewSnapshot {
+  if (!entries || entries.length === 0) return { otherLogins: [], otherNames: [], headSha: null };
+  const names = displayNamesOf({ _: entries }, presenceNames ? { kind: "docs", docs: [], names: presenceNames } : null, flightNames);
+  const seen = new Set<string>();
+  const otherLogins: string[] = [];
+  const otherNames: string[] = [];
+  let headSha: string | null = null;
+  for (const one of entries) {
+    if (!one.isReviewBranch || one.changedStatus === "removed" || isGroupBranch(one.branch)) continue;
+    if (prNumber !== null && prNumber > 0) {
+      if (typeof one.prNumber === "number" && one.prNumber > 0) {
+        if (one.prNumber !== prNumber) continue;
+      } else if (branch === null || branch === "" || one.branch !== branch) {
+        continue;
+      }
+    } else if (branch !== null && branch !== "") {
+      if (one.branch !== branch) continue;
+    } else {
+      continue;
+    }
+    if (headSha === null && typeof one.prHeadSha === "string" && one.prHeadSha !== "") headSha = one.prHeadSha;
+    const logins = [...(one.writers ?? []), ...(one.authorLogin ? [one.authorLogin] : []), ...(one.prAuthorLogin ? [one.prAuthorLogin] : [])];
+    for (const login of logins) {
+      if (!login) continue;
+      if (viewer !== "" && !isAnotherAuthor(login, viewer)) continue;
+      const key = login.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      otherLogins.push(key);
+      otherNames.push(names.get(key) ?? login);
+    }
+  }
+  return { otherLogins, otherNames, headSha };
 }
 
 export function inboundRetiredRef(

@@ -188,7 +188,7 @@ export function changesWords(context: ChangesContext): ChangesWords {
   }
 }
 
-export type NotLiveWhy = "read-only" | "revoked" | "github-reconnect" | "unreachable" | "deleted" | "full" | "timeout" | "behind";
+export type NotLiveWhy = "read-only" | "revoked" | "github-reconnect" | "unreachable" | "deleted" | "full" | "timeout" | "behind" | "too-large";
 
 export const NOT_LIVE = {
   readOnly: (repo: string): string => `You can read ${repo} but not change it, so your edits stay in this vault. Ask an owner of the repository for write access.`,
@@ -198,6 +198,7 @@ export const NOT_LIVE = {
   full: "Too many live notes are open. Close another note to connect this one.",
   timeout: "Taking longer to connect live. Stay connected is still saving your edits.",
   behind: "GitHub has newer changes that haven't synced with this note yet. Your edits stay in this vault.",
+  tooLarge: "This note is too large to edit live. Your changes are still saved as a draft.",
   retryIn: (seconds: number): string => `Trying again in ${seconds} s.`,
   trying: "Trying to connect…",
   tryNow: "Try now",

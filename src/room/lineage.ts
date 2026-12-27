@@ -1,5 +1,6 @@
 import { HocuspocusProvider } from "@hocuspocus/provider";
 import * as Y from "yjs";
+import { gitBlobShaOfText, hashAlgorithmOfOid } from "../changes/blob-sha";
 import { isBaseFillClient } from "../shared/review-flow";
 
 const SYNC_MESSAGE = 0;
@@ -18,6 +19,22 @@ export function roomBaseSha(doc: Y.Doc): string | null {
   if (typeof base !== "object" || base === null) return null;
   const { hash: baseHash, sha } = base as { hash?: unknown; sha?: unknown };
   return baseHash === hash && typeof sha === "string" && sha !== "" ? sha : null;
+}
+
+export function roomMatchesBaseSha(raw: string, lf: string, baseSha: string): boolean {
+  const algo = hashAlgorithmOfOid(baseSha);
+  if (gitBlobShaOfText(raw, algo) === baseSha || gitBlobShaOfText(lf, algo) === baseSha) return true;
+  const toggled = lf.endsWith("\n") ? lf.slice(0, -1) : `${lf}\n`;
+  if (gitBlobShaOfText(toggled, algo) === baseSha) return true;
+  const crlf = lf.replace(/\n/g, "\r\n");
+  if (crlf !== lf && (gitBlobShaOfText(crlf, algo) === baseSha || gitBlobShaOfText(toggled.replace(/\n/g, "\r\n"), algo) === baseSha)) return true;
+  return false;
+}
+
+export function watchRoomBase(doc: Y.Doc, onChange: () => void): () => void {
+  const map = doc.getMap<unknown>(ROOM_LINEAGE);
+  map.observe(onChange);
+  return () => map.unobserve(onChange);
 }
 
 const stateOf = (doc: Y.Doc): Map<number, number> => Y.decodeStateVector(Y.encodeStateVector(doc));

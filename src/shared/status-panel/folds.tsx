@@ -99,6 +99,7 @@ export function FoldRow({ fold, ctx }: { fold: StatusFold; ctx: Ctx }) {
     menuId,
     label: statusFoldMenuLabel(heading),
     items: stepMenu(words.why, {
+      key: `fold:${fold.id}`,
       label: stepLabel,
       ...(off ? { disabled: true } : {}),
       run: () => {
@@ -164,8 +165,8 @@ export function FoldRow({ fold, ctx }: { fold: StatusFold; ctx: Ctx }) {
                   open={(anchor) =>
                     ctx.openItems(
                       [
-                        { label: STATUS_ROW_MENU.open, run: () => act("open") },
-                        { label: STATUS_ROW_MENU["see-github"], run: () => act("see-github") },
+                        { key: "open", label: STATUS_ROW_MENU.open, run: () => act("open") },
+                        { key: "see-github", label: STATUS_ROW_MENU["see-github"], run: () => act("see-github") },
                       ],
                       anchor,
                       menuId,

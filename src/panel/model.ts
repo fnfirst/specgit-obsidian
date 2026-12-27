@@ -1,6 +1,6 @@
 import type { Board } from "../board";
 import { cameInWords, changesIn, type Shown } from "../disk/regions";
-import { type DocumentRef, docKey, type FileKind, noteName, type PathKind, type Place } from "../mapping";
+import { type DocumentRef, docKey, type FileKind, goesLive, type LivePlace, noteName, type PathKind, type Place } from "../mapping";
 import type { CopyInProgressState } from "../pick/flow";
 import { IDLE_AFTER_MS, IDLE_FOCUSED_AFTER_MS, type PollSignals } from "../shared/review-flow";
 import type { ChangesContext } from "../review/words";
@@ -30,10 +30,11 @@ export const cameInContext = (shown: Shown[]): ChangesContext => {
 };
 
 export interface PanelState {
-  note: { path: string; name: string } | null;
+  note: { path: string; name: string; base?: true } | null;
   file: { path: string; name: string; kind: FileKind } | null;
   elsewhere: PathKind | null;
   elsewhereOwner?: { repo: string; folder: string };
+  starting?: boolean;
   signedIn: boolean;
   mapped: boolean;
   unkeptSessionEnded?: boolean;
@@ -64,6 +65,7 @@ export interface PanelDeps {
   isLocalOnlyNew?: (path: string) => boolean;
   joinsByItself?: (path: string, phase: NotePhase) => boolean;
   isRemoteDeleted?: (path: string) => boolean;
+  layoutReady?: () => boolean;
   now?: () => number;
   signals?: PollSignals;
 }
@@ -83,6 +85,7 @@ function samePanelState(a: PanelState, b: PanelState): boolean {
     a.folder === b.folder &&
     a.stay === b.stay &&
     a.elsewhere === b.elsewhere &&
+    a.starting === b.starting &&
     a.status === b.status &&
     a.remoteDeleted === b.remoteDeleted &&
     a.people === b.people &&
@@ -216,7 +219,7 @@ export class PanelModel {
       if (signals.now() - signals.lastActivityAt() >= limit) return;
     }
     const place = this.deps.placeOf(note.path);
-    if (place.kind !== "note") return;
+    if (!goesLive(place)) return;
     const key = docKey(place.doc);
     const last = this.asked.get(key);
     if (this.asking.has(key) || (last && this.now() - last.at < PEOPLE_FRESH_MS)) return;
@@ -245,8 +248,9 @@ export class PanelModel {
       people: null,
       cameIn: null,
     };
-    if (path === null) return vault;
+    if (path === null) return this.deps.layoutReady?.() === false ? { ...vault, starting: true } : vault;
     const place = this.deps.placeOf(path);
+    if (goesLive(place)) return this.readLive(vault, path, place);
     switch (place.kind) {
       case "unlinked":
         return vault;
@@ -256,17 +260,20 @@ export class PanelModel {
       case "base":
       case "other":
         return { ...vault, file: { path, name: noteName(path), kind: place.kind } };
-      case "note": {
-        const rawStatus = this.deps.status.get(path) ?? null;
-        const remoteDeleted = (rawStatus?.phase === "locked" && rawStatus.why === "deleted") || this.deps.isRemoteDeleted?.(path) === true;
-        const joining = !remoteDeleted && this.deps.joinsByItself?.(path, phaseOf(rawStatus)) === true;
-        const status = remoteDeleted ? (rawStatus?.phase === "locked" && rawStatus.why === "deleted" ? rawStatus : REMOTE_DELETED_STATUS) : joining ? { online: false, readOnly: false, others: 0, here: [], ...rawStatus, phase: "joining" as const } : rawStatus;
-        const shown = this.deps.cameIn.get(path);
-        const people = status && status.phase !== "local" ? status.others : (this.asked.get(docKey(place.doc))?.people ?? null);
-        const said = shown ? saidAbout.get(shown)?.words : undefined;
-        return { ...vault, note: { path, name: noteName(path) }, status, people, cameIn: shown ? changesIn(shown) : null, ...(said !== undefined ? { cameInSaid: said } : {}), ...(remoteDeleted ? { remoteDeleted: true } : {}) };
-      }
+      default:
+        return vault;
     }
+  }
+
+  private readLive(vault: PanelState, path: string, place: LivePlace): PanelState {
+    const rawStatus = this.deps.status.get(path) ?? null;
+    const remoteDeleted = (rawStatus?.phase === "locked" && rawStatus.why === "deleted") || this.deps.isRemoteDeleted?.(path) === true;
+    const joining = !remoteDeleted && this.deps.joinsByItself?.(path, phaseOf(rawStatus)) === true;
+    const status = remoteDeleted ? (rawStatus?.phase === "locked" && rawStatus.why === "deleted" ? rawStatus : REMOTE_DELETED_STATUS) : joining ? { online: false, readOnly: false, others: 0, here: [], ...rawStatus, phase: "joining" as const } : rawStatus;
+    const shown = this.deps.cameIn.get(path);
+    const people = status && status.phase !== "local" ? status.others : (this.asked.get(docKey(place.doc))?.people ?? null);
+    const said = shown ? saidAbout.get(shown)?.words : undefined;
+    return { ...vault, note: { path, name: noteName(path), ...(place.kind === "base" ? { base: true as const } : {}) }, status, people, cameIn: shown ? changesIn(shown) : null, ...(said !== undefined ? { cameInSaid: said } : {}), ...(remoteDeleted ? { remoteDeleted: true } : {}) };
   }
 }
 

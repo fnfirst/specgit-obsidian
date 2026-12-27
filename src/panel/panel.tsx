@@ -3,7 +3,7 @@ import { useEffect, useId, useRef, useState } from "preact/hooks";
 import { CommentsTab, type CommentsTabEnv } from "../comments/tab";
 import { EmptyState, Icon, Mark, Wordmark } from "../brand/parts";
 import { Tip, useTipOpen, useTipTouch } from "../brand/tip";
-import { allowancePauseWords, lastCheckedSentence, type PauseCause, slowedBy, STATUS_CONTROL_TIPS } from "../shared/review-flow";
+import { allowancePauseWords, BASE_NOT_ON_GITHUB, BASE_UNREADABLE, forBase, lastCheckedSentence, type PauseCause, slowedBy, STATUS_CONTROL_TIPS } from "../shared/review-flow";
 import type { OnboardState } from "../onboard/flow";
 import { ChooseRepository, CopyInProgress, OnboardProgress, type OnboardActions, Welcome } from "./states";
 import { StayControl } from "./stay-control";
@@ -195,7 +195,7 @@ export function Panel({ model, actions, badges = NO_BADGES, comments }: { model:
         <Top repo={state.signedIn ? (state.copyingIn?.repo || state.repo) : ""}>{note && <p class="specgit-state-note" title={note.name}>{note.name}</p>}</Top>
         <div class="specgit-panel-body">
           {onboarding.kind === "running" ? (
-            <OnboardProgress phase={onboarding.phase} done={onboarding.done} total={onboarding.total} show={actions.onboard} />
+            <OnboardProgress phase={onboarding.phase} done={onboarding.done} total={onboarding.total} folder={onboarding.folder} show={actions.onboard} />
           ) : state.signedIn && state.copyingIn ? (
             <CopyInProgress done={state.copyingIn.done} total={state.copyingIn.total} />
           ) : state.signedIn ? (
@@ -216,7 +216,7 @@ export function Panel({ model, actions, badges = NO_BADGES, comments }: { model:
       <Header state={state} actions={actions} stayBlocked={stayBlocked} folded={onPhoneComments} />
       <Tabs ids={ids} tab={tab} tabs={ALL_TABS} select={model.selectTab} badges={shown} />
       <div class={`specgit-panel-body${statusTab || said ? " specgit-panel-body-status" : ""}${said ? " specgit-panel-body-has-said" : ""}`} role="tabpanel" id={`${ids}-panel`} aria-labelledby={`${ids}-tab-${tab}`}>
-        {tab === "comments" ? <CommentsTab env={comments.env} path={note?.path ?? null} file={state.file?.kind} /> : statusTab}
+        {tab === "comments" ? <CommentsTab env={comments.env} path={note?.path ?? null} file={note?.base ? "base" : state.file?.kind} /> : statusTab}
         {tab === "status" && limited !== null && <RateLimitBanner notice={limited} coldStart={statusTab == null} />}
         {showCameIn && (
           <p class="specgit-said" role="status">
@@ -262,9 +262,10 @@ function toneFor(word: NoteWord, status: PanelState["status"]): "quiet" | "live"
   return TONES[word];
 }
 
-function NotLiveWhy({ status, actions, outdated }: { status: PanelState["status"]; actions: PanelActions; outdated?: string | null }) {
+function NotLiveWhy({ status, actions, outdated, base }: { status: PanelState["status"]; actions: PanelActions; outdated?: string | null; base: boolean }) {
   const signingIn = usePendingAction();
   const bridgeRetryAt = status?.bridgeRetryAt ?? null;
+  const idle = status?.idle === true;
   const retryAt = bridgeRetryAt !== null && status?.retryAt != null ? Math.max(bridgeRetryAt, status.retryAt) : (bridgeRetryAt ?? status?.retryAt ?? null);
   switch (status?.why) {
     case "read-only":
@@ -288,8 +289,8 @@ function NotLiveWhy({ status, actions, outdated }: { status: PanelState["status"
     case "github-reconnect":
       return (
         <>
-          <p class="specgit-hint" data-testid="not-live-why">{NOT_LIVE.githubReconnect}</p>
-          <Retrying at={retryAt} disableUntil={bridgeRetryAt} tryNow={actions.tryNow} />
+          <p class="specgit-hint" data-testid="not-live-why">{forBase(NOT_LIVE.githubReconnect, base)}</p>
+          <Retrying at={retryAt} idle={idle} disableUntil={bridgeRetryAt} tryNow={actions.tryNow} />
         </>
       );
     case "full":
@@ -303,33 +304,37 @@ function NotLiveWhy({ status, actions, outdated }: { status: PanelState["status"
       return (
         <>
           <p class="specgit-hint" data-testid="not-live-why">{NOT_LIVE.timeout}</p>
-          <Retrying at={retryAt} disableUntil={bridgeRetryAt} tryNow={actions.tryNow} />
+          <Retrying at={retryAt} idle={idle} disableUntil={bridgeRetryAt} tryNow={actions.tryNow} />
         </>
       );
     case "behind":
       return (
         <>
-          <p class="specgit-hint" data-testid="not-live-why">{NOT_LIVE.behind}</p>
-          <Retrying at={retryAt} disableUntil={bridgeRetryAt} tryNow={actions.tryNow} />
+          <p class="specgit-hint" data-testid="not-live-why">{forBase(NOT_LIVE.behind, base)}</p>
+          <Retrying at={retryAt} idle={idle} disableUntil={bridgeRetryAt} tryNow={actions.tryNow} />
         </>
       );
     case "unreachable":
       if (outdated) return <p class="specgit-hint" data-testid="not-live-why">{outdated}</p>;
       return (
         <>
-          <p class="specgit-hint" data-testid="not-live-why">{NOT_LIVE.unreachable}</p>
-          <Retrying at={retryAt} disableUntil={bridgeRetryAt} tryNow={actions.tryNow} />
+          <p class="specgit-hint" data-testid="not-live-why">{forBase(NOT_LIVE.unreachable, base)}</p>
+          <Retrying at={retryAt} idle={idle} disableUntil={bridgeRetryAt} tryNow={actions.tryNow} />
         </>
       );
+    case "not-on-github":
+      return <p class="specgit-hint" data-testid="not-live-why">{BASE_NOT_ON_GITHUB}</p>;
+    case "too-large":
+      return <p class="specgit-hint" data-testid="not-live-why">{forBase(NOT_LIVE.tooLarge, base)}</p>;
     case "deleted":
-      return <p class="specgit-hint" data-testid="not-live-why">{NOT_LIVE.deleted}</p>;
+      return <p class="specgit-hint" data-testid="not-live-why">{forBase(NOT_LIVE.deleted, base)}</p>;
     default:
       if (outdated) return <p class="specgit-hint" data-testid="not-live-why">{outdated}</p>;
-      return <p class="specgit-hint">This note couldn't connect live. Try again in a moment.</p>;
+      return <p class="specgit-hint">{forBase("This note couldn't connect live. Try again in a moment.", base)}</p>;
   }
 }
 
-function Retrying({ at, disableUntil = null, tryNow }: { at: number | null; disableUntil?: number | null; tryNow?: (() => void | Promise<unknown>) | undefined }) {
+function Retrying({ at, idle = false, disableUntil = null, tryNow }: { at: number | null; idle?: boolean; disableUntil?: number | null; tryNow?: (() => void | Promise<unknown>) | undefined }) {
   const [now, setNow] = useState(Date.now);
   const retrying = usePendingAction();
   useEffect(() => {
@@ -343,7 +348,7 @@ function Retrying({ at, disableUntil = null, tryNow }: { at: number | null; disa
   const disabled = waiting || retrying.pending;
   return (
     <p class="specgit-hint specgit-retrying" data-testid="not-live-retry" role="status">
-      <span>{seconds > 0 ? NOT_LIVE.retryIn(seconds) : NOT_LIVE.trying}</span>
+      {!idle && <span>{seconds > 0 ? NOT_LIVE.retryIn(seconds) : NOT_LIVE.trying}</span>}
       {tryNow && (
         <button
           type="button"
@@ -361,12 +366,12 @@ function Retrying({ at, disableUntil = null, tryNow }: { at: number | null; disa
   );
 }
 
-function StatePill({ word, status }: { word: NoteWord; status: PanelState["status"] }) {
+function StatePill({ word, status, base }: { word: NoteWord; status: PanelState["status"]; base: boolean }) {
   const pill = useRef<HTMLParagraphElement>(null);
   const [open, setOpen] = useTipOpen(pill);
   const touch = useTipTouch(setOpen);
   const tipId = useId();
-  const tip = statusTip(status ?? { phase: "local" });
+  const tip = forBase(statusTip(status ?? { phase: "local" }), base);
   useEffect(() => {
     setOpen(false);
   }, [word, tip, setOpen]);
@@ -401,18 +406,27 @@ function Header({ state, actions, stayBlocked, folded }: { state: PanelState; ac
   const effectiveStatus = effectiveStatusOf(state);
   const word = effectiveStatus ? wordFor(effectiveStatus) : "Local";
   const outdated = useWatch(outdatedRooms.subscribe, () => outdatedRooms.messageForNote(state.repo, state.folder, note?.path));
+  const reserveSlot = note !== null || state.starting === true;
+  const body = note
+    ? noteLines(state, actions, outdated)
+    : state.file
+      ? <FileBlock file={state.file} actions={actions} />
+      : state.starting === true
+        ? null
+        : <NoNote elsewhere={state.elsewhere} elsewhereOwner={state.elsewhereOwner} repo={state.repo} folder={state.folder} />;
   return (
     <Top
       repo={folded ? undefined : state.repo}
       tools={folded ? undefined : <StayControl on={state.stay} set={actions.setStayConnected} disabled={stayBlocked} />}
       bar={note && (
         <>
-          <StatePill word={word} status={effectiveStatus} />
+          <StatePill word={word} status={effectiveStatus} base={note.base === true} />
           <HereNames status={effectiveStatus} />
         </>
       )}
+      reserveSlot={reserveSlot}
     >
-      {note ? noteLines(state, actions, outdated) : state.file ? <FileBlock file={state.file} actions={actions} /> : <NoNote elsewhere={state.elsewhere} elsewhereOwner={state.elsewhereOwner} repo={state.repo} folder={state.folder} />}
+      {body}
     </Top>
   );
 }
@@ -476,20 +490,23 @@ function noteLines(state: PanelState, actions: PanelActions, outdated: string | 
   const choosingBehind = effectiveStatus?.choosing === true && effectiveStatus?.why === "behind";
   const readOnly = phase === "live" && effectiveStatus?.readOnly === true;
   const updateWaiting = phase === "live" && !readOnly && effectiveStatus?.updateWaiting === true;
+  const base = state.note?.base === true;
+  const unreadable = phase === "live" && !readOnly && effectiveStatus?.unreadable === true;
   const reconnecting = saysReconnecting(state);
-  if (!isNotLive(phase) && !reconnecting && !choosingBehind && !readOnly && !updateWaiting) return null;
+  if (!isNotLive(phase) && !reconnecting && !choosingBehind && !readOnly && !updateWaiting && !unreadable) return null;
   return (
     <>
-      {choosingBehind && <p class="specgit-hint" data-testid="not-live-why">{NOT_LIVE.behind}</p>}
-      {reconnecting && <p class="specgit-hint" data-testid="reconnecting">{effectiveStatus?.readOnly === true || effectiveStatus?.shut === true ? NOT_LIVE.reconnecting : SAID.stillPaused}</p>}
-      {isNotLive(phase) && !reconnecting && <NotLiveWhy status={effectiveStatus} actions={actions} outdated={outdated} />}
-      {readOnly && <p class="specgit-hint">You can read this note live but not change it.</p>}
+      {choosingBehind && <p class="specgit-hint" data-testid="not-live-why">{forBase(NOT_LIVE.behind, base)}</p>}
+      {reconnecting && <p class="specgit-hint" data-testid="reconnecting">{effectiveStatus?.readOnly === true || effectiveStatus?.shut === true ? NOT_LIVE.reconnecting : SAID.keepWriting}</p>}
+      {isNotLive(phase) && !reconnecting && <NotLiveWhy status={effectiveStatus} actions={actions} outdated={outdated} base={base} />}
+      {readOnly && <p class="specgit-hint">{base ? NOT_LIVE.readOnly(state.repo) : "You can read this note live but not change it."}</p>}
+      {unreadable && <p class="specgit-hint" data-testid="base-unreadable">{BASE_UNREADABLE}</p>}
       {updateWaiting && <p class="specgit-hint" data-testid="update-waiting">{UPDATE_WAITING}</p>}
     </>
   );
 }
 
-function Top({ bar, repo, tools, children }: { bar?: ComponentChildren; repo?: string; tools?: ComponentChildren; children?: ComponentChildren }) {
+function Top({ bar, repo, tools, reserveSlot = false, children }: { bar?: ComponentChildren; repo?: string; tools?: ComponentChildren; reserveSlot?: boolean; children?: ComponentChildren }) {
   return (
     <div class="specgit-top">
       <div class="specgit-brandbar">
@@ -505,7 +522,13 @@ function Top({ bar, repo, tools, children }: { bar?: ComponentChildren; repo?: s
         </p>
       )}
       {tools}
-      {children && <div class="specgit-header">{children}</div>}
+      {reserveSlot ? (
+        <div class="specgit-header-slot">
+          {children && <div class="specgit-header">{children}</div>}
+        </div>
+      ) : (
+        children && <div class="specgit-header">{children}</div>
+      )}
     </div>
   );
 }

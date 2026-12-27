@@ -1,6 +1,6 @@
 import type { Text } from "@codemirror/state";
-import { drawCaret, type PeerCaret, sameFields } from "./carets";
-import { watchCaretChips } from "../shared/review-flow";
+import { CARET_HIT_TARGETS, drawCaret, type PeerCaret, sameFields } from "./carets";
+import { forgetCaretName, watchCaretChips } from "../shared/review-flow";
 
 export interface ReadingPeer extends PeerCaret {
   line: number;
@@ -118,7 +118,11 @@ export class ReadingBars implements PeerBoard {
   }
 
   private clear(section: Section, el: HTMLElement): void {
-    section.bars.forEach(({ dom }) => dom.remove());
+    section.bars.forEach(({ dom }) => {
+      const caret = dom.querySelector<HTMLElement>(".specgit-caret");
+      if (caret) forgetCaretName(caret);
+      dom.remove();
+    });
     section.bars.clear();
     el.toggleClass("specgit-reading-section", false);
   }
@@ -139,6 +143,8 @@ export class ReadingBars implements PeerBoard {
     const here = lines ? (this.peers.get(section.path) ?? []).filter((peer) => peer.line >= lines.start && peer.line <= lines.end) : [];
     for (const [id, bar] of section.bars) {
       if (!here.some((peer) => peer.id === id && sameFields(peer, bar.peer))) {
+        const caret = bar.dom.querySelector<HTMLElement>(".specgit-caret");
+        if (caret) forgetCaretName(caret);
         bar.dom.remove();
         section.bars.delete(id);
       }
@@ -164,7 +170,7 @@ export class ReadingBars implements PeerBoard {
   private watch(el: HTMLElement): void {
     const root = el.closest<HTMLElement>(".markdown-preview-view");
     if (!root) return;
-    const known = this.watching.get(root) ?? watchCaretChips(root, { chip: ".specgit-caret-chip", caret: ".specgit-caret" });
+    const known = this.watching.get(root) ?? watchCaretChips(root, { chip: CARET_HIT_TARGETS, caret: ".specgit-caret" });
     this.watching.set(root, known);
     known.redrawn();
   }

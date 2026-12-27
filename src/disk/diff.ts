@@ -135,16 +135,52 @@ const SMALL_CHANGE = 200;
 
 const CHARACTER_SEARCH_LIMIT = 20_000;
 
+function pureDeleteSplices(start: number, oldPart: string, insert: string): Splice[] | null {
+  if (insert === "" || insert.length >= oldPart.length) return null;
+  const [oldPoints, newPoints] = [codePoints(oldPart), codePoints(insert)];
+  const first: number[] = [];
+  for (let i = 0; i < oldPoints.length && first.length < newPoints.length; i++) {
+    if (oldPoints[i] === newPoints[first.length]) first.push(i);
+  }
+  if (first.length < newPoints.length) return null;
+  let j = newPoints.length - 1;
+  for (let i = oldPoints.length - 1; i >= 0 && j >= 0; i--) {
+    if (oldPoints[i] === newPoints[j]) {
+      if (i !== first[j]) return null;
+      j--;
+    }
+  }
+  const oldStarts = offsetsOf(oldPoints);
+  const deletes: Splice[] = [];
+  let at = 0;
+  for (const keep of first) {
+    if (keep > at) deletes.push({ from: start + (oldStarts[at] ?? 0), to: start + (oldStarts[keep] ?? 0), insert: "" });
+    at = keep + 1;
+  }
+  if (at < oldPoints.length) deletes.push({ from: start + (oldStarts[at] ?? 0), to: start + (oldStarts[oldPoints.length] ?? 0), insert: "" });
+  return deletes;
+}
+
 export function splices(before: string, after: string, budget: Budget): Splice[] {
   const around = trimEnds(before, after);
   if (!around) return [];
   const old = before.slice(around.from, around.to);
-  if (old.length + around.insert.length <= SMALL_CHANGE) return [around];
+  if (old.length + around.insert.length <= SMALL_CHANGE && (!old.includes("\n") || !around.insert.includes("\n"))) {
+    return pureDeleteSplices(around.from, old, around.insert) ?? [around];
+  }
   const [oldLines, newLines] = [splitLines(old), splitLines(around.insert)];
   const [oldStarts, newStarts] = [offsetsOf(oldLines), offsetsOf(newLines)];
-  return diffTokens(oldLines, newLines, budget).flatMap((hunk) =>
-    withinLines(around.from + (oldStarts[hunk.aFrom] ?? 0), old.slice(oldStarts[hunk.aFrom], oldStarts[hunk.aTo]), around.insert.slice(newStarts[hunk.bFrom], newStarts[hunk.bTo]), budget),
-  );
+  return diffTokens(oldLines, newLines, budget).flatMap((hunk) => {
+    const count = hunk.aTo - hunk.aFrom;
+    if (count > 1 && count === hunk.bTo - hunk.bFrom) {
+      const out: Splice[] = [];
+      for (let i = 0; i < count; i++) {
+        out.push(...withinLines(around.from + (oldStarts[hunk.aFrom + i] ?? 0), oldLines[hunk.aFrom + i]!, newLines[hunk.bFrom + i]!, budget));
+      }
+      return out;
+    }
+    return withinLines(around.from + (oldStarts[hunk.aFrom] ?? 0), old.slice(oldStarts[hunk.aFrom], oldStarts[hunk.aTo]), around.insert.slice(newStarts[hunk.bFrom], newStarts[hunk.bTo]), budget);
+  });
 }
 
 function withinLines(from: number, old: string, now: string, budget: Budget): Splice[] {
@@ -152,6 +188,8 @@ function withinLines(from: number, old: string, now: string, budget: Budget): Sp
   if (!narrow) return [];
   const start = from + narrow.from;
   const oldPart = old.slice(narrow.from, narrow.to);
+  const pure = pureDeleteSplices(start, oldPart, narrow.insert);
+  if (pure !== null) return pure;
   const size = oldPart.length + narrow.insert.length;
   if (size <= SMALL_CHANGE || size > CHARACTER_SEARCH_LIMIT) return [{ from: start, to: start + oldPart.length, insert: narrow.insert }];
   const [oldPoints, newPoints] = [codePoints(oldPart), codePoints(narrow.insert)];
@@ -161,4 +199,25 @@ function withinLines(from: number, old: string, now: string, budget: Budget): Sp
     to: start + (oldStarts[hunk.aTo] ?? 0),
     insert: narrow.insert.slice(newStarts[hunk.bFrom], newStarts[hunk.bTo]),
   }));
+}
+
+export function fineSplices(before: string, after: string, budget: Budget): Splice[] {
+  const out: Splice[] = [];
+  for (const sp of splices(before, after, budget)) {
+    const old = before.slice(sp.from, sp.to);
+    if (old === "" || sp.insert === "" || old.length + sp.insert.length > CHARACTER_SEARCH_LIMIT) {
+      out.push(sp);
+      continue;
+    }
+    const [oldPoints, newPoints] = [codePoints(old), codePoints(sp.insert)];
+    const [oldStarts, newStarts] = [offsetsOf(oldPoints), offsetsOf(newPoints)];
+    for (const hunk of diffTokens(oldPoints, newPoints, budget, 0)) {
+      out.push({
+        from: sp.from + (oldStarts[hunk.aFrom] ?? 0),
+        to: sp.from + (oldStarts[hunk.aTo] ?? 0),
+        insert: sp.insert.slice(newStarts[hunk.bFrom], newStarts[hunk.bTo]),
+      });
+    }
+  }
+  return out;
 }

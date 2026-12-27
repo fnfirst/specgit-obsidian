@@ -1,6 +1,7 @@
 import { stripBom, toLf, withBomAndEol } from "../disk/line-endings";
 import { docKey, type DocumentRef } from "../mapping";
 import { reviewIsOpen, type ReviewApi } from "../review/review-api";
+import type { RoomSeenSpec } from "../room/room-seen";
 import type { PrInfo } from "../shared/review-flow";
 import { gitBlobShaOfText, hashAlgorithmOfOid } from "./blob-sha";
 import { blobShasOf } from "./flow-helpers";
@@ -30,13 +31,19 @@ export interface SentBaseDeps {
   cacheEntry(path: string, repo: string): SentCacheEntry | null;
   readonly review: Pick<ReviewApi, "status" | "mergePreview">;
   gitBlob(doc: DocumentRef, sha: string, signal?: AbortSignal): Promise<string | null>;
-  readonly publishedBranch: string;
+  readonly publishedBranch: (repo: string) => string;
   forget(path: string): void;
 }
 
 export interface SentMemoryHost {
   readonly deps: FlowDeps;
   readonly model: ChangesModel;
+}
+
+export interface AcceptedWriteGuard {
+  saw(spec: RoomSeenSpec): boolean;
+  readonly gitShas?: readonly string[];
+  readonly gitTexts?: readonly string[];
 }
 
 async function branchHoldsCommit(
@@ -81,7 +88,7 @@ export function sentBaseFor(deps: SentBaseDeps, path: string, doc: DocumentRef, 
     const branch = status.reviewBranch ?? undefined;
     if (sentTo === current) {
       if (commit !== undefined) {
-        const held = await branchHoldsCommit(deps.review, deps.publishedBranch, deps.heldCommits, doc, branch, commit, signal);
+        const held = await branchHoldsCommit(deps.review, deps.publishedBranch(doc.repo), deps.heldCommits, doc, branch, commit, signal);
         if (signal?.aborted) return null;
         if (held === false) {
           deps.forget(path);
@@ -91,7 +98,7 @@ export function sentBaseFor(deps: SentBaseDeps, path: string, doc: DocumentRef, 
       }
     } else {
       if (!sentTo.startsWith("pr:") || !current.startsWith("group:")) return null;
-      const held = await branchHoldsCommit(deps.review, deps.publishedBranch, deps.heldCommits, doc, branch, commit, signal);
+      const held = await branchHoldsCommit(deps.review, deps.publishedBranch(doc.repo), deps.heldCommits, doc, branch, commit, signal);
       if (signal?.aborted || held !== true) return null;
     }
     if (signal?.aborted) return null;
@@ -122,16 +129,29 @@ function returnedBy(answer: Record<string, unknown> | null | undefined): string 
   return source !== null && sha !== null ? source : null;
 }
 
+export function answerBranchOf(answer?: Record<string, unknown> | null): string | null {
+  if (!answer) return null;
+  if (typeof answer.reviewBranch === "string" && answer.reviewBranch !== "") return answer.reviewBranch;
+  if (typeof answer.branch === "string" && answer.branch !== "") return answer.branch;
+  const raw = answer.pr as { headRef?: unknown } | null | undefined;
+  return typeof raw?.headRef === "string" && raw.headRef !== "" ? raw.headRef : null;
+}
+
 export class SentMemory {
   constructor(
     private readonly host: SentMemoryHost,
     private readonly write: (path: string, text: string, expected: string) => Promise<boolean | string> = (path, text, expected) => host.deps.writeText(path, text, expected),
     private readonly sentText: Map<string, SentRecord> = new Map(),
     private readonly acrossReviews = false,
+    private readonly bound?: (path: string) => boolean,
   ) {}
 
-  writingWith(write: (path: string, text: string, expected: string) => Promise<boolean | string>): SentMemory {
-    return new SentMemory(this.host, write, this.sentText, true);
+  writingWith(
+    write: (path: string, text: string, expected: string) => Promise<boolean | string>,
+    acrossReviews = true,
+    bound?: (path: string) => boolean,
+  ): SentMemory {
+    return new SentMemory(this.host, write, this.sentText, acrossReviews, bound);
   }
 
   get(path: string): SentRecord | null {
@@ -144,6 +164,17 @@ export class SentMemory {
 
   forget(path: string): void {
     this.sentText.delete(path);
+  }
+
+  move(from: string, to: string): void {
+    if (from === to) return;
+    const raw = this.sentText.get(from);
+    if (raw === undefined) return;
+    const mappedFrom = this.host.deps.documentFor(from);
+    const mappedTo = this.host.deps.documentFor(to);
+    if (!mappedFrom || !mappedTo || mappedFrom.repo !== mappedTo.repo || raw.doc !== docKey(mappedFrom)) return;
+    this.sentText.delete(from);
+    this.sentText.set(to, { ...raw, doc: docKey(mappedTo) });
   }
 
   remember = (path: string, text: string, to?: ReviewKey | null, held?: string, commit?: string, same?: boolean): Promise<void> =>
@@ -197,7 +228,7 @@ export class SentMemory {
   private async branchHolds(row: ChangeRow, branch: string | undefined, commit: string | undefined): Promise<boolean | null> {
     if (commit === undefined) return true;
     const name = branch ?? row.theirs?.branch ?? row.review?.reviewBranch ?? (await this.host.deps.review.status(row.doc))?.reviewBranch ?? undefined;
-    const held = await branchHoldsCommit(this.host.deps.review, this.host.deps.publishedBranch, this.heldCommits, row.doc, name, commit);
+    const held = await branchHoldsCommit(this.host.deps.review, this.host.deps.publishedBranch(row.doc.repo), this.heldCommits, row.doc, name, commit);
     return held === "unchecked" ? true : held;
   }
 
@@ -223,7 +254,7 @@ export class SentMemory {
     if (raw.to === null || current === null) return null;
     if (raw.to === current) {
       if (raw.commit !== undefined) {
-        const held = await branchHoldsCommit(this.host.deps.review, this.host.deps.publishedBranch, this.heldCommits, doc, draft.branch, raw.commit);
+        const held = await branchHoldsCommit(this.host.deps.review, this.host.deps.publishedBranch(doc.repo), this.heldCommits, doc, draft.branch, raw.commit);
         if (held === false) {
           this.forget(path);
           return null;
@@ -232,21 +263,16 @@ export class SentMemory {
       }
     } else {
       if (!raw.to.startsWith("pr:") || !current.startsWith("group:")) return null;
-      const held = await branchHoldsCommit(this.host.deps.review, this.host.deps.publishedBranch, this.heldCommits, doc, draft.branch, raw.commit);
+      const held = await branchHoldsCommit(this.host.deps.review, this.host.deps.publishedBranch(doc.repo), this.heldCommits, doc, draft.branch, raw.commit);
       if (held !== true) return null;
     }
     return toLf(raw.text);
   }
 
-  private learnFromAnswer(path: string, answer?: Record<string, unknown> | null): void {
+  learnFromAnswer(path: string, answer?: Record<string, unknown> | null): void {
     if (!answer) return;
     const raw = answer.pr as (Partial<PrInfo> & { headRef?: unknown }) | null | undefined;
-    const branch =
-      typeof answer.reviewBranch === "string" && answer.reviewBranch !== ""
-        ? answer.reviewBranch
-        : typeof raw?.headRef === "string" && raw.headRef !== ""
-          ? raw.headRef
-          : null;
+    const branch = answerBranchOf(answer);
     const existing = this.host.model.row(path)?.review ?? null;
     const existingPr = existing?.pr;
     const replacingPr = typeof raw?.number === "number" && raw.number > 0 && existingPr != null && raw.number !== existingPr.number;
@@ -273,14 +299,37 @@ export class SentMemory {
     this.host.model.learn(path, { reviewBranch: branch ?? fallbackBranch, pr });
   }
 
-  async accepted(path: string, text: string, body: string, base: string | null = null, answer?: Record<string, unknown> | null, unpatched?: string): Promise<boolean> {
+  async accepted(path: string, text: string, body: string, base: string | null = null, answer?: Record<string, unknown> | null, unpatched?: string, roomGuard?: AcceptedWriteGuard): Promise<boolean> {
+    if (this.bound?.(path)) return false;
     const held = heldBy(answer);
     const returned = returnedBy(answer);
-    const merged = returned !== null && stripBom(toLf(returned)) !== stripBom(toLf(body)) ? withBomAndEol(toLf(returned), text) : (unpatched ?? body);
+    const serverChanged = returned !== null && stripBom(toLf(returned)) !== stripBom(toLf(body));
+    const merged = serverChanged ? withBomAndEol(toLf(returned), text) : (unpatched ?? body);
     const remembered = held !== null ? ("text" in held ? held.text : null) : (returned ?? body);
     const commit = typeof answer?.commitSha === "string" && answer.commitSha !== "" ? answer.commitSha : undefined;
     const to = reviewKey(answer?.pr as { number?: unknown; group?: unknown } | null | undefined) ?? this.host.model.reviewOf(path);
+    const answerSha = typeof answer?.contentSha === "string" && answer.contentSha !== "" ? answer.contentSha : null;
+    const alreadyInRoom =
+      roomGuard !== undefined &&
+      roomGuard.saw({
+        mine: text,
+        merged,
+        gitShas: serverChanged ? (answerSha !== null ? [answerSha] : []) : [...(roomGuard.gitShas ?? []), ...(answerSha !== null ? [answerSha] : [])],
+        gitTexts: serverChanged ? [] : (roomGuard.gitTexts ?? []),
+      });
+    if (alreadyInRoom) {
+      if (this.bound?.(path)) return false;
+      if (remembered !== null) await this.remember(path, remembered, to, text, commit, false);
+      else if (held !== null && "sha" in held) {
+        this.forget(path);
+        this.host.model.learnSent(path, held.sha, to);
+      }
+      if (base !== null) this.host.model.rebased(path, base);
+      this.learnFromAnswer(path, answer);
+      return true;
+    }
     if (await this.writeAndRemember(path, text, merged, remembered, base, to, commit, unpatched !== undefined || held !== null)) {
+      if (this.bound?.(path)) return false;
       if (held !== null && "sha" in held) {
         this.forget(path);
         this.host.model.learnSent(path, held.sha, to);
@@ -288,6 +337,7 @@ export class SentMemory {
       this.learnFromAnswer(path, answer);
       return true;
     }
+    if (this.bound?.(path)) return false;
     this.rememberLocally(path, text, to, commit);
     const rowKind = this.host.model.row(path)?.change.kind;
     if (this.host.model.sentSha(path) === null && (rowKind === "new" || rowKind === "renamed")) {
@@ -299,12 +349,14 @@ export class SentMemory {
   }
 
   async writeAndRemember(path: string, mine: string, merged: string, remembered: string | null, base: string | null = null, to?: ReviewKey | null, commit?: string, same = false): Promise<boolean> {
+    if (this.bound?.(path)) return false;
     let held = mine;
     if (stripBom(toLf(merged)) !== stripBom(toLf(mine))) {
       const wrote = await this.write(path, merged, mine);
-      if (wrote === false) return false;
+      if (wrote === false || this.bound?.(path)) return false;
       held = typeof wrote === "string" ? wrote : merged;
       await this.host.deps.bringFor?.(path, held).catch(() => undefined);
+      if (this.bound?.(path)) return false;
     }
     if (remembered !== null) await this.remember(path, remembered, to, held, commit, same);
     if (base !== null) this.host.model.rebased(path, base);

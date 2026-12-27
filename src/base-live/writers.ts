@@ -29,6 +29,7 @@ interface FieldSeen {
   openedAt: number;
   unknown: boolean;
   closedAt: number | null;
+  closedClean: boolean;
   box: BoxSeen;
 }
 
@@ -41,7 +42,7 @@ interface PaneSeen {
 }
 
 export interface Sighted {
-  panes: Array<{ pane: PaneSeen; data: string | null; notedBase: string[] | null; paneBase: string }>;
+  panes: Array<{ id: string; pane: PaneSeen; data: string | null; notedBase: string[] | null; paneBase: string }>;
   fields: Array<{ field: FieldSeen; fieldCopy: string; fieldBase: string }>;
   boxes: Array<{ field: FieldSeen; open: boolean }>;
 }
@@ -71,10 +72,15 @@ export class SeenWriters {
     for (const box of open) if (!this.fields.has(box.id)) this.fields.set(box.id, this.opened(box));
     if (mark) {
       for (const pane of this.panes.values()) if (pane.data !== null && sameBaseText(pane.data, disk)) this.holds(pane, disk);
+      for (const field of this.fields.values()) {
+        if (field.closedAt === null || field.pane === null) continue;
+        const pane = this.panes.get(field.pane);
+        if (pane?.data != null && sameBaseText(pane.data, disk)) field.closedClean = true;
+      }
       for (const [id, pane] of this.panes) this.seeDirty(id, pane, disk, now);
     }
     return {
-      panes: [...this.panes.values()].map((pane) => ({ pane, data: pane.data, notedBase: pane.notedBase, paneBase: pane.paneBase })),
+      panes: [...this.panes].map(([id, pane]) => ({ id, pane, data: pane.data, notedBase: pane.notedBase, paneBase: pane.paneBase })),
       fields: this.recentFields(now).map((field) => ({ field, fieldCopy: field.fieldCopy, fieldBase: field.fieldBase })),
       boxes: [...this.fields.values()].map((field) => ({ field, open: field.closedAt === null })),
     };
@@ -84,7 +90,24 @@ export class SeenWriters {
     const holding = panes.filter((one) => one.data !== null && sameBaseText(one.data, text) && !sameBaseText(one.data, one.paneBase));
     const edited = holding.find((one) => one.notedBase !== null);
     const writing = edited ? undefined : fields.find((one) => sameBaseText(one.fieldCopy, text));
-    const observed = edited ? against(text, edited.notedBase!) : (writing?.fieldBase ?? holding[0]?.paneBase ?? null);
+    const paneFields = holding.length === 0 ? [] : fields.filter((one) => one.field.pane === holding[0]!.id);
+    const staleField =
+      edited || writing || holding.length === 0
+        ? false
+        : paneFields.some(
+            (one) =>
+              (one.field.wrote !== null && sameBaseText(text, one.field.wrote)) ||
+              (sameBaseText(text, one.fieldBase) && foreignReplaced(one.field.box, one.fieldBase, holding[0]!.paneBase)),
+          );
+    const observed = edited
+      ? against(text, edited.notedBase!)
+      : writing
+        ? writing.fieldBase
+        : staleField
+          ? text
+          : holding.length > 0
+            ? against(text, noted(text, paneFields[0]?.fieldBase, holding[0]!.paneBase))
+            : null;
     const base = boxes.some((one) => one.field.unknown) ? null : observed;
     return {
       base,
@@ -137,8 +160,13 @@ export class SeenWriters {
 
   private closeGone(open: ReturnType<BaseWriters["fields"]>["open"], closedAt: number | null, now: number): void {
     for (const [id, field] of this.fields) {
-      field.closedAt = open.some((one) => one.id === id) ? null : (field.closedAt ?? closedAt ?? now);
-      if (field.closedAt !== null && now - field.closedAt >= BOX_KEPT_MS) this.fields.delete(id);
+      if (open.some((one) => one.id === id)) {
+        field.closedAt = null;
+        field.closedClean = false;
+      } else {
+        field.closedAt ??= closedAt ?? now;
+        if (now - field.closedAt >= BOX_KEPT_MS) this.fields.delete(id);
+      }
     }
   }
 
@@ -149,12 +177,15 @@ export class SeenWriters {
 
   private opened({ pane: paneId, openedAt, unknown }: FieldNow): FieldSeen {
     const pane = paneId === null ? undefined : this.panes.get(paneId);
-    const base = pane?.paneBase ?? "";
-    return { pane: paneId, fieldBase: base, fieldCopy: pane?.data ?? base, wrote: null, openedAt, unknown: unknown === true, closedAt: null, box: this.history.openedOn(openedAt) };
+    const isOldCopy = pane?.notedBase?.length === 1 && pane.notedBase[0] === pane.data;
+    const base = (isOldCopy ? pane.data : pane?.paneBase) ?? "";
+    return { pane: paneId, fieldBase: base, fieldCopy: pane?.data ?? base, wrote: null, openedAt, unknown: unknown === true, closedAt: null, closedClean: false, box: this.history.openedOn(openedAt) };
   }
 
   private recentFields(now: number): FieldSeen[] {
-    const recent = [...this.fields.values()].filter((field) => field.pane !== null && (field.closedAt === null || now - field.closedAt < FIELD_GRACE_MS));
+    const recent = [...this.fields.values()].filter(
+      (field) => field.pane !== null && !field.closedClean && (field.closedAt === null || now - field.closedAt < FIELD_GRACE_MS),
+    );
     return recent.sort((a, b) => Number(a.closedAt !== null) - Number(b.closedAt !== null) || b.openedAt - a.openedAt);
   }
 
@@ -166,7 +197,7 @@ export class SeenWriters {
       return;
     }
     if (this.history.cameSince(data, pane.baseAt)) return this.holds(pane, data);
-    if ([...this.fields.values()].some((field) => field.pane === id && field.wrote !== null && sameBaseText(data, field.wrote))) {
+    if (this.recentFields(now).some((field) => field.pane === id && [field.wrote, field.fieldBase].some((text) => text !== null && sameBaseText(data, text)))) {
       pane.notedBase = [data];
       return;
     }
@@ -179,6 +210,10 @@ export class SeenWriters {
     pane.baseAt = this.now();
     pane.paneBase = text;
   }
+}
+
+function foreignReplaced(box: BoxSeen, before: string, after: string): boolean {
+  return box.foreign.some(([was, is]) => sameBaseText(was, before) && sameBaseText(is, after));
 }
 
 function noted(data: string, fieldBase: string | undefined, paneBase: string): string[] {

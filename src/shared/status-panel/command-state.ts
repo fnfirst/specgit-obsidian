@@ -14,8 +14,66 @@ import {
   type OperationScope,
   type OperationSpec,
 } from "../review-flow";
-import { doingOf, targetOf } from "./doing";
-import type { PanelAction, StatusDoing, StatusItem, StatusPanelModel } from "./types";
+import { assertNever, doingOf, targetOf } from "./doing";
+import type { GroupAction, PanelAction, PinnedAction, RowAction, StatusDoing, StatusItem, StatusPanelModel } from "./types";
+
+const ROW_ACTION_KIND = {
+  open: null,
+  review: null,
+  "show-changes": null,
+  "see-github": null,
+  "see-difference": null,
+  "view-on-github": null,
+  "open-web": null,
+  "submit-only": null,
+  "publish-only": null,
+  join: "connect-live",
+  "bring-in": "bring-in",
+  "bring-back": "bring-in",
+  "delete-everyone": "delete",
+  rename: "custom",
+  "move-back": "move-back",
+  "save-now": "save",
+  "resume-sync": "connect-live",
+  "stop-review": "stop-review",
+  discard: "discard",
+  "catch-up": "catch-up",
+  choose: "choose",
+  resolve: "resolve",
+  publish: "publish",
+  "add-reviewer": "add-reviewer",
+} as const satisfies Record<RowAction, OperationKind | null>;
+
+const GROUP_ACTION_KIND = {
+  rename: null,
+  "open-web": null,
+  "view-on-github": null,
+  "submit-only": null,
+  "publish-only": null,
+  ungroup: "group-ungroup",
+  choose: "choose",
+  "catch-up": "group-settle",
+  "move-back": "move-back",
+  "stop-review": "stop-review",
+  "add-reviewer": "add-reviewer",
+} as const satisfies Record<GroupAction, OperationKind | "choose" | null>;
+
+const PINNED_ACTION_KIND = {
+  "open-in-specgit": null,
+  "copy-link": null,
+  "view-on-github": null,
+  "connect-live": "connect-live",
+  disconnect: "disconnect",
+  "ask-changes": "ask-changes",
+  discard: "discard",
+  "move-to-trash": "discard",
+  "keep-copy": "resolve",
+  "bring-in": "bring-in",
+  "catch-up": "catch-up",
+  choose: "choose",
+  "add-reviewer": "add-reviewer",
+  propose: "propose",
+} as const satisfies Record<PinnedAction, OperationKind | null>;
 
 const GROUP_PREFIX = "g:";
 
@@ -129,7 +187,12 @@ function kindFromToken(token: string, words: string | undefined): OperationKind 
     case "disconnect":
       return "disconnect";
     case "bring-in":
+    case "bring-back":
       return "bring-in";
+    case "delete-everyone":
+      return "delete";
+    case "rename":
+      return "custom";
     default:
       return kindFromWords(words);
   }
@@ -148,7 +211,7 @@ function parseDoingTarget(
   let scope: OperationScope = legacyScope;
   if (target.startsWith("row:")) {
     const rest = target.slice("row:".length);
-    const knownSuffixes = [":approve", ":publish", ":discard", ":catch-up", ":choose", ":resolve", ":save-now", ":move-back", ":stop-review", ":bring-in", ":resume-sync", ":add-reviewer"];
+    const knownSuffixes = [":approve", ":publish", ":discard", ":catch-up", ":choose", ":resolve", ":save-now", ":move-back", ":stop-review", ":bring-in", ":bring-back", ":delete-everyone", ":rename", ":resume-sync", ":add-reviewer"];
     const suffix = knownSuffixes.find((one) => rest.endsWith(one));
     const id = suffix ? rest.slice(0, -suffix.length) : rest;
     if (suffix) kind = kindFromToken(suffix.slice(1), words);
@@ -204,100 +267,29 @@ export function actionToOperationSpec(
   const target = targetOf(action);
   const phase = label !== undefined ? "executing" : "preflight";
   switch (action.type) {
-    case "row":
-      switch (action.action) {
-        case "open":
-        case "review":
-        case "show-changes":
-        case "see-github":
-        case "see-difference":
-        case "view-on-github":
-        case "submit-only":
-        case "publish-only":
-          return null;
-        case "join":
-          return { kind: "connect-live", scope: "note", entities: [action.id], label, target, source: "user", phase };
-        case "bring-in":
-        case "move-back":
-        case "save-now":
-        case "resume-sync":
-        case "stop-review":
-        case "discard":
-        case "catch-up":
-        case "choose":
-        case "resolve":
-        case "publish":
-        case "add-reviewer":
-          return {
-            kind: kindFromToken(action.action, label),
-            scope: "note",
-            entities: [action.id],
-            label,
-            target,
-            source: "user",
-            phase,
-          };
-        default:
-          return null;
-      }
-    case "group":
-      switch (action.action) {
-        case "rename":
-        case "open-web":
-        case "view-on-github":
-        case "submit-only":
-        case "publish-only":
-          return null;
-        case "ungroup":
-          return { kind: "group-ungroup", scope: "group", entities: expandEntities([action.id], groupMembers), label, target, source: "user", phase };
-        case "choose":
-          return {
-            kind: action.settle ? "group-settle" : endingGroups?.has(action.id) ? "group-stop" : "group-resolve",
-            scope: "group",
-            entities: expandEntities([action.id], groupMembers),
-            label,
-            target,
-            source: "user",
-            phase,
-          };
-        case "catch-up":
-          return { kind: "group-settle", scope: "group", entities: expandEntities([action.id], groupMembers), label, target, source: "user", phase };
-        case "move-back":
-        case "stop-review":
-        case "add-reviewer":
-          return { kind: kindFromToken(action.action, label), scope: "group", entities: expandEntities([action.id], groupMembers), label, target, source: "user", phase };
-        default:
-          return null;
-      }
-    case "pinned":
-      switch (action.action) {
-        case "open-in-specgit":
-        case "copy-link":
-        case "view-on-github":
-          return null;
-        case "connect-live":
-        case "disconnect":
-        case "ask-changes":
-        case "discard":
-        case "move-to-trash":
-        case "keep-copy":
-        case "bring-in":
-        case "catch-up":
-        case "choose":
-        case "add-reviewer":
-        case "propose":
-          return {
-            kind: kindFromToken(action.action, label),
-            scope: "note",
-            entities: pinnedId ? [pinnedId] : [],
-            label,
-            target,
-            source: "user",
-            phase,
-          };
-        default:
-          return null;
-      }
+    case "row": {
+      const kind = ROW_ACTION_KIND[action.action];
+      if (kind === null) return null;
+      return { kind, scope: "note", entities: [action.id], label, target, source: "user", phase };
+    }
+    case "group": {
+      const mapped = GROUP_ACTION_KIND[action.action];
+      if (mapped === null) return null;
+      const kind: OperationKind =
+        mapped === "choose"
+          ? action.settle
+            ? "group-settle"
+            : endingGroups?.has(action.id)
+              ? "group-stop"
+              : "group-resolve"
+          : mapped;
+      return { kind, scope: "group", entities: expandEntities([action.id], groupMembers), label, target, source: "user", phase };
+    }
+    case "pinned": {
+      const kind = PINNED_ACTION_KIND[action.action];
+      if (kind === null) return null;
+      return { kind, scope: "note", entities: pinnedId ? [pinnedId] : [], label, target, source: "user", phase };
+    }
     case "fold": {
       const kind: OperationKind = action.id === "not-here" ? "copy-in" : action.id === "newer" ? "bring-in-newer" : action.id === "deleted" ? "move-held-deletes" : "add-offered";
       return { kind, scope: "repo", entities: [], label, target, source: "user", phase };
@@ -335,6 +327,8 @@ export function actionToOperationSpec(
     case "rename-group":
     case "remove-reviewer":
       return null;
+    default:
+      return assertNever(action);
   }
 }
 

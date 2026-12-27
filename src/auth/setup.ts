@@ -13,7 +13,7 @@ import { obsidianTransport } from "./obsidian-transport";
 import { PasteCodeModal } from "./paste-modal";
 import { SpecgitRoomPeople } from "./room-people";
 import { SpecgitAuth, type AuthEvent } from "./session";
-import { AuthStorage, type VolatileStore } from "./storage";
+import { AuthStorage, secretId, type SecretStore, type VolatileStore } from "./storage";
 import { SpecgitTokenSource } from "./token-source";
 
 export interface AuthSetup {
@@ -43,6 +43,9 @@ export const SIGN_IN_NOT_KEPT_NOTICE =
 
 export const UNKEPT_SESSION_ENDED_KEY = "specgit-unkept-session-ended";
 
+const SECRET_STORAGE_EXPECTED_KEY = "specgit-secret-storage-expected";
+const SECRET_STORAGE_LOST_KEY = "specgit-secret-storage-lost";
+const CANARY_VALUE = "1";
 const INSTALL_ID_KEY = "specgit-install-id";
 
 export function installationId(app: Pick<App, "loadLocalStorage" | "saveLocalStorage">): string {
@@ -55,6 +58,10 @@ export function installationId(app: Pick<App, "loadLocalStorage" | "saveLocalSto
 
 const KEEP_SIGNED_IN_KEY = "specgit-keep-signed-in";
 
+function hasEncryptionCheck(secrets: unknown): boolean {
+  return typeof (secrets as { isEncryptionAvailable?: unknown } | null)?.isEncryptionAvailable === "function";
+}
+
 export function canEncryptSecrets(secrets: unknown): boolean {
   const check = (secrets as { isEncryptionAvailable?: unknown } | null)?.isEncryptionAvailable;
   if (typeof check !== "function") return true;
@@ -63,6 +70,22 @@ export function canEncryptSecrets(secrets: unknown): boolean {
   } catch {
     return true;
   }
+}
+
+function localSecretStore(app: Pick<App, "loadLocalStorage" | "saveLocalStorage">): SecretStore {
+  const keyOf = (id: string): string => `specgit-kept:${id}`;
+  return {
+    getSecret: (id) => {
+      const value: unknown = app.loadLocalStorage(keyOf(id));
+      return typeof value === "string" && value !== "" ? value : null;
+    },
+    setSecret: (id, secret) => {
+      app.saveLocalStorage(keyOf(id), secret !== "" ? secret : null);
+    },
+    deleteSecret: (id) => {
+      app.saveLocalStorage(keyOf(id), null);
+    },
+  };
 }
 
 function volatileSessionStorage(): VolatileStore | null {
@@ -112,6 +135,69 @@ export function setUpAuth(plugin: Plugin, options: AuthSetupOptions = {}): AuthS
   const markUnkeptSession = (ended: boolean): void => {
     app.saveLocalStorage(UNKEPT_SESSION_ENDED_KEY, ended ? "1" : null);
   };
+  const canaryId = secretId("canary", vaultName);
+  const refreshId = secretId("refresh", vaultName);
+  const readCanary = (): boolean => {
+    try {
+      return app.secretStorage.getSecret(canaryId) === CANARY_VALUE;
+    } catch {
+      return false;
+    }
+  };
+  const writeCanary = (): boolean => {
+    try {
+      app.secretStorage.setSecret(canaryId, CANARY_VALUE);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const clearCanary = (): void => {
+    try {
+      const value = app.secretStorage.getSecret(canaryId);
+      if (value === null || value === undefined) return;
+      const remove = (app.secretStorage as { deleteSecret?: unknown }).deleteSecret;
+      if (typeof remove === "function") {
+        (remove as (id: string) => unknown).call(app.secretStorage, canaryId);
+      } else if (value !== "") {
+        app.secretStorage.setSecret(canaryId, "");
+      }
+    } catch {
+      void 0;
+    }
+  };
+  const hasAnySecretToken = (): boolean => {
+    try {
+      return Boolean(app.secretStorage.getSecret(refreshId));
+    } catch {
+      return false;
+    }
+  };
+
+  let secretStorageLost = false;
+  let lostDetectedNow = false;
+  if (hasEncryptionCheck(app.secretStorage)) {
+    if (app.loadLocalStorage(SECRET_STORAGE_EXPECTED_KEY) !== null) app.saveLocalStorage(SECRET_STORAGE_EXPECTED_KEY, null);
+    if (app.loadLocalStorage(SECRET_STORAGE_LOST_KEY) !== null) app.saveLocalStorage(SECRET_STORAGE_LOST_KEY, null);
+    clearCanary();
+  } else {
+    const canaryPresent = readCanary();
+    const tokenPresent = hasAnySecretToken();
+    const expected = app.loadLocalStorage(SECRET_STORAGE_EXPECTED_KEY) === "1";
+    const wasLost = app.loadLocalStorage(SECRET_STORAGE_LOST_KEY) === "1";
+    if (canaryPresent || tokenPresent) {
+      secretStorageLost = false;
+      if (wasLost) app.saveLocalStorage(SECRET_STORAGE_LOST_KEY, null);
+    } else if (expected) {
+      secretStorageLost = true;
+      lostDetectedNow = true;
+      app.saveLocalStorage(SECRET_STORAGE_LOST_KEY, "1");
+      app.saveLocalStorage(SECRET_STORAGE_EXPECTED_KEY, null);
+    } else {
+      secretStorageLost = wasLost;
+    }
+  }
+
   let notifyNotKept = (): void => undefined;
 
   const auth = new SpecgitAuth({
@@ -120,7 +206,9 @@ export function setUpAuth(plugin: Plugin, options: AuthSetupOptions = {}): AuthS
     vaultName,
     installId: installationId(app),
     storage: new AuthStorage(app.secretStorage, vaultName, server, {
-      canEncrypt: () => canEncryptSecrets(app.secretStorage),
+      canEncrypt: () => (hasEncryptionCheck(app.secretStorage) ? canEncryptSecrets(app.secretStorage) : !secretStorageLost),
+      fallbackSecrets: localSecretStore(app),
+      useFallback: () => !hasEncryptionCheck(app.secretStorage) && secretStorageLost,
       session: sessionStore,
       moved: () => {
         markUnkeptSession(true);
@@ -163,6 +251,13 @@ export function setUpAuth(plugin: Plugin, options: AuthSetupOptions = {}): AuthS
       notifyUntilDismissed(SIGN_IN_NOT_KEPT_NOTICE);
     }
   };
+  if (lostDetectedNow && !auth.isSignedIn()) {
+    const keeping = auth.keeping();
+    if (keeping !== null && !keeping.kept()) {
+      markUnkeptSession(true);
+      notifyNotKept();
+    }
+  }
   const tokens = new SpecgitTokenSource({
     server,
     version: manifest.version,
@@ -216,6 +311,9 @@ export function setUpAuth(plugin: Plugin, options: AuthSetupOptions = {}): AuthS
         } else {
           markUnkeptSession(false);
         }
+        if (!hasEncryptionCheck(app.secretStorage) && !secretStorageLost && writeCanary()) {
+          app.saveLocalStorage(SECRET_STORAGE_EXPECTED_KEY, "1");
+        }
         break;
       }
       case "declined":
@@ -228,6 +326,8 @@ export function setUpAuth(plugin: Plugin, options: AuthSetupOptions = {}): AuthS
         break;
       case "signed_out":
         clearNotKeptNotified();
+        app.saveLocalStorage(SECRET_STORAGE_EXPECTED_KEY, null);
+        clearCanary();
         if (event.reason === "chosen") markUnkeptSession(false);
         notify(event.reason === "chosen" ? `Signed out of ${target}.` : SIGNED_OUT_MESSAGE);
         break;

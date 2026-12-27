@@ -1,7 +1,9 @@
 import * as Y from "yjs";
 import {
   BASE_CHART_KEYS,
+  BASE_VIEW_KEYS,
   holdChartWord,
+  isSafeKey,
   type BaseDocumentSpec,
   type BaseFilterNode,
   type BaseGroupBy,
@@ -10,6 +12,23 @@ import {
   type BaseSortRule,
   type BaseViewConfig,
 } from "./base-schema";
+import {
+  decodeNewlinePairs,
+  decodeSpanClaims,
+  encodeNewlinePairs,
+  scalarKeyHash,
+  VERBATIM_VIEW_DIRECT_KEYS,
+} from "./base-filter-align";
+import {
+  hash53,
+  parseMvEntry,
+  textChanges,
+  withinCharBound,
+  type ScalarMvEntry,
+  type SpanClaim,
+  type TextChange,
+} from "./base-seq-align";
+import { collectSpecScalars, collectViewScalars } from "./base-text-bleed";
 
 export const BASE_META = "base:meta";
 export const BASE_FORMULAS = "base:formulas";
@@ -49,59 +68,10 @@ export function shownColumns(meta: Y.Map<unknown>, view: string, order: unknown)
   return shown.length > 0 ? shown : null;
 }
 
-const BASE_ROOTS = [
-  BASE_META,
-  BASE_FORMULAS,
-  BASE_PROPERTIES,
-  BASE_SUMMARIES,
-  BASE_VIEWS,
-  BASE_VIEW_ORDER,
-] as const;
-
-const BLOCKED_KEYS = new Set([
-  "__proto__",
-  "constructor",
-  "prototype",
-  "__defineGetter__",
-  "__defineSetter__",
-  "__lookupGetter__",
-  "__lookupSetter__",
-]);
+const BASE_ROOTS = [BASE_META, BASE_FORMULAS, BASE_PROPERTIES, BASE_SUMMARIES, BASE_VIEWS, BASE_VIEW_ORDER] as const;
 
 const KNOWN_TOP_KEYS = new Set(["filters", "formulas", "properties", "summaries", "views"]);
-const KNOWN_VIEW_KEYS = new Set([
-  "type",
-  "name",
-  "filters",
-  "order",
-  "sort",
-  "groupBy",
-  "groupOrder",
-  "subGroupBy",
-  "groupLists",
-  "limit",
-  "summaries",
-  "image",
-  "imageAspectRatio",
-  "imageFit",
-  "cardSize",
-  "dateProperty",
-  "endDateProperty",
-  "milestoneProperty",
-  "defaultRange",
-  "timelineScale",
-  "chartType",
-  "chartValue",
-  "chartSummary",
-  "coordinates",
-  "markerIcon",
-  "markerColor",
-  "defaultZoom",
-]);
-
-function isSafeKey(key: string): boolean {
-  return !BLOCKED_KEYS.has(key);
-}
+const KNOWN_VIEW_KEYS = new Set<string>(BASE_VIEW_KEYS.filter((k) => k !== "columnSize" && k !== "rowHeight"));
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -248,16 +218,7 @@ function readViewMap(map: Y.Map<unknown>, index: number): BaseViewConfig {
   if (typeof limit === "number" && Number.isInteger(limit) && limit >= 0) view.limit = limit;
   const summaries = readStringRecord(getVal("summaries"));
   if (summaries) view.summaries = summaries;
-  const strFields = [
-    "image",
-    "imageFit",
-    "dateProperty",
-    "endDateProperty",
-    "milestoneProperty",
-    "coordinates",
-    "markerIcon",
-    "markerColor",
-  ] as const;
+  const strFields = ["image", "imageFit", "dateProperty", "endDateProperty", "milestoneProperty", "coordinates", "markerIcon", "markerColor"] as const;
   for (const field of strFields) {
     const val = getVal(field);
     if (typeof val === "string") view[field] = val;
@@ -358,5 +319,639 @@ export function readBaseEntries(doc: Y.Doc): BaseDocumentSpec {
     summaries,
     views,
     ...(extra !== undefined ? { extra } : {}),
+  };
+}
+
+export const BASE_FILL_FLOOR = 2 ** 32;
+
+export function textSeedBounds(doc: Y.Doc, ytext: Y.Text): { seedClient: number; seedStart: number; seedEnd: number } {
+  const holder = ytext._item;
+  if (!holder) return { seedClient: -1, seedStart: -1, seedEnd: 0 };
+  const seedClient = holder.id.client;
+  const seedStart = holder.id.clock + holder.length;
+  let seedEnd = seedStart;
+  const structs = doc.store.clients.get(seedClient);
+  if (!structs) return { seedClient, seedStart, seedEnd };
+  for (const struct of structs) {
+    if (struct.id.clock + struct.length <= seedEnd) continue;
+    if (struct.id.clock > seedEnd) break;
+    if (struct instanceof Y.Item && struct.parent !== ytext) break;
+    seedEnd = struct.id.clock + struct.length;
+  }
+  return { seedClient, seedStart, seedEnd };
+}
+
+function fillBytes(author: number, write: (doc: Y.Doc) => void): Uint8Array {
+  const doc = new Y.Doc();
+  doc.clientID = author;
+  write(doc);
+  const bytes = Y.encodeStateAsUpdate(doc);
+  doc.destroy();
+  return bytes;
+}
+
+export function fixedFill(write: (doc: Y.Doc) => void): { author: number; update: Uint8Array } {
+  const author = BASE_FILL_FLOOR + (hash53(fillBytes(BASE_FILL_FLOOR, write)) % 2 ** 50);
+  return { author, update: fillBytes(author, write) };
+}
+
+export function startShared(meta: Y.Map<unknown>, key: string, make: () => Y.Text | Y.Array<string>): void {
+  const { update } = fixedFill((into) => void into.getMap(BASE_META).set(key, make()));
+  const transaction = meta.doc!._transaction;
+  const local = transaction?.local;
+  Y.applyUpdate(meta.doc!, update);
+  if (transaction && local !== undefined) transaction.local = local;
+}
+
+export function writeText(text: Y.Text, next: string, change?: TextChange): boolean {
+  return writeTextDetailed(text, next, change).mutated;
+}
+
+export function writeTextDetailed(text: Y.Text, next: string, change?: TextChange): { mutated: boolean; newlineTouched: boolean } {
+  const cur = text.toJSON();
+  if (cur === next) return { mutated: false, newlineTouched: false };
+  const changes =
+    change && cur.slice(0, change.from) + change.insert + cur.slice(change.to) === next ? [change] : textChanges(cur, next);
+  let newlineTouched = false;
+  for (let i = changes.length - 1; i >= 0; i--) {
+    const { from, to, insert } = changes[i]!;
+    if (!newlineTouched && (insert.includes("\n") || insert.includes("\r"))) newlineTouched = true;
+    if (to > from) {
+      if (!newlineTouched) {
+        const gone = cur.slice(from, to);
+        if (gone.includes("\n") || gone.includes("\r")) newlineTouched = true;
+      }
+      text.delete(from, to - from);
+    }
+    if (insert !== "") text.insert(from, insert);
+  }
+  return { mutated: true, newlineTouched };
+}
+
+export function collectNonSeedNewlines(
+  doc: Y.Doc,
+  ytext: Y.Text,
+  excludeClients?: ReadonlySet<number>,
+): Array<{ owner: number; clock: number }> {
+  const { seedClient, seedStart, seedEnd } = textSeedBounds(doc, ytext);
+  const out: Array<{ owner: number; clock: number }> = [];
+  for (let item = ytext._start; item !== null; item = item.right) {
+    if (item.deleted || !(item.content instanceof Y.ContentString)) continue;
+    const isSeed = item.id.client === seedClient && item.id.clock >= seedStart && item.id.clock < seedEnd;
+    if (isSeed || item.id.client >= BASE_FILL_FLOOR) continue;
+    if (excludeClients !== undefined && excludeClients.has(item.id.client)) continue;
+    const str = item.content.str;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str.charCodeAt(i);
+      if (ch === 10 || ch === 13) out.push({ owner: item.id.client, clock: item.id.clock + i });
+    }
+  }
+  return out;
+}
+
+function recordScalarMvPath(
+  meta: Y.Map<unknown>,
+  mvPrefix: string,
+  clientID: number,
+  path: string,
+  prevVal: string | undefined,
+  nextVal: string | undefined,
+): void {
+  const prefix = `${mvPrefix}${path}\u0001`;
+  const ownKey = `${prefix}${clientID}`;
+  let sawOther = false;
+  let ownEntry: ScalarMvEntry | null = null;
+  for (const key of [...meta.keys()]) {
+    if (!key.startsWith(prefix)) continue;
+    if (key === ownKey) {
+      if (nextVal === undefined) meta.delete(key);
+      else ownEntry = parseMvEntry(meta.get(key));
+    } else {
+      sawOther = true;
+      meta.delete(key);
+    }
+  }
+  if (nextVal === undefined) return;
+  const recordedPrev =
+    !sawOther &&
+    ownEntry !== null &&
+    prevVal !== undefined &&
+    ownEntry.next === prevVal &&
+    withinCharBound(ownEntry.prev, [{ next: prevVal, prev: prevVal }])
+      ? ownEntry.prev
+      : (prevVal ?? "");
+  const encoded = JSON.stringify([nextVal, recordedPrev]);
+  if (meta.get(ownKey) !== encoded) meta.set(ownKey, encoded);
+}
+
+export function recordScalarMvDiff(
+  doc: Y.Doc,
+  prev: BaseDocumentSpec,
+  next: BaseDocumentSpec,
+  viewItems: ReadonlyArray<{ key: string; prevView: BaseViewConfig | null; view: BaseViewConfig }>,
+  changedWriters?: Map<string, boolean>,
+): void {
+  const meta = doc.getMap<unknown>(BASE_META);
+  const prevS = collectSpecScalars(prev, []);
+  const nextS = collectSpecScalars(next, []);
+  for (const item of viewItems) {
+    const keyHash = digest(item.key);
+    if (item.prevView) collectViewScalars(item.prevView, keyHash, prevS);
+    collectViewScalars(item.view, keyHash, nextS);
+  }
+  for (const path of new Set<string>([...prevS.keys(), ...nextS.keys()])) {
+    if (path.endsWith("#len") || path.endsWith("#kind")) continue;
+    const prevVal = prevS.get(path);
+    const nextVal = nextS.get(path);
+    if (prevVal === nextVal) continue;
+    recordScalarMvPath(meta, "mv:", doc.clientID, path, prevVal, nextVal);
+    changedWriters?.set(path, nextVal !== undefined);
+  }
+}
+
+export const MV_PREFIX = "mv:";
+export const MV_GEN_PREFIX = "mv:g\u0001";
+export const MV_WRITER_PREFIX = "mv:w\u0001";
+export const MV_SEED_BLOCKS_PREFIX = "mv:b\u0001";
+export const MV_NEWLINES_PREFIX = "mv:n\u0001";
+
+export function activeMvGenClients(meta: Y.Map<unknown>, gen: string, selfClient: number): Set<number> {
+  const genPrefix = `${MV_GEN_PREFIX}${gen}\u0001`;
+  const out = new Set<number>([selfClient]);
+  meta.forEach((_raw, key) => {
+    if (!key.startsWith(genPrefix)) return;
+    const id = Number(key.slice(genPrefix.length));
+    if (Number.isFinite(id)) out.add(id);
+  });
+  return out;
+}
+
+export function pushList<K, V>(map: Map<K, V[]>, key: K, value: V): void {
+  const list = map.get(key);
+  if (list) list.push(value);
+  else map.set(key, [value]);
+}
+
+export function readSpanLogs(
+  meta: Y.Map<unknown>,
+  activeGen: string,
+): { writerLogs: Array<{ writer: number; claims: SpanClaim[] }>; maxRev: number } {
+  const prefix = `${MV_SEED_BLOCKS_PREFIX}${activeGen}\u0001`;
+  const writerLogs: Array<{ writer: number; claims: SpanClaim[] }> = [];
+  let maxRev = 0;
+  meta.forEach((raw, key) => {
+    if (!key.startsWith(prefix)) return;
+    const writer = Number(key.slice(prefix.length));
+    if (!Number.isFinite(writer)) return;
+    const claims = decodeSpanClaims(raw);
+    if (!claims || claims.length === 0) return;
+    writerLogs.push({ writer, claims });
+    for (const c of claims) if (c.rev > maxRev) maxRev = c.rev;
+  });
+  return { writerLogs, maxRev };
+}
+
+export function readNonSeedNewlines(meta: Y.Map<unknown>, activeGen: string): Map<number, number[]> {
+  const prefix = `${MV_NEWLINES_PREFIX}${activeGen}\u0001`;
+  const byOwner = new Map<number, number[]>();
+  meta.forEach((raw, key) => {
+    if (!key.startsWith(prefix)) return;
+    const pairs = decodeNewlinePairs(raw);
+    if (!pairs) return;
+    for (const { owner, clock } of pairs) pushList(byOwner, owner, clock);
+  });
+  for (const list of byOwner.values()) list.sort((a, b) => a - b);
+  return byOwner;
+}
+
+export function recordNonSeedNewlines(
+  meta: Y.Map<unknown>,
+  activeGen: string,
+  clientID: number,
+  candidates: ReadonlyArray<{ owner: number; clock: number }>,
+): void {
+  if (candidates.length === 0) return;
+  const prefix = `${MV_NEWLINES_PREFIX}${activeGen}\u0001`;
+  const known = new Set<string>();
+  meta.forEach((raw, key) => {
+    if (!key.startsWith(prefix)) return;
+    const pairs = decodeNewlinePairs(raw);
+    if (!pairs) return;
+    for (const p of pairs) known.add(`${p.owner}:${p.clock}`);
+  });
+  const added: Array<{ owner: number; clock: number }> = [];
+  for (const c of candidates) {
+    const k = `${c.owner}:${c.clock}`;
+    if (!known.has(k)) {
+      known.add(k);
+      added.push(c);
+    }
+  }
+  if (added.length === 0) return;
+  const ownKey = `${prefix}${clientID}`;
+  const existing = decodeNewlinePairs(meta.get(ownKey)) ?? [];
+  const encoded = encodeNewlinePairs([...existing, ...added]);
+  if (meta.get(ownKey) !== encoded) meta.set(ownKey, encoded);
+}
+
+export function readMvMeta(
+  doc: Y.Doc,
+  meta: Y.Map<unknown>,
+  activeGen: string | null,
+  spec?: BaseDocumentSpec,
+): {
+  concurrent: Map<string, readonly ScalarMvEntry[]>;
+  allMv: Map<string, readonly ScalarMvEntry[]>;
+  mvGenClients: Set<number>;
+  mvClientsByPath: Map<string, Set<number>>;
+  singleMvByPath: Map<string, ScalarMvEntry>;
+} {
+  const concurrent = new Map<string, readonly ScalarMvEntry[]>();
+  const allMv = new Map<string, readonly ScalarMvEntry[]>();
+  const activeGenPrefix = activeGen !== null ? `${MV_GEN_PREFIX}${activeGen}\u0001` : null;
+  const activeWriterPrefix = activeGen !== null ? `${MV_WRITER_PREFIX}${activeGen}\u0001` : null;
+  const grouped = new Map<string, Array<{ client: number; entry: ScalarMvEntry }>>();
+  const historyWriters = new Map<string, Set<number>>();
+  const mvGenClients = new Set<number>();
+  meta.forEach((raw, key) => {
+    if (!key.startsWith(MV_PREFIX)) return;
+    if (key.startsWith(MV_SEED_BLOCKS_PREFIX) || key.startsWith(MV_NEWLINES_PREFIX)) return;
+    if (key.startsWith(MV_GEN_PREFIX)) {
+      if (activeGenPrefix !== null && key.startsWith(activeGenPrefix)) {
+        const id = Number(key.slice(activeGenPrefix.length));
+        if (Number.isFinite(id)) mvGenClients.add(id);
+      }
+      return;
+    }
+    if (key.startsWith(MV_WRITER_PREFIX)) {
+      if (activeWriterPrefix !== null && key.startsWith(activeWriterPrefix)) {
+        const rest = key.slice(activeWriterPrefix.length);
+        const sep = rest.lastIndexOf("\u0001");
+        if (sep > 0) {
+          const client = Number(rest.slice(sep + 1));
+          if (Number.isFinite(client)) {
+            const path = rest.slice(0, sep);
+            let set = historyWriters.get(path);
+            if (!set) {
+              set = new Set();
+              historyWriters.set(path, set);
+            }
+            set.add(client);
+          }
+        }
+      }
+      return;
+    }
+    const sep = key.lastIndexOf("\u0001");
+    if (sep <= MV_PREFIX.length) return;
+    const client = Number(key.slice(sep + 1));
+    if (!Number.isFinite(client)) return;
+    const entry = parseMvEntry(raw);
+    if (!entry) return;
+    const path = key.slice(MV_PREFIX.length, sep);
+    pushList(grouped, path, { client, entry });
+  });
+  let orderedViewKeys: string[] | null = null;
+  let keyHashToIndex: Map<string, number> | null = null;
+  const getOrderedViewKeys = (): string[] => {
+    if (orderedViewKeys === null) {
+      if (doc.share.has(BASE_VIEWS)) {
+        const viewsMap = doc.getMap<unknown>(BASE_VIEWS);
+        const present = new Set<string>();
+        viewsMap.forEach((val, k) => {
+          if (val instanceof Y.Map) present.add(k);
+        });
+        const orderRaw = doc.share.has(BASE_VIEW_ORDER) ? doc.getArray<string>(BASE_VIEW_ORDER).toArray() : [];
+        orderedViewKeys = resolvedBaseOrder(orderRaw, present);
+      } else {
+        orderedViewKeys = [];
+      }
+    }
+    return orderedViewKeys;
+  };
+  const resolvePath = (path: string): string | null => {
+    if (!path.startsWith("views\0")) return path;
+    const restAt = path.indexOf("\0", 6);
+    if (restAt <= 6) return null;
+    if (keyHashToIndex === null) {
+      keyHashToIndex = new Map();
+      getOrderedViewKeys().forEach((k, idx) => keyHashToIndex!.set(digest(k), idx));
+    }
+    const idx = keyHashToIndex.get(path.slice(6, restAt));
+    return idx !== undefined ? `views\0${idx}${path.slice(restAt)}` : null;
+  };
+  const singleMvByPath = new Map<string, ScalarMvEntry>();
+  const mvClientsByPath = new Map<string, Set<number>>();
+  const addMvClient = (resolved: string, client: number) => {
+    let set = mvClientsByPath.get(resolved);
+    if (!set) {
+      set = new Set();
+      mvClientsByPath.set(resolved, set);
+    }
+    set.add(client);
+  };
+  for (const [path, writers] of historyWriters) {
+    const resolved = resolvePath(path);
+    if (resolved === null) continue;
+    for (const client of writers) addMvClient(resolved, client);
+  }
+  for (const [path, items] of grouped) {
+    const resolved = resolvePath(path);
+    if (resolved === null) continue;
+    for (const item of items) addMvClient(resolved, item.client);
+    const entries = items.map((item) => item.entry);
+    if (entries.length >= 1) allMv.set(resolved, entries);
+    if (entries.length >= 2 && new Set(entries.map((e) => e.next)).size >= 2) {
+      concurrent.set(resolved, entries);
+    } else if (entries.length === 1) {
+      singleMvByPath.set(resolved, entries[0]!);
+    }
+  }
+  if (spec && singleMvByPath.size > 0) {
+    const specScalars = collectSpecScalars(spec);
+    for (const [resolved, only] of singleMvByPath) {
+      const specVal = specScalars.get(resolved);
+      if (specVal !== undefined && specVal !== only.next) {
+        const pair = [only, { next: specVal, prev: only.prev }];
+        concurrent.set(resolved, pair);
+        allMv.set(resolved, pair);
+      }
+    }
+  }
+  return { concurrent, allMv, mvGenClients, mvClientsByPath, singleMvByPath };
+}
+
+export interface CausalOracle {
+  txEndOf(client: number, clock: number): number;
+  causallyObserved(obsClient: number, obsClock: number, targetClient: number, targetClock: number): boolean;
+  txEntriesLiveAndClean(obsClient: number, obsClock: number, needle: string, targetKeyHashes: readonly number[]): boolean;
+}
+
+function valueContains(val: unknown, target: string, depth = 0): boolean {
+  if (depth > 32) return true;
+  if (typeof val === "string") return val.includes(target);
+  if (Array.isArray(val)) return val.some((item) => valueContains(item, target, depth + 1));
+  if (typeof val === "object" && val !== null) {
+    for (const v of Object.values(val as Record<string, unknown>)) {
+      if (valueContains(v, target, depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
+function itemContentContains(item: Y.Item, target: string, depth = 0): boolean {
+  if (depth > 16) return true;
+  if (item.content instanceof Y.ContentAny) return item.content.arr.some((v) => valueContains(v, target, depth));
+  if (item.content instanceof Y.ContentString) return item.content.str.includes(target);
+  if (item.content instanceof Y.ContentType) {
+    const t = item.content.type;
+    if (t instanceof Y.Map) {
+      for (const head of t._map.values()) {
+        for (let cur: Y.Item | null = head; cur !== null; cur = cur.left) {
+          if (cur.deleted || itemContentContains(cur, target, depth + 1)) return true;
+        }
+      }
+      return false;
+    }
+    if (t instanceof Y.Array || t instanceof Y.Text) {
+      for (let cur = t._start; cur !== null; cur = cur.right) {
+        if (cur.deleted || itemContentContains(cur, target, depth + 1)) return true;
+      }
+      return false;
+    }
+    return true;
+  }
+  return true;
+}
+
+export function createCausalOracle(doc: Y.Doc, meta: Y.Map<unknown>, textOfKey: string): CausalOracle {
+  const textOfByClient = new Map<number, number[]>();
+  for (let cur = meta._map.get(textOfKey) ?? null; cur !== null; cur = cur.left) {
+    let list = textOfByClient.get(cur.id.client);
+    if (!list) {
+      list = [];
+      textOfByClient.set(cur.id.client, list);
+    }
+    for (let k = 0; k < cur.length; k++) list.push(cur.id.clock + k);
+  }
+  for (const list of textOfByClient.values()) list.sort((a, b) => a - b);
+  const baseRootNames = new Map<unknown, string>();
+  for (const name of BASE_ROOTS) {
+    const shared = doc.share.get(name);
+    if (shared) baseRootNames.set(shared, name);
+  }
+  const viewsMap = doc.share.get(BASE_VIEWS);
+  const rootNameOf = (item: Y.Item): string | null => {
+    let p: unknown = item.parent;
+    while (p instanceof Y.AbstractType && p._item) p = p._item.parent;
+    return baseRootNames.get(p) ?? null;
+  };
+  const isEditStartItem = (item: Y.Item): boolean => {
+    const rn = rootNameOf(item);
+    if (rn === null) return false;
+    if (rn !== BASE_META) return true;
+    if (item.parent !== meta) return true;
+    const sub = item.parentSub;
+    if (sub === null || sub === "baseline") return false;
+    return !(
+      sub.startsWith(MV_GEN_PREFIX) ||
+      sub.startsWith(MV_WRITER_PREFIX) ||
+      sub.startsWith(MV_SEED_BLOCKS_PREFIX) ||
+      sub.startsWith(MV_NEWLINES_PREFIX)
+    );
+  };
+  const txEndOf = (client: number, clock: number): number => {
+    const list = textOfByClient.get(client);
+    if (!list) return clock;
+    let lo = 0;
+    let hi = list.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (list[mid]! < clock) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo < list.length ? list[lo]! : clock;
+  };
+  const txStartOf = (client: number, clock: number): number => {
+    const list = textOfByClient.get(client);
+    let prev = -1;
+    if (list) {
+      for (const t of list) {
+        if (t < clock) prev = t;
+        else break;
+      }
+    }
+    const structs = doc.store.clients.get(client);
+    if (structs) {
+      for (const s of structs) {
+        if (s.id.clock > clock) break;
+        if (s.id.clock + s.length <= prev + 1) continue;
+        if (s instanceof Y.Item && isEditStartItem(s)) return Math.max(s.id.clock, prev + 1);
+      }
+    }
+    return clock;
+  };
+  const obsCache = new Map<string, Map<number, number>>();
+  const observedAt = (obsClient: number, obsClock: number): Map<number, number> => {
+    const key = `${obsClient}:${obsClock}`;
+    const hit = obsCache.get(key);
+    if (hit) return hit;
+    const maxSeen = new Map<number, number>([[obsClient, obsClock]]);
+    const scannedIdx = new Map<number, number>();
+    const queue: number[] = [obsClient];
+    const inQueue = new Set<number>([obsClient]);
+    const mark = (client: number, clock: number) => {
+      if ((maxSeen.get(client) ?? -1) < clock) {
+        maxSeen.set(client, clock);
+        if (!inQueue.has(client)) {
+          inQueue.add(client);
+          queue.push(client);
+        }
+      }
+    };
+    while (queue.length > 0) {
+      const c = queue.pop()!;
+      inQueue.delete(c);
+      const limit = maxSeen.get(c)!;
+      const structs = doc.store.clients.get(c);
+      if (!structs) continue;
+      let idx = scannedIdx.get(c) ?? 0;
+      for (; idx < structs.length; idx++) {
+        const s = structs[idx]!;
+        if (s.id.clock > limit) break;
+        if (!(s instanceof Y.Item) || rootNameOf(s) === null) continue;
+        if (s.origin !== null) mark(s.origin.client, s.origin.clock);
+        if (s.rightOrigin !== null) mark(s.rightOrigin.client, s.rightOrigin.clock);
+      }
+      scannedIdx.set(c, idx);
+    }
+    obsCache.set(key, maxSeen);
+    return maxSeen;
+  };
+  let liveViewOrderSet: Set<string> | null = null;
+  const getLiveViewOrderSet = (): Set<string> => {
+    if (liveViewOrderSet === null) {
+      liveViewOrderSet = new Set(doc.share.has(BASE_VIEW_ORDER) ? doc.getArray<string>(BASE_VIEW_ORDER).toArray() : []);
+    }
+    return liveViewOrderSet;
+  };
+  const txWindowStart = (client: number, obsEnd: number): number => {
+    const list = textOfByClient.get(client);
+    let prev = -1;
+    if (list) {
+      for (const t of list) {
+        if (t < obsEnd) prev = t;
+        else break;
+      }
+    }
+    return prev + 1;
+  };
+  const causallyObserved = (obsClient: number, obsClock: number, targetClient: number, targetClock: number): boolean => {
+    const obsEnd = txEndOf(obsClient, obsClock);
+    if (obsClient === targetClient) return obsEnd >= targetClock;
+    const maxObs = observedAt(obsClient, obsEnd).get(targetClient);
+    return maxObs !== undefined && maxObs >= txStartOf(targetClient, targetClock);
+  };
+  return {
+    txEndOf,
+    causallyObserved,
+    txEntriesLiveAndClean(obsClient, obsClock, needle, targetKeyHashes) {
+      if (needle === "" || targetKeyHashes.length === 0) return false;
+      const targetSet = new Set<number>();
+      const targetBuckets = new Set<number>();
+      for (const kh of targetKeyHashes) {
+        const bucket = kh & 7;
+        if (kh === 0 || bucket === 0) return false;
+        targetSet.add(kh);
+        targetBuckets.add(bucket);
+      }
+      const hasViewBucket = targetBuckets.has(4) || targetBuckets.has(6) || targetBuckets.has(7);
+      const obsEnd = txEndOf(obsClient, obsClock);
+      const start = txWindowStart(obsClient, obsEnd);
+      const structs = doc.store.clients.get(obsClient);
+      if (!structs) return true;
+      const formulasMap = doc.share.get(BASE_FORMULAS);
+      const summariesMap = doc.share.get(BASE_SUMMARIES);
+      const propertiesMap = doc.share.get(BASE_PROPERTIES);
+      const liveHeadOfSameClient = (s: Y.Item): Y.Item | null => {
+        if (!s.deleted) return s;
+        if (!(s.parent instanceof Y.Map) || s.parentSub === null) return null;
+        const head = s.parent._map.get(s.parentSub) ?? null;
+        if (head === null || head.deleted) return null;
+        for (let cur = s.right; cur !== null; cur = cur.right) {
+          if (cur.id.client !== obsClient) return null;
+          if (cur === head) return head;
+        }
+        return null;
+      };
+      const checkViewAlive = (vm: Y.Map<unknown>): boolean => {
+        const holder = vm._item;
+        if (!holder || holder.deleted || holder.parent !== viewsMap || holder.parentSub === null) return false;
+        return !doc.share.has(BASE_VIEW_ORDER) || getLiveViewOrderSet().has(holder.parentSub);
+      };
+      const checkRecordMatches = (s: Y.Item, head: Y.Item, hashForKey: (k: string) => number | null): boolean => {
+        if (!(head.content instanceof Y.ContentAny) || head.content.arr.length !== 1) return false;
+        const rec = (head.content.arr as readonly unknown[])[0];
+        if (!isPlainRecord(rec)) return false;
+        let matchedAny = false;
+        for (const [k, v] of Object.entries(rec)) {
+          const kh = hashForKey(k);
+          if (kh !== null && targetSet.has(kh)) {
+            matchedAny = true;
+            if (valueContains(v, needle)) return false;
+          }
+        }
+        return head === s || matchedAny;
+      };
+      for (const s of structs) {
+        if (s.id.clock > obsEnd) break;
+        if (s.id.clock + s.length <= start) continue;
+        if (!(s instanceof Y.Item)) {
+          if (hasViewBucket) return false;
+          continue;
+        }
+        const parent = s.parent;
+        const sub = s.parentSub;
+        if (sub === null) continue;
+        if (parent === formulasMap) {
+          if (!targetSet.has(scalarKeyHash(`formulas\0${sub}`, 1))) continue;
+          const head = liveHeadOfSameClient(s);
+          if (!head || itemContentContains(head, needle)) return false;
+        } else if (parent === summariesMap) {
+          if (!targetSet.has(scalarKeyHash(`summaries\0${sub}`, 2))) continue;
+          const head = liveHeadOfSameClient(s);
+          if (!head || itemContentContains(head, needle)) return false;
+        } else if (parent === propertiesMap) {
+          const dHit = targetSet.has(scalarKeyHash(`properties\0${sub}\0displayName`, 3));
+          const fHit = targetSet.has(scalarKeyHash(`properties\0${sub}\0format`, 3));
+          if (!dHit && !fHit) continue;
+          const head = liveHeadOfSameClient(s);
+          if (!head || !checkRecordMatches(s, head, (k) => (k === "displayName" || k === "format" ? scalarKeyHash(`properties\0${sub}\0${k}`, 3) : null))) return false;
+        } else if (parent === meta && sub === "extra") {
+          if (!targetBuckets.has(5)) continue;
+          const head = liveHeadOfSameClient(s);
+          if (!head || !checkRecordMatches(s, head, (k) => (isSafeKey(k) && !KNOWN_TOP_KEYS.has(k) && k !== "extra" ? scalarKeyHash(k, 5) : null))) return false;
+        } else if (hasViewBucket && parent instanceof Y.Map && parent._item?.parent === viewsMap) {
+          if (VERBATIM_VIEW_DIRECT_KEYS.has(sub)) {
+            if (!targetSet.has(scalarKeyHash(`views\0*\0${sub}`, 4))) continue;
+            const head = liveHeadOfSameClient(s);
+            if (!head || !checkViewAlive(parent) || itemContentContains(head, needle)) return false;
+          } else if (sub === "extra") {
+            if (!targetBuckets.has(6)) continue;
+            const head = liveHeadOfSameClient(s);
+            if (!head || !checkViewAlive(parent) || !checkRecordMatches(s, head, (k) => (isSafeKey(k) && k !== "extra" && k !== "columnSize" && (!KNOWN_VIEW_KEYS.has(k) || k === "rowHeight") ? scalarKeyHash(`views\0*\0${k}`, 6) : null))) return false;
+          } else if (sub === "summaries") {
+            if (!targetBuckets.has(7)) continue;
+            const head = liveHeadOfSameClient(s);
+            if (!head || !checkViewAlive(parent) || !checkRecordMatches(s, head, (k) => (isSafeKey(k) ? scalarKeyHash(`views\0*\0summaries\0${k}`, 7) : null))) return false;
+          } else if (sub !== "columnSize" && (!KNOWN_VIEW_KEYS.has(sub) || sub === "rowHeight")) {
+            if (!targetSet.has(scalarKeyHash(`views\0*\0${sub}`, 6))) continue;
+            const head = liveHeadOfSameClient(s);
+            if (!head || !checkViewAlive(parent) || itemContentContains(head, needle)) return false;
+          }
+        }
+      }
+      return true;
+    },
   };
 }

@@ -1,8 +1,11 @@
+import { agreedOf } from "../changes/cache";
 import type { Looked } from "../changes/model";
+import { unchangedHere } from "../changes/unchanged-here";
 import type { Activity } from "./activity";
 import type { DraftInbound } from "./draft-inbound";
 import type { Draft, StayDrafts } from "./draft-state";
 import { allowsOutbound } from "./draft-batch";
+import { boundChange } from "./live-gate";
 import { type BlockedNew, changeKey, type OutboundInput, type OutboundPlan } from "./outbound";
 import { buildSynthesizedUndoRows } from "./outbound-helpers";
 import { filterRowsForPartial, isBlankLocalNew, isFreshLocalUntitled } from "./outbound-pass";
@@ -34,6 +37,7 @@ export interface PlanEnv {
   released: ReadonlySet<string>;
   policyFor: (path: string, draft: Pick<Draft, "blob">) => StayDrafts;
   isLiveDeleted: (path: string) => boolean;
+  waitsToGoBack: (path: string) => boolean;
   followed: (row: Row, committed: ReadonlySet<string>, blockedNew: BlockedNew) => boolean;
 }
 
@@ -71,11 +75,16 @@ export function buildPlanInput(env: PlanEnv, looked: Looked, use: PlanUse): Outb
       const entry = looked.files.get(row.change.path);
       return (
         allowsOutbound(ports, row.change.path) &&
+        !boundChange(ports.bound, row.change) &&
+        !env.waitsToGoBack(row.change.path) &&
+        !(row.change.kind === "renamed" && ports.followedFrom?.(row.change.path) === row.change.from && (entry === undefined || agreedOf(entry) === entry.sha || unchangedHere(entry))) &&
         !env.isLiveDeleted(row.change.path) &&
         !ports.disconnected(row.doc) &&
         ports.nameHeld?.(row.change.path) !== true &&
         ports.isMoving?.(row.change.path) !== true &&
         (row.change.from === undefined || ports.isMoving?.(row.change.from) !== true) &&
+        ports.isRenameCollided?.(row.change.path) !== true &&
+        (row.change.from === undefined || ports.isRenameCollided?.(row.change.from) !== true) &&
         !isBlankLocalNew(row.change.path, entry) &&
         !(isFreshLocalUntitled(row.change.path, entry) && entry !== undefined && ports.isBoilerplateBlob?.(entry.sha) === true) &&
         !(isFreshLocalUntitled(row.change.path, entry) && looked.drafts?.byPath.has(row.change.path) === true) &&
@@ -83,6 +92,8 @@ export function buildPlanInput(env: PlanEnv, looked: Looked, use: PlanUse): Outb
         !env.roomWrites.matches(row.change.path, entry?.sha) &&
         !env.draftIn?.holdingRenameSource(row.change.path) &&
         (row.change.from === undefined || !env.draftIn?.holdingRenameSource(row.change.from)) &&
+        !env.draftIn?.isPendingTrash(row.change.path) &&
+        (row.change.from === undefined || !env.draftIn?.isPendingTrash(row.change.from)) &&
         (env.retryAt.get(changeKey(row.change)) ?? 0) <= ports.now() &&
         env.followed(row, committed, blockedNew)
       );

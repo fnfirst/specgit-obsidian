@@ -38,6 +38,10 @@ interface Cut {
   clock: number;
   words: string;
 }
+interface RemoteCut extends Cut {
+  by: number | null;
+  presentAtCut: ReadonlySet<number>;
+}
 interface Waiting {
   range: RefusalRange | null;
   landed: Landed | null;
@@ -46,9 +50,75 @@ interface Waiting {
   timer: number | null;
 }
 
+const EMPTY_PEERS: ReadonlySet<number> = new Set();
+
+function pushCut(target: Cut[], cut: Cut): void {
+  if (target.some((one) => one.client === cut.client && one.clock === cut.clock && one.words.length === cut.words.length)) return;
+  target.push(cut);
+}
+
+function pushRemoteCut(target: RemoteCut[], cut: RemoteCut): void {
+  if (target.some((one) => one.client === cut.client && one.clock === cut.clock && one.words.length === cut.words.length && one.by === cut.by)) return;
+  target.push(cut);
+}
+
+interface TaggedCut extends Cut {
+  readonly kind?: "local" | "absent" | "present";
+}
+
+function scanCuts(
+  cuts: readonly TaggedCut[],
+  client: number,
+  clock: number,
+  length: number,
+): { words: string; local: boolean; absent: boolean } {
+  let words = "";
+  let local = false;
+  let absent = false;
+  let pos = clock;
+  const end = clock + length;
+  for (const cut of cuts) {
+    if (cut.client !== client) continue;
+    const cutEnd = cut.clock + cut.words.length;
+    if (cutEnd <= clock) continue;
+    if (cut.clock >= end) break;
+    if (cut.kind === "local") local = true;
+    else if (cut.kind === "absent") absent = true;
+    if (cutEnd > pos) {
+      const from = Math.max(pos, cut.clock);
+      const to = Math.min(end, cutEnd);
+      words += cut.words.slice(from - cut.clock, to - cut.clock);
+      pos = to;
+    }
+  }
+  return { words, local, absent };
+}
+
+interface CarrySegment {
+  vouched: string;
+  current: string;
+  liveInserters: Set<number>;
+  hasLocalVouchedDelete: boolean;
+  hasAbsentRemoteVouchedDelete: boolean;
+}
+
+function emptySegment(): CarrySegment {
+  return { vouched: "", current: "", liveInserters: new Set(), hasLocalVouchedDelete: false, hasAbsentRemoteVouchedDelete: false };
+}
+
+function segmentOwner(liveInserters: ReadonlySet<number>, own: number, presentPeers: ReadonlySet<number>): number | null {
+  let owner: number | null = null;
+  for (const client of liveInserters) {
+    if (client !== own && !presentPeers.has(client)) continue;
+    if (owner === null || client < owner) owner = client;
+  }
+  return owner;
+}
+
 export interface OwnChangesOptions {
   now?: () => number;
   acknowledged?: () => boolean;
+  presentPeers?: () => ReadonlySet<number>;
 }
 
 export class OwnChanges {
@@ -59,8 +129,12 @@ export class OwnChanges {
   private shadow: string;
   private unconfirmedFrom: number | null = null;
   private readonly unconfirmedCuts: Cut[] = [];
+  private vouched: Map<number, number> | null = null;
+  private readonly unvouchedLocalCuts: Cut[] = [];
+  private readonly unvouchedRemoteCuts: RemoteCut[] = [];
   private readonly now: () => number;
   private readonly acknowledged: () => boolean;
+  private readonly presentPeers: () => ReadonlySet<number>;
 
   constructor(
     private readonly text: Y.Text,
@@ -68,6 +142,7 @@ export class OwnChanges {
   ) {
     this.now = options.now ?? Date.now;
     this.acknowledged = options.acknowledged ?? (() => false);
+    this.presentPeers = options.presentPeers ?? (() => EMPTY_PEERS);
     this.shadow = text.toJSON();
     text.observe(this.onChange);
     text.doc?.on("afterTransaction", this.onTransaction);
@@ -82,19 +157,139 @@ export class OwnChanges {
     for (let item = this.text._start; item !== null; item = item.right) {
       const { client, clock } = item.id;
       const confirmed = client === own ? Math.max(0, Math.min(item.length, from - clock)) : item.length;
+      if (confirmed === 0) continue;
       if (!item.deleted) text += item.content instanceof Y.ContentString ? item.content.str.slice(0, confirmed) : "";
-      else for (const cut of cuts) if (cut.client === client) text += cut.words.slice(Math.max(0, clock - cut.clock), Math.max(0, clock + confirmed - cut.clock));
+      else text += scanCuts(cuts, client, clock, confirmed).words;
     }
     return text;
   }
 
-  private noteCuts(transaction: Y.Transaction, doc: Y.Doc): void {
+  vouch(): void {
+    const doc = this.doc;
+    if (!doc) return;
+    this.vouched = Y.decodeStateVector(Y.encodeStateVector(doc));
+    this.unvouchedLocalCuts.length = 0;
+    this.unvouchedRemoteCuts.length = 0;
+  }
+
+  carryBase(presentPeers: ReadonlySet<number>): string | null {
+    const vouched = this.vouched;
+    const doc = this.doc;
+    if (vouched === null || !doc) return null;
+    const own = doc.clientID;
+    const restoreRemote = (cut: RemoteCut): boolean => {
+      if (cut.by !== null) return !presentPeers.has(cut.by);
+      if (cut.presentAtCut.size === 0) return true;
+      for (const peer of cut.presentAtCut) if (!presentPeers.has(peer)) return true;
+      return false;
+    };
+    const allCuts: TaggedCut[] = [
+      ...this.unvouchedLocalCuts.map((cut): TaggedCut => ({ ...cut, kind: "local" })),
+      ...this.unvouchedRemoteCuts.map((cut): TaggedCut => ({ ...cut, kind: restoreRemote(cut) ? "absent" : "present" })),
+    ].sort((a, b) => a.clock - b.clock);
+    const segments: CarrySegment[] = [emptySegment()];
+    let seg = segments[0]!;
+    for (let item = this.text._start; item !== null; item = item.right) {
+      const { client, clock } = item.id;
+      const vouchedEnd = Math.max(0, Math.min(item.length, (vouched.get(client) ?? 0) - clock));
+      if (!item.deleted) {
+        const raw = item.content instanceof Y.ContentString ? item.content.str : "";
+        if (vouchedEnd > 0) {
+          const kept = raw.slice(0, vouchedEnd);
+          let from = 0;
+          for (let nl = kept.indexOf("\n", from); nl >= 0; nl = kept.indexOf("\n", from)) {
+            const piece = kept.slice(from, nl + 1);
+            seg.vouched += piece;
+            seg.current += piece;
+            seg = emptySegment();
+            segments.push(seg);
+            from = nl + 1;
+          }
+          if (from < kept.length) {
+            const tail = kept.slice(from);
+            seg.vouched += tail;
+            seg.current += tail;
+          }
+        }
+        if (vouchedEnd < item.length) {
+          const added = raw.slice(vouchedEnd);
+          if (added.length > 0) {
+            seg.current += added;
+            seg.liveInserters.add(client);
+          }
+        }
+      } else if (vouchedEnd > 0) {
+        const restored = scanCuts(allCuts, client, clock, vouchedEnd);
+        if (restored.words.length > 0) {
+          seg.vouched += restored.words;
+          if (restored.local) seg.hasLocalVouchedDelete = true;
+          if (restored.absent) seg.hasAbsentRemoteVouchedDelete = true;
+        }
+      }
+    }
+    let text = "";
+    for (const part of segments) {
+      if (part.vouched === part.current) {
+        text += part.vouched;
+        continue;
+      }
+      const owner = segmentOwner(part.liveInserters, own, presentPeers);
+      if (owner !== null) {
+        text += owner === own ? part.vouched : part.current;
+      } else if (part.liveInserters.size > 0 || part.hasLocalVouchedDelete || part.hasAbsentRemoteVouchedDelete) {
+        text += part.vouched;
+      } else {
+        text += part.current;
+      }
+    }
+    return text;
+  }
+
+  private noteCuts(transaction: Y.Transaction, doc: Y.Doc, target: Cut[], bound?: ReadonlyMap<number, number>): void {
     for (const [client, ranges] of transaction.deleteSet.clients) {
-      const known = transaction.beforeState.get(client) ?? 0;
+      const before = transaction.beforeState.get(client) ?? 0;
+      const known = bound === undefined ? before : Math.min(before, bound.get(client) ?? 0);
       for (const { clock: from, len } of ranges) {
-        for (let clock = from; clock < Math.min(from + len, known); ) {
+        const end = Math.min(from + len, known);
+        for (let clock = from; clock < end; ) {
           const item = Y.getItem(doc.store, Y.createID(client, clock));
-          if (item instanceof Y.Item && item.parent === this.text && item.content instanceof Y.ContentString) this.unconfirmedCuts.push({ client, clock: item.id.clock, words: item.content.str });
+          if (item instanceof Y.Item && item.parent === this.text && item.content instanceof Y.ContentString) {
+            const start = Math.max(clock, item.id.clock);
+            const stop = Math.min(end, item.id.clock + item.length);
+            const words = item.content.str.slice(start - item.id.clock, stop - item.id.clock);
+            if (words.length > 0) pushCut(target, { client, clock: start, words });
+          }
+          clock = item.id.clock + item.length;
+        }
+      }
+    }
+  }
+
+  private noteRemoteCuts(transaction: Y.Transaction, doc: Y.Doc): void {
+    const vouched = this.vouched;
+    if (vouched === null || transaction.deleteSet.clients.size === 0) return;
+    let by: number | null = null;
+    let writers = 0;
+    for (const [client, after] of transaction.afterState) {
+      if (after > (transaction.beforeState.get(client) ?? 0)) {
+        by = client;
+        writers += 1;
+      }
+    }
+    if (writers !== 1) by = null;
+    const presentAtCut: ReadonlySet<number> = by === null ? new Set(this.presentPeers()) : EMPTY_PEERS;
+    for (const [client, ranges] of transaction.deleteSet.clients) {
+      const known = Math.min(transaction.beforeState.get(client) ?? 0, vouched.get(client) ?? 0);
+      for (const { clock: from, len } of ranges) {
+        const end = Math.min(from + len, known);
+        for (let clock = from; clock < end; ) {
+          const item = Y.getItem(doc.store, Y.createID(client, clock));
+          if (item instanceof Y.Item && item.parent === this.text && item.content instanceof Y.ContentString) {
+            const start = Math.max(clock, item.id.clock);
+            const stop = Math.min(end, item.id.clock + item.length);
+            const words = item.content.str.slice(start - item.id.clock, stop - item.id.clock);
+            if (words.length > 0) pushRemoteCut(this.unvouchedRemoteCuts, { client, clock: start, words, by, presentAtCut });
+          }
           clock = item.id.clock + item.length;
         }
       }
@@ -129,9 +324,12 @@ export class OwnChanges {
     if (!doc) return;
     if (transaction.local) {
       if (this.unconfirmedFrom === null || this.acknowledged()) this.confirm(transaction.beforeState.get(doc.clientID) ?? 0);
-      this.noteCuts(transaction, doc);
+      this.noteCuts(transaction, doc, this.unconfirmedCuts);
+      if (this.vouched !== null) this.noteCuts(transaction, doc, this.unvouchedLocalCuts, this.vouched);
       this.noteOwn(event, transaction, doc);
       this.forget(false);
+    } else if (this.vouched !== null) {
+      this.noteRemoteCuts(transaction, doc);
     }
     this.shadow = this.text.toJSON();
   };

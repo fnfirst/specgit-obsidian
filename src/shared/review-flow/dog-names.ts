@@ -35,6 +35,8 @@ export const PUBLIC_DOG_NAMES = [
 
 export const ANON_LOGIN_PREFIX = "anon:";
 
+export const isAnonymousLogin = (login: string): boolean => login.trim().toLowerCase().startsWith(ANON_LOGIN_PREFIX);
+
 function fnv1a(input: string): number {
   let hash = 2166136261;
   for (let i = 0; i < input.length; i += 1) {

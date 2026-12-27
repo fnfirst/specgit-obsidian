@@ -1,5 +1,5 @@
 import type { ActiveOperation, ChangeSet, ChangeSetEntry, GroupHeld, GroupOverview, OperationKind, OperationSource, PauseCause, PrInfo, ReviewSectionId, Selection, StatusUnits } from "../shared/review-flow";
-import type { DocumentRef } from "../mapping";
+import type { DocumentRef, GithubRepo } from "../mapping";
 import type { GroupsRead, PresenceRead, ReviewApi, ReviewStatus } from "../review/review-api";
 import type { AwareState } from "./aware";
 import type { AwareLine, HeldDeletes, NoteChoice } from "./awareness";
@@ -44,6 +44,8 @@ export interface Looked {
   foreign?: ReadonlySet<string>;
   hashAlgorithm?: HashAlgorithm;
   drafts?: { byPath: ReadonlyMap<string, Draft>; level: boolean; asOf?: number };
+  followed?: ReadonlyMap<string, string>;
+  scanGen?: number;
 }
 
 export type ChangesPhase = "signed-out" | "loading" | "ready" | "offline" | "rate-limited" | "not-installed" | "unmapped";
@@ -103,10 +105,13 @@ export interface ChangesDeps {
     details?: (
       repo: string,
       numbers: readonly number[],
+      options?: { fresh?: boolean },
     ) => Promise<Map<number, PrInfo> | null | "failed" | { limited: true; retryAfterMs?: number; by?: PauseCause } | { unavailable: true; retryAfterMs?: number; fastFail?: boolean }>;
     invalidateDetails?: (repo?: string, numbers?: readonly number[]) => void;
   };
   groups?(options?: { fresh?: boolean; signal?: AbortSignal }): Promise<GroupsRead>;
+  learnBranch?(repo: string, branch: string): Promise<void>;
+  learnRepo?(repo: string, github: GithubRepo): Promise<void>;
   presence?(): Promise<PresenceRead>;
   vaultPath?(path: string): string;
   documentFor(path: string): DocumentRef | null;

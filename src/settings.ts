@@ -2,9 +2,10 @@ import { type App, type Plugin, PluginSettingTab, requireApiVersion, Setting, ty
 import { drawLogo, TAGLINE } from "./brand/mark";
 import { supportPageUrl } from "./report/report";
 import { DEFAULT_SERVER, isDefaultServer, isServerAddress, normalizeServer, serverHost } from "./auth/config";
+import { isBranchName } from "./auth/note-branch";
 import type { SignInKeeping } from "./auth/storage";
 import { safeExternalUrl } from "./links";
-import { isRepoName, type MappingSettings, normalizeFolder, parseRepoFolderEntry, repoFolderKey } from "./mapping";
+import { isRepoName, type KnownRepo, type KnownRepos, type MappingSettings, normalizeFolder, parseRepoFolderEntry, repoFolderKey, withKnownRepo } from "./mapping";
 import { CHANGE, CHOOSE_A_REPOSITORY_FIRST, CHOOSE_REPOSITORY, NO_REPOSITORY_YET, outsideStays, WHOLE_VAULT } from "./pick/words";
 import type { Identity } from "./presence";
 import { SOMEONE } from "./shared/review-flow";
@@ -12,6 +13,7 @@ import type { StayDrafts } from "./stay/draft-state";
 import { STAY, STAY_DRAFTS_WORDS } from "./stay/words";
 import { takenViewsLine } from "./bases/registry";
 import { TAKEN_HEADING } from "./bases/words";
+import { UPDATE, UPDATE_AVAILABLE, type UpdateNotice, updateWords } from "./update-notice";
 
 export interface Settings extends MappingSettings {
   server: string;
@@ -24,7 +26,7 @@ export interface Settings extends MappingSettings {
   stayDrafts: StayDrafts;
 }
 
-const DEVICE_KEYS: ReadonlySet<keyof Settings> = new Set<keyof Settings>(["stayConnected", "stayOffered", "login", "displayName", "avatarUrl"]);
+const DEVICE_KEYS: ReadonlySet<keyof Settings> = new Set<keyof Settings>(["stayConnected", "stayOffered", "login", "displayName", "avatarUrl", "knownRepos"]);
 
 export function withoutDeviceSettings(settings: Settings): Partial<Settings> {
   const entries = Object.entries(settings).filter(([key, value]) => {
@@ -43,6 +45,26 @@ function readRepoFolders(value: unknown): Record<string, string> | undefined {
     const parsed = parseRepoFolderEntry(key);
     if (!parsed) continue;
     out[repoFolderKey(parsed.repo, parsed.server)] = normalizeFolder(rawFolder);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+const isWhole = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value);
+
+function parseKnownRepos(value: unknown): KnownRepos | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  let out: KnownRepos = {};
+  for (const [key, given] of Object.entries(value as Record<string, unknown>)) {
+    const parsed = parseRepoFolderEntry(key);
+    if (!parsed || typeof given !== "object" || given === null) continue;
+    const { branch, turn, id, hadCommits } = given as { branch?: unknown; turn?: unknown; id?: unknown; hadCommits?: unknown };
+    const known: KnownRepo = {
+      ...(isBranchName(branch) ? { branch } : {}),
+      ...(isWhole(turn) ? { turn } : {}),
+      ...(isWhole(id) ? { id } : {}),
+      ...(hadCommits === true ? { hadCommits } : {}),
+    };
+    if (Object.keys(known).length > 0) out = withKnownRepo(out, parsed.repo, known, parsed.server);
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -75,8 +97,8 @@ function parseTrustedServers(value: unknown): string[] {
   return [...new Set(value.filter((item): item is string => typeof item === "string" && item.trim() !== "").map((item) => item.trim().toLowerCase()))];
 }
 
-export type DeviceValues = Pick<Settings, "stayConnected" | "stayOffered" | "login" | "displayName" | "avatarUrl">;
-export type DeviceWriteInput = Pick<Settings, "stayConnected" | "stayOffered"> & Partial<Pick<Settings, "login" | "displayName" | "avatarUrl">>;
+type DeviceValues = Pick<Settings, "stayConnected" | "stayOffered" | "login" | "displayName" | "avatarUrl" | "knownRepos">;
+type DeviceWriteInput = Pick<Settings, "stayConnected" | "stayOffered"> & Partial<Pick<Settings, "login" | "displayName" | "avatarUrl" | "knownRepos">>;
 
 export class DeviceSettings {
   constructor(private readonly state: { load(key: string): unknown; save(key: string, value: unknown): void }) {}
@@ -110,6 +132,7 @@ export class DeviceSettings {
     const avatarUrl = patch.avatarUrl !== undefined ? patch.avatarUrl : (typeof given.avatarUrl === "string" ? given.avatarUrl : "");
     const stayPlace = "stayPlace" in patch ? (patch.stayPlace ? stayPlaceOf(patch.stayPlace) : null) : parseStayPlace(given.stayPlace);
     const trustedServers = patch.trustedServers ?? parseTrustedServers(given.trustedServers);
+    const knownRepos = patch.knownRepos ?? parseKnownRepos(given.knownRepos);
     return {
       stayConnected,
       stayOffered,
@@ -118,17 +141,20 @@ export class DeviceSettings {
       ...(avatarUrl !== "" ? { avatarUrl } : {}),
       ...(stayPlace ? { stayPlace } : {}),
       ...(trustedServers.length > 0 ? { trustedServers } : {}),
+      ...(knownRepos === undefined ? {} : { knownRepos }),
     };
   }
 
   read(): DeviceValues {
     const given = this.raw();
+    const knownRepos = parseKnownRepos(given.knownRepos);
     return {
       stayConnected: given.stayConnected === true,
       stayOffered: given.stayOffered === true,
       login: typeof given.login === "string" ? given.login : "",
       displayName: typeof given.displayName === "string" ? given.displayName : "",
       avatarUrl: typeof given.avatarUrl === "string" ? given.avatarUrl : "",
+      ...(knownRepos === undefined ? {} : { knownRepos }),
     };
   }
 
@@ -141,6 +167,7 @@ export class DeviceSettings {
         ...(settings.login !== undefined ? { login: settings.login } : {}),
         ...(settings.displayName !== undefined ? { displayName: settings.displayName } : {}),
         ...(settings.avatarUrl !== undefined ? { avatarUrl: settings.avatarUrl } : {}),
+        ...(settings.knownRepos !== undefined ? { knownRepos: settings.knownRepos } : {}),
         ...(options && "stayPlace" in options ? { stayPlace: options.stayPlace ?? null } : {}),
       }),
     );
@@ -255,6 +282,7 @@ export class SpecgitSettingTab extends PluginSettingTab {
   private readonly host: SettingsHost;
   private stopWatching: (() => void) | null = null;
   private stopWatchingSaves: (() => void) | null = null;
+  private stopWatchingUpdates: (() => void) | null = null;
   private typing = 0;
   private flushers: Array<() => void> = [];
   private openedWith: string | null = null;
@@ -269,6 +297,7 @@ export class SpecgitSettingTab extends PluginSettingTab {
     private readonly account: Account,
     private readonly reportProblem: () => void = () => undefined,
     private readonly picker: { chooseRepository(): Promise<void>; chooseFolder(): Promise<void> } = { chooseRepository: () => Promise.resolve(), chooseFolder: () => Promise.resolve() },
+    private readonly updates: Pick<UpdateNotice, "available" | "onChange" | "update"> | null = null,
   ) {
     super(app, plugin);
     this.host = plugin;
@@ -380,6 +409,14 @@ export class SpecgitSettingTab extends PluginSettingTab {
     this.stopWatchingSaves ??= this.host.onSaved?.(() => {
       if (this.typing === 0) this.redraw();
     }) ?? null;
+    this.stopWatchingUpdates ??= this.updates?.onChange(() => {
+      if (!this.isTextFocused()) this.redraw();
+    }) ?? null;
+  }
+
+  private isTextFocused(): boolean {
+    const focused = this.containerEl.ownerDocument.activeElement;
+    return focused?.matches("input[type=text]") === true && this.containerEl.contains(focused);
   }
 
   private redraw(): void {
@@ -493,7 +530,16 @@ export class SpecgitSettingTab extends PluginSettingTab {
   }
 
   private buildSections(): SpecgitItem[] {
+    const update = this.updates?.available() ?? null;
     const top: SpecgitRow[] = [
+      {
+        name: UPDATE_AVAILABLE,
+        desc: update === null ? "" : updateWords(update),
+        visible: () => (this.updates?.available() ?? null) !== null,
+        render: (setting) => {
+          setting.addButton((button) => button.setButtonText(UPDATE).setCta().onClick(() => this.updates?.update()));
+        },
+      },
       {
         name: "Account",
         desc: this.accountDesc(),
@@ -677,6 +723,8 @@ export class SpecgitSettingTab extends PluginSettingTab {
     this.stopWatching = null;
     this.stopWatchingSaves?.();
     this.stopWatchingSaves = null;
+    this.stopWatchingUpdates?.();
+    this.stopWatchingUpdates = null;
     const before = this.openedWith;
     this.openedWith = null;
     if (before !== null && before !== this.host.config.repo && this.host.config.repo.trim() !== "") this.host.linked?.();

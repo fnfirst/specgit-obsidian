@@ -59,7 +59,7 @@ export interface EditorServices {
   connections: Connections;
   report(path: string, status: NoteStatus | null): void;
   notify(message: string, path?: string): void;
-  notifyActions?(message: string, actions: ReadonlyArray<{ label: string; run: () => void }>, path?: string, lasting?: boolean): { shown(): boolean; hide(): void } | void;
+  notifyActions?(message: string, actions: ReadonlyArray<{ label: string; run: () => void }>, path?: string, lasting?: boolean, onDismiss?: () => void): { shown(): boolean; hide(): void } | void;
   closeNote?(path: string): void;
   review(request: LiveReviewRequest): Promise<string | null | typeof REVIEW_BLOCKED>;
   isModalBusy?(path: string): boolean;
@@ -72,7 +72,7 @@ export interface EditorServices {
   gitBases: Pick<GitBases, "opened" | "underway">;
   isLocalOnlyNew?(path: string): boolean;
   isNameHeld?(path: string): boolean;
-  canTypeWhileJoining?(path: string): boolean;
+  canTypeWhileJoining?(path: string, emptyDoc?: boolean): boolean;
   onLayout?(listener: () => void): () => void;
   mainMoved?(path: string): boolean;
   ownRestarts: Pick<OwnRestarts, "pending" | "own" | "settle">;

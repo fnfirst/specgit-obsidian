@@ -4,6 +4,8 @@ export const AUTH_ACTION = "specgit-auth";
 
 export const VERSION_HEADER = "X-Specgit-Obsidian-Version";
 
+export const PLUGIN_LATEST_HEADER = "X-Specgit-Plugin-Latest";
+
 export const HASH_ALGORITHMS_HEADER = "X-Specgit-Hash-Algorithms";
 
 export const SUPPORTED_HASH_ALGORITHMS = "sha1,sha256";
@@ -11,8 +13,6 @@ export const SUPPORTED_HASH_ALGORITHMS = "sha1,sha256";
 export const PLUGIN_OUTDATED_CODE = "plugin_outdated";
 
 export const GIT_PROVIDER = "github-app";
-
-export const NOTE_BRANCH = "main";
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 

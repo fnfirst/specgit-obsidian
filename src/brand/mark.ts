@@ -1,6 +1,12 @@
 export const MARK_ICON = "specgit";
 
-export const TAGLINE = "Edit your notes live with your team, and send them for review in your own GitHub repo.";
+export const TAGLINE = "Sync a vault or one folder to GitHub, edit live in Obsidian or a browser, and review before publishing.";
+
+export const WELCOME_REASSURANCE: readonly string[] = [
+  "Local by default",
+  "Personal folders stay on disk",
+  "Zero Content Retention: we never keep a copy",
+];
 
 const ICON_PAGE = "M22 6H68L86 24V86A8 8 0 0 1 78 94H22A8 8 0 0 1 14 86V14A8 8 0 0 1 22 6ZM47 6V94";
 const ICON_LINES = "M24 30H38M24 50H38M24 70H38";

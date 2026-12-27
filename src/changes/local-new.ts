@@ -59,13 +59,13 @@ export interface LocalNewModel {
   hasUnagreedRemoteDraft?(path: string): boolean;
   noteLocalCreate?(path: string): void;
   noteLocalRename?(oldPath: string, newPath: string): void;
+  noteFollowedRename?(oldPath: string, newPath: string): void;
 }
 
 interface FreshEntry {
   path: string;
   place: string | null;
   opened?: boolean;
-  fromFreshUntitled?: boolean;
 }
 
 interface PluginLocalTracker {
@@ -104,18 +104,18 @@ const repoLowerCache = new WeakMap<ReadonlyMap<string, string>, ReadonlySet<stri
 const flightLowerCache = new WeakMap<object, { place: string; set: ReadonlySet<string> }>();
 const stateLowerCache = new WeakMap<VaultStates, ReadonlyMap<string, readonly string[]>>();
 const trackersByPlugin = new WeakMap<Plugin, PluginLocalTracker>();
-const pluginOwnWrites = new WeakMap<Plugin, (path: string) => boolean>();
+const pluginOwnWrites = new WeakMap<Plugin, (path: string, from?: string) => boolean>();
 const activeTrackers = new Set<PluginLocalTracker>();
 
-export function registerPluginOwnWrites(plugin: Plugin, check: (path: string) => boolean): () => void {
+export function registerPluginOwnWrites(plugin: Plugin, check: (path: string, from?: string) => boolean): () => void {
   pluginOwnWrites.set(plugin, check);
   return () => {
     if (pluginOwnWrites.get(plugin) === check) pluginOwnWrites.delete(plugin);
   };
 }
 
-export function isPluginOwnWrite(plugin: Plugin, path: string): boolean {
-  return pluginOwnWrites.get(plugin)?.(path) === true;
+export function isPluginOwnWrite(plugin: Plugin, path: string, from?: string): boolean {
+  return pluginOwnWrites.get(plugin)?.(path, from) === true;
 }
 const quietEndListeners = new Set<() => void>();
 
@@ -176,7 +176,7 @@ function recordFresh(tracker: PluginLocalTracker, path: string): void {
   tracker.fresh.set(lower, { path, place });
 }
 
-function recordLocallyCreated(tracker: PluginLocalTracker, path: string, fromFreshUntitled = false): void {
+function recordLocallyCreated(tracker: PluginLocalTracker, path: string): void {
   const lower = path.toLowerCase();
   tracker.locallyCreatedByLower.delete(lower);
   while (tracker.locallyCreatedByLower.size >= MAX_LOCALLY_CREATED) {
@@ -185,7 +185,7 @@ function recordLocallyCreated(tracker: PluginLocalTracker, path: string, fromFre
     tracker.locallyCreatedByLower.delete(oldestKey);
   }
   const place = tracker.model ? tracker.model.placeNow() : null;
-  tracker.locallyCreatedByLower.set(lower, { path, place, ...(fromFreshUntitled ? { fromFreshUntitled: true } : {}) });
+  tracker.locallyCreatedByLower.set(lower, { path, place });
 }
 
 function deleteLocallyCreated(tracker: PluginLocalTracker, path: string): void {
@@ -570,7 +570,10 @@ export function trackFreshLocalNotes(plugin: Plugin): void {
       const blankUntitled = isEmptyUntitledFile(file);
       const templatedUntitled = !blankUntitled && matchesDefaultTemplateSize(plugin.app, file);
       const freshUntitled = blankUntitled || templatedUntitled;
+      const size = (file as { stat?: { size?: number } }).stat?.size;
+      const blankLocalCreate = freshUntitled || (typeof size === "number" && (size === 0 || (CANVAS_EXT.test(file.path) && size <= 32)));
       if (
+        blankLocalCreate &&
         !isOwnWritePath(file.path) &&
         tracker.model?.hasRepoFile?.(file.path) !== true &&
         tracker.model?.hasForeignDraft?.(file.path) !== true &&
@@ -605,18 +608,15 @@ export function trackFreshLocalNotes(plugin: Plugin): void {
   keep(
     vault.on("rename", (file, oldPath) => {
       if (disposed || typeof oldPath !== "string" || !file || typeof file.path !== "string" || "children" in file) return;
-      const ownWrite = isOwnWritePath(file.path);
-      if (!ownWrite) {
-        tracker.model?.noteLocalRename?.(oldPath, file.path);
-      }
+      const ownWrite = isPluginOwnWrite(plugin, file.path, oldPath);
+      if (ownWrite) tracker.model?.noteFollowedRename?.(oldPath, file.path);
+      else tracker.model?.noteLocalRename?.(oldPath, file.path);
       if (tracker.rescue && tracker.rescue.expectedPath !== null && tracker.rescue.expectedPath.toLowerCase() === oldPath.toLowerCase()) {
         tracker.rescue.expectedPath = file.path;
       }
       const oldLower = oldPath.toLowerCase();
       const recorded = tracker.fresh.get(oldLower);
-      const prevLocallyCreated = tracker.locallyCreatedByLower.get(oldLower);
       const hadLocallyCreated = hasLocallyCreated(tracker, oldPath) || recorded !== undefined;
-      const fromFreshUntitled = recorded !== undefined || (hadLocallyCreated && prevLocallyCreated?.fromFreshUntitled === true);
       deleteLocallyCreated(tracker, oldPath);
       if (
         hadLocallyCreated &&
@@ -625,7 +625,7 @@ export function trackFreshLocalNotes(plugin: Plugin): void {
         tracker.model?.hasForeignDraft?.(file.path) !== true &&
         tracker.model?.hasUnagreedRemoteDraft?.(file.path) !== true
       ) {
-        recordLocallyCreated(tracker, file.path, fromFreshUntitled);
+        recordLocallyCreated(tracker, file.path);
       }
       if (recorded === undefined) {
         if (hadLocallyCreated && isUntitledPath(oldPath)) {
@@ -962,7 +962,7 @@ function stateLowerMap(states: VaultStates): ReadonlyMap<string, readonly string
   return map;
 }
 
-export function isLocalOnlyNew(input: LocalNewInput): boolean {
+export function isLocalOnlyNew(input: LocalNewInput, confirmedOnly = false): boolean {
   const { path, place, currentPlace, phase, states, repoFiles, flight, overlay, cache, documentFor, deletedOnMain, vaultPathFor } = input;
   if (place !== null && place !== currentPlace) return false;
   if (documentFor(path) === null) return false;
@@ -979,14 +979,16 @@ export function isLocalOnlyNew(input: LocalNewInput): boolean {
   if (repoFiles !== null && repoLowerSet(repoFiles).has(lower)) return false;
   for (const [overPath, over] of overlay) if (overPath.toLowerCase() === lower && over.sha !== null) return false;
   if (flight !== null && place !== null && flightLowerSet(flight, place, vaultPathFor).has(lower)) return false;
+  let confirmedNew = false;
   if (states !== null) {
     for (const knownPath of stateLowerMap(states).get(lower) ?? []) {
       const file = states.files.get(knownPath)!;
       if (file.state.kind !== "here" || file.state.change !== "new") return false;
       const entry = cache.get(knownPath);
       if (entry !== undefined && (entry.base !== null || entry.sent !== undefined)) return false;
+      confirmedNew = true;
     }
   }
-  if (place !== null && phase === "ready" && states !== null && repoFiles !== null && flight !== null) return true;
-  return fresh !== null || (!isUntitledPath(path) && trackedLocallyCreatedEntry(lower, currentPlace)?.fromFreshUntitled === true);
+  if ((!confirmedOnly || confirmedNew || isUntitledPath(path)) && place !== null && phase === "ready" && states !== null && repoFiles !== null && flight !== null) return true;
+  return fresh !== null || (!isUntitledPath(path) && trackedLocallyCreatedEntry(lower, currentPlace) !== null);
 }

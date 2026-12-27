@@ -239,7 +239,7 @@ export class LostAnswers {
     const { dialogs } = this.ports;
     const done = of("done");
     if (done.length > 0) {
-      if (publish) dialogs.toast(PUBLISHED_HERE.title, done.length === 1 ? PUBLISHED_HERE.description : `${outcomesDescription(0, done.length)}.`);
+      if (publish) dialogs.toast(PUBLISHED_HERE.title, done.length === 1 ? PUBLISHED_HERE.description : `${outcomesDescription(0, done.length, "note")}.`);
       else dialogs.toast(SUBMITTED_TITLE, submittedDescription([...new Set(done.flatMap((one) => one.reviewers))]) ?? undefined);
     }
     const already = of("already");

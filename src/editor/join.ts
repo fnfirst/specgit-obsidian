@@ -1,4 +1,3 @@
-import { gitBlobShaOfText, hashAlgorithmOfOid } from "../changes/blob-sha";
 import { baseBelongsToRepo } from "../disk/bases";
 import { Budget, diffTokens, withoutFinalBreaks } from "../disk/diff";
 import { toLf } from "../disk/line-endings";
@@ -7,7 +6,7 @@ import { isPublishedCopy, rememberPublished } from "./published-copies";
 import type { Region } from "../disk/regions";
 import { type DocumentRef, docKey, noteName } from "../mapping";
 import { GIT_COPY_PATIENCE_MS, SENT_BASE_PATIENCE_MS, withDeadline } from "../patience";
-import { holdsLineage, roomBaseSha } from "../room/lineage";
+import { holdsLineage, roomBaseSha, roomMatchesBaseSha } from "../room/lineage";
 import type { Room } from "../room/room";
 import { reconcileRemoteBranch, remoteBesideRoom, type RemoteBranchState } from "./resume-branch";
 import type { EditorServices, ReviewSide } from "./services";
@@ -30,16 +29,6 @@ const SAID = {
 
 const encoder = new TextEncoder();
 
-function roomMatchesBaseSha(raw: string, lf: string, baseSha: string): boolean {
-  const algo = hashAlgorithmOfOid(baseSha);
-  if (gitBlobShaOfText(raw, algo) === baseSha || gitBlobShaOfText(lf, algo) === baseSha) return true;
-  const toggled = lf.endsWith("\n") ? lf.slice(0, -1) : `${lf}\n`;
-  if (gitBlobShaOfText(toggled, algo) === baseSha) return true;
-  const crlf = lf.replace(/\n/g, "\r\n");
-  if (crlf !== lf && (gitBlobShaOfText(crlf, algo) === baseSha || gitBlobShaOfText(toggled.replace(/\n/g, "\r\n"), algo) === baseSha)) return true;
-  return false;
-}
-
 export function tooLargeDoc(doc: { readonly length: number; toString(): string }): boolean {
   return doc.length > MAX_NOTE_BYTES || (doc.length * 3 > MAX_NOTE_BYTES && encoder.encode(doc.toString()).length > MAX_NOTE_BYTES);
 }
@@ -61,6 +50,7 @@ interface Apart {
   readonly fromStore?: boolean;
   readonly at?: number;
   readonly typedInRoomJoinedAt?: number;
+  readonly droppedBase?: string;
 }
 
 const NO_BASE: Apart = { base: null, startedOver: false, fromGit: false };
@@ -84,7 +74,7 @@ export type Outcome =
   | { kind: "retire" }
   | { kind: "behind" }
   | { kind: "review"; regions: Region[]; fromBase: boolean; snapshot: Snapshot; base: string | null; other?: ReviewSide; withLive?: true }
-  | { kind: "bind"; text: string; notice: string | null; kept: boolean; base: string | null; git?: string | null; remoteSynced?: boolean; fromRemote?: boolean };
+  | { kind: "bind"; text: string; notice: string | null; kept: boolean; base: string | null; git?: string | null; remoteSynced?: boolean; fromRemote?: boolean; fromGithub?: boolean };
 
 const WAIT: Outcome = { kind: "wait" };
 
@@ -228,7 +218,8 @@ export class Join {
     const held = this.apartFrom(room);
     if (held === "unreadable") return { kind: "lock", why: SAID.locked(this.services.stayOn?.() !== false) };
     const roomText = toLf(room.text.toJSON());
-    const apart = madeAgain(held, room, roomText, editor) ? NO_BASE_STARTED_OVER : held;
+    const wasMadeAgain = madeAgain(held, room, roomText, editor);
+    const apart = wasMadeAgain ? NO_BASE_STARTED_OVER : held;
     if (tooLarge(editor) || tooLarge(roomText)) return { kind: "block", why: TOO_LARGE_MESSAGE };
     if (room.readOnly && editor !== "" && roomIsUnwritten(roomText, editor)) return { kind: "block", why: SAID.emptyRoom };
     const emptied = editor === "" && (!!this.letOutWith || (this.joiningFrom !== null && this.joiningFrom !== ""));
@@ -281,7 +272,7 @@ export class Join {
         this.git !== null
           ? withoutFinalBreaks(this.git) !== withoutFinalBreaks(apart.base)
           : withoutFinalBreaks(editor) === withoutFinalBreaks(apart.base) || roomDroppedBase(apart.base, roomText, new Budget(MERGE_MS));
-      if (rejectRestartBase) safeApart = { base: null, startedOver: true, fromGit: false };
+      if (rejectRestartBase) safeApart = { base: null, startedOver: true, fromGit: false, droppedBase: apart.base };
     }
     const hasSent = this.sent !== null && this.sent !== undefined;
     if (joiningMatchedRoom) {
@@ -393,6 +384,7 @@ export class Join {
                   kept: true,
                   base: remoteOutcome.base,
                   remoteSynced: true,
+                  fromGithub: true,
                   ...(this.git !== undefined ? { git: this.git } : {}),
                 };
               case "take-remote": {
@@ -403,6 +395,7 @@ export class Join {
                   notice: remoteOutcome.notifyUpdated ? `${noteName(this.host.path())} was updated on GitHub.` : null,
                   kept: false,
                   base: remoteOutcome.text,
+                  fromGithub: true,
                   ...(syncStaleRoom ? { remoteSynced: true, fromRemote: true } : {}),
                   ...(this.git !== undefined ? { git: this.git } : {}),
                 };
@@ -417,7 +410,9 @@ export class Join {
         return { kind: "behind" };
       }
     }
-    const meeting = { editor, room: roomText, base: effective.base, emptied, git: this.git, baseIsGit: effective.fromGit, readOnly: room.readOnly, source: "room" as const };
+    const allowStrictAppend =
+      effective.droppedBase === undefined || withoutFinalBreaks(editor).startsWith(withoutFinalBreaks(effective.droppedBase));
+    const meeting = { editor, room: roomText, base: effective.base, emptied, git: this.git, baseIsGit: effective.fromGit, readOnly: room.readOnly, madeAgain: wasMadeAgain, allowStrictAppend, source: "room" as const };
     const joined = reconcile(meeting, new Budget(MERGE_MS));
     switch (joined.kind) {
       case "needs-git": {
@@ -536,7 +531,12 @@ export class Join {
       if (base !== null) this.apart = { base, startedOver: false, fromGit: false };
       else if (theirs) this.apart = theirs;
     }
-    if (this.apart) return this.apart;
+    if (this.apart) {
+      const rawBase = this.apart.base;
+      const carried = rawBase === null ? null : (room.carryBaseFor?.(rawBase) ?? null);
+      const base = carried ?? rawBase;
+      return base === null ? this.apart : { ...this.apart, base: toLf(base) };
+    }
     const read = this.services.bases.read(this.host.path());
     if (read.status === "unreadable") return "unreadable";
     if (read.status === "none") return NO_BASE;
@@ -544,10 +544,10 @@ export class Join {
     const ref = this.host.ref();
     if (ref && !baseBelongsToRepo(base, ref.repo)) return NO_BASE;
     if (base.room === null) {
-      return ref && base.doc === docKey(ref) ? { base: base.text, startedOver: false, fromGit: true } : NO_BASE;
+      return ref && base.doc === docKey(ref) ? { base: toLf(base.text), startedOver: false, fromGit: true } : NO_BASE;
     }
     const startedOver = !holdsLineage(room.doc, base.lineage);
-    if (base.room !== room.name && (startedOver || base.lineage.length === 0)) return NO_BASE;
-    return { base: base.text, startedOver, fromGit: false, fromStore: true, at: base.at };
+    if (base.room !== room.name && (startedOver || base.lineage.length === 0)) return { ...NO_BASE, droppedBase: toLf(base.text) };
+    return { base: toLf(base.text), startedOver, fromGit: false, fromStore: true, at: base.at };
   }
 }

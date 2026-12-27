@@ -1,4 +1,4 @@
-import { formatAgentLabel, type GroupOverview, type InFlightBranch, type StatusUnits } from "../shared/review-flow";
+import { formatAgentLabel, sameLogin, type GroupOverview, type InFlightBranch, type StatusUnits } from "../shared/review-flow";
 import type { StatusPerson } from "../shared/status-panel";
 import type { ChangeRow } from "./model";
 import type { PresenceRead } from "../review/review-api";
@@ -10,6 +10,7 @@ export interface NoteChoice {
   words: string;
   label: string;
   run: () => void | Promise<unknown>;
+  live?: true;
 }
 
 export interface HeldDeletes {
@@ -27,7 +28,7 @@ export const OFF_MEMORY_MS = 60 * 60_000;
 
 export interface AwareSources {
   viewer: string | null;
-  flight: { paths: Readonly<Record<string, readonly InFlightBranch[]>>; overviews: ReadonlyMap<string, GroupOverview> } | null;
+  flight: { paths: Readonly<Record<string, readonly InFlightBranch[]>>; overviews: ReadonlyMap<string, GroupOverview>; names?: Readonly<Record<string, string>> } | null;
   vaultPath: (path: string) => string;
   documentFor: (path: string) => unknown;
 }
@@ -63,11 +64,19 @@ export class Awareness {
     return this.files?.has(path) === true;
   }
 
+  names(): Readonly<Record<string, string>> | undefined {
+    return this.presence?.kind === "docs" ? this.presence.names : undefined;
+  }
+
   rooms(vaultPath: (path: string) => string): ReadonlyMap<string, readonly (string | StatusPerson)[]> {
     const rooms = new Map<string, readonly (string | StatusPerson)[]>();
     if (this.presence?.kind !== "docs") return rooms;
+    const presenceNames = this.presence.names;
     for (const doc of this.presence.docs) {
-      const entries: Array<string | StatusPerson> = [...doc.people];
+      const entries: Array<string | StatusPerson> = doc.people.map((login) => {
+        const shown = presenceNames?.[login.toLowerCase()]?.trim();
+        return shown && !sameLogin(shown, login) ? { login, name: shown } : login;
+      });
       if (doc.agentList && doc.agentList.length > 0) {
         const seen = new Set<string>();
         for (const agent of doc.agentList) {
@@ -139,6 +148,7 @@ export class Awareness {
       viewer: from.viewer,
       paths: withViewerSavePaths(flight.paths, from.viewer),
       overviews: flight.overviews,
+      ...(flight.names ? { names: flight.names } : {}),
       presence: this.presence,
       vaultPath: from.vaultPath,
       fileAt: (path) => {

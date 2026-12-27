@@ -23,6 +23,8 @@ export interface AuthStorageOptions {
   keepChoice?: { read(): boolean; write(on: boolean): void };
   moved?: () => void;
   session?: VolatileStore | null;
+  fallbackSecrets?: SecretStore | null;
+  useFallback?: () => boolean;
 }
 
 export interface PendingSignIn {
@@ -33,7 +35,7 @@ export interface PendingSignIn {
 
 export const PENDING_TTL_MS = 30 * 60_000;
 
-export function secretId(kind: "refresh" | "server" | "pending", vaultName: string): string {
+export function secretId(kind: "refresh" | "server" | "pending" | "canary", vaultName: string): string {
   const slug = vaultName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24).replace(/-+$/g, "");
   return `specgit-${kind}-${slug || "vault"}-${hashText(vaultName)}`;
 }
@@ -108,42 +110,61 @@ export class AuthStorage {
     return (this.options.canEncrypt?.() ?? true) || (this.options.keepChoice?.read() ?? false);
   }
 
-  private storedToken(): string | null {
-    const token = this.secrets.getSecret(this.refreshId) || null;
-    if (token === null) return null;
-    return this.secrets.getSecret(this.serverId) === this.server ? token : null;
+  private usingFallback(): boolean {
+    return this.options.fallbackSecrets != null && (this.options.useFallback?.() ?? false);
   }
 
-  private storeToken(token: string): void {
-    this.secrets.setSecret(this.serverId, this.server);
-    this.secrets.setSecret(this.refreshId, token);
+  private diskStore(): SecretStore {
+    return this.usingFallback() ? this.options.fallbackSecrets! : this.secrets;
+  }
+
+  private readTokenFrom(store: SecretStore): string | null {
+    const token = store.getSecret(this.refreshId) || null;
+    if (token === null) return null;
+    return store.getSecret(this.serverId) === this.server ? token : null;
+  }
+
+  private writeTokenTo(store: SecretStore, token: string): void {
+    store.setSecret(this.serverId, this.server);
+    store.setSecret(this.refreshId, token);
   }
 
   private settle(announce = true, onDisk = this.onDisk()): boolean {
+    const fallback = this.options.fallbackSecrets ?? null;
     if (onDisk) {
       this.settledOffDisk = false;
+      const target = this.diskStore();
+      const other = target === this.secrets ? fallback : this.secrets;
       const volatileToken = this.memory ?? this.readVolatile(this.sessionRefreshKey);
-      if (volatileToken !== null) {
-        this.storeToken(volatileToken);
+      const migratedToken = volatileToken ?? (this.readTokenFrom(target) === null && other !== null ? this.readTokenFrom(other) : null);
+      if (migratedToken !== null) {
+        this.writeTokenTo(target, migratedToken);
         this.memory = null;
       }
       this.clearVolatile(this.sessionRefreshKey);
       const volatilePending = this.pendingMemory ?? this.readVolatile(this.sessionPendingKey);
-      if (volatilePending !== null) {
-        this.secrets.setSecret(this.pendingId, volatilePending);
+      const migratedPending = volatilePending ?? (!target.getSecret(this.pendingId) && other !== null ? other.getSecret(this.pendingId) || null : null);
+      if (migratedPending !== null) {
+        target.setSecret(this.pendingId, migratedPending);
         this.pendingMemory = null;
       }
       this.clearVolatile(this.sessionPendingKey);
+      if (other !== null) {
+        for (const id of [this.refreshId, this.serverId, this.pendingId]) this.removeFrom(other, id);
+      }
       return true;
     }
     if (this.settledOffDisk) return false;
-    const stored = this.storedToken();
-    const waiting = this.secrets.getSecret(this.pendingId);
+    const stored = this.readTokenFrom(this.secrets) ?? (fallback !== null ? this.readTokenFrom(fallback) : null);
+    const waiting = this.secrets.getSecret(this.pendingId) || fallback?.getSecret(this.pendingId) || null;
     if (waiting) {
       this.pendingMemory ??= waiting;
       this.writeVolatile(this.sessionPendingKey, this.pendingMemory);
     }
-    for (const id of [this.refreshId, this.serverId, this.pendingId]) this.removeSecret(id);
+    for (const id of [this.refreshId, this.serverId, this.pendingId]) {
+      this.removeFrom(this.secrets, id);
+      if (fallback !== null) this.removeFrom(fallback, id);
+    }
     this.settledOffDisk = true;
     if (stored === null) return false;
     this.memory ??= stored;
@@ -153,13 +174,13 @@ export class AuthStorage {
   }
 
   refreshToken(): string | null {
-    if (this.settle()) return this.storedToken();
+    if (this.settle()) return this.readTokenFrom(this.diskStore());
     if (this.memory === null) this.memory = this.readVolatile(this.sessionRefreshKey);
     return this.memory;
   }
 
   setRefreshToken(token: string): void {
-    if (this.settle()) this.storeToken(token);
+    if (this.settle()) this.writeTokenTo(this.diskStore(), token);
     else {
       this.memory = token;
       this.writeVolatile(this.sessionRefreshKey, token);
@@ -169,7 +190,17 @@ export class AuthStorage {
   clearRefreshToken(): void {
     this.memory = null;
     this.clearVolatile(this.sessionRefreshKey);
-    this.clearSecret(this.refreshId);
+    if (this.usingFallback()) {
+      this.removeFrom(this.secrets, this.refreshId);
+      this.removeFrom(this.secrets, this.serverId);
+    } else {
+      this.clearSecret(this.refreshId);
+    }
+    const fallback = this.options.fallbackSecrets;
+    if (fallback) {
+      this.removeFrom(fallback, this.refreshId);
+      this.removeFrom(fallback, this.serverId);
+    }
   }
 
   keeping(): SignInKeeping | null {
@@ -197,7 +228,7 @@ export class AuthStorage {
 
   private stored(): PendingSignIn | null {
     let stored: string | null;
-    if (this.settle()) stored = this.secrets.getSecret(this.pendingId);
+    if (this.settle()) stored = this.diskStore().getSecret(this.pendingId);
     else {
       if (this.pendingMemory === null) this.pendingMemory = this.readVolatile(this.sessionPendingKey);
       stored = this.pendingMemory;
@@ -214,7 +245,7 @@ export class AuthStorage {
 
   setPending(pending: PendingSignIn): void {
     const raw = JSON.stringify(pending);
-    if (this.settle()) this.secrets.setSecret(this.pendingId, raw);
+    if (this.settle()) this.diskStore().setSecret(this.pendingId, raw);
     else {
       this.pendingMemory = raw;
       this.writeVolatile(this.sessionPendingKey, raw);
@@ -224,18 +255,21 @@ export class AuthStorage {
   clearPending(): void {
     this.pendingMemory = null;
     this.clearVolatile(this.sessionPendingKey);
-    this.clearSecret(this.pendingId);
+    if (this.usingFallback()) this.removeFrom(this.secrets, this.pendingId);
+    else this.clearSecret(this.pendingId);
+    const fallback = this.options.fallbackSecrets;
+    if (fallback) this.removeFrom(fallback, this.pendingId);
   }
 
   private clearSecret(id: string): void {
     if (this.onDisk()) this.secrets.setSecret(id, "");
-    else this.removeSecret(id);
+    else this.removeFrom(this.secrets, id);
   }
 
-  private removeSecret(id: string): void {
-    const value = this.secrets.getSecret(id);
+  private removeFrom(store: SecretStore, id: string): void {
+    const value = store.getSecret(id);
     if (value === null || value === undefined) return;
-    if (deleteSecretOf(this.secrets, id)) return;
-    if (value !== "") this.secrets.setSecret(id, "");
+    if (deleteSecretOf(store, id)) return;
+    if (value !== "") store.setSecret(id, "");
   }
 }

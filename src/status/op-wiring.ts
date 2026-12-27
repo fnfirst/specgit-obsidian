@@ -156,7 +156,8 @@ export function doingFromLedger(
   }
   const flow = state.busy ? state.doing : null;
   if (flow && ownsFlow(acting, flow.paths, items, activePath)) return { target: acting.target, words: flow.words };
-  return acting.words ? { target: acting.target, words: acting.words } : undefined;
+  const asking = ops.some((op) => op.kind === "submit" && op.phase === "confirming" && ownsFlow(acting, op.entities.filter((entity) => !entity.startsWith("g:")), items, activePath));
+  return acting.words && !asking ? { target: acting.target, words: acting.words } : undefined;
 }
 
 export function noteBarOpState(
@@ -231,6 +232,15 @@ export async function withNestedModal<T, F = T>(
   if (!operations) return run();
   if (operations.hasAny((op) => op.phase === "confirming" || op.modal)) return fallback;
   const handle = operations.registerExternal({ ...spec, source: "user", phase: "confirming", modal: true });
+  try {
+    return await run();
+  } finally {
+    handle.finish();
+  }
+}
+
+export async function withRepoModal<T>(operations: OperationLedger, run: () => Promise<T>): Promise<T> {
+  const handle = operations.registerExternal({ kind: "custom", scope: "repo", entities: [], source: "user", phase: "confirming", modal: true });
   try {
     return await run();
   } finally {

@@ -1,7 +1,7 @@
 import { isTextOfBytes } from "../changes/blob-sha";
 import { type DocumentRef, docKey } from "../mapping";
 import { GIT_COPY_PATIENCE_MS, within } from "../patience";
-import { BASE_LIMITS, type BaseStore } from "./bases";
+import { BASE_LIMITS, baseBelongsToRepo, type BaseStore } from "./bases";
 import { withoutFinalBreaks } from "./diff";
 import { eolOf, toLf } from "./line-endings";
 import type { VaultPort } from "./vault";
@@ -66,12 +66,23 @@ export class GitBases {
   }
 
   private renamed(from: string, to: string): void {
+    if (from === to) return;
     const read = this.deps.bases.read(from);
     const doc = this.deps.documentFor(to);
     if (read.status === "found" && read.base.room === null && doc && read.base.doc === docKey(doc)) {
       this.deps.bases.move(from, to);
       this.asked.delete(from);
       this.asked.set(to, doc.repo);
+      this.missed.delete(from);
+    } else if (read.status === "found" && read.base.room !== null) {
+      const fromDoc = this.deps.documentFor(from);
+      if (doc && baseBelongsToRepo(read.base, doc.repo) && (!fromDoc || fromDoc.repo === doc.repo)) {
+        this.deps.bases.move(from, to);
+      } else {
+        this.deps.bases.forget(from);
+      }
+      this.asked.delete(from);
+      this.missed.delete(from);
     } else this.gone(from);
   }
 

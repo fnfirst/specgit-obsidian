@@ -21,7 +21,7 @@ export const COMMITTED_AFTER_MS = 300;
 const FORMULA_BOX = `${TOOLBAR_MENU}:not(.bases-toolbar-filter-menu) .cm-content`;
 const RENAME_FORM = `${TOOLBAR_MENU}.bases-toolbar-views-menu .view-config-menu`;
 
-function known<T>(read: () => T, otherwise: T): T {
+export function known<T>(read: () => T, otherwise: T): T {
   try {
     return read();
   } catch {

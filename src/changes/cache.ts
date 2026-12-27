@@ -1,6 +1,7 @@
 import type { LocalState } from "../disk/bases";
 import { stripBom, toLf } from "../disk/line-endings";
 import { hashText } from "../hash";
+import { BaseOrigins } from "./base-origins";
 import { gitBlobSha, gitBlobShaOfText, type HashAlgorithm, hashAlgorithmOfOid, isGitOid, isOidForAlgorithm, parseHashAlgorithm } from "./blob-sha";
 import {
   DraftLifecycleStore,
@@ -174,6 +175,8 @@ export class FileCache {
   readonly lifecycle: DraftLifecycleStore;
   readonly snapshots = new DraftTextSnapshots();
   private readonly copied = new Map<string, { sha: string; at: number }>();
+  private readonly followed = new Map<string, string>();
+  readonly origins = new BaseOrigins(() => ((this.dirty = true), this.save()));
   private readonly activeScans = new Set<Set<string>>();
   private readonly activeRenameTargets = new Set<Set<string>>();
   private restoreGen = 0;
@@ -242,7 +245,7 @@ export class FileCache {
       const stored = this.state.load(this.key);
       const record =
         typeof stored === "object" && stored !== null
-          ? (stored as { hashAlgorithm?: unknown; files?: unknown; removed?: unknown; foreign?: unknown; foreignFrom?: unknown; foreignPast?: unknown; copied?: unknown; draftLifecycle?: unknown; draftRenames?: unknown; retiredDraftSources?: unknown; recentlyAbandonedDrafts?: unknown })
+          ? (stored as { hashAlgorithm?: unknown; files?: unknown; removed?: unknown; foreign?: unknown; foreignFrom?: unknown; foreignPast?: unknown; copied?: unknown; followed?: unknown; baseOrigins?: unknown; draftLifecycle?: unknown; draftRenames?: unknown; retiredDraftSources?: unknown; recentlyAbandonedDrafts?: unknown })
           : {};
       const storedAlgo = parseHashAlgorithm(record.hashAlgorithm);
       if (explicitAlgo === undefined) {
@@ -279,8 +282,12 @@ export class FileCache {
           for (const path of record.foreignPast) if (typeof path === "string" && path !== "") this.foreignPast.add(path);
         }
       }
+      for (const [here, there] of Object.entries((typeof record.followed === "object" && record.followed !== null ? record.followed : {}) as Record<string, unknown>)) {
+        if (typeof there === "string" && there !== "") this.followed.set(here, there);
+      }
       this.lifecycle.load(record.draftLifecycle, record, new Set(this.entries.keys()));
       if (!algoMismatch) {
+        this.origins.load(record.baseOrigins, (blob) => !isMismatchedOid(blob, this.algo));
         for (const gone of Array.isArray(record.removed) ? (record.removed as unknown[]) : []) {
           const candidate = gone as Partial<Gone> | null;
           if (candidate && typeof candidate.path === "string" && typeof candidate.sha === "string" && !isMismatchedOid(candidate.sha, this.algo)) {
@@ -328,6 +335,8 @@ export class FileCache {
         ...(this.foreign.size > 0 && this.foreignFrom.size > 0 ? { foreignFrom: Object.fromEntries([...this.foreignFrom].filter(([path]) => this.foreign.has(path))) } : {}),
         ...(this.foreignPast.size > 0 ? { foreignPast: [...this.foreignPast] } : {}),
         ...(this.copied.size > 0 ? { copied: Object.fromEntries([...this.copied].map(([path, one]) => [path, [one.sha, one.at]])) } : {}),
+        ...(this.followed.size > 0 ? { followed: Object.fromEntries(this.followed) } : {}),
+        ...this.origins.stored(),
         ...(draftLifecycle ? { draftLifecycle } : {}),
       });
       this.dirty = false;
@@ -493,6 +502,7 @@ export class FileCache {
           const written = this.copied.get(file.path)?.sha;
           this.copied.delete(file.path);
           const base = before?.base ?? this.removed.get(file.path)?.base ?? (written === sha ? sha : null);
+          if (base === sha && !this.removed.has(file.path)) this.origins.forget(file.path);
           if (base === null) this.snapshots.remember(file.path, utf8Decoder.decode(bytes));
           const lfSha = normalizedLfSha(bytes, sha, algo);
           next.set(file.path, withMeta({ mtime: file.mtime, size: file.size, sha, ...(lfSha !== undefined ? { lfSha } : {}), at: this.now() }, base, before));
@@ -539,6 +549,7 @@ export class FileCache {
         };
         this.removed.delete(path);
         this.removed.set(path, lost);
+        this.origins.forget(path);
         gone.push(lost);
       }
       if (this.lifecycle.onScan(present, scanRenamedTargets, scanDropped)) this.dirty = true;
@@ -581,6 +592,37 @@ export class FileCache {
   copiedFrom(path: string, sha: string): void {
     this.copied.set(path, { sha, at: this.now() });
     this.dirty = true;
+  }
+
+  follow(from: string, to: string): void {
+    const first = this.followed.get(from) ?? from;
+    this.followed.delete(from);
+    if (first === to) this.followed.delete(to);
+    else this.followed.set(to, first);
+    this.dirty = true;
+    this.save();
+  }
+
+  carry(from: string, to: string): void {
+    const entry = this.entries.get(from);
+    this.origins.moved(from, to, entry?.base ?? null);
+    if (entry && !this.entries.has(to)) this.restoreEntry(to, { ...entry, base: this.removed.get(to)?.base ?? null });
+  }
+
+  unfollow(path: string): void {
+    if (!this.followed.delete(path)) return;
+    this.dirty = true;
+    this.save();
+  }
+
+  renamedHere(from: string, to: string, isOnGitHub: boolean): void {
+    this.unfollow(from);
+    this.unfollow(to);
+    this.origins.moved(from, to, isOnGitHub ? (this.entries.get(from)?.base ?? null) : null);
+  }
+
+  followedNames(): ReadonlyMap<string, string> {
+    return this.followed;
   }
 
   isCopied(path: string): boolean {
@@ -815,6 +857,11 @@ export class FileCache {
     return this.lifecycle.wasLocallyDeleted(path);
   }
 
+  createdHere(path: string): void {
+    this.origins.made(path);
+    this.clearLocallyDeleted(path);
+  }
+
   clearLocallyDeleted(path: string): void {
     if (this.lifecycle.clearLocallyDeleted(path)) {
       this.dirty = true;
@@ -831,6 +878,7 @@ export class FileCache {
     if (entry?.sha !== sha || (entry.base === sha && !entry.localOnly)) return;
     const { localOnly: _local, ...rest } = entry;
     this.entries.set(path, { ...rest, base: sha });
+    this.origins.forget(path);
     this.dirty = true;
   }
 
@@ -839,6 +887,7 @@ export class FileCache {
     if (!entry || (entry.base === sha && !entry.localOnly)) return;
     const { localOnly: _local, ...rest } = entry;
     this.entries.set(path, { ...rest, base: sha });
+    if (sha !== null) this.origins.forget(path);
     this.dirty = true;
   }
 

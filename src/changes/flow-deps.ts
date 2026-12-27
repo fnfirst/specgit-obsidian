@@ -12,10 +12,12 @@ import type { Reviewer, ReviewApi } from "../review/review-api";
 import type { ChangesContext } from "../review/words";
 import type { PlanLimitDetail, PublishLimitDetail } from "../shared/review-flow";
 import type { OwnRestarts } from "../room/own-restarts";
+import type { RoomWatch } from "../room/room-seen";
 import type { ConfirmQuestion } from "../shared/status-panel";
 import type { ChangesModel } from "./model";
 import type { SentRecord } from "./sent-memory";
 import type { ConflictResolvedMeta } from "../stay/own-blobs";
+import type { OfflineLocalRenamePort } from "../connect/offline-local-rename";
 
 export interface Point {
   icon: string;
@@ -33,7 +35,14 @@ export function dialogText({ description, points, note }: DialogWords): string {
   return [description, ...(points ?? []).map(({ text }) => (/[.?!…]$/.test(text) ? text : `${text}.`)), note].filter(Boolean).join(" ");
 }
 
+export interface UpdatePort {
+  due(): boolean;
+  ask(step: "submit" | "publish"): Promise<boolean>;
+  insist(message: string): Promise<void>;
+}
+
 export interface Dialogs {
+  update?: UpdatePort;
   confirm(options: { title: string; confirmLabel: string; cancelLabel?: string; destructive?: boolean; signal?: AbortSignal } & DialogWords): Promise<boolean>;
   choose(options: { title: string; confirmLabel: string; cancelLabel: string } & DialogWords): Promise<boolean | null>;
   alert(options: { title: string; href?: string | null; hrefLabel?: string } & DialogWords): Promise<void>;
@@ -57,7 +66,7 @@ export interface FlowDeps {
   model: ChangesModel;
   dialogs: Dialogs;
   readText(path: string): Promise<string | null>;
-  writeText(path: string, text: string, expected: string): Promise<boolean | string>;
+  writeText(path: string, text: string, expected: string, refused?: () => boolean): Promise<boolean | string>;
   vault: GuardedVault;
   fileAt?(path: string): object | null;
   phaseOf(path: string): NotePhase;
@@ -103,18 +112,20 @@ export interface FlowDeps {
   restored?(path: string): void;
   conflictResolved?(path: string, head?: string, settled?: ConflictResolvedMeta & { resolvedText?: string }): void;
   chose?(doc: DocumentRef, mine: string, resolved: string): () => void;
-  publishedBranch: string;
+  publishedBranch: (repo: string) => string;
   budget?: () => Budget;
   deleteCloseDelayMs?: number;
   scheduleTimer?: (fn: () => void, ms: number) => () => void;
   notifyDeleteWithUndo?: (message: string, label: string, run: () => void) => NoticeHandle;
   showProgress?: (message: string) => { set(message: string): void; hide(): void };
   keepRoom?: (doc: DocumentRef) => void;
+  watchRoom?: (doc: DocumentRef) => RoomWatch;
   settleText?: (path: string) => Promise<void>;
   liveText?: (path: string) => string | null;
   openNote?: (path: string) => void;
   onSavedHeld?: (path: string) => void;
   isPausedOffline?: (path: string) => boolean;
+  offlineLocalRenames?: OfflineLocalRenamePort;
   activePath?: () => string | null;
   onActivePathChange?: (listener: (path: string | null) => void) => () => void;
 }

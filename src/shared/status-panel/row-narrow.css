@@ -23,7 +23,7 @@
   }
 }
 @container sp (max-width: 339px) {
-  .sp-group-row .sp-pill:not(.sp-doing),
+  .sp-group-row .sp-pill:not(.sp-doing):not(.sp-pill-deleted),
   .sp-row-one .sp-pill:not(.sp-doing):not(.sp-pill-deleted) {
     width: 10px;
     height: 10px;
@@ -32,6 +32,11 @@
     background: color-mix(in srgb, var(--pill) 70%, var(--sp-fg));
     font-size: 0;
     line-height: 0;
+  }
+  .sp-group-row .sp-pill.sp-pill-draft:not(.sp-doing),
+  .sp-row-one .sp-pill.sp-pill-draft:not(.sp-doing) {
+    background: transparent;
+    box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--pill) 70%, var(--sp-fg));
   }
   .sp-group-row .sp-pill:not(.sp-doing)::after,
   .sp-row-one .sp-pill:not(.sp-doing)::after {

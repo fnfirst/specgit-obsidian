@@ -1,3 +1,4 @@
+import { isVaultTarget } from "../mapping";
 import { ignoredBy } from "./ignore";
 import {
   VAULT_FILE_MAX_BYTES,
@@ -13,7 +14,40 @@ export function safeRepoName(typed: string): string | null {
   return name === "" || name === "." || name === ".." ? null : name;
 }
 
-const NOT_SENT = new Set(["thumbs.db", "desktop.ini"]);
+export function cleanFolder(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((segment) => segment !== "" && segment !== ".")
+    .join("/");
+}
+
+export function suggestedRepoName(vaultName: string, folder = ""): string {
+  const scope = cleanFolder(folder);
+  if (scope !== "") {
+    const leaf = scope.split("/").pop() ?? "";
+    const byLeaf = safeRepoName(leaf);
+    if (byLeaf !== null) return byLeaf;
+    const byFolder = safeRepoName(scope);
+    if (byFolder !== null) return byFolder;
+  }
+  return safeRepoName(vaultName) ?? "";
+}
+
+export function stripFolderPrefix(rawPath: string, folder: string): string | null {
+  const normalizedPath = rawPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (normalizedPath === "") return null;
+  const scope = cleanFolder(folder);
+  if (scope === "") return normalizedPath;
+  if (!isVaultTarget(scope)) return null;
+  const prefix = `${scope}/`;
+  if (!normalizedPath.startsWith(prefix)) return null;
+  const stripped = normalizedPath.slice(prefix.length);
+  return stripped === "" ? null : stripped;
+}
+
+const NOT_SENT = new Set(["thumbs.db", "desktop.ini", ".ds_store"]);
 
 export const ONBOARD_CONFIG_FILES: ReadonlySet<string> = new Set([
   "app.json",
@@ -23,15 +57,18 @@ export const ONBOARD_CONFIG_FILES: ReadonlySet<string> = new Set([
   "community-plugins.json",
 ]);
 
-export function planRule(path: string, configDir: string): boolean {
-  const config = `${configDir}/`;
-  if (path.startsWith(config)) {
-    const rest = path.slice(config.length);
-    if (rest.startsWith("themes/") || rest.startsWith("snippets/")) return true;
-    return ONBOARD_CONFIG_FILES.has(rest);
+function planRule(path: string, configDir: string, includeConfig = true): boolean {
+  if (includeConfig) {
+    const config = `${configDir}/`;
+    if (path.startsWith(config)) {
+      const rest = path.slice(config.length);
+      if (rest.startsWith("themes/") || rest.startsWith("snippets/")) return true;
+      return ONBOARD_CONFIG_FILES.has(rest);
+    }
   }
   if (path === ".gitignore") return true;
   if (path.startsWith(".")) return false;
+  if (!includeConfig && path.includes("/.")) return false;
   return !NOT_SENT.has((path.split("/").pop() ?? "").toLowerCase());
 }
 
@@ -54,8 +91,19 @@ export function gitignoreText(configDir: string): string {
   ].join("\n");
 }
 
-export function sendAs(path: string, bytes: Uint8Array, configDir: string): "text" | "base64" {
-  const inConfig = path.startsWith(`${configDir}/`);
+function folderGitignoreText(): string {
+  return [
+    "# Written by specgit when this folder was put on GitHub.",
+    "# Files your computer makes",
+    ".DS_Store",
+    "Thumbs.db",
+    "desktop.ini",
+    "",
+  ].join("\n");
+}
+
+export function sendAs(path: string, bytes: Uint8Array, configDir: string, includeConfig = true): "text" | "base64" {
+  const inConfig = includeConfig && path.startsWith(`${configDir}/`);
   const written = /\.(md|canvas|base)$/.test(path) || (inConfig && /\.(json|css)$/.test(path)) || path === ".gitignore";
   if (!written) return "base64";
   try {
@@ -122,30 +170,51 @@ export interface VaultPlan {
 
 const byCodePoint = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
-export function planVault(listed: ReadonlyArray<{ path: string; size: number }>, config: ReadonlyArray<{ path: string; size: number }>, configDir: string, ownGitignore: string | null): VaultPlan {
-  const gitignore = ownGitignore ?? gitignoreText(configDir);
+export function planVault(
+  listed: ReadonlyArray<{ path: string; size: number }>,
+  config: ReadonlyArray<{ path: string; size: number }>,
+  configDir: string,
+  ownGitignore: string | null,
+  folder = "",
+): VaultPlan {
+  const scope = cleanFolder(folder);
+  const isFolder = scope !== "";
+  const gitignore = ownGitignore ?? (isFolder ? folderGitignoreText() : gitignoreText(configDir));
   const isIgnored = ownGitignore === null ? null : ignoredBy(ownGitignore);
   const files: VaultPlan["files"] = [];
   const tooLarge: string[] = [];
+  const seen = new Set<string>();
   let ignored = 0;
   let notes = 0;
   let others = 0;
   let othersAndNotesBytes = 0;
-  const keep = (file: { path: string; size: number }, counted: boolean): void => {
-    if (file.path === ".gitignore" || !planRule(file.path, configDir)) return;
-    if (counted && isIgnored?.(file.path)) {
+  const keep = (repoPath: string, size: number, counted: boolean): void => {
+    if (repoPath === ".gitignore" || !planRule(repoPath, configDir, !isFolder)) return;
+    if (seen.has(repoPath)) return;
+    if (counted && isIgnored?.(repoPath)) {
       ignored++;
       return;
     }
-    if (file.size > VAULT_FILE_MAX_BYTES) return void tooLarge.push(file.path);
-    files.push(file);
+    if (size > VAULT_FILE_MAX_BYTES) return void tooLarge.push(repoPath);
+    seen.add(repoPath);
+    files.push({ path: repoPath, size });
     if (!counted) return;
-    othersAndNotesBytes += file.size;
-    if (file.path.endsWith(".md")) notes++;
+    othersAndNotesBytes += size;
+    if (repoPath.endsWith(".md")) notes++;
     else others++;
   };
-  for (const file of listed) keep(file, true);
-  for (const file of config) keep(file, false);
+  for (const file of listed) {
+    const repoPath = stripFolderPrefix(file.path, scope);
+    if (repoPath === null) continue;
+    keep(repoPath, file.size, true);
+  }
+  if (!isFolder) {
+    for (const file of config) {
+      const repoPath = stripFolderPrefix(file.path, "");
+      if (repoPath === null) continue;
+      keep(repoPath, file.size, false);
+    }
+  }
   files.push({ path: ".gitignore", size: new TextEncoder().encode(gitignore).length });
   files.sort((a, b) => byCodePoint(a.path, b.path));
   tooLarge.sort(byCodePoint);

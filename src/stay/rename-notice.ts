@@ -3,11 +3,12 @@ import type { Looked } from "../changes/model";
 import { lookedRenamedNames } from "../mapping";
 import { renamedBySomeoneElse, renamedOtherNoteWords, renamedThisNoteWords, sameLogin } from "../shared/review-flow";
 import { type Draft, draftWriter } from "./draft-state";
+import { saidOf } from "./said-of";
 import type { StayPorts } from "./types";
 import { DRAFT_SAID } from "./words";
 
 export async function renamedWords(
-  ports: Pick<StayPorts, "login" | "documentFor" | "renamedTo" | "activePath">,
+  ports: Pick<StayPorts, "login" | "documentFor" | "renamedTo" | "activePath" | "liveBases">,
   known: RenamedTarget | undefined,
   from: string,
   to: string,
@@ -24,5 +25,5 @@ export async function renamedWords(
   }
   if (!renamedBySomeoneElse(by, ports.login())) return plain;
   const active = ports.activePath?.() ?? null;
-  return active !== null && (from === active || to === active) ? renamedThisNoteWords(by, to) : renamedOtherNoteWords(by, from, to);
+  return active !== null && (from === active || to === active) ? saidOf(ports, to, renamedThisNoteWords(by, to)) : renamedOtherNoteWords(by, from, to);
 }

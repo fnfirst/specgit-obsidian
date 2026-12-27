@@ -14,6 +14,7 @@ export interface Base {
   hash: string;
   eol: Eol;
   lineage: number[];
+  marks?: string;
   at: number;
 }
 
@@ -27,8 +28,7 @@ export interface BaseLimits {
 
 export const BASE_LIMITS: BaseLimits = { notes: 300, chars: 1_000_000, note: 250_000 };
 
-const INDEX_KEY = "specgit-bases";
-const noteKey = (path: string): string => `specgit-base-${hashText(path)}`;
+const NOTE_BASES = "specgit-base";
 
 interface Entry {
   path: string;
@@ -40,13 +40,14 @@ const isObject = (value: unknown): value is Record<string, unknown> => typeof va
 
 function readRecord(value: unknown, path: string): Base | null {
   if (!isObject(value) || value.path !== path) return null;
-  const { room, text, hash, eol, lineage, at, doc, repo } = value;
+  const { room, text, hash, eol, lineage, at, doc, repo, marks } = value;
   if ((room !== null && typeof room !== "string") || typeof text !== "string" || typeof hash !== "string" || typeof at !== "number") return null;
   if ((eol !== "lf" && eol !== "crlf") || !Array.isArray(lineage) || !lineage.every((client) => typeof client === "number")) return null;
   if (room === null ? typeof doc !== "string" : doc !== undefined) return null;
   if (repo !== undefined && typeof repo !== "string") return null;
+  if (marks !== undefined && typeof marks !== "string") return null;
   return hashText(text) === hash
-    ? { room, ...(typeof doc === "string" ? { doc } : {}), ...(typeof repo === "string" ? { repo } : {}), text, hash, eol, lineage, at }
+    ? { room, ...(typeof doc === "string" ? { doc } : {}), ...(typeof repo === "string" ? { repo } : {}), text, hash, eol, lineage, ...(typeof marks === "string" ? { marks } : {}), at }
     : null;
 }
 
@@ -66,12 +67,21 @@ export class BaseStore {
     private readonly state: LocalState,
     private readonly limits: BaseLimits = BASE_LIMITS,
     private readonly now: () => number = Date.now,
+    private readonly prefix: string = NOTE_BASES,
   ) {}
+
+  private keyOf(path: string): string {
+    return `${this.prefix}-${hashText(path)}`;
+  }
+
+  private get indexKey(): string {
+    return `${this.prefix}s`;
+  }
 
   has(path: string): boolean {
     if (this.pendingForgets.has(path)) return false;
     try {
-      const stored = this.state.load(noteKey(path));
+      const stored = this.state.load(this.keyOf(path));
       return stored !== null && stored !== undefined;
     } catch {
       return true;
@@ -81,7 +91,7 @@ export class BaseStore {
   intact(path: string): boolean {
     if (this.pendingForgets.has(path)) return false;
     try {
-      return readRecord(this.state.load(noteKey(path)), path) !== null;
+      return readRecord(this.state.load(this.keyOf(path)), path) !== null;
     } catch {
       return false;
     }
@@ -91,7 +101,7 @@ export class BaseStore {
     if (this.pendingForgets.has(path)) return { status: "none" };
     let stored: unknown;
     try {
-      stored = this.state.load(noteKey(path));
+      stored = this.state.load(this.keyOf(path));
     } catch {
       return { status: "unreadable" };
     }
@@ -102,11 +112,23 @@ export class BaseStore {
     return { status: "unreadable" };
   }
 
-  write(path: string, base: Pick<Base, "room" | "doc" | "repo" | "text" | "eol" | "lineage">): void {
+  write(path: string, base: Pick<Base, "room" | "doc" | "repo" | "text" | "eol" | "lineage" | "marks">): void {
+    this.put(path, base, this.now());
+  }
+
+  move(from: string, to: string): void {
+    if (from === to) return;
+    const read = this.read(from);
+    if (read.status !== "found") return;
+    this.forget(from);
+    this.put(to, read.base, read.base.at);
+  }
+
+  private put(path: string, base: Pick<Base, "room" | "doc" | "repo" | "text" | "eol" | "lineage" | "marks">, at: number): void {
     this.pendingForgets.delete(path);
     if (base.text.length > this.limits.note) return this.forget(path);
     const { repo, ...rest } = base;
-    const record = { path, ...rest, ...(typeof repo === "string" ? { repo } : {}), hash: hashText(base.text), at: this.now() };
+    const record = { path, ...rest, ...(typeof repo === "string" ? { repo } : {}), hash: hashText(base.text), at };
     const entries = this.entries().filter((entry) => entry.path !== path);
     entries.push({ path, size: base.text.length, ...(base.room === null ? { git: true as const } : {}) });
     const total = (): number => entries.reduce((sum, entry) => sum + entry.size, 0);
@@ -115,17 +137,17 @@ export class BaseStore {
     this.saveEntries(entries);
   }
 
-  move(from: string, to: string): void {
-    const read = this.read(from);
-    if (read.status !== "found") return;
-    this.forget(from);
-    this.write(to, read.base);
-  }
-
   forget(path: string): void {
     this.pendingForgets.delete(path);
     this.clear(path);
     this.saveEntries(this.entries().filter((entry) => entry.path !== path));
+  }
+
+  forgetRepo(repo: string): void {
+    for (const { path } of this.entries()) {
+      const read = this.read(path);
+      if (read.status === "found" && baseBelongsToRepo(read.base, repo)) this.forget(path);
+    }
   }
 
   forgetDeferred(path: string): void {
@@ -143,7 +165,7 @@ export class BaseStore {
 
   private clear(path: string): void {
     try {
-      this.state.save(noteKey(path), null);
+      this.state.save(this.keyOf(path), null);
     } catch {
       void 0;
     }
@@ -157,7 +179,7 @@ export class BaseStore {
 
   private keep(path: string, record: unknown): boolean {
     try {
-      this.state.save(noteKey(path), record);
+      this.state.save(this.keyOf(path), record);
       return true;
     } catch {
       return false;
@@ -166,7 +188,7 @@ export class BaseStore {
 
   private entries(): Entry[] {
     try {
-      const stored = this.state.load(INDEX_KEY);
+      const stored = this.state.load(this.indexKey);
       if (!Array.isArray(stored)) return [];
       return stored.filter((entry): entry is Entry => isObject(entry) && typeof entry.path === "string" && typeof entry.size === "number");
     } catch {
@@ -176,7 +198,7 @@ export class BaseStore {
 
   private saveEntries(entries: Entry[]): void {
     try {
-      this.state.save(INDEX_KEY, entries);
+      this.state.save(this.indexKey, entries);
     } catch {
       void 0;
     }

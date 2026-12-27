@@ -1,5 +1,9 @@
 import { BUSY_WORDS, CATCH_UP, GROUP_BUSY_WORDS, STATUS_CARD, STATUS_DOING, STATUS_RUNNING, type StatusRunning } from "../review-flow";
-import type { PanelAction, StatusDoing, StatusTarget } from "./types";
+import type { GroupAction, PanelAction, PinnedAction, RowAction, StatusDoing, StatusTarget } from "./types";
+
+export function assertNever(value: never): never {
+  throw new Error(`Unhandled status panel action: ${JSON.stringify(value)}`);
+}
 
 export const PANEL_ARRIVE_MS = 500;
 
@@ -45,73 +49,79 @@ interface ActionWords {
   later?: string;
 }
 
+const NONE: ActionWords = {};
 const DISCARDING: ActionWords = { later: STATUS_DOING.discarding };
+
+const ROW_WORDS = {
+  open: NONE,
+  review: NONE,
+  "show-changes": NONE,
+  "see-github": NONE,
+  "see-difference": NONE,
+  "view-on-github": NONE,
+  "open-web": NONE,
+  "submit-only": NONE,
+  "publish-only": NONE,
+  join: NONE,
+  "bring-in": { now: STATUS_DOING.copying },
+  "bring-back": { later: STATUS_DOING.bringingIn },
+  "delete-everyone": { later: BUSY_WORDS.publish },
+  publish: { later: BUSY_WORDS.publish },
+  rename: { now: GROUP_BUSY_WORDS.rename },
+  "move-back": { now: BUSY_WORDS.unsubmit },
+  "save-now": { now: STATUS_DOING.saving },
+  "resume-sync": { now: STATUS_CARD.connecting },
+  "stop-review": { later: GROUP_BUSY_WORDS.abandon },
+  discard: DISCARDING,
+  "catch-up": { later: CATCH_UP.busy },
+  choose: { later: CATCH_UP.busy },
+  resolve: { later: STATUS_DOING.saving },
+  "add-reviewer": { later: BUSY_WORDS["ask-review"] },
+} as const satisfies Record<RowAction, ActionWords>;
+
+const GROUP_WORDS = {
+  rename: NONE,
+  "open-web": NONE,
+  "view-on-github": NONE,
+  "submit-only": NONE,
+  "publish-only": NONE,
+  "move-back": { now: BUSY_WORDS.unsubmit },
+  ungroup: { later: GROUP_BUSY_WORDS.ungroup },
+  "stop-review": { later: GROUP_BUSY_WORDS.abandon },
+  "catch-up": { later: CATCH_UP.busy },
+  choose: { later: CATCH_UP.busy },
+  "add-reviewer": { later: BUSY_WORDS["ask-review"] },
+} as const satisfies Record<GroupAction, ActionWords>;
+
+const PINNED_WORDS = {
+  "open-in-specgit": NONE,
+  "copy-link": NONE,
+  "view-on-github": NONE,
+  disconnect: NONE,
+  propose: NONE,
+  "add-reviewer": NONE,
+  "connect-live": { now: STATUS_CARD.connecting },
+  "bring-in": { now: STATUS_DOING.bringingIn },
+  "ask-changes": { later: BUSY_WORDS["ask-changes"] },
+  discard: DISCARDING,
+  "move-to-trash": DISCARDING,
+  "keep-copy": { later: STATUS_DOING.saving },
+  "catch-up": { later: CATCH_UP.busy },
+  choose: { later: CATCH_UP.busy },
+} as const satisfies Record<PinnedAction, ActionWords>;
 
 function wordsOf(action: PanelAction): ActionWords {
   switch (action.type) {
     case "row":
-      switch (action.action) {
-        case "bring-in":
-          return { now: STATUS_DOING.copying };
-        case "move-back":
-          return { now: BUSY_WORDS.unsubmit };
-        case "save-now":
-          return { now: STATUS_DOING.saving };
-        case "resume-sync":
-          return { now: STATUS_CARD.connecting };
-        case "stop-review":
-          return { later: GROUP_BUSY_WORDS.abandon };
-        case "discard":
-          return DISCARDING;
-        case "catch-up":
-        case "choose":
-          return { later: CATCH_UP.busy };
-        case "resolve":
-          return { later: STATUS_DOING.saving };
-        case "add-reviewer":
-          return { later: BUSY_WORDS["ask-review"] };
-        default:
-          return {};
-      }
+      return ROW_WORDS[action.action];
     case "group":
-      switch (action.action) {
-        case "move-back":
-          return { now: BUSY_WORDS.unsubmit };
-        case "ungroup":
-          return { later: GROUP_BUSY_WORDS.ungroup };
-        case "stop-review":
-          return { later: GROUP_BUSY_WORDS.abandon };
-        case "catch-up":
-        case "choose":
-          return { later: CATCH_UP.busy };
-        case "add-reviewer":
-          return { later: BUSY_WORDS["ask-review"] };
-        default:
-          return {};
-      }
+      return GROUP_WORDS[action.action];
     case "pinned":
-      switch (action.action) {
-        case "connect-live":
-          return { now: STATUS_CARD.connecting };
-        case "bring-in":
-          return { now: STATUS_DOING.bringingIn };
-        case "ask-changes":
-          return { later: BUSY_WORDS["ask-changes"] };
-        case "discard":
-        case "move-to-trash":
-          return DISCARDING;
-        case "keep-copy":
-          return { later: STATUS_DOING.saving };
-        case "catch-up":
-        case "choose":
-          return { later: CATCH_UP.busy };
-        default:
-          return {};
-      }
+      return PINNED_WORDS[action.action];
     case "fold":
-      return action.id === "not-here" ? { now: STATUS_DOING.copying } : action.id === "newer" ? { now: STATUS_DOING.bringingIn } : {};
+      return action.id === "not-here" ? { now: STATUS_DOING.copying } : action.id === "newer" ? { now: STATUS_DOING.bringingIn } : NONE;
     case "fold-item":
-      return action.action === "bring-in" ? { now: STATUS_DOING.copying } : {};
+      return action.action === "bring-in" ? { now: STATUS_DOING.copying } : NONE;
     case "submit":
       return { now: BUSY_WORDS.submit };
     case "take-out":
@@ -130,8 +140,12 @@ function wordsOf(action: PanelAction): ActionWords {
       return DISCARDING;
     case "add-reviewer":
       return { now: BUSY_WORDS["ask-review"] };
+    case "show-changes":
+    case "remove-reviewer":
+    case "retry":
+      return NONE;
     default:
-      return {};
+      return assertNever(action);
   }
 }
 

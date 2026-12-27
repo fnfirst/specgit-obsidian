@@ -7,20 +7,21 @@ import type { SpecgitAccount } from "../account";
 import type { Board } from "../board";
 import type { Shown } from "../disk/regions";
 import { noteUrl, openExternalUrl } from "../links";
-import type { DocumentRef, Place } from "../mapping";
+import { type DocumentRef, goesLive, type Place } from "../mapping";
 import { showNotice } from "../notices";
 import { cameInContext, type PanelModel } from "../panel/model";
 import type { OnboardingWatch, PanelComments } from "../panel/panel";
 import { type PanelHandle, setUpPanel } from "../panel/setup";
 import type { CopyInProgressState } from "../pick/flow";
 import { showChanges } from "../review/modals";
-import { type OperationLedger, type PollSignals, STATUS_CARD } from "../shared/review-flow";
+import { type OperationLedger, type PollSignals } from "../shared/review-flow";
 import type { NotePhase, StatusBoard } from "../status";
 import { registerSpecgitBasesView } from "../bases/review-view";
 import { registerSpecgitCli } from "../cli/setup";
 import { addNoteCommands } from "./commands";
 import type { Connections } from "./connections";
 import { NoteFlows } from "./flow";
+import type { PendingOfflineRenameResult } from "./offline-rename";
 import { pressedControl } from "./press";
 import { registerPropertyMenu } from "./property-menu";
 
@@ -50,7 +51,8 @@ export interface ConnectDeps {
   comments: PanelComments;
   model?: NewerSource;
   disconnected?: () => void;
-  applyPendingOfflineRename?: (path: string) => Promise<string | null>;
+  applyPendingOfflineRename?: (path: string) => Promise<PendingOfflineRenameResult>;
+  resolvePendingDraft?: (path: string) => Promise<"none" | "handled" | "continue">;
   tryNow?: () => void;
   signals?: PollSignals;
   unkeptSessionEnded?: () => boolean;
@@ -99,6 +101,8 @@ export function setUpConnect(plugin: Plugin, deps: ConnectDeps): PanelHandle {
     copyText: (text) => navigator.clipboard.writeText(text),
     disconnected: deps.disconnected,
     ...(deps.applyPendingOfflineRename ? { applyPendingOfflineRename: deps.applyPendingOfflineRename } : {}),
+    ...(deps.resolvePendingDraft ? { resolvePendingDraft: deps.resolvePendingDraft } : {}),
+    ...(deps.operations ? { operations: deps.operations } : {}),
     choose: (options) => deps.dialogs.choose(options),
     hasUnsentEdits: deps.hasUnsentEdits,
     accessLost: deps.accessLost,
@@ -120,6 +124,12 @@ export function setUpConnect(plugin: Plugin, deps: ConnectDeps): PanelHandle {
     ...(deps.joinsByItself ? { joinsByItself: deps.joinsByItself } : {}),
     ...(deps.isRemoteDeleted ? { isRemoteDeleted: deps.isRemoteDeleted } : {}),
   };
+  const tryNow = (): void => {
+    const path = noteOpen();
+    const place = path === null ? null : deps.placeOf(path);
+    if (place?.kind === "base" && goesLive(place)) deps.connections.choose(place.doc, true);
+    deps.tryNow?.();
+  };
   let panelModel: PanelModel | null = null;
   const dismissCameIn = (path: string): void => {
     if (panelModel) panelModel.dismissCameIn(path);
@@ -129,21 +139,7 @@ export function setUpConnect(plugin: Plugin, deps: ConnectDeps): PanelHandle {
     plugin,
     panelDeps,
     {
-      connect: async (path) => {
-        const op = deps.operations?.registerExternal({
-          kind: "connect-live",
-          scope: "note",
-          entities: [path],
-          label: STATUS_CARD.connecting,
-          source: "user",
-          phase: "executing",
-        });
-        try {
-          return await flows.connect(path);
-        } finally {
-          op?.finish();
-        }
-      },
+      connect: (path) => flows.connect(path, true),
       disconnect: (path) => flows.disconnect(path),
       signIn: () => deps.signIn(),
       chooseRepository: deps.chooseRepository,
@@ -161,7 +157,7 @@ export function setUpConnect(plugin: Plugin, deps: ConnectDeps): PanelHandle {
         );
       },
       repo: deps.repo,
-      ...(deps.tryNow ? { tryNow: deps.tryNow } : {}),
+      ...(deps.tryNow ? { tryNow } : {}),
       openInSpecgit: (path) => flows.openInSpecgit(path),
       copyLink: (path) => flows.copyLink(path),
       seeChanges: (path) => {

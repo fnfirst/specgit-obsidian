@@ -1,6 +1,7 @@
 import { type HashAlgorithm, parseHashAlgorithm } from "../changes/blob-sha";
 import type { LocalState } from "../disk/bases";
-import { isRepoName } from "../mapping";
+import { isRepoName, isVaultTarget } from "../mapping";
+import { cleanFolder } from "./plan";
 
 const KEY = "specgit-vault-upload";
 
@@ -12,6 +13,14 @@ export interface UploadRecord {
   uploaded?: true;
   private?: boolean;
   hashAlgorithm?: HashAlgorithm;
+  folder?: string;
+}
+
+function validStoredFolder(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (typeof value !== "string") return false;
+  if (value === "") return true;
+  return cleanFolder(value) === value && isVaultTarget(value);
 }
 
 export class UploadRecords {
@@ -24,7 +33,7 @@ export class UploadRecords {
     try {
       const kept = this.state.load(KEY);
       if (kept === null || kept === undefined) return null;
-      const value = kept as { repo?: unknown; at?: unknown; uploaded?: unknown; private?: unknown; hashAlgorithm?: unknown };
+      const value = kept as { repo?: unknown; at?: unknown; uploaded?: unknown; private?: unknown; hashAlgorithm?: unknown; folder?: unknown };
       const hashAlgorithm = parseHashAlgorithm(value.hashAlgorithm);
       if (
         typeof value.repo === "string" &&
@@ -33,7 +42,8 @@ export class UploadRecords {
         this.now() - value.at <= KEPT_MS &&
         (value.uploaded === undefined || value.uploaded === true) &&
         (value.private === undefined || typeof value.private === "boolean") &&
-        (value.hashAlgorithm === undefined || hashAlgorithm !== undefined)
+        (value.hashAlgorithm === undefined || hashAlgorithm !== undefined) &&
+        validStoredFolder(value.folder)
       ) {
         return {
           repo: value.repo,
@@ -41,6 +51,7 @@ export class UploadRecords {
           ...(value.uploaded === true ? { uploaded: true as const } : {}),
           ...(typeof value.private === "boolean" ? { private: value.private } : {}),
           ...(hashAlgorithm !== undefined ? { hashAlgorithm } : {}),
+          ...(typeof value.folder === "string" && value.folder !== "" ? { folder: value.folder } : {}),
         };
       }
       this.state.save(KEY, null);
@@ -50,13 +61,16 @@ export class UploadRecords {
     return null;
   }
 
-  write(repo: string, isPrivate?: boolean, hashAlgorithm?: HashAlgorithm): void {
+  write(repo: string, isPrivate?: boolean, hashAlgorithm?: HashAlgorithm, folder?: string): void {
     try {
+      const cleaned = folder === undefined ? "" : cleanFolder(folder);
+      const keptFolder = cleaned !== "" && isVaultTarget(cleaned) ? cleaned : undefined;
       this.state.save(KEY, {
         repo,
         at: this.now(),
         ...(isPrivate === undefined ? {} : { private: isPrivate }),
         ...(hashAlgorithm === undefined ? {} : { hashAlgorithm }),
+        ...(keptFolder === undefined ? {} : { folder: keptFolder }),
       });
     } catch {
       void 0;

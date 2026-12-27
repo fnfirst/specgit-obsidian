@@ -13,9 +13,9 @@ import type { Activity } from "./activity";
 import { rewriteCanvasFileRefsOnRename } from "./canvas-rename";
 import type { DraftDeletes } from "./draft-deletes";
 import type { DraftRenames } from "./draft-renames";
-import type { End } from "./ends";
 import type { DraftTaken } from "./draft-start";
-import { type Case, draftCase, type Draft, draftKey, draftWriter, type Ended, isClean } from "./draft-state";
+import { blocksInboundNow } from "./draft-batch";
+import { type Draft, draftKey, draftWriter, type Ended, isClean } from "./draft-state";
 import type { StayHolds } from "./holds";
 import { NOTE_PHASE_POLICY } from "./inbound";
 import type { StayNoticeDedupe } from "./notice-dedupe";
@@ -25,6 +25,17 @@ import { CHOOSE_MATCHED, CHOOSE_UNREADABLE, chooseBlockedWords, type LivePauseGu
 import type { StayState } from "./state";
 import type { Agreement, StayPorts } from "./types";
 import { CHOICE_WORDS, DRAFT_SAID } from "./words";
+
+export {
+  checkBranchFileRemoved,
+  checkDraftEnded,
+  collectBranchPaths,
+  handleRemovedOnBranchCheck,
+  isOpenOnGitHub,
+  notifyRemovedOnBranch,
+  seenDraftEntry,
+  type SeenDraftEntry,
+} from "./draft-end-checks";
 
 export function isRebasedDraftToMain(
   path: string,
@@ -71,44 +82,6 @@ export function trySettleRebasedDraft(input: {
   return true;
 }
 
-export async function checkBranchFileRemoved(input: {
-  path: string;
-  doc: DocumentRef;
-  draft: Draft;
-  ports: Pick<StayPorts, "draftFile">;
-  checked: Map<string, { tag: string; result: "present" | "removed" }>;
-  isCurrent: () => boolean;
-  ready: () => boolean;
-  spendRead: () => void;
-  wait: () => void;
-  revertedMatchesMain?: { mainSha: string; sentSha: string };
-}): Promise<"removed" | "present" | "wait"> {
-  const tag = `${input.draft.branch}\0${input.draft.prNumber ?? ""}${input.revertedMatchesMain ? `\0reverted:${input.revertedMatchesMain.sentSha}` : ""}`;
-  const cached = input.checked.get(input.path);
-  if (cached?.tag === tag) return cached.result;
-  if (!input.ready()) return "wait";
-  input.spendRead();
-  const there = await input.ports.draftFile(input.doc, input.draft.branch);
-  if (!input.isCurrent()) return "wait";
-  if (there.kind === "absent") {
-    input.checked.set(input.path, { tag, result: "removed" });
-    return "removed";
-  }
-  if (there.kind === "file") {
-    if (
-      input.revertedMatchesMain &&
-      gitBlobShaOfText(there.text, hashAlgorithmOfOid(input.revertedMatchesMain.mainSha)) === input.revertedMatchesMain.mainSha
-    ) {
-      input.checked.set(input.path, { tag, result: "removed" });
-      return "removed";
-    }
-    input.checked.set(input.path, { tag, result: "present" });
-    return "present";
-  }
-  input.wait();
-  return "wait";
-}
-
 export async function resolveReopenedDeletedDraft(input: {
   path: string;
   doc: DocumentRef;
@@ -125,8 +98,9 @@ export async function resolveReopenedDeletedDraft(input: {
   onRestored: (path: string, sha: string, text: string, agreedSha: string | undefined) => Promise<void>;
 }): Promise<void> {
   const { path, doc, draft, ports, state, activity, holds, notices } = input;
+  if (ports.bound?.(path)) return;
   const there = await ports.draftFile(doc, draft.branch);
-  if (!input.isCurrent()) return;
+  if (!input.isCurrent() || ports.bound?.(path)) return;
   if (there.kind !== "file") {
     ports.notify(CHOOSE_UNREADABLE);
     ports.lookAgain();
@@ -136,7 +110,7 @@ export async function resolveReopenedDeletedDraft(input: {
   const writer = draftWriter(draft);
   const other = writer !== null && writer.toLowerCase() !== ports.login().toLowerCase() ? { teammate: writer } : ("github" as const);
   const chosen = await ports.chooseWhatToKeep(buildReviewRequest(path, merged.review, { other, signal: input.signal }));
-  if (chosen === null || !input.isCurrent()) return;
+  if (chosen === null || !input.isCurrent() || ports.bound?.(path)) return;
   if (chosen === "") {
     holds.clearReopenedDeleted(path);
     notices?.hide(path, "reopened-deleted");
@@ -194,6 +168,7 @@ export async function resolvePausedRenameConflict(input: {
   const base = await input.readBase(from, fromDoc, entry, draft);
   if (!input.isCurrent()) return;
   const merged = mergeFile(to, base === null ? null : stripBom(toLf(base)), stripBom(toLf(mine)), stripBom(toLf(there.text)), new Budget(400));
+  if (ports.bound?.(from) || ports.bound?.(to)) return;
   let chosen: string | null;
   if (merged.kind === "clean") {
     chosen = merged.text;
@@ -202,7 +177,7 @@ export async function resolvePausedRenameConflict(input: {
     const other = writer !== null && writer.toLowerCase() !== ports.login().toLowerCase() ? { teammate: writer } : ("github" as const);
     chosen = await ports.chooseWhatToKeep(buildReviewRequest(to, merged.review, { other, signal: input.signal }));
   }
-  if (chosen === null || !input.isCurrent()) return;
+  if (chosen === null || !input.isCurrent() || ports.bound?.(from) || ports.bound?.(to)) return;
   const nextText = withBomAndEol(toLf(chosen), mine);
   activity.ownWrite(from, to);
   if (nextText !== mine) {
@@ -280,11 +255,12 @@ export async function runSettleDraftNow(input: {
   let pause: LivePauseGuard | null = null;
   let resolvedChoice: ResolvedChoice | undefined;
   try {
-    if (!input.isCurrent() || input.signal.aborted) return;
+    if (!input.isCurrent() || input.signal.aborted || ports.bound?.(path)) return;
     const phase = ports.phaseOf(path);
     if (!NOTE_PHASE_POLICY[phase].allowsStayOutbound) {
       const mainMoved = looked.repo.has(path) && looked.files.get(path)?.base !== looked.repo.get(path);
       if (draft && phase === "live" && mainMoved && !(await ports.vault.hasUnsavedText(path))) {
+        if (ports.bound?.(path)) return;
         await ports.settleReview(path);
         return;
       }
@@ -302,7 +278,7 @@ export async function runSettleDraftNow(input: {
     }
     const there = await ports.draftFile(doc, draft.branch);
     const mine = await ports.vault.read(path);
-    if (!input.isCurrent()) return;
+    if (!input.isCurrent() || ports.bound?.(path)) return;
     if (there.kind === "absent") {
       input.clearConflict(path);
       input.onResolved?.(path);
@@ -329,7 +305,7 @@ export async function runSettleDraftNow(input: {
       return;
     }
     const base = await input.readBase(path, doc, entry, draft);
-    if (!input.isCurrent()) return;
+    if (!input.isCurrent() || ports.bound?.(path)) return;
     const merged = mergeFile(path, base === null ? null : stripBom(toLf(base)), stripBom(toLf(mine)), stripBom(toLf(there.text)), new Budget(400));
     const mineSha = gitBlobShaOfText(mine, algo);
     const clean = input.isRemoteRoom(path, mineSha) || (entry !== undefined && mineSha === entry.sha && isClean({ sha: entry.sha, ...(agreedOf(entry) !== undefined ? { agreed: agreedOf(entry)! } : {}), unchanged: unchangedHere(entry) }));
@@ -341,10 +317,10 @@ export async function runSettleDraftNow(input: {
       const other = writer !== null && writer.toLowerCase() !== ports.login().toLowerCase() ? { teammate: writer } : ("github" as const);
       chosen = await ports.chooseWhatToKeep(buildReviewRequest(path, merged.review, { other, signal: input.signal }));
     }
-    if (chosen === null || !input.isCurrent()) return;
+    if (chosen === null || !input.isCurrent() || ports.bound?.(path)) return;
     const holdsDraft = stripBom(toLf(chosen)) === stripBom(toLf(there.text));
     const rebase = holdsDraft ? await input.baseFor({ path, doc, draft, entry, samePublished: looked.repo.get(path) === there.sha }) : null;
-    if (!input.isCurrent()) return;
+    if (!input.isCurrent() || ports.bound?.(path)) return;
     const wrote = await input.writeText(path, mine, chosen);
     if (!wrote.ok) return;
     rebase?.();
@@ -372,6 +348,7 @@ export async function runDraftTake(input: {
   writeText: (path: string, mine: string, target: string) => Promise<{ ok: true; text: string; changed: boolean } | { ok: false }>;
   baseFor: (taken: DraftTaken) => Promise<() => void>;
   agreeDraft: (path: string, entry: Pick<CacheEntry, "sent" | "base"> | undefined, agreement: Agreement) => void;
+  wait: (path: string) => void;
   settled: (path: string) => void;
   clearConflict: (path: string) => void;
   onResolved?: (path: string) => void;
@@ -381,6 +358,7 @@ export async function runDraftTake(input: {
   const entry = looked.files.get(path)!;
   const there = await input.readDraft(path, doc, draft);
   if (there === null) return false;
+  if (blocksInboundNow(ports, path)) return input.wait(path), false;
   const mine = input.knownMine ?? (await ports.vault.read(path));
   if (mine === null || gitBlobShaOfText(mine, hashAlgorithmOfOid(entry.sha)) !== entry.sha) return false;
   const rebase = await input.baseFor({ path, doc, draft, entry, samePublished: looked.repo.get(path) === there.sha });
@@ -416,6 +394,7 @@ export async function runDraftCreate(input: {
   const { path, doc, draft, ports, activity, state } = input;
   const there = await input.readDraft(path, doc, draft);
   if (there === null) return false;
+  if (blocksInboundNow(ports, path)) return input.wait(path), false;
   const algo = hashAlgorithmOfOid(there.sha);
   const made = await activity.during(
     [path],
@@ -471,6 +450,7 @@ export async function runDraftMergeOrClassify(input: {
   if (input.told(path, draft.blob)) return false;
   const there = await input.readDraft(path, doc, draft);
   if (there === null) return false;
+  if (blocksInboundNow(ports, path)) return input.wait(path), false;
   const mine = input.knownMine ?? (await ports.vault.read(path));
   if (!input.isCurrent() || mine === null || gitBlobShaOfText(mine, hashAlgorithmOfOid(entry.sha)) !== entry.sha) return false;
   const resolved = await input.resolveBase(path, doc, entry, draft, true);
@@ -556,6 +536,8 @@ export async function runDraftEnd(input: {
   looked: Looked;
   kind: "settle" | "restore" | "end-own";
   discarded: boolean;
+  closedByMe?: boolean;
+  closedMeta?: { pr?: string; blob?: string };
   choose: boolean;
   ports: StayPorts;
   state: StayState;
@@ -574,16 +556,18 @@ export async function runDraftEnd(input: {
   clearOwnBlobs?: (path: string) => void;
   isLiveDeleted?: (path: string) => boolean;
   settled: (path: string) => void;
+  forgetSeen?: (path: string) => void;
   clearConflict: (path: string) => void;
   onResolved?: (path: string) => void;
   markRescan: () => void;
 }): Promise<boolean> {
   const { path, doc, looked, kind, discarded, choose, ports, state } = input;
+  if (ports.bound?.(path)) return false;
   const entry = looked.files.get(path)!;
   const batched = input.mainOf(path);
   if (batched === null) input.spendRead();
   const main = batched ?? (await ports.gitFile(doc));
-  if (!input.isCurrent()) return false;
+  if (!input.isCurrent() || ports.bound?.(path)) return false;
   if (main.kind === "unreadable") {
     if (choose) ports.notify(CHOOSE_UNREADABLE);
     input.wait(path);
@@ -594,8 +578,19 @@ export async function runDraftEnd(input: {
       input.waitEnd(path);
       return false;
     }
-    await input.deletes.absentMain(path, doc, entry.sha, looked, kind, !discarded);
-    if (input.endedMemo.get(path) === undefined) input.markRescan();
+    const level = looked.drafts?.level === true && !looked.drafts.byPath.has(path);
+    const memo = input.endedMemo.get(path);
+    const closedMeta =
+      input.closedMeta ??
+      (entry.sentTo !== undefined || entry.sent !== undefined || memo?.sent !== undefined
+        ? { ...(entry.sentTo !== undefined ? { pr: entry.sentTo } : {}), ...(entry.sent !== undefined ? { blob: entry.sent } : memo?.sent !== undefined ? { blob: memo.sent } : {}) }
+        : undefined);
+    await input.deletes.absentMain(path, doc, entry.sha, looked, kind, !discarded, {
+      closedByMe: input.closedByMe === true,
+      level,
+      ...(closedMeta ? { closedMeta } : {}),
+    });
+    if (input.endedMemo.get(path) === undefined && input.deletes.isPendingTrash?.(path) !== true) input.markRescan();
     return false;
   }
   const mine = await ports.vault.read(path);
@@ -607,6 +602,7 @@ export async function runDraftEnd(input: {
   if (kind === "end-own") {
     const sentSha = input.endedMemo.get(path)?.sent ?? entry.sent!;
     const base = sentSha === main.sha ? main.text : (ports.baseText(path, sentSha) ?? (input.spendRead(), await ports.blobText(doc, sentSha)));
+    if (!input.isCurrent() || ports.bound?.(path)) return false;
     const merged = mergeFile(path, base === null ? null : stripBom(toLf(base)), stripBom(toLf(mine)), stripBom(toLf(main.text)), new Budget(400));
     if (merged.kind === "conflict") {
       if (!choose) {
@@ -614,7 +610,7 @@ export async function runDraftEnd(input: {
         return false;
       }
       const chosen = await ports.chooseWhatToKeep(buildReviewRequest(path, merged.review, { other: "github", signal: input.signal }));
-      if (chosen === null || !input.isCurrent()) return false;
+      if (chosen === null || !input.isCurrent() || ports.bound?.(path)) return false;
       target = chosen;
     } else target = merged.text;
   }
@@ -626,6 +622,7 @@ export async function runDraftEnd(input: {
   ports.agreed(path, null);
   input.clearOwnBlobs?.(path);
   input.endedMemo.delete(path);
+  input.forgetSeen?.(path);
   state.save();
   const alreadyDeleted = input.isLiveDeleted?.(path) === true;
   const nextSha = gitBlobShaOfText(wrote.text, hashAlgorithmOfOid(main.sha));
@@ -663,9 +660,9 @@ export async function syncDraftAttachments(input: {
 }): Promise<void> {
   const { path, doc, draft, replace, knownText, ports, attachmentsFor, attachmentWaits } = input;
   const done = attachmentsFor.get(path);
-  if (!ports.bringAttachments || draft.blob === null || (done?.blob === draft.blob && (done.replaced || !replace))) return;
+  if (ports.bound?.(path) || !ports.bringAttachments || draft.blob === null || (done?.blob === draft.blob && (done.replaced || !replace))) return;
   const text = knownText ?? (await ports.vault.read(path));
-  if (text === null || !input.isCurrent()) return;
+  if (text === null || !input.isCurrent() || ports.bound?.(path)) return;
   let completed = false;
   try {
     await ports.bringAttachments(doc, draft.branch, path, text, (words) => ((completed = true), ports.attachmentRow?.(path, words)), { replace });
@@ -714,174 +711,6 @@ export function applyAwaitingRecords(
     kept++;
   }
   return kept;
-}
-
-export interface SeenDraftEntry {
-  prNumber: number | null;
-  branch: string;
-  group: boolean;
-  blob: string | null;
-  wasLive: boolean;
-}
-
-export function collectBranchPaths(
-  branch: string,
-  looked: Looked | null,
-  seenDrafts: ReadonlyMap<string, SeenDraftEntry>,
-): string[] {
-  const out = new Set<string>();
-  if (looked?.drafts) for (const [p, d] of looked.drafts.byPath) if (d.branch === branch) out.add(p);
-  for (const [p, s] of seenDrafts) if (s.branch === branch) out.add(p);
-  if (looked) for (const [p, e] of looked.files) if (e.sentTo === `branch:${branch}`) out.add(p);
-  return [...out];
-}
-
-export async function checkDraftEnded(input: {
-  path: string;
-  doc: DocumentRef;
-  looked: Looked;
-  entry: CacheEntry | undefined;
-  seen: SeenDraftEntry | undefined;
-  phase: import("../status").NotePhase;
-  inboundWillHandle: boolean;
-  baseInput: Parameters<typeof draftCase>[0];
-  ports: StayPorts;
-  holds: StayHolds;
-  notices?: StayNoticeDedupe;
-  renames: DraftRenames;
-  ends: ReadonlyMap<string, End | "unknown">;
-  endsAsked: ReadonlySet<string>;
-  endsRetryAfterMs: number | undefined;
-  seenDrafts: Map<string, SeenDraftEntry>;
-  heardEndPaths: Set<string>;
-  branchRemovedChecked: Map<string, { tag: string; result: "present" | "removed" }>;
-  endedMemo: { set(path: string, one: { sent: string; ended: Ended; base?: string | null }): void };
-  isCurrent: () => boolean;
-  ready: (spend: boolean) => boolean;
-  spendRead: () => void;
-  wait: () => void;
-  waitEnd: (retryAfterMs?: number) => void;
-  settled: () => void;
-  markRescan?: () => void;
-  ownEmptyDiff?: boolean;
-  noteOwnBlob?: (path: string, sha: string) => void;
-  keepClosed: (looked: Looked, path: string, doc: DocumentRef, unnamed: boolean, closedMeta?: { pr?: string; blob?: string }) => Promise<boolean>;
-}): Promise<{ done: true; changed: boolean } | { done: false; ended: Ended; answer: Case }> {
-  const { path, doc, looked, entry, seen, phase, ports } = input;
-  if (entry && input.renames.moving(looked, path, entry)) {
-    input.waitEnd();
-    return { done: true, changed: false };
-  }
-  const together = input.ends.get(path);
-  if (!input.ready(together === undefined && !input.endsAsked.has(path))) return { done: true, changed: false };
-  if (together === undefined && !input.endsAsked.has(path)) input.spendRead();
-  const knownPr = Number(/^(?:pr|group):(\d+)$/.exec(entry?.sentTo ?? "")?.[1] ?? "") || seen?.prNumber || null;
-  const end = together ?? (input.endsAsked.has(path) ? "unknown" : await ports.reviewEnd(doc, entry?.sentTo?.startsWith("group:") === true || seen?.group === true, knownPr));
-  if (!input.isCurrent()) return { done: true, changed: false };
-  if (end === "removed-on-branch") {
-    if (input.ownEmptyDiff === true) {
-      input.waitEnd();
-      return { done: true, changed: false };
-    }
-    input.seenDrafts.delete(path);
-    input.heardEndPaths.delete(path);
-    notifyRemovedOnBranch({ path, looked, ports, holds: input.holds, ...(input.notices ? { notices: input.notices } : {}), settled: input.settled });
-    return { done: true, changed: false };
-  }
-  const listStillHoldsIt = looked.drafts?.level !== true && looked.drafts?.byPath.has(path) === true;
-  if (end === "open" && input.ownEmptyDiff !== true && seen !== undefined && seen.prNumber !== null && !ports.disconnected(doc) && !listStillHoldsIt) {
-    const fakeDraft: Draft = { branch: seen.branch, blob: null, by: null, prNumber: seen.prNumber };
-    const mainSha = looked.repo.get(path);
-    const revertedMatchesMain = entry?.sent !== undefined && mainSha !== undefined && entry.sent !== mainSha ? { mainSha, sentSha: entry.sent } : undefined;
-    const removed = await handleRemovedOnBranchCheck({ path, doc, draft: fakeDraft, looked, ports, holds: input.holds, ...(input.notices ? { notices: input.notices } : {}), checked: input.branchRemovedChecked, isCurrent: input.isCurrent, ready: () => input.ready(true), spendRead: input.spendRead, wait: input.wait, settled: input.settled, ...(input.markRescan ? { markRescan: input.markRescan } : {}), ...(revertedMatchesMain ? { revertedMatchesMain } : {}) });
-    if (removed) {
-      input.seenDrafts.delete(path);
-      input.heardEndPaths.delete(path);
-      return { done: true, changed: false };
-    }
-  }
-  if (end === "unknown" || end === "open") {
-    input.waitEnd(end === "unknown" && input.endsAsked.has(path) ? input.endsRetryAfterMs : undefined);
-    return { done: true, changed: false };
-  }
-  if (end === "closed" || end === "closedUnnamed" || ((phase === "live" || entry?.sent === undefined) && (end === "discarded" || end === "none"))) {
-    const closedMeta = { ...(seen?.prNumber != null ? { pr: `${seen.group ? "group" : "pr"}:${seen.prNumber}` } : seen?.branch ? { pr: seen.branch } : {}), ...(seen?.blob ? { blob: seen.blob } : {}) };
-    return { done: true, changed: await input.keepClosed(looked, path, doc, true, closedMeta) };
-  }
-  input.seenDrafts.delete(path);
-  input.heardEndPaths.delete(path);
-  const ended: Ended = end === "published" ? "published" : "discarded";
-  const answer = draftCase({ ...input.baseInput, ended });
-  if (answer.kind === "end-own" && entry?.sent !== undefined) {
-    if (input.inboundWillHandle && ended === "published" && entry.sent === looked.repo.get(path)) input.noteOwnBlob?.(path, entry.sent);
-    input.endedMemo.set(path, { sent: entry.sent, ended, base: entry.base });
-    ports.agreed(path, null);
-  }
-  return { done: false, ended, answer };
-}
-
-export function notifyRemovedOnBranch(input: {
-  path: string;
-  looked: Looked;
-  ports: StayPorts;
-  holds: StayHolds;
-  notices?: StayNoticeDedupe;
-  settled: () => void;
-}): void {
-  const wasQuiet = input.holds.endQuiet(input.path);
-  if (input.holds.holdRemovedOnBranch(input.looked, input.path) || wasQuiet) {
-    const msg = DRAFT_SAID.removedOnBranch(lookedNoticeName(input.looked, input.path));
-    const action = { label: DRAFT_SAID.closedElsewhereButton, run: () => input.ports.openStatus?.() };
-    if (input.notices) input.notices.show(input.ports, input.path, "removed-on-branch", msg, action, { lasting: true });
-    else input.ports.notify(msg, action, { lasting: true });
-  }
-  input.settled();
-}
-
-const RENAME_SETTLE_MS = 3 * 60_000;
-
-function renameMayExplain(input: { path: string; draft: Draft; ports: Pick<StayPorts, "isMoving" | "movedTo" | "now">; holds: StayHolds }): boolean {
-  if (input.ports.isMoving?.(input.path) === true || input.ports.movedTo?.(input.path) === true) return true;
-  return input.draft.renamedFrom !== undefined && input.ports.now() - (input.holds.quietSince(input.path) ?? input.ports.now()) < RENAME_SETTLE_MS;
-}
-
-export async function handleRemovedOnBranchCheck(input: {
-  path: string;
-  doc: DocumentRef;
-  draft: Draft;
-  looked: Looked;
-  ports: StayPorts;
-  holds: StayHolds;
-  notices?: StayNoticeDedupe;
-  checked: Map<string, { tag: string; result: "present" | "removed" }>;
-  isCurrent: () => boolean;
-  ready: () => boolean;
-  spendRead: () => void;
-  wait: () => void;
-  settled: () => void;
-  markRescan?: () => void;
-  revertedMatchesMain?: { mainSha: string; sentSha: string };
-}): Promise<boolean> {
-  const removedState = await checkBranchFileRemoved(input);
-  if (!input.isCurrent()) return true;
-  if (removedState === "present") {
-    if (input.holds.editHoldReason(input.path) === "removedOnBranch") {
-      input.holds.clearEditHold(input.path);
-      input.markRescan?.();
-    }
-    input.notices?.hide(input.path, "removed-on-branch");
-    return false;
-  }
-  if (removedState !== "removed") return false;
-  if (renameMayExplain(input)) {
-    input.checked.delete(input.path);
-    input.notices?.hide(input.path, "removed-on-branch");
-    input.holds.holdRemovedQuietly(input.looked, input.path, input.ports.now());
-    input.wait();
-    return true;
-  }
-  notifyRemovedOnBranch(input);
-  return true;
 }
 
 export function pruneDraftPassMaps(input: {
@@ -967,25 +796,4 @@ export async function draftLeftAlone(input: {
     }
   }
   return entry && (await ports.vault.hasUnsavedText(path)) ? "unsaved" : null;
-}
-
-export async function isOpenOnGitHub(input: {
-  doc: DocumentRef;
-  draft: Draft;
-  ports: StayPorts;
-  isCurrent: () => boolean;
-  ready: () => boolean;
-  spendRead: () => void;
-  waitEnd: (retryAfterMs?: number) => void;
-  retryAfterMs: number | undefined;
-  path: string;
-}): Promise<boolean> {
-  if (input.ports.keptOpenAfterDelete?.(input.path, input.draft.prNumber) === true || input.ports.isDoomedDraft?.(input.path) === true) return false;
-  if (!input.ready()) return false;
-  input.spendRead();
-  const end = await input.ports.reviewEnd(input.doc, input.draft.inGroup === true, input.draft.prNumber);
-  if (!input.isCurrent()) return false;
-  if (end === "open") return true;
-  input.waitEnd(end === "unknown" ? input.retryAfterMs : undefined);
-  return false;
 }

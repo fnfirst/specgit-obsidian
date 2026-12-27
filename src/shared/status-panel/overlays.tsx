@@ -88,29 +88,68 @@ export function MenuPopover({
   }, [menu.anchor, menu.flush, menu.items.length, rootRef]);
   useEffect(() => {
     const win = menu.anchor.ownerDocument.defaultView ?? window;
-    (list.current?.querySelector<HTMLElement>("[role=menuitem]:not(:disabled)") ?? list.current?.querySelector<HTMLElement>("[role=menuitem]"))?.focus();
     const onDown = (event: Event) => {
       if (!list.current?.contains(event.target as Node | null)) onCloseRef.current();
     };
     win.addEventListener("pointerdown", onDown, true);
     return () => win.removeEventListener("pointerdown", onDown, true);
   }, [menu.anchor]);
-  const move = (by: number) => {
+  const seenKeys = new Map<string, number>();
+  const keyedItems = menu.items.map((item) => {
+    const base = `${item.reason ? "why" : "item"}:${item.key ?? item.label}`;
+    const seen = seenKeys.get(base) ?? 0;
+    seenKeys.set(base, seen + 1);
+    return { item, reactKey: seen === 0 ? base : `${base}#${seen}` };
+  });
+  const focusKey = keyedItems
+    .map(({ item, reactKey }) => `${item.reason ? "w" : item.disabled ? "d" : "e"}:${reactKey}`)
+    .join("\0");
+  const prevAnchor = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const container = list.current;
+    if (!container) return;
+    const opened = prevAnchor.current !== menu.anchor;
+    prevAnchor.current = menu.anchor;
+    const doc = container.ownerDocument;
+    const active = doc.activeElement;
+    const inContainer = active !== null && container.contains(active);
+    if (active !== null && inContainer && active.matches("[role=menuitem]:not(:disabled)")) return;
+    const canClaimFocus =
+      opened ||
+      inContainer ||
+      active === menu.anchor ||
+      active === null ||
+      active === doc.body ||
+      active === doc.documentElement;
+    if (!canClaimFocus) return;
+    const target = opened
+      ? (container.querySelector<HTMLElement>("[role=menuitem]:not(:disabled)") ?? container)
+      : (container.querySelector<HTMLElement>("[role=menuitem]:not(:disabled):not(.sp-danger):not([data-sp-caution])") ?? container);
+    target.focus();
+  }, [menu.anchor, focusKey]);
+  const move = (by: number | "home") => {
     const enabled = Array.from(list.current?.querySelectorAll<HTMLElement>("[role=menuitem]:not(:disabled)") ?? []);
     const all = enabled.length > 0 ? enabled : Array.from(list.current?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? []);
+    if (all.length === 0) return;
+    if (by === "home") {
+      all[0]?.focus();
+      return;
+    }
     const at = all.indexOf(list.current?.ownerDocument.activeElement as HTMLElement);
-    all[(at + by + all.length) % all.length]?.focus();
+    const next = at < 0 ? (by < 0 ? all.length - 1 : 0) : (at + by + all.length) % all.length;
+    all[next]?.focus();
   };
   return (
     <div
       ref={list}
       role="menu"
+      tabIndex={-1}
       className="sp-menu"
       style={{ right: pos.right, ...(pos.bottom === undefined ? { top: pos.top } : { bottom: pos.bottom }) }}
       onKeyDown={(event) => {
         if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home") {
           event.preventDefault();
-          move(event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : -1000);
+          move(event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : "home");
         } else if (event.key === "Escape" || event.key === "Tab") {
           event.preventDefault();
           onClose();
@@ -118,16 +157,17 @@ export function MenuPopover({
         }
       }}
     >
-      {menu.items.map((item) => item.reason ? (
-        <div key={item.label} role="none" className="sp-menu-why">
+      {keyedItems.map(({ item, reactKey }) => item.reason ? (
+        <div key={reactKey} role="none" className="sp-menu-why">
           {say(item.label)}
         </div>
       ) : (
         <button
-          key={item.label}
+          key={reactKey}
           type="button"
           role="menuitem"
           disabled={item.disabled}
+          data-sp-caution={item.caution ? "true" : undefined}
           className={item.danger ? "sp-menu-item sp-danger" : "sp-menu-item"}
           onClick={() => {
             if (item.disabled) return;

@@ -26,3 +26,34 @@ export const heldSaveNeedsChoiceWords = (name: string): string => `${name} needs
 export const RENAMING_WORDS = "Renaming…";
 export const renamedWithDraftWords = "Renamed, and its draft moved with it.";
 export const renamedWithPeopleWords = "Renamed, and the people in this note moved with it.";
+
+const MAX_NOTICE_CHARS = 140;
+
+const clipNoticeName = (name: string, max: number): string => {
+  if (name.length <= max) return name;
+  if (max <= 1) return "…";
+  const slash = name.lastIndexOf("/");
+  if (slash > 0) {
+    const folder = name.slice(0, slash);
+    const tail = name.slice(slash + 1);
+    const tailBudget = max - tail.length - 2;
+    if (tailBudget >= 1) return `…${folder.slice(-tailBudget)}/${tail}`;
+    if (tail.length + 2 <= max) return `…/${tail}`;
+    return `${tail.slice(0, max - 1)}…`;
+  }
+  return `${name.slice(0, max - 1)}…`;
+};
+
+export const renameCollisionWords = (fromName: string, toName: string): string => {
+  const line = (from: string, to: string): string =>
+    `Couldn't rename ${from} to ${to} because ${to} is already on GitHub. Your draft stayed at ${from}.`;
+  const full = line(fromName, toName);
+  if (full.length <= MAX_NOTICE_CHARS) return full;
+  const pairBudget = Math.floor((MAX_NOTICE_CHARS - line("", "").length) / 2);
+  const half = Math.floor(pairBudget / 2);
+  const fromLimit = toName.length < pairBudget - half ? pairBudget - toName.length : half;
+  const shortFrom = clipNoticeName(fromName, fromLimit);
+  const shortTo = clipNoticeName(toName, pairBudget - shortFrom.length);
+  const clipped = line(shortFrom, shortTo);
+  return clipped.length <= MAX_NOTICE_CHARS ? clipped : `${clipped.slice(0, MAX_NOTICE_CHARS - 1)}…`;
+};

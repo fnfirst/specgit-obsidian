@@ -115,11 +115,13 @@ export function mergeHoldingInFlight(
   );
   const hasMissingGroup = extraGroups.length > 0;
   if (!pathsMerged.changed && !commentsMerged?.changed && !hasMissingGroup) return { merged: cleanNext, holding: false };
+  const mergedNames = cleanPrev.names || cleanNext.names ? { ...cleanPrev.names, ...cleanNext.names } : undefined;
   return {
     merged: {
       ...cleanNext,
       paths: pathsMerged.changed ? pathsMerged.map : cleanNext.paths,
       ...(commentsMerged?.changed ? { commentPrs: commentsMerged.map } : {}),
+      ...(mergedNames && Object.keys(mergedNames).length > 0 ? { names: mergedNames } : {}),
       ...(cleanPrev.groups !== undefined || cleanNext.groups !== undefined
         ? { groups: hasMissingGroup ? { ...Object.fromEntries(extraGroups), ...nextGroups } : cleanNext.groups }
         : {}),

@@ -1,7 +1,7 @@
 import type { StatusGroupMenuItem } from "../review-flow";
 import type { Layout } from "./logic";
 import { PINNED_MENU_LABEL, cardButtons, showsDiscardDraft } from "./pinned";
-import { groupMenuItems, groupMenuLabel, isViewOnlyGroupMenuItem, isViewOnlyRowMenuItem, menuInOrder, rowMenuItems, rowMenuLabel } from "./rows";
+import { groupMenuItems, groupMenuLabel, isCautionGroupMenuItem, isCautionRowMenuItem, isViewOnlyGroupMenuItem, isViewOnlyRowMenuItem, menuInOrder, rowMenuItems, rowMenuLabel } from "./rows";
 import type { PanelMenuItem, PinnedMenuItem, StatusDraftEnd, StatusNoun, StatusRowMenuItem } from "./types";
 
 const GROUP_CARD_ITEMS: readonly StatusGroupMenuItem[] = ["add-reviewer", "move-back", "stop-review", "view-on-github"];
@@ -20,12 +20,14 @@ export function cardMenuItemsFor(
   const ownItems = open.menu ?? [];
   const before = ownItems
     .filter((item) => item !== "view-on-github" && item !== "discard")
-    .map((item): PanelMenuItem => ({ label: PINNED_MENU_LABEL[item], run: () => callbacks.onPinned(item) }));
+    .map((item): PanelMenuItem => ({ key: `pinned:${item}`, label: PINNED_MENU_LABEL[item], run: () => callbacks.onPinned(item) }));
   const discardOwn: PanelMenuItem[] =
     !options.readOnly && ownItems.includes("discard")
       ? [
           {
+            key: "pinned:discard",
             label: PINNED_MENU_LABEL.discard,
+            caution: true,
             ...(options.busy ? { disabled: true } : {}),
             run: () => {
               if (options.busy) return;
@@ -36,7 +38,7 @@ export function cardMenuItemsFor(
       : [];
   const after = ownItems
     .filter((item) => item === "view-on-github")
-    .map((item): PanelMenuItem => ({ label: PINNED_MENU_LABEL[item], run: () => callbacks.onPinned(item) }));
+    .map((item): PanelMenuItem => ({ key: `pinned:${item}`, label: PINNED_MENU_LABEL[item], run: () => callbacks.onPinned(item) }));
   const ownNames = new Set<string>(ownItems);
   const buttons = options.readOnly ? [] : cardButtons(open);
   const ownStep = (item: StatusRowMenuItem): boolean =>
@@ -54,7 +56,9 @@ export function cardMenuItemsFor(
       .map((item): PanelMenuItem => {
         const mutating = !isViewOnlyRowMenuItem(item);
         return {
+          key: `row:${item}`,
           label: rowMenuLabel(item, options.draftEnd, row.state),
+          ...(isCautionRowMenuItem(item, row.state) ? { caution: true } : {}),
           ...(options.busy && mutating ? { disabled: true } : {}),
           run: () => {
             if (options.busy && mutating) return;
@@ -69,7 +73,9 @@ export function cardMenuItemsFor(
       .map((item): PanelMenuItem => {
         const mutating = !isViewOnlyGroupMenuItem(item);
         return {
+          key: `group:${item}`,
           label: groupMenuLabel(item, group.name, options.draftEnd, group.state),
+          ...(isCautionGroupMenuItem(item) ? { caution: true } : {}),
           ...(options.busy && mutating ? { disabled: true } : {}),
           run: () => {
             if (options.busy && mutating) return;

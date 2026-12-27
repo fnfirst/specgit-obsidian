@@ -33,6 +33,7 @@ export interface AwareInput {
   viewer: string | null;
   paths: Readonly<Record<string, readonly InFlightBranch[]>>;
   overviews: ReadonlyMap<string, GroupOverview>;
+  names?: Readonly<Record<string, string>>;
   presence: PresenceRead | null;
   vaultPath(path: string): string;
   fileAt(vaultPath: string): { holds(blob: string): boolean } | null;
@@ -56,9 +57,10 @@ function pickDraft(entries: readonly InFlightBranch[], viewer: string | null): I
 
 export const writersOf = (entry: InFlightBranch): string[] => (entry.writers && entry.writers.length > 0 ? entry.writers : [openedBy(entry) ?? entry.authorLogin ?? ""].filter((login) => login !== ""));
 
-function displayNamesOf(
+export function displayNamesOf(
   paths: Readonly<Record<string, readonly InFlightBranch[]>>,
   presence: PresenceRead | null,
+  extraNames?: Readonly<Record<string, string>>,
 ): Map<string, string> {
   const names = new Map<string, string>();
   const record = (login: string | null | undefined, name: string | null | undefined): void => {
@@ -69,18 +71,21 @@ function displayNamesOf(
     const existing = names.get(key);
     if (!existing || (existing.toLowerCase() === key && shown.toLowerCase() !== key)) names.set(key, shown);
   };
-  for (const entries of Object.values(paths)) {
-    for (const entry of entries) record(entry.authorLogin, entry.authorName);
+  if (extraNames) {
+    for (const [login, name] of Object.entries(extraNames)) record(login, name);
   }
   if (presence?.kind === "docs" && presence.names) {
     for (const [login, name] of Object.entries(presence.names)) record(login, name);
+  }
+  for (const entries of Object.values(paths)) {
+    for (const entry of entries) record(entry.authorLogin, entry.authorName);
   }
   return names;
 }
 
 const shownLogin = (login: string, displayNames: ReadonlyMap<string, string>): string => displayNames.get(login.toLowerCase()) ?? login;
 
-function listedNames(names: readonly string[]): string {
+export function listedNames(names: readonly string[]): string {
   if (names.length <= NAMES_SHOWN) return joinList(names);
   return `${names.slice(0, NAMES_SHOWN - 1).join(", ")} and ${names.length - (NAMES_SHOWN - 1)} more`;
 }
@@ -120,7 +125,7 @@ function formatLiveWho(
 export function awareState(input: AwareInput): AwareState | null {
   if (!awarenessOn(input.paths, input.presence)) return null;
   const { viewer } = input;
-  const displayNames = displayNamesOf(input.paths, input.presence);
+  const displayNames = displayNamesOf(input.paths, input.presence, input.names);
   const rows = new Map<string, AwareRow>();
   const groups = new Map<string, { names: string }>();
   const inGroups = new Set<string>();

@@ -27,13 +27,13 @@ export function mergeRegions(base: string, mine: string, theirs: string, budget:
         append(regions, chunk.tokens.join(""));
         continue;
       }
-      const items = itemsApart(chunk.base, chunk.mine, chunk.theirs);
+      const items = chunk.mustAsk ? null : itemsApart(chunk.base, chunk.mine, chunk.theirs);
       if (items !== null) {
         append(regions, items);
         continue;
       }
       const conflict: Conflict = { kind: "conflict", mine: chunk.mine.join(""), theirs: chunk.theirs.join("") };
-      const merged = mergeCharacters(chunk.base.join(""), conflict.mine, conflict.theirs, budget);
+      const merged = chunk.mustAsk ? null : mergeCharacters(chunk.base.join(""), conflict.mine, conflict.theirs, budget);
       if (merged !== null && (rule === "overlap" || !writesNewSentence(merged, conflict.mine, conflict.theirs))) {
         append(regions, merged);
         continue;

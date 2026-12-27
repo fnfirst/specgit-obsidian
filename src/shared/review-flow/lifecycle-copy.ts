@@ -1,4 +1,4 @@
-import { describePublishBlock, type PublishBlock } from "./publish-policy";
+import { describePublishBlock, PUBLISH_WHEN_APPROVED, type PublishBlock } from "./publish-policy";
 import type { PrInfo, PrMergeableState } from "./pr-info";
 import type { Noun } from "./status-list";
 
@@ -168,7 +168,14 @@ export const MERGE_OFFER = {
 } as const;
 export const STILL_CANT_PUBLISH = "Still can't publish";
 const CANT_PUBLISH_YET = "Can't publish yet";
-const ARM_OFFER = { confirm: "Publish when approved", cancel: "Not now", question: "Want it published automatically as soon as that happens?" } as const;
+const ARM_OFFER = { confirm: PUBLISH_WHEN_APPROVED, cancel: "Not now", question: "Want it published automatically as soon as that happens?" } as const;
+
+export const armOffer = (block: Pick<PublishBlock, "title" | "detail">, reason?: string | null) => ({
+  title: block.title,
+  description: `${reason ?? block.detail} ${ARM_OFFER.question}`,
+  confirm: ARM_OFFER.confirm,
+  cancel: ARM_OFFER.cancel,
+});
 
 export const approveConfirm = (count: number, noun: CopyNoun = "document", autoMerge = false, name?: string) => {
   const target = count === 1 ? clipTargetName(name) : "";
@@ -311,8 +318,8 @@ export function decideBlocked(body: BlockedPublish, canResolve: boolean): Blocke
   }
   const block: PublishBlock | null = describePublishBlock(body.mergeableState ?? null, pr?.reviewPolicy, pr?.autoMergeEnabled);
   const approvalGate = block?.kind === "reviews" || block?.kind === "changes_requested";
-  if (block && approvalGate && !pr?.autoMergeEnabled) {
-    return { kind: "arm", title: block.title, description: `${body.reason ?? block.detail} ${ARM_OFFER.question}`, confirm: ARM_OFFER.confirm, cancel: ARM_OFFER.cancel };
+  if (block && approvalGate && !pr?.autoMergeEnabled && pr?.reviewPolicy?.viewerCanEnableAutoMerge !== false) {
+    return { kind: "arm", ...armOffer(block, body.reason) };
   }
   return { kind: "alert", title: block?.title ?? CANT_PUBLISH_YET, description: body.reason, href: body.prUrl, hrefLabel: VIEW_ON_GITHUB };
 }
@@ -330,8 +337,8 @@ export const NOT_EVERYTHING_WENT_THROUGH = "Some files weren't finished";
 
 const countOf = (n: number, one: string): string => `${n} ${n === 1 ? one : `${one}s`}`;
 
-export function outcomesDescription(groups: number, files: number): string {
-  return [groups && countOf(groups, "group"), files && countOf(files, "file")].filter(Boolean).join(" and ");
+export function outcomesDescription(groups: number, files: number, noun: Noun = "document"): string {
+  return [groups && countOf(groups, "group"), files && countOf(files, noun)].filter(Boolean).join(" and ");
 }
 
 export function deletedWords(noun: CopyNoun, path: string, branch: string | null, deletedAssets: number): { title: string; description: string } {
@@ -419,7 +426,7 @@ export const deletedPublishSentence = (deleted: number, count: number, noun: Nou
 export function setPublishConfirm(names: readonly string[], count: number, withBoard = false, quota?: PublishQuota | null, unsent = 0, publishes = count, deleted = 0, noun: Noun = "note", repoLabel?: string): { title: string; description: string; confirm: string } {
   const board = count > 1 && withBoard ? "Notes publish first and the board last, so its cards never point at unpublished notes." : "";
   return {
-    title: count === 1 ? "Publish 1 file?" : `Publish ${count} files together?`,
+    title: count === 1 ? `Publish ${countOf(count, noun)}?` : `Publish ${countOf(count, noun)} together?`,
     description: [`${names.join(", ")}.`, deletedPublishSentence(deleted, count, noun), board, unsentSentence(unsent, count), publishQuotaSentence(publishes, quota, undefined, repoLabel)].filter(Boolean).join(" "),
     confirm: "Publish",
   };

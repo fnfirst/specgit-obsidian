@@ -12,8 +12,11 @@ const REMEMBERED = 32;
 export class OwnWrites {
   private readonly texts: Text[];
 
-  constructor(private readonly view: EditorView) {
-    this.texts = [view.state.doc];
+  constructor(
+    private readonly view: EditorView,
+    rememberCurrent = true,
+  ) {
+    this.texts = rememberCurrent ? [view.state.doc] : [];
   }
 
   remember(doc: Text): void {

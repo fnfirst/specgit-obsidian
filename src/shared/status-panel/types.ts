@@ -21,6 +21,8 @@ export interface StatusReviewNote {
 
 export interface StatusPeople {
   people: readonly (string | StatusPerson)[];
+  askAgain?: readonly string[];
+  askAgainPending?: true;
   asksYou?: boolean;
   unassignedReview?: boolean;
 }
@@ -31,6 +33,7 @@ export interface StatusDoc extends StatusPeople {
   id: string;
   name: string;
   renamedFrom?: string;
+  movedFrom?: string;
   renamedTo?: { id: string; name: string };
   state?: StatusPillState;
   when?: string;
@@ -44,6 +47,7 @@ export interface StatusDoc extends StatusPeople {
   button?: StatusRowButton;
   hasReview?: boolean;
   noStopReview?: boolean;
+  noDiscard?: boolean;
   draft?: boolean;
   bringIn?: boolean;
   bringListed?: boolean;
@@ -139,9 +143,13 @@ export interface StatusPinned extends StatusPeople {
   teammate?: boolean;
   nothingToSend?: boolean;
   offerDiscard?: boolean;
+  noDiscard?: boolean;
   publishable?: boolean;
+  needsApproval?: "publish" | "arm" | "wait";
+  approvalNote?: "admin" | "room";
   canApprove?: boolean;
   viewerRequestedChanges?: boolean;
+  answered?: boolean;
   changesRequestedNotes?: readonly StatusReviewNote[];
   propose?: string;
   menu?: readonly PinnedMenuItem[];
@@ -191,7 +199,7 @@ export type PanelAction =
   | { type: "pinned"; action: PinnedAction }
   | { type: "fold"; id: StatusFold["id"] }
   | { type: "show-changes"; on: boolean }
-  | { type: "submit"; ids: readonly string[]; reviewers: readonly string[] }
+  | { type: "submit"; ids: readonly string[]; reviewers: readonly string[]; notAgain?: readonly string[] }
   | { type: "approve"; ids: readonly string[] }
   | { type: "publish"; ids: readonly string[] }
   | { type: "discard"; ids: readonly string[]; hasExcludedOpen?: boolean }
@@ -277,12 +285,19 @@ export interface StatusPanelModel {
 }
 
 export interface PanelMenuItem {
+  key?: string;
   label: string;
   verbatim?: string;
   reason?: true;
   danger?: boolean;
+  caution?: boolean;
   disabled?: boolean;
   run: () => void;
+}
+
+export interface PanelMenuHandle {
+  update: (items: readonly PanelMenuItem[]) => void;
+  close: () => void;
 }
 
 export interface ConfirmQuestion {
@@ -296,7 +311,7 @@ export interface PanelHost {
   touch?: boolean;
   changesAsModal?: boolean;
   draftEnd?: StatusDraftEnd;
-  openMenu?: (items: readonly PanelMenuItem[], anchor: HTMLElement) => void;
+  openMenu?: (items: readonly PanelMenuItem[], anchor: HTMLElement, onClose?: () => void) => PanelMenuHandle | void;
   confirm?: (question: ConfirmQuestion, signal?: AbortSignal) => Promise<string>;
   openUrl?: (url: string) => void;
   offeredFold?: (drawn: boolean) => void;

@@ -13,6 +13,8 @@ export interface RoomMeeting {
   git: string | null | undefined;
   baseIsGit: boolean;
   readOnly: boolean;
+  madeAgain: boolean;
+  allowStrictAppend?: boolean;
 }
 
 export interface GitMeeting {
@@ -69,6 +71,18 @@ function decide(meeting: Meeting, budget: Budget): Joined {
     return againstGit(theirsStanding(regions), meeting, budget);
   }
   if (meeting.git === undefined) return { kind: "needs-git" };
-  if (meeting.git !== null && withoutFinalBreaks(editor) === withoutFinalBreaks(meeting.git)) return text(room);
+  const gitTrim = meeting.git !== null ? withoutFinalBreaks(meeting.git) : "";
+  const editorTrim = withoutFinalBreaks(editor);
+  const roomTrim = withoutFinalBreaks(room);
+  if (meeting.git !== null && editorTrim === gitTrim) return text(room);
+  const strictAppendFromGit =
+    !meeting.readOnly &&
+    !meeting.madeAgain &&
+    meeting.allowStrictAppend !== false &&
+    gitTrim.trim() !== "" &&
+    gitTrim !== roomTrim &&
+    editorTrim.startsWith(gitTrim) &&
+    roomTrim.startsWith(editorTrim);
+  if (strictAppendFromGit) return text(room);
   return { kind: "review", regions: twoWayRegions(editor, room, budget), fromBase: false };
 }

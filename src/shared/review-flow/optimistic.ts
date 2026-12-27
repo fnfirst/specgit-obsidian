@@ -114,6 +114,37 @@ function withPaths(
   return base;
 }
 
+function authorNameLookup(response: InFlightResponse): (login: string | null, fallback?: string | null) => string | null {
+  let scanned: Map<string, string> | null = null;
+  const fromScan = (key: string): string | undefined => {
+    if (scanned === null) {
+      scanned = new Map<string, string>();
+      for (const map of [response.paths, response.commentPrs]) {
+        if (!map) continue;
+        for (const entries of Object.values(map)) {
+          for (const entry of entries) {
+            const candidate = entry.authorName?.trim();
+            if (entry.authorLogin && candidate && !sameLogin(candidate, entry.authorLogin)) {
+              const entryKey = entry.authorLogin.toLowerCase();
+              if (!scanned.has(entryKey)) scanned.set(entryKey, candidate);
+            }
+          }
+        }
+      }
+    }
+    return scanned.get(key);
+  };
+  return (login, fallback) => {
+    if (!login) return fallback ?? null;
+    const key = login.toLowerCase();
+    const fromMap = response.names?.[key]?.trim();
+    if (fromMap && !sameLogin(fromMap, login)) return fromMap;
+    const local = fallback?.trim();
+    if (local && !sameLogin(local, login)) return local;
+    return fromScan(key) ?? login;
+  };
+}
+
 function withoutEntries(paths: InFlightMap, drop: (entry: InFlightBranch, path: string) => boolean): InFlightMap {
   return Object.fromEntries(Object.entries(paths).flatMap(([path, entries]) => {
     const kept = entries.filter((entry) => !drop(entry, path));
@@ -143,6 +174,7 @@ export function applyChange(response: InFlightResponse, change: InFlightChange):
       groups[branch] = overview;
       const explicitBranches = change.branches && change.branches.length > 0 ? new Set(change.branches) : null;
       const paths: InFlightMap = { ...response.paths };
+      const nameOf = authorNameLookup(response);
       for (const path of change.paths) {
         const prior = paths[path] ?? [];
         const nonGroupReviews = prior.filter((one) => isReview(one) && !isGroupBranch(one.branch));
@@ -156,13 +188,15 @@ export function applyChange(response: InFlightResponse, change: InFlightChange):
         };
         const old = prior.find((one) => one.branch === branch) ?? prior.find(replacing);
         const owner = ownerOf(old, change.viewer, branch);
+        const authorLogin = old?.authorLogin ?? change.viewer;
+        const authorName = nameOf(authorLogin, old?.authorName);
         const entry: InFlightBranch = {
           branch,
           isReviewBranch: true,
-          authorLogin: old?.authorLogin ?? change.viewer,
+          authorLogin,
           ...(change.viewer ? { prAuthorLogin: change.viewer } : {}),
           ...(owner ? { ownerLogin: owner } : {}),
-          authorName: old?.authorName ?? change.viewer,
+          authorName,
           authorAvatarUrl: old?.authorAvatarUrl ?? null,
           lastCommitAt: change.at,
           activity: "fresh",
@@ -190,6 +224,7 @@ export function applyChange(response: InFlightResponse, change: InFlightChange):
         }
       }
       const paths: InFlightMap = {};
+      const nameOf = authorNameLookup(response);
       for (const [path, entries] of Object.entries(response.paths)) {
         const inGroup = entries.find((entry) => entry.branch === branch);
         const file = returned.get(path);
@@ -200,7 +235,7 @@ export function applyChange(response: InFlightResponse, change: InFlightChange):
         }
         const rest = entries.filter((entry) => entry.branch !== branch);
         const { prAuthorLogin: _groupsOpener, ...held } = inGroup ?? ({} as InFlightBranch);
-        const own: InFlightBranch[] = file ? [{ ...held, branch: file.branch, prNumber: file.prNumber, prUrl: file.prUrl, prIsDraft: file.isDraft }] : [];
+        const own: InFlightBranch[] = file ? [{ ...held, authorName: nameOf(held.authorLogin, held.authorName), branch: file.branch, prNumber: file.prNumber, prUrl: file.prUrl, prIsDraft: file.isDraft }] : [];
         if (own.length + rest.length > 0) paths[path] = [...own, ...rest];
       }
       for (const file of change.files) {
@@ -210,7 +245,7 @@ export function applyChange(response: InFlightResponse, change: InFlightChange):
             branch: file.branch,
             isReviewBranch: true,
             authorLogin: change.viewer,
-            authorName: change.viewer,
+            authorName: nameOf(change.viewer),
             authorAvatarUrl: null,
             lastCommitAt: change.at,
             activity: "fresh",

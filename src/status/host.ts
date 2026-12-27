@@ -1,5 +1,5 @@
 import type { App } from "obsidian";
-import { MENU_RULE, openMenu, type MenuLine } from "../brand/menu";
+import { MENU_RULE, openLiveMenu, type MenuLine } from "../brand/menu";
 import { askChoices } from "../changes/dialogs";
 import type { PanelHost, PanelMenuItem } from "../shared/status-panel";
 
@@ -32,6 +32,12 @@ export function menuLinesOf(items: readonly NativeMenuItem[]): Array<MenuLine | 
 }
 
 export const nativeHost = (app: App): Required<Pick<PanelHost, "openMenu" | "confirm">> => ({
-  openMenu: (items, anchor) => void openMenu(anchor, menuLinesOf(items), () => undefined),
+  openMenu: (items, anchor, onClose) => {
+    const live = openLiveMenu(anchor, menuLinesOf(items), () => onClose?.());
+    return {
+      update: (next) => live.update(menuLinesOf(next)),
+      close: () => live.close(),
+    };
+  },
   confirm: (question, signal) => askChoices(app, question, signal),
 });

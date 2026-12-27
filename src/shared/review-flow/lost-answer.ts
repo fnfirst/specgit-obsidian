@@ -21,6 +21,12 @@ export function lostAnswerUnclearWords(names: readonly string[]): string {
   return names.length === 1 ? `The Status panel shows where ${names[0]} is now.` : "The Status panel shows where these notes are now.";
 }
 
+export const CHOICE_SAVE_FAILED = {
+  waitingOnline: (name: string): string => `Couldn't save ${name} while offline. Your choice stays here and will retry when you're online.`,
+  waitingRetry: (name: string): string => `GitHub is busy, so your choice for ${name} wasn't saved yet. It's kept here and will retry shortly.`,
+  notSaved: (name: string): string => `Couldn't save your choice for ${name}. Your copy is kept here. Open Status to try again.`,
+} as const;
+
 const LOST_NAMES = new Set(["AbortError", "TimeoutError", "NetworkError"]);
 
 const NETWORK_WORDS = /failed to fetch|networkerror|load failed|fetch failed|network (error|request failed|connection)|connection (reset|closed|lost)|terminated|ERR_[A-Z_]+/i;

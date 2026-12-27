@@ -317,6 +317,7 @@ export class StatusController {
     const nowCopying = this.env.copyProgress?.() ?? null;
     if (this.vaultBuilt.key[14] !== `${this.env.pendingMoveSignature?.() ?? ""}#${model.possibleMoveSignature?.() ?? ""}`) return true;
     if (this.vaultBuilt.key[12] !== (nowCopying === null ? "" : `${nowCopying.done}/${nowCopying.total}`)) return true;
+    if (this.vaultBuilt.key[18] !== (this.env.caseHeldPaths?.() ?? []).join("\0")) return true;
     for (const [id, prev] of this.vaultBuilt.value.holdById) if (model.holdOf(id) !== prev) return true;
     for (const [id, prev] of this.vaultBuilt.value.liveDeleteById) if ((typeof model.liveDeleteState === "function" ? model.liveDeleteState(id) : null) !== prev) return true;
     for (const [id, prev] of this.vaultBuilt.value.remoteDeletedById) if ((this.env.isRemoteDeleted?.(id) === true) !== prev) return true;
@@ -716,7 +717,8 @@ export class StatusController {
     const activeRemoteDeleted = path !== null && this.env.isRemoteDeleted?.(path) === true;
     const activeRemoteDeletedEdited = activeRemoteDeleted && path !== null && this.env.isRemoteDeletedEdited?.(path) === true;
     this.trackCurrentFlight(false);
-    const vaultKey: unknown[] = [rawState, this.facts, this.vaultVersion, vault, offered, viewer, linked, this.editing, this.trackers.flightSignature(), hydratingDraftsCount, stay, renameSig, copyKey, this.env.sitePreview?.snapshot(), `${this.env.pendingMoveSignature?.() ?? ""}#${model.possibleMoveSignature?.() ?? ""}`, this.trackers.gateSignature(), rawFlight?.stale === true, model.missingFiles?.()];
+    const caseHeld = this.env.caseHeldPaths?.() ?? [];
+    const vaultKey: unknown[] = [rawState, this.facts, this.vaultVersion, vault, offered, viewer, linked, this.editing, this.trackers.flightSignature(), hydratingDraftsCount, stay, renameSig, copyKey, this.env.sitePreview?.snapshot(), `${this.env.pendingMoveSignature?.() ?? ""}#${model.possibleMoveSignature?.() ?? ""}`, this.trackers.gateSignature(), rawFlight?.stale === true, model.missingFiles?.(), caseHeld.join("\0")];
     let learnedExpired = false;
     if (this.vaultBuilt !== null) {
       for (const one of this.vaultBuilt.value.learnedProtected) {
@@ -762,9 +764,11 @@ export class StatusController {
         viewsOf: (one) => views.get(one) ?? [],
         newer: vault ? onGitHubFiles(vault) : [],
         notHere: model.missingFiles?.().map((file) => file.path) ?? [],
+        ...(caseHeld.length > 0 ? { caseHeld } : {}),
         heldDeletes: state.heldDeletes?.count ?? 0,
         offered,
         isLive: (one) => this.env.isLive(one),
+        theirsToDiscard: (row) => this.env.flows.theirsToDiscard?.(row) === true,
         isLearned: (one) => model.isLearned?.(one) === true,
         ...(this.env.isPaused ? { isPaused: this.env.isPaused } : {}),
         ...(typeof model.liveDeleteState === "function" ? { liveDeleteState: (one) => model.liveDeleteState(one) } : {}),
@@ -860,6 +864,7 @@ export class StatusController {
       holdOf: (one) => (one === path ? hold : holdOf(one)),
       holdLine: (one) => holdLineOf(model.nameHold?.(one) ?? null, one),
       isLive: (one) => this.env.isLive(one),
+      theirsToDiscard: (row) => this.env.flows.theirsToDiscard?.(row) === true,
       draftsKnown: draftsShown, groupsUnreachable,
       ...(hydratingDraftsCount > 0 ? { hydratingDraftsCount } : {}),
       ...(copyProgress ? { copyProgress } : {}),

@@ -2,20 +2,23 @@ import { Awareness } from "y-protocols/awareness";
 import * as Y from "yjs";
 import { retryAfterFromError } from "../api/retry-after";
 import { TreeIndex } from "../cursors/tree-index";
+import { toLf } from "../disk/line-endings";
 import { RoomUndo } from "../editor/undo";
 import type { DocumentRef } from "../mapping";
 import { device } from "../network/device";
 import { AuthError, type AuthErrorCode } from "../auth/errors";
 import { type BridgeReason, RoomTokenError } from "../auth/token-source";
-import { type Here, type Identity, otherPeople, othersIn, ownPlacesIn, publishIdentity, whoIsThere } from "../presence";
+import { type Here, type Identity, isOpenObsidianWindow, openObsidianWindowsIn, otherPeople, othersIn, ownPlacesIn, publishIdentity, whoIsThere } from "../presence";
 import { isBaseFillClient, obsidianAlsoIn, personClientId } from "../shared/review-flow";
-import { AGENT_ROOT, type AgentSuggestion, BRIDGE_FIELD, MARKDOWN_ROOT, readPendingAgentSuggestions, sessionSeedClaim, TREE_ROOT } from "../protocol";
+import { AGENT_ROOT, type AgentSuggestion, BRIDGE_FIELD, LINGERING_FIELD, MARKDOWN_ROOT, readPendingAgentSuggestions, sessionSeedClaim, TREE_ROOT } from "../protocol";
 import type { RoomSteps } from "../token-source";
 import { type BridgeHint, BridgeRequests, isTerminalBridgeError } from "./bridge-requests";
 import { isBridgeBehind, isFresh, refusedBy, showsBridge, watchFreshness } from "./freshness";
+import { holdsLineage, lineageOf, roomBaseSha, roomMatchesBaseSha, watchRoomBase } from "./lineage";
 import { mergeLedgerOf } from "./merge-claims";
 import { outdatedRooms, PLUGIN_OUTDATED_BANNER } from "./outdated";
 import { OwnChanges } from "./own-changes";
+import type { RoomSeenSink } from "./room-seen";
 import type { OpenTransport, Stop, Transport } from "./transport";
 
 export type RoomState = "connecting" | "joining" | "ready" | "failed";
@@ -56,6 +59,9 @@ export class Room {
   private stopWatchingTransport: (() => void) | null = null;
   private failure: string | null = null;
   private failedWith: AuthErrorCode | null = null;
+  private terminalFailure = false;
+  private connectingSinceMs: number | null = null;
+  private connectAttempt = 0;
   private deletedAtValue: number | undefined;
   private ready = false;
   private destroyed = false;
@@ -65,11 +71,20 @@ export class Room {
   private present = false;
   private replacement: Room | null = null;
   private vouchedText: string | null = null;
+  private vouchedSha: string | null = null;
+  private readonly seenBaseShas = new Set<string>();
+  private initialText: string | null = null;
+  private boundText: string | null = null;
+  private hadNonEmpty = false;
+  private hasBound = false;
+  private readonly seen?: RoomSeenSink;
+  private prior: { vouched: string; carry: string; lineage: readonly number[]; startedOver: boolean } | null = null;
   private absence: number | null = null;
   private offlineTimer: number | null = null;
   private offlineExpired = false;
   private bridgeWentSilent = false;
   private ended = false;
+  private lingering = false;
   private carried: Uint8Array | null = null;
   private carriedTaken = false;
   private readonly bridgeRequests: BridgeRequests;
@@ -80,9 +95,12 @@ export class Room {
   private failedTries = 0;
   private readonly listeners = new Set<() => void>();
   private readonly stopWatchingFreshness: () => void;
+  private readonly stopWatchingBase: () => void;
   private readonly stopWatchingDevice = device.subscribe(() => this.refresh());
   private readonly refusals = new Map<string, number>();
-  private readonly own = new OwnChanges(this.text, { acknowledged: () => this.acknowledged });
+  private readonly activeObsidianPeers = new Set<number>();
+  private peersSynced = false;
+  private readonly own = new OwnChanges(this.text, { acknowledged: () => this.acknowledged, presentPeers: () => this.activeObsidianPeers });
   private readonly refusedListeners = new Set<(why: "riff" | "schema") => void>();
   private readonly leaving = new Map<number, boolean>();
   private wroteLocally = false;
@@ -90,16 +108,19 @@ export class Room {
   private seenBridgeHint: BridgeHint | null = null;
   private createOnConnect: boolean;
   private readonly onCreated?: () => void;
+  private readonly now: () => number;
 
   constructor(
     readonly ref: DocumentRef,
     private readonly open: OpenTransport,
     identity: Identity,
     askForBridge: (session: string | null) => Promise<unknown>,
-    options: { create?: boolean; onCreated?: () => void } = {},
+    options: { create?: boolean; onCreated?: () => void; now?: () => number; seen?: RoomSeenSink } = {},
   ) {
     this.createOnConnect = options.create === true;
     this.onCreated = options.onCreated;
+    this.now = options.now ?? Date.now;
+    this.seen = options.seen;
     this.ask = () =>
       askForBridge(sessionSeedClaim(this.doc)).then(
         (answer) => {
@@ -139,9 +160,7 @@ export class Room {
           } else if (error instanceof AuthError && error.code === "plugin_outdated") {
             this.failOutdated(error.message);
           } else if (isTerminalBridgeError(error)) {
-            this.stopRechecking();
-            this.bridgeRequests.stop();
-            this.refresh();
+            this.fail(error, true);
           }
           throw error;
         },
@@ -149,9 +168,11 @@ export class Room {
     this.bridgeRequests = new BridgeRequests(this.ask, undefined, () => this.refresh());
     publishIdentity(this.awareness, identity);
     this.stopWatchingFreshness = watchFreshness(this.doc, this.awareness, () => this.refresh());
+    this.stopWatchingBase = watchRoomBase(this.doc, this.onBaseMeta);
     this.suggestionsCache = readPendingAgentSuggestions(this.doc);
     this.suggestionsSig = suggestionSig(this.suggestionsCache);
     this.agentMap.observeDeep(this.onAgentChange);
+    this.text.observe(this.onText);
     this.awareness.on("update", this.onAwareness);
     void this.connect();
   }
@@ -244,6 +265,18 @@ export class Room {
     return this.failedWith;
   }
 
+  get terminalFailed(): boolean {
+    return this.terminalFailure;
+  }
+
+  get bridgeStopped(): boolean {
+    return this.bridgeRequests.isStopped;
+  }
+
+  get connectingSince(): number | null {
+    return this.state === "connecting" ? this.connectingSinceMs : null;
+  }
+
   get alsoIn(): string {
     return obsidianAlsoIn(ownPlacesIn(this.awareness));
   }
@@ -319,8 +352,11 @@ export class Room {
     this.stopWaitingToRetry();
     this.stopWaitingForBridge();
     this.stopWaitingOffline();
+    this.stopRechecking();
+    this.bridgeRequests.reset();
     this.failure = null;
     this.failedWith = null;
+    this.terminalFailure = false;
     this.ready = false;
     this.present = false;
     this.offlineExpired = false;
@@ -336,6 +372,7 @@ export class Room {
       this.stopped !== null ||
       this.startOver ||
       this.readOnly ||
+      this.terminalFailure ||
       this.failedWith === "signed_out" ||
       this.failedWith === "github_reconnect_needed" ||
       this.failedWith === "plugin_outdated"
@@ -351,6 +388,25 @@ export class Room {
 
   markLocalEdit(): void {
     this.wroteLocally = true;
+  }
+
+  noteBound(text: string): void {
+    if (this.destroyed) return;
+    if (text !== "") this.hadNonEmpty = true;
+    if (text !== "" || this.seenBaseShas.size > 0) this.boundText = text;
+    this.hasBound = true;
+    if (!this.lingering && this.seen) this.seedSeen(this.seen);
+  }
+
+  seedSeen(into: Pick<RoomSeenSink, "base" | "text">): void {
+    if (!this.hasBound) return;
+    for (const sha of this.seenBaseShas) into.base(sha);
+    if (this.initialText !== null) into.text(this.initialText, true);
+    if (this.boundText !== null) into.text(this.boundText, true);
+    if (this.ready) {
+      const current = this.text.toJSON();
+      if (current !== "" || this.hadNonEmpty || this.seenBaseShas.size > 0) into.text(current);
+    }
   }
 
   get successor(): Room | null {
@@ -373,10 +429,35 @@ export class Room {
     this.carriedTaken = true;
   }
 
+  setHeld(held: boolean): void {
+    if (this.destroyed) return;
+    const next = !held;
+    if (next === this.lingering) return;
+    this.lingering = next;
+    if (next) this.hasBound = false;
+    this.awareness.setLocalStateField(LINGERING_FIELD, next ? true : null);
+  }
+
+  carryBaseFor(base: string): string | null {
+    if (this.prior === null || this.prior.vouched !== base) return null;
+    if (!this.prior.startedOver && holdsLineage(this.doc, this.prior.lineage)) return null;
+    return this.prior.carry;
+  }
+
   supersede(next: Room): void {
     if (this.wroteLocally) next.markLocalEdit();
+    const carry = this.vouchedText !== null ? this.own.carryBase(this.activeObsidianPeers) : null;
+    if (this.vouchedText !== null && carry !== null && carry !== this.vouchedText) {
+      next.prior = { vouched: this.vouchedText, carry, lineage: lineageOf(this.doc), startedOver: this.startOver };
+    } else if (this.prior !== null) {
+      next.prior = this.prior;
+    }
     this.replacement = next;
     this.notify();
+  }
+
+  get gone(): boolean {
+    return this.destroyed;
   }
 
   destroy(): void {
@@ -387,7 +468,9 @@ export class Room {
     this.listeners.clear();
     this.suggestionListeners.clear();
     this.agentMap.unobserveDeep(this.onAgentChange);
+    this.text.unobserve(this.onText);
     this.stopWatchingFreshness();
+    this.stopWatchingBase();
     this.stopWatchingDevice();
     this.awareness.off("update", this.onAwareness);
     this.stopWaitingForBridge();
@@ -402,6 +485,8 @@ export class Room {
   }
 
   private async connect(): Promise<void> {
+    const attempt = ++this.connectAttempt;
+    this.connectingSinceMs = this.now();
     try {
       const creating = this.createOnConnect;
       const transport = creating
@@ -411,7 +496,7 @@ export class Room {
         this.createOnConnect = false;
         this.onCreated?.();
       }
-      if (this.destroyed) return transport.destroy();
+      if (this.destroyed || attempt !== this.connectAttempt) return transport.destroy();
       this.transport = transport;
       this.consumeBridgeHint(transport);
       this.stopWatchingTransport = transport.subscribe(() => {
@@ -420,20 +505,38 @@ export class Room {
       });
       this.failedTries = 0;
       this.failedWith = null;
+      this.terminalFailure = false;
       outdatedRooms.clearRef(this.ref);
     } catch (error) {
-      if (this.destroyed) return;
+      if (this.destroyed || attempt !== this.connectAttempt) return;
       if (error instanceof AuthError && error.code === "plugin_outdated") {
         this.failOutdated(error.message);
         return;
       }
-      this.failure = error instanceof Error ? error.message : "Couldn't reach specgit.";
+      this.failure = error instanceof Error && error.message !== "" ? error.message : "Couldn't reach specgit.";
       this.failedWith = error instanceof AuthError ? error.code : null;
       this.deletedAtValue = error instanceof RoomTokenError ? error.deletedAt : undefined;
-      if (this.failedWith !== "signed_out" && this.failedWith !== "document_deleted" && !isTerminalBridgeError(error)) {
+      this.terminalFailure = isTerminalBridgeError(error);
+      if (this.failedWith !== "signed_out" && this.failedWith !== "document_deleted" && !this.terminalFailure) {
         this.retryLater(retryAfterFromError(error));
       }
     }
+    this.refresh();
+  }
+
+  private fail(error: unknown, terminal: boolean): void {
+    this.failure = error instanceof Error && error.message !== "" ? error.message : "Couldn't reach specgit.";
+    this.failedWith = error instanceof AuthError ? error.code : null;
+    this.deletedAtValue = error instanceof RoomTokenError ? error.deletedAt : undefined;
+    this.terminalFailure = terminal;
+    this.ready = false;
+    this.present = false;
+    this.stopWaitingToRetry();
+    this.stopRechecking();
+    this.stopWaitingForBridge();
+    this.stopWaitingOffline();
+    if (terminal) this.bridgeRequests.stop();
+    this.dropTransport();
     this.refresh();
   }
 
@@ -476,9 +579,9 @@ export class Room {
 
   private recheck(tries = 0): void {
     if (tries === 0 && !askAgain(this.transport?.steps)) return;
-    if (this.destroyed || this.stopped !== null || this.startOver || this.failedWith === "signed_out" || this.failedWith === "github_reconnect_needed" || this.failedWith === "plugin_outdated") return;
+    if (this.destroyed || this.stopped !== null || this.startOver || this.terminalFailure || this.failedWith === "signed_out" || this.failedWith === "github_reconnect_needed" || this.failedWith === "plugin_outdated") return;
     const again = (retryAfterMs?: number): void => {
-      if (this.destroyed || this.stopped !== null || this.startOver || this.failedWith === "signed_out" || this.failedWith === "github_reconnect_needed" || this.failedWith === "plugin_outdated") return;
+      if (this.destroyed || this.stopped !== null || this.startOver || this.terminalFailure || this.failedWith === "signed_out" || this.failedWith === "github_reconnect_needed" || this.failedWith === "plugin_outdated") return;
       const base = RECHECK_WAITS_MS[Math.min(tries, RECHECK_WAITS_MS.length - 1)] ?? 0;
       const wait = retryAfterMs === undefined ? base : Math.max(base, retryAfterMs);
       this.recheckTimer = window.setTimeout(() => {
@@ -528,6 +631,64 @@ export class Room {
     this.stopWatchingTransport = null;
   }
 
+  private recordVouched(): void {
+    this.vouchedText = this.text.toJSON();
+    this.vouchedSha = roomBaseSha(this.doc);
+    if (this.vouchedSha !== null) {
+      this.seenBaseShas.add(this.vouchedSha);
+      if (!this.lingering && this.hasBound) this.seen?.base(this.vouchedSha);
+    }
+    if (this.vouchedText !== "") this.hadNonEmpty = true;
+    if (this.initialText === null && (this.vouchedText !== "" || this.vouchedSha !== null)) {
+      this.initialText = this.vouchedText;
+      if (!this.lingering && this.hasBound) this.seen?.text(this.vouchedText, true);
+    }
+    this.own.vouch();
+  }
+
+  private readonly onText = (): void => {
+    if (this.destroyed || !this.ready) return;
+    if (this.text.length > 0) this.hadNonEmpty = true;
+    if (this.lingering || !this.hasBound || !this.seen?.active()) return;
+    const raw = this.text.toJSON();
+    if (raw !== "" || this.hadNonEmpty || this.seenBaseShas.size > 0) this.seen.text(raw);
+  };
+
+  private readonly onBaseMeta = (): void => {
+    if (this.destroyed || !this.ready) return;
+    const sha = roomBaseSha(this.doc);
+    if (sha !== null) {
+      this.seenBaseShas.add(sha);
+      if (!this.lingering && this.hasBound) this.seen?.base(sha);
+    }
+    if (!this.present || sha === null || sha === this.vouchedSha) return;
+    const raw = this.text.toJSON();
+    if (roomMatchesBaseSha(raw, toLf(raw), sha)) this.recordVouched();
+  };
+
+  private syncPeers(changed?: Iterable<number>, removed?: Iterable<number>): void {
+    if (this.transport?.ending || this.startOver) return;
+    if (!this.online || !this.transport?.synced) {
+      if (changed === undefined && !this.online) {
+        this.activeObsidianPeers.clear();
+        this.peersSynced = false;
+      }
+      return;
+    }
+    if (!this.peersSynced || changed === undefined) {
+      this.activeObsidianPeers.clear();
+      for (const client of openObsidianWindowsIn(this.awareness)) this.activeObsidianPeers.add(client);
+      this.peersSynced = true;
+      return;
+    }
+    for (const client of changed) {
+      if (client === this.doc.clientID) continue;
+      if (isOpenObsidianWindow(this.awareness.getStates().get(client))) this.activeObsidianPeers.add(client);
+      else this.activeObsidianPeers.delete(client);
+    }
+    for (const client of removed ?? []) this.activeObsidianPeers.delete(client);
+  }
+
   private readonly onAwareness = ({ added, updated, removed }: { added: number[]; updated: number[]; removed: number[] }, origin?: unknown): void => {
     const lostBridgeQuietly = origin === "timeout" && removed.some((client) => this.leaving.has(client));
     for (const client of [...added, ...updated]) {
@@ -548,7 +709,8 @@ export class Room {
         });
       }
     }
-    if (this.ready && showsBridge(this.doc, this.awareness, [...added, ...updated])) this.vouchedText = this.text.toJSON();
+    this.syncPeers([...added, ...updated], removed);
+    if (this.ready && showsBridge(this.doc, this.awareness, [...added, ...updated])) this.recordVouched();
     if (lostBridgeQuietly && this.ready) {
       this.bridgeWentSilent = true;
       this.refresh();
@@ -565,11 +727,12 @@ export class Room {
     const synced = this.transport?.synced ?? false;
     const fresh = isFresh(this.doc, this.awareness);
     if (this.bridgeWentSilent && fresh) this.bridgeWentSilent = false;
+    this.syncPeers();
     if (this.capEvicted) {
       if (!fresh) this.capGapSeen = true;
       else if (this.capGapSeen && synced) this.capEvicted = false;
     }
-    const halted = this.stopped !== null || this.startOver || this.readOnly || this.failedWith === "signed_out" || this.failedWith === "github_reconnect_needed" || this.failedWith === "plugin_outdated";
+    const halted = this.stopped !== null || this.startOver || this.readOnly || this.terminalFailure || this.failedWith === "signed_out" || this.failedWith === "github_reconnect_needed" || this.failedWith === "plugin_outdated";
     const clearHint = (synced && fresh) || halted;
     this.bridgeRequests.missing(synced && !fresh && !halted, clearHint);
     if (!this.ready && synced && fresh) {
@@ -577,9 +740,11 @@ export class Room {
       this.ready = true;
       mergeLedgerOf(this);
       this.present = true;
-      this.vouchedText = this.text.toJSON();
+      this.recordVouched();
       this.recheck();
     } else if (this.ready) this.followBridge(synced, fresh);
+    if (this.state === "connecting") this.connectingSinceMs ??= this.now();
+    else this.connectingSinceMs = null;
     const seen = `${this.state}/${this.online}/${this.readOnly}/${this.present}/${this.startOver}/${this.stopped}/${this.others}/${whoIsThere(this.awareness)}/${this.alsoIn}/${this.retryAtMs}/${this.failedWith ?? ""}/${this.bridgeRetryAt ?? ""}/${this.bridgeReason ?? ""}/${this.bridgeBehind}/${this.waitsOnReview}/${this.following}/${device.away}`;
     if (seen === this.lastSeen) return;
     this.lastSeen = seen;
@@ -609,7 +774,7 @@ export class Room {
       this.stopWaitingForBridge();
       if (!this.present) {
         this.present = true;
-        this.vouchedText = this.text.toJSON();
+        this.recordVouched();
       }
     } else if (connected && !device.away && this.present && this.absence === null) {
       this.absence = window.setTimeout(() => {

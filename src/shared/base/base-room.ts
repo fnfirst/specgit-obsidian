@@ -10,6 +10,7 @@ import {
   type BaseViewConfig,
 } from "./base-schema";
 import {
+  BASE_FILL_FLOOR,
   BASE_FORMULAS,
   BASE_META,
   BASE_PROPERTIES,
@@ -19,16 +20,230 @@ import {
   columnKeys,
   columnsMark,
   digest,
+  fixedFill,
   hasBaseRoots,
   heldColumns,
   readBaseEntries,
   resolvedBaseOrder,
   shownColumns,
 } from "./base-entries";
-import { BASE_FILL_FLOOR, fixedFill, holdBaseSource, isReadableBase, lineRuns, mergingText, patchTogether, rebaseText, rememberReadable, startShared, withSaved } from "./base-text";
+import {
+  activeYText,
+  concurrentScalarInfo,
+  ensureSeedBlocks,
+  hasNonConcurrentDivergence,
+  hasThreeWayBleed,
+  holdBaseSource,
+  isReadableBase,
+  keepMergedIfConcurrent,
+  keepsComments,
+  lineRuns,
+  matchViewConfigs,
+  matchViewIndices,
+  mergingText,
+  MV_GEN_PREFIX,
+  MV_NEWLINES_PREFIX,
+  MV_PREFIX,
+  MV_SEED_BLOCKS_PREFIX,
+  MV_WRITER_PREFIX,
+  patchTogether,
+  rebaseText,
+  recordScalarMvDiff,
+  rememberReadable,
+  startShared,
+  TEXT_OF_KEY,
+  TEXT_PREFIX,
+  threeWayConcurrentScalars,
+  withSaved,
+  type BaseTextDelta,
+  type TextChange,
+} from "./base-text";
 
-export * from "./base-entries";
-export { BASE_FILL_FLOOR, fixedFill };
+export {
+  BASE_FILL_FLOOR,
+  BASE_FORMULAS,
+  BASE_META,
+  BASE_PROPERTIES,
+  BASE_SUMMARIES,
+  BASE_VIEW_ORDER,
+  BASE_VIEWS,
+  columnKeys,
+  columnsMark,
+  digest,
+  fixedFill,
+  hasBaseRoots,
+  heldColumns,
+  readBaseEntries,
+  resolvedBaseOrder,
+  shownColumns,
+  type BaseTextDelta,
+  type TextChange,
+};
+
+function activeGenOf(meta: Y.Map<unknown>): string | null {
+  const textOf = meta.get(TEXT_OF_KEY);
+  if (typeof textOf !== "string") return null;
+  return textOf.split(":")[0] || null;
+}
+
+function isLiveGenKey(meta: Y.Map<unknown>, key: string, prefix: string): boolean {
+  const end = key.indexOf("\u0001", prefix.length);
+  if (end <= prefix.length) return false;
+  return meta.has(TEXT_PREFIX + key.slice(prefix.length, end));
+}
+
+function isLiveScopedGenKey(meta: Y.Map<unknown>, key: string, prefix: string): boolean {
+  const rest = key.slice(prefix.length);
+  const sep = rest.indexOf("\u0001");
+  const gen = sep >= 0 ? rest.slice(0, sep) : rest;
+  return gen.length > 0 && meta.has(TEXT_PREFIX + gen);
+}
+
+function pruneDeadMvGen(meta: Y.Map<unknown>): void {
+  const dead: string[] = [];
+  meta.forEach((_raw, key) => {
+    if (
+      (key.startsWith(MV_GEN_PREFIX) && !isLiveGenKey(meta, key, MV_GEN_PREFIX)) ||
+      (key.startsWith(MV_WRITER_PREFIX) && !isLiveGenKey(meta, key, MV_WRITER_PREFIX)) ||
+      (key.startsWith(MV_SEED_BLOCKS_PREFIX) && !isLiveScopedGenKey(meta, key, MV_SEED_BLOCKS_PREFIX)) ||
+      (key.startsWith(MV_NEWLINES_PREFIX) && !isLiveScopedGenKey(meta, key, MV_NEWLINES_PREFIX))
+    ) {
+      dead.push(key);
+    }
+  });
+  for (const key of dead) meta.delete(key);
+}
+
+function stampMvGen(meta: Y.Map<unknown>, clientID: number): void {
+  const gen = activeGenOf(meta);
+  if (!gen) return;
+  const key = `${MV_GEN_PREFIX}${gen}\u0001${clientID}`;
+  if (meta.get(key) !== 1) meta.set(key, 1);
+  pruneDeadMvGen(meta);
+}
+
+function clearScalarMv(meta: Y.Map<unknown>): void {
+  if (meta.size === 0) return;
+  for (const key of [...meta.keys()]) {
+    if (!key.startsWith(MV_PREFIX)) continue;
+    if (key.startsWith(MV_GEN_PREFIX)) {
+      if (!isLiveGenKey(meta, key, MV_GEN_PREFIX)) meta.delete(key);
+      continue;
+    }
+    if (key.startsWith(MV_WRITER_PREFIX)) {
+      if (!isLiveGenKey(meta, key, MV_WRITER_PREFIX)) meta.delete(key);
+      continue;
+    }
+    if (key.startsWith(MV_SEED_BLOCKS_PREFIX)) {
+      if (!isLiveScopedGenKey(meta, key, MV_SEED_BLOCKS_PREFIX)) meta.delete(key);
+      continue;
+    }
+    if (key.startsWith(MV_NEWLINES_PREFIX)) {
+      if (!isLiveScopedGenKey(meta, key, MV_NEWLINES_PREFIX)) meta.delete(key);
+      continue;
+    }
+    meta.delete(key);
+  }
+}
+
+function forgetViewScalarMv(meta: Y.Map<unknown>, viewKey: string): void {
+  const viewPrefix = `views\0${digest(viewKey)}\0`;
+  const mvPrefix = `${MV_PREFIX}${viewPrefix}`;
+  for (const key of [...meta.keys()]) {
+    if (key.startsWith(mvPrefix)) {
+      meta.delete(key);
+    } else if (key.startsWith(MV_WRITER_PREFIX)) {
+      const genEnd = key.indexOf("\u0001", MV_WRITER_PREFIX.length);
+      if (genEnd > MV_WRITER_PREFIX.length && key.slice(genEnd + 1).startsWith(viewPrefix)) {
+        meta.delete(key);
+      }
+    }
+  }
+}
+
+function recordScalarMvWriters(
+  meta: Y.Map<unknown>,
+  clientID: number,
+  changed: ReadonlyMap<string, boolean>,
+): void {
+  const gen = activeGenOf(meta);
+  if (!gen || !meta.has(TEXT_PREFIX + gen)) return;
+  for (const [path, alive] of changed) {
+    const prefix = `${MV_WRITER_PREFIX}${gen}\u0001${path}\u0001`;
+    if (!alive) {
+      for (const key of [...meta.keys()]) if (key.startsWith(prefix)) meta.delete(key);
+      continue;
+    }
+    const wKey = `${prefix}${clientID}`;
+    if (meta.get(wKey) !== 1) meta.set(wKey, 1);
+  }
+}
+
+export function mapBaseTextOffset(at: number, delta: readonly BaseTextDelta[], assoc: -1 | 1 = -1, textBefore?: string): number {
+  let oldPos = 0;
+  let newPos = 0;
+  for (let i = 0; i < delta.length; i++) {
+    const op = delta[i]!;
+    if (op.retain !== undefined) {
+      if (at < oldPos + op.retain) return newPos + (at - oldPos);
+      oldPos += op.retain;
+      newPos += op.retain;
+    } else if (op.insert !== undefined) {
+      const str = typeof op.insert === "string" ? op.insert : "";
+      const len = str.length || 1;
+      const atLineStart = textBefore === undefined ? at === 0 : at === 0 || textBefore[at - 1] === "\n";
+      const lineAbove = str.endsWith("\n") && atLineStart;
+      if (oldPos < at || (oldPos === at && (assoc > 0 || lineAbove))) {
+        newPos += len;
+      } else {
+        return newPos;
+      }
+    } else if (op.delete !== undefined) {
+      if (at <= oldPos + op.delete) {
+        if (at > oldPos) {
+          const next = delta[i + 1];
+          if (next?.insert !== undefined) return newPos + (typeof next.insert === "string" ? next.insert.length : 1);
+        }
+        return newPos;
+      }
+      oldPos += op.delete;
+    }
+  }
+  return newPos + (at - oldPos);
+}
+
+export type BaseTextEvent =
+  | { kind: "delta"; delta: readonly BaseTextDelta[]; before: string; after: string }
+  | { kind: "reset" };
+
+export function observeBaseText(doc: Y.Doc, onEvent: (event: BaseTextEvent, origin: unknown) => void): () => void {
+  const meta = doc.getMap<unknown>(BASE_META);
+  let current: Y.Text | null = null;
+  let last = "";
+  const onText = (event: Y.YTextEvent) => {
+    const before = last;
+    const after = event.target.toJSON();
+    last = after;
+    onEvent({ kind: "delta", delta: event.delta, before, after }, event.transaction.origin);
+  };
+  const attach = (origin: unknown) => {
+    const next = activeYText(meta);
+    if (next === current) return;
+    if (current) current.unobserve(onText);
+    current = next;
+    last = current ? current.toJSON() : "";
+    if (current) current.observe(onText);
+    onEvent({ kind: "reset" }, origin);
+  };
+  const onMeta = (event: Y.YMapEvent<unknown>) => attach(event.transaction.origin);
+  attach(null);
+  meta.observe(onMeta);
+  return () => {
+    meta.unobserve(onMeta);
+    if (current) current.unobserve(onText);
+    current = null;
+  };
+}
 
 export const LOCAL_BASE_ORIGIN = "base-local";
 const BASELINE_KEY = "baseline";
@@ -243,50 +458,6 @@ function insertAfterPredecessor(order: Y.Array<string>, nextIds: readonly string
   order.insert(at, [nextIds[pos]!]);
 }
 
-function matchViewIndices(
-  existing: ReadonlyArray<{ name: string; type: string }>,
-  next: ReadonlyArray<{ name: string; type: string }>,
-): Array<number | null> {
-  const existingCounts = new Map<string, number>();
-  for (const item of existing) existingCounts.set(item.name, (existingCounts.get(item.name) ?? 0) + 1);
-  const nextCounts = new Map<string, number>();
-  for (const view of next) nextCounts.set(view.name, (nextCounts.get(view.name) ?? 0) + 1);
-
-  const usedExisting = new Set<number>();
-  const matched: Array<number | null> = new Array<number | null>(next.length).fill(null);
-
-  next.forEach((v, j) => {
-    if (nextCounts.get(v.name) !== 1 || existingCounts.get(v.name) !== 1) return;
-    const hit = existing.findIndex((item, i) => !usedExisting.has(i) && item.name === v.name);
-    if (hit >= 0) {
-      matched[j] = hit;
-      usedExisting.add(hit);
-    }
-  });
-  next.forEach((v, j) => {
-    if (matched[j] !== null) return;
-    const typedHit = existing.findIndex((item, i) => !usedExisting.has(i) && item.name === v.name && item.type === v.type);
-    const hit = typedHit >= 0 ? typedHit : existing.findIndex((item, i) => !usedExisting.has(i) && item.name === v.name);
-    if (hit >= 0) {
-      matched[j] = hit;
-      usedExisting.add(hit);
-    }
-  });
-  next.forEach((v, j) => {
-    if (matched[j] === null && j < existing.length && !usedExisting.has(j) && existing[j]!.type === v.type) {
-      matched[j] = j;
-      usedExisting.add(j);
-    }
-  });
-  next.forEach((_v, j) => {
-    if (matched[j] === null && j < existing.length && !usedExisting.has(j)) {
-      matched[j] = j;
-      usedExisting.add(j);
-    }
-  });
-  return matched;
-}
-
 function readExistingViews(doc: Y.Doc): Array<{ key: string; name: string; type: string }> {
   const viewsMap = doc.getMap<Y.Map<unknown>>(BASE_VIEWS);
   const order = doc.getArray<string>(BASE_VIEW_ORDER);
@@ -377,13 +548,17 @@ function syncViews(doc: Y.Doc, views: readonly BaseViewConfig[]): void {
   });
 }
 
-function diffViews(doc: Y.Doc, prevViews: readonly BaseViewConfig[], nextViews: readonly BaseViewConfig[]): void {
+function diffViews(
+  doc: Y.Doc,
+  prevViews: readonly BaseViewConfig[],
+  nextViews: readonly BaseViewConfig[],
+): Array<{ key: string; view: BaseViewConfig; prevView: BaseViewConfig | null }> {
   const viewsMap = doc.getMap<Y.Map<unknown>>(BASE_VIEWS);
   const order = doc.getArray<string>(BASE_VIEW_ORDER);
   const existing = readExistingViews(doc);
   const prevToExisting = matchViewIndices(existing, prevViews);
   const prevKeys: Array<string | null> = prevToExisting.map((idx) => (idx === null ? null : existing[idx]!.key));
-  const nextToPrev = matchViewIndices(prevViews, nextViews);
+  const nextToPrev = matchViewConfigs(prevViews, nextViews);
 
   const usedKeys = new Set<string>(viewsMap.keys());
   const keptPrevIndices = new Set<number>();
@@ -408,11 +583,13 @@ function diffViews(doc: Y.Doc, prevViews: readonly BaseViewConfig[], nextViews: 
   });
 
   const deletedKeys = new Set<string>();
+  const meta = doc.getMap<unknown>(BASE_META);
   prevKeys.forEach((key, i) => {
     if (key !== null && !keptPrevIndices.has(i)) {
       deletedKeys.add(key);
       viewsMap.delete(key);
       forgetColumns(doc, key);
+      forgetViewScalarMv(meta, key);
     }
   });
 
@@ -447,10 +624,12 @@ function diffViews(doc: Y.Doc, prevViews: readonly BaseViewConfig[], nextViews: 
       placed.add(id);
     }
   });
+  return resolved;
 }
 
 function writeSpecToDoc(doc: Y.Doc, spec: BaseDocumentSpec): void {
   const meta = doc.getMap<unknown>(BASE_META);
+  clearScalarMv(meta);
   if (spec.filters === undefined) {
     if (meta.has("filters")) meta.delete("filters");
   } else {
@@ -499,7 +678,12 @@ function fillRoom(doc: Y.Doc, source: string, spec: BaseDocumentSpec, markFill?:
   return author;
 }
 
-function diffSpecToDoc(doc: Y.Doc, prev: BaseDocumentSpec, next: BaseDocumentSpec): void {
+function diffSpecToDoc(
+  doc: Y.Doc,
+  prev: BaseDocumentSpec,
+  next: BaseDocumentSpec,
+  changedWriters?: Map<string, boolean>,
+): void {
   const meta = doc.getMap<unknown>(BASE_META);
   if (canonicalJson(prev.filters) !== canonicalJson(next.filters)) {
     if (next.filters === undefined) meta.delete("filters");
@@ -527,7 +711,8 @@ function diffSpecToDoc(doc: Y.Doc, prev: BaseDocumentSpec, next: BaseDocumentSpe
   diffRecordMap(doc.getMap<unknown>(BASE_FORMULAS), prev.formulas, next.formulas);
   diffRecordMap(doc.getMap<unknown>(BASE_PROPERTIES), prev.properties, next.properties);
   diffRecordMap(doc.getMap<unknown>(BASE_SUMMARIES), prev.summaries, next.summaries);
-  diffViews(doc, prev.views, next.views);
+  const viewItems = diffViews(doc, prev.views, next.views);
+  recordScalarMvDiff(doc, prev, next, viewItems, changedWriters);
 }
 
 function textToKeep(doc: Y.Doc): string | null {
@@ -537,11 +722,22 @@ function textToKeep(doc: Y.Doc): string | null {
   return typeof stored === "string" && baseProblem(stored) === null ? readBaseSource(doc) : null;
 }
 
+export function viewsRenamedInRoom(doc: Y.Doc): Map<string, string> {
+  const renamed = new Map<string, string>();
+  if (!doc.share.has(BASE_VIEWS)) return renamed;
+  doc.getMap<unknown>(BASE_VIEWS).forEach((view, key) => {
+    const was = key.replace(/^v:/, "");
+    const name: unknown = view instanceof Y.Map ? view.get("name") : undefined;
+    if (typeof name === "string" && name !== was) renamed.set(was, name);
+  });
+  return renamed;
+}
+
 export function applyBaseRoomEdit(
   doc: Y.Doc,
   prevSource: string,
   nextSource: string,
-  opts?: { keepText?: boolean },
+  opts?: { keepText?: boolean; change?: TextChange },
 ): boolean {
   if (baseProblem(nextSource) !== null) return false;
   const parsed = parseBaseDocument(nextSource);
@@ -553,32 +749,110 @@ export function applyBaseRoomEdit(
   doc.transact(() => {
     const merges = hasBaseRoots(doc) && prevParsed?.ok === true;
     const meta = doc.getMap<unknown>(BASE_META);
+    const changedWriters = new Map<string, boolean>();
     const merging = mergingText(meta);
     const stored = meta.get(SOURCE_BASE_KEY);
     const basis = merging ?? (typeof stored === "string" && isReadableBase(stored) ? stored : null);
     let seen: string | null = null;
+    const needsBeforeInfo =
+      merges &&
+      basis !== null &&
+      ((roomText === null && basis !== prevSource) || (typeof stored === "string" && basis !== stored));
+    const curSpec = needsBeforeInfo && typeof stored === "string" ? readBaseEntries(doc) : null;
+    const beforeInfo = needsBeforeInfo ? concurrentScalarInfo(doc, curSpec ?? readBaseEntries(doc)) : null;
     if (merges && prevParsed?.ok) {
       if (basis !== null && roomText === null) {
-        seen = basis === prevSource ? prevSource : patchTogether(basis, stored as string, readBaseEntries(doc));
+        seen =
+          basis === prevSource
+            ? prevSource
+            : patchTogether(
+                basis,
+                stored as string,
+                curSpec ?? readBaseEntries(doc),
+                beforeInfo?.concurrent,
+                beforeInfo?.legacyPaths,
+                beforeInfo?.isPreHeader,
+                beforeInfo?.allMv,
+              );
       }
-      diffSpecToDoc(doc, prevParsed.spec, parsed.spec);
+      if (curSpec !== null && basis !== null && typeof stored === "string" && basis !== stored) {
+        const promoted = keepMergedIfConcurrent(basis, stored, curSpec, beforeInfo?.concurrent, beforeInfo?.legacyPaths);
+        if (promoted !== curSpec) diffSpecToDoc(doc, curSpec, promoted, changedWriters);
+      }
+      diffSpecToDoc(doc, prevParsed.spec, parsed.spec, changedWriters);
     } else {
       writeSpecToDoc(doc, parsed.spec);
     }
     let text = nextSource;
     let how: "typed" | "replaced" = seen === null ? "replaced" : "typed";
+    let rebasedFromStale = false;
     if (roomText !== null) {
       text = patchBaseSpec(roomText, readBaseEntries(doc));
       how = "typed";
     } else if (seen !== null) {
       const together = rebaseText(prevSource, nextSource, seen);
-      if (isReadableBase(together)) text = together;
+      if (isReadableBase(together)) {
+        if (seen === prevSource || !hasThreeWayBleed(prevSource, nextSource, seen, together)) {
+          text = together;
+          rebasedFromStale = seen !== prevSource;
+        } else if (seen !== prevSource) {
+          let specNow = readBaseEntries(doc);
+          const staleInfo = concurrentScalarInfo(doc, specNow);
+          const concurrentForStale = threeWayConcurrentScalars(prevSource, nextSource, seen, specNow, staleInfo.concurrent);
+          const staleBase = specNow.views.length === parsed.spec.views.length ? nextSource : patchBaseSpec(nextSource, specNow);
+          const promotedFromTogether = keepMergedIfConcurrent(together, staleBase, specNow, concurrentForStale);
+          if (promotedFromTogether !== specNow) {
+            diffSpecToDoc(doc, specNow, promotedFromTogether, changedWriters);
+            specNow = readBaseEntries(doc);
+          }
+          const patchedPrev = patchBaseSpec(prevSource, specNow);
+          const patchedSeen = patchBaseSpec(seen, specNow);
+          const patchedNext = patchBaseSpec(nextSource, specNow);
+          const mergedComments = rebaseText(patchedPrev, patchedSeen, patchedNext);
+          text =
+            isReadableBase(mergedComments) && !hasThreeWayBleed(patchedPrev, patchedSeen, patchedNext, mergedComments)
+              ? mergedComments
+              : keepsComments(nextSource, patchedSeen)
+                ? patchedSeen
+                : patchedNext;
+        }
+      }
+    }
+    if (merges && roomText === null && text !== nextSource) {
+      const afterSpec = readBaseEntries(doc);
+      const afterInfo = concurrentScalarInfo(doc, afterSpec);
+      const concurrentForText = rebasedFromStale && seen !== null
+        ? threeWayConcurrentScalars(prevSource, nextSource, seen, afterSpec, afterInfo.concurrent)
+        : afterInfo.concurrent;
+      const textBase = afterSpec.views.length === parsed.spec.views.length ? nextSource : patchBaseSpec(nextSource, afterSpec);
+      const effective = keepMergedIfConcurrent(text, textBase, afterSpec, concurrentForText, afterInfo.legacyPaths);
+      if (effective !== afterSpec) diffSpecToDoc(doc, afterSpec, effective, changedWriters);
     }
     const unchanged = roomText === null ? text === stored && (merging === null || merging === text) : text === roomText;
-    const merged = seen !== null && basis !== null && seen !== basis ? rebaseText(seen, text, basis) : text;
-    if (!unchanged) holdBaseSource(meta, text, how, merged);
+    let merged = seen !== null && basis !== null && seen !== basis ? rebaseText(seen, text, basis) : text;
+    if (merged !== text) {
+      const finalSpec = readBaseEntries(doc);
+      const finalInfo = concurrentScalarInfo(doc, finalSpec);
+      if (!isReadableBase(merged) || hasNonConcurrentDivergence(merged, finalSpec, finalInfo.concurrent, finalInfo.legacyPaths)) {
+        merged = text;
+      }
+    }
+    if (!unchanged) {
+      holdBaseSource(meta, text, how, merged, roomText === null && seen === basis ? opts?.change : undefined);
+      stampMvGen(meta, doc.clientID);
+    }
+    if (changedWriters.size > 0) recordScalarMvWriters(meta, doc.clientID, changedWriters);
   }, LOCAL_BASE_ORIGIN);
   return true;
+}
+
+function updateBaseline(meta: Y.Map<unknown>, nextBaseline: string): unknown {
+  const prevBaseline = meta.get(BASELINE_KEY);
+  if (prevBaseline !== nextBaseline) {
+    ensureSeedBlocks(meta, prevBaseline);
+    meta.set(BASELINE_KEY, nextBaseline);
+  }
+  return prevBaseline;
 }
 
 export function replaceBaseRoom(doc: Y.Doc, nextSource: string, baseline: string = nextSource): boolean {
@@ -588,8 +862,9 @@ export function replaceBaseRoom(doc: Y.Doc, nextSource: string, baseline: string
   doc.transact(() => {
     writeSpecToDoc(doc, parsed.spec);
     const meta = doc.getMap<unknown>(BASE_META);
-    meta.set(BASELINE_KEY, baseline);
+    updateBaseline(meta, baseline);
     holdBaseSource(meta, nextSource, "replaced");
+    stampMvGen(meta, doc.clientID);
   }, LOCAL_BASE_ORIGIN);
   return true;
 }
@@ -603,20 +878,29 @@ export function baseRoomBaseline(doc: Y.Doc): string | null {
 export function setBaseRoomBaseline(doc: Y.Doc, baseline: string): void {
   doc.transact(() => {
     const meta = doc.getMap<unknown>(BASE_META);
-    if (meta.get(BASELINE_KEY) !== baseline) meta.set(BASELINE_KEY, baseline);
+    updateBaseline(meta, baseline);
   }, LOCAL_BASE_ORIGIN);
 }
 
 export function markBaseSaved(doc: Y.Doc, source: string): void {
   doc.transact(() => {
     const meta = doc.getMap<unknown>(BASE_META);
-    const prevBaseline = meta.get(BASELINE_KEY);
     const prevSourceBase = meta.get(SOURCE_BASE_KEY);
-    if (prevBaseline !== source) meta.set(BASELINE_KEY, source);
+    const prevBaseline = updateBaseline(meta, source);
     if ((prevSourceBase === undefined || prevSourceBase === prevBaseline) && prevSourceBase !== source) {
       const merging = mergingText(meta);
-      if (merging !== null && merging !== source && merging !== prevBaseline) holdBaseSource(meta, source, "typed", withSaved(typeof prevBaseline === "string" ? prevBaseline : source, merging, source));
-      else holdBaseSource(meta, source, merging === source ? "typed" : "replaced");
+      if (merging !== null && merging !== source && merging !== prevBaseline) {
+        const specNow = readBaseEntries(doc);
+        const info = concurrentScalarInfo(doc, specNow);
+        const healBase = typeof prevBaseline === "string" ? prevBaseline : source;
+        const healed = hasNonConcurrentDivergence(merging, specNow, info.concurrent, info.legacyPaths)
+          ? patchTogether(merging, healBase, specNow, info.concurrent, info.legacyPaths, info.isPreHeader, info.allMv)
+          : merging;
+        holdBaseSource(meta, source, "typed", withSaved(healBase, healed, source));
+        stampMvGen(meta, doc.clientID);
+      } else {
+        holdBaseSource(meta, source, merging === source ? "typed" : "replaced");
+      }
     }
   }, LOCAL_BASE_ORIGIN);
 }
@@ -633,7 +917,9 @@ export function readBaseSource(doc: Y.Doc, fallbackBaseline?: string | null): st
         ? baseline
         : (fallbackBaseline ?? "");
   const merging = meta ? mergingText(meta) : null;
-  return merging === null ? patchBaseSpec(raw, spec) : patchTogether(merging, raw, spec);
+  if (merging === null || merging === raw) return patchBaseSpec(raw, spec);
+  const info = concurrentScalarInfo(doc, spec);
+  return patchTogether(merging, raw, spec, info.concurrent, info.legacyPaths, info.isPreHeader, info.allMv);
 }
 
 export type BaseReconcileResult =
@@ -668,11 +954,16 @@ export function reconcileBaseRoom(
   if (opts?.holdConflicts && merged.conflicts.length > 0) {
     return { kind: "conflicts", conflicts: merged.conflicts, roomSource, gitSource };
   }
+  if (merged.conflicts.length === 0 && merged.source === roomSource) {
+    markBaseSaved(doc, gitSource);
+    return { kind: "merged", source: roomSource, conflicts: [] };
+  }
   doc.transact(() => {
     writeSpecToDoc(doc, merged.spec);
     const meta = doc.getMap<unknown>(BASE_META);
-    meta.set(BASELINE_KEY, gitSource);
+    updateBaseline(meta, gitSource);
     holdBaseSource(meta, merged.source, "replaced");
+    stampMvGen(meta, doc.clientID);
   }, LOCAL_BASE_ORIGIN);
   return { kind: "merged", source: merged.source, conflicts: merged.conflicts };
 }

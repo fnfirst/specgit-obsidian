@@ -524,7 +524,45 @@ function viewHeld(view: PaneView, disk: string, confirmed: boolean): boolean {
   return !confirmed;
 }
 
-export function guardedVault(app: App): GuardedVault {
+export interface GuardedVaultOptions {
+  baseHeld?: (path: string, disk: string, confirmed: boolean) => boolean;
+  beforeBaseWrite?: (path: string, before: string) => void;
+  afterBaseWrite?: (path: string, before: string, after: string) => void;
+}
+
+export function forwardBaseVault(get: () => GuardedVaultOptions | undefined): GuardedVaultOptions {
+  return {
+    baseHeld: (path, disk, confirmed) => get()?.baseHeld?.(path, disk, confirmed) === true,
+    beforeBaseWrite: (path, before) => get()?.beforeBaseWrite?.(path, before),
+    afterBaseWrite: (path, before, after) => get()?.afterBaseWrite?.(path, before, after),
+  };
+}
+
+export async function processWithBaseHooks(
+  vault: App["vault"],
+  file: TFile,
+  edit: (current: string) => string,
+  hooks?: Pick<GuardedVaultOptions, "beforeBaseWrite" | "afterBaseWrite">,
+): Promise<string> {
+  let before = "";
+  let after = "";
+  let changed = false;
+  const result = await vault.process(file, (current) => {
+    changed = false;
+    const next = edit(current);
+    if (next !== current) {
+      before = current;
+      after = next;
+      changed = true;
+      if (/\.base$/i.test(file.path)) hooks?.beforeBaseWrite?.(file.path, current);
+    }
+    return next;
+  });
+  if (changed && /\.base$/i.test(file.path)) hooks?.afterBaseWrite?.(file.path, before, after);
+  return result;
+}
+
+export function guardedVault(app: App, hooks?: GuardedVaultOptions): GuardedVault {
   const { vault, workspace, fileManager } = app;
   const recentCompactCanvas = new Map<string, string>();
   const isCompactJson = (text: string): boolean => !/\r?\n/.test(stripBom(text).trimEnd());
@@ -540,6 +578,7 @@ export function guardedVault(app: App): GuardedVault {
     return shown === stripBom(replaced);
   };
   const heldInPane = (path: string, disk: string, confirmed = false): boolean => {
+    if (hooks?.baseHeld?.(path, disk, confirmed)) return true;
     let held = false;
     workspace.iterateAllLeaves((leaf) => {
       const view = leaf.view as PaneView;
@@ -584,12 +623,15 @@ export function guardedVault(app: App): GuardedVault {
       const confirmed = options?.confirmed === true;
       try {
         await vault.process(file, (current) => {
+          refused = false;
+          writtenText = null;
           beforeText = current;
           const next = heldInPane(path, current, confirmed) ? null : edit(current);
           if (next === null) {
             refused = true;
             return current;
           }
+          if (/\.base$/i.test(path) && next !== current) hooks?.beforeBaseWrite?.(path, current);
           writtenText = next;
           return next;
         });
@@ -598,6 +640,7 @@ export function guardedVault(app: App): GuardedVault {
       }
       if (refused) return "refused";
       if (writtenText !== null && beforeText !== null && !/\.canvas$/i.test(path) && writtenText !== beforeText) replacedByPlugin.set(path, toLf(beforeText));
+      if (writtenText !== null && beforeText !== null && /\.base$/i.test(path) && writtenText !== beforeText) hooks?.afterBaseWrite?.(path, beforeText, writtenText);
       if (writtenText !== null && beforeText !== null && /\.canvas$/i.test(path)) {
         const syncedText = writtenText;
         const priorText = beforeText;

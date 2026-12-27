@@ -9,18 +9,20 @@ import { DraftOffers, FirstLook } from "./aware-steps";
 import { DraftInbound, UNSAVED_WAITS_MS } from "./draft-inbound";
 import { isExternalLookChange } from "./draft-batch";
 import { type Draft, follows, type StayDrafts } from "./draft-state";
-import { DRAFT_SAID, STAY_SAID as SAID } from "./words";
+import { STAY_SAID as SAID } from "./words";
 import type { GitObservation } from "./git-watch";
 import { StayHolds } from "./holds";
-import { forgetRemembered, LeftPaths, releaseCaughtUp } from "./left-paths";
+import { forgetRemembered, LeftPaths } from "./left-paths";
 import { Inbound, NOTE_PHASE_POLICY } from "./inbound";
 import { WRITES_PER_FILE } from "../changes/burst";
 import { Pace, WriteBudget } from "./limits";
+import { PutBack } from "./put-back";
 import { StayNoticeDedupe } from "./notice-dedupe";
 import { type BlockedNew, changeKey, isEdit, type OutboundInput, type OutboundPlan, planOutbound } from "./outbound";
 import { buildPlanInput, LaunchBurstWhy, type PlanEnv, type PlanUse } from "./plan-input";
-import { cancelAndClearMap, clearTimerMap, groupBurstFiles, isUnchangedForFlurry, LiveDeletes, notifyOutboundRecorded, pruneDeletedLocally, reconcileHeardAwaiting, runFirstLookBaseline, syncBurstNoticeHandle, syncForeignOriginHolds } from "./outbound-helpers";
-import { buildEditRules, copyBusyPaths, filterRowsForPartial, flushHeardQueue, inboundActivePaths, keepMissingBases, keptPathsReadOnly, LIVE_HEARD_PER_PASS, observeStayGit, pruneSentRecently, pruneStayLists, recordTypedTouch, refreshGithubHolds, RETRY_WAITS_MS, sendPlannedOutbound, stepBackoff, syncKeptPaths, UNSURE_RETRY_MS } from "./outbound-pass";
+import { cancelAndClearMap, clearTimerMap, groupBurstFiles, LiveDeletes, notifyOutboundRecorded, pruneDeletedLocally, reconcileHeardAwaiting, syncBurstNoticeHandle } from "./outbound-helpers";
+import { buildEditRules, copyBusyPaths, flushHeardQueue, keepMissingBases, keptPathsReadOnly, LIVE_HEARD_PER_PASS, observeStayGit, pruneSentRecently, pruneStayLists, recordTypedTouch, refreshGithubHolds, RETRY_WAITS_MS, sendPlannedOutbound, stepBackoff, syncKeptPaths, UNSURE_RETRY_MS } from "./outbound-pass";
+import { runStayPass } from "./engine-pass";
 import { type ConflictResolvedMeta, OwnBlobs } from "./own-blobs";
 import { RoomWrites } from "./room-writes";
 import type { StayGitMark, StayState } from "./state";
@@ -94,6 +96,7 @@ export class StayConnected {
   private beganAt = 0;
   private grouping = false;
   private readonly firstLook = new FirstLook();
+  private putBack: PutBack | null = null;
   private readonly offers = new DraftOffers({
     draftIn: (current) => this.draftInbound(current),
     existing: () => this.draftIn,
@@ -119,6 +122,7 @@ export class StayConnected {
       ...this.ownBlobs.rebasedCallbacks(),
       hasConflict: (path, looked) => this.conflicts.get(path) === this.conflictKey(looked, path),
       onResolved: (path) => this.draftConflictResolved(path),
+      isFollowedEditLetGo: (path) => this.putBack?.isLetGo(path) === true,
       sentSinceLook: () => this.sentRecently.keys(),
       ...(this.options?.quietWaitMs ? { quietWaitMs: this.options.quietWaitMs } : {}),
       current,
@@ -253,7 +257,7 @@ export class StayConnected {
     this.inbound?.stop();
     this.bringer?.stop();
     this.draftIn?.stop();
-    this.inbound = this.bringer = this.draftIn = null;
+    this.inbound = this.bringer = this.draftIn = this.putBack = null;
     this.conflicts.clear();
     this.githubHeldBase.clear();
     this.ownBlobs.stop();
@@ -616,134 +620,18 @@ export class StayConnected {
   private async pass(): Promise<void> {
     const generation = this.generation;
     const looked = this.looked;
-    if (!looked || !this.ports.signedIn()) return;
-    if (this.ports.personBusy()) {
-      if (this.pendingMore) this.sooner("drafts", MORE_MS, () => this.ports.lookAgain());
-      return;
-    }
-    const preparing = this.ports.prepareBoilerplate?.();
-    if (preparing) {
-      await preparing;
-      if (!this.current(generation) || this.looked !== looked) return;
-    }
-    this.roomWrites.prune(looked, (path) => (NOTE_PHASE_POLICY[this.ports.phaseOf(path)].hasLiveRoom ? "live" : "local"));
-    const { data } = this.state;
-    const recordForeignHold = (): void => { this.holds.noteChanged(); this.state.save(); };
-    syncForeignOriginHolds(looked, data, this.ports.login(), recordForeignHold);
-    if (data.seen === null || data.baseline === null) {
-      const stopped = await runFirstLookBaseline({ looked, generation, ports: this.ports, state: this.state, beginFirstLook: () => this.firstLook.begin(), markStartedOutbound: () => void (this.startedOutbound = true), setCopying: (value) => { if (value !== null || this.copying?.generation === generation) this.copying = value; }, awaitCopyOutbound: async () => void (await this.copyOutbound), clearOwnBlobs: (path) => this.ownBlobs.clear(path), isCurrent: () => this.current(generation) });
-      syncForeignOriginHolds(looked, data, this.ports.login(), recordForeignHold);
-      if (stopped) return;
-    }
-    this.state.dropStaleConflictTold(looked);
-    this.activity.pruneUnchanged((path) => isUnchangedForFlurry(looked, path, data.seen));
-    if (!this.gitChecked) {
-      if (this.ports.git) {
-        const checked = await this.ports.git.checkSince(data.gitMark).catch(() => null);
-        if (!this.current(generation)) return;
-        this.observeGit(checked, true);
-      }
-      this.gitChecked = true;
-    }
-    const taken = looked.deleted.filter((gone) => this.activity.isGit(gone.path));
-    if (taken.length > 0) {
-      for (const gone of taken) {
-        this.ports.forgetDelete(gone.path);
-        this.activity.settled(gone.path);
-      }
-      this.ports.notify(SAID.taken(taken.length));
-      return this.ports.lookAgain();
-    }
-    if (this.leftPaths.waiting(looked) && ((await this.forgetReplaced(looked, generation)) || !this.current(generation))) return;
-    if (releaseCaughtUp(looked, data)) this.state.save();
-    this.inbound ??= new Inbound({ newFilePermit: (path) => this.draftInbound(() => this.on).renames.permitUnrelated(path), ports: this.ports, state: this.state, activity: this.activity, holds: this.holds, notices: this.notices, isLiveDeleted: (path) => this.isLiveDeleted(path), isRemoteRoom: (path, sha) => this.roomWrites.matches(path, sha), isOwnBlob: (path, sha) => this.ownBlobs.matches(path, sha), onSettled: (path, sha) => this.ownBlobs.settled(path, sha), onRebasedSent: (path, sha) => this.ownBlobs.noteRebasedSent(path, sha), ...(this.options?.quietWaitMs ? { quietWaitMs: this.options.quietWaitMs } : {}), current: () => this.current(generation), onResolved: (path) => this.clearConflictState(path) });
-    const draftIn = this.draftInbound(() => this.current(generation));
-    const seenSnapshot = inboundActivePaths(looked, data.seen);
-    let changed = 0;
-    let rescan = false;
-    let unfinished = false;
-    let inboundFailed = false;
-    let draftBusy: ReadonlySet<string> = new Set();
-    const liveHandled = new Set<string>();
-    const sentThisPass = new Set<string>();
-    let sent = false;
-    const shown = !this.ports.hidden();
-    try {
-      const done = shown ? await this.inbound.run(looked, this.away !== null) : { changed: 0, rescan: false, more: false, wake: null };
-      changed = done.changed;
-      rescan = done.rescan;
-      unfinished = done.more;
-      const inboundWake = done.more ? Math.min(MORE_MS, done.wake ?? Number.POSITIVE_INFINITY) : done.wake;
-      if (inboundWake !== null && this.current(generation)) this.later("inbound", inboundWake, () => this.ports.lookAgain());
-    } catch {
-      this.ports.diagnose("a pass of main's changes failed");
-      inboundFailed = true;
-      unfinished = true;
-    }
-    if (!this.current(generation)) return;
-    if (!inboundFailed && shown && this.heardLater.size > 0) {
-      const liveDone = await this.flushHeardDrafts(looked, generation, draftIn, liveHandled);
-      changed += liveDone.changed;
-      rescan ||= liveDone.rescan;
-    }
-    if (!this.current(generation)) return;
-    if (!inboundFailed && looked.rows.length > 0) {
-      const preBusy = new Set([...seenSnapshot, ...liveHandled, ...draftIn.busyBeforeRun(looked, new Set(data.committed))]);
-      if (filterRowsForPartial(looked.rows, preBusy).length > 0) {
-        sent = (await this.outbound(looked, generation, { busyPaths: preBusy }, sentThisPass)) || sent;
-      }
-    }
-    if (!this.current(generation)) return;
-    if (!inboundFailed && shown) {
-      this.yieldRequested = false;
-      this.hydratingDrafts = true;
-      try {
-        const drafts = await draftIn.run(looked, (sha) => this.inbound?.textOf(sha), new Set([...liveHandled, ...sentThisPass]));
-        changed += drafts.changed;
-        rescan ||= drafts.rescan;
-        draftBusy = drafts.busyPaths;
-        this.firstLook.added(drafts.changed);
-        if (drafts.more) unfinished = true;
-        const draftWake = drafts.more ? Math.min(MORE_MS, drafts.wake ?? Number.POSITIVE_INFINITY) : drafts.wake;
-        if (draftWake !== null && this.current(generation)) this.sooner("drafts", draftWake, () => this.ports.lookAgain());
-      } catch {
-        this.ports.diagnose("a pass of main's changes failed");
-        inboundFailed = true;
-        unfinished = true;
-      } finally {
-        this.hydratingDrafts = false;
-      }
-      if (this.current(generation) && this.heardLater.size > 0) {
-        const afterLive = await this.flushHeardDrafts(looked, generation, draftIn, liveHandled);
-        changed += afterLive.changed;
-        rescan ||= afterLive.rescan;
-      }
-    }
-    if (!this.current(generation)) return;
-    if (this.away) {
-      this.away.count += changed;
-      if (changed === 0 && !unfinished && !rescan) {
-        if (this.away.count > 0) this.ports.notify(DRAFT_SAID.away(this.away.count));
-        this.away = null;
-      }
-    }
-    if (shown) this.pendingMore = unfinished;
-    const settlingInbound = changed > 0 || rescan || unfinished;
-    if (!settlingInbound) {
-      this.firstLook.report(this.ports);
-      await this.keepBases(looked, generation);
-      if (!this.current(generation)) return;
-      sent = (await this.outbound(looked, generation, undefined, sentThisPass)) || sent;
-      this.markPassed(generation);
-      if (sent && this.current(generation)) this.ports.lookAgain();
-      return;
-    }
-    if (!inboundFailed && this.current(generation)) {
-      sent = (await this.outbound(looked, generation, { busyPaths: new Set([...seenSnapshot, ...liveHandled, ...draftBusy]) }, sentThisPass)) || sent;
-    }
-    this.markPassed(generation);
-    if (!this.current(generation)) return;
-    if (changed > 0 || rescan || sent) this.ports.lookAgain();
+    if (!looked) return;
+    await runStayPass({
+      generation, looked, moreMs: MORE_MS, ports: this.ports, state: this.state, activity: this.activity, holds: this.holds, roomWrites: this.roomWrites, ownBlobs: this.ownBlobs, firstLook: this.firstLook, leftPaths: this.leftPaths, heardLater: this.heardLater,
+      getPendingMore: () => this.pendingMore, setPendingMore: (value) => void (this.pendingMore = value), isCurrent: () => this.current(generation), isLookedCurrent: () => this.looked === looked,
+      getGitChecked: () => this.gitChecked, setGitChecked: (value) => void (this.gitChecked = value), observeGit: (obs, atStart) => this.observeGit(obs, atStart), markStartedOutbound: () => void (this.startedOutbound = true),
+      setCopying: (value) => { if (value !== null || this.copying?.generation === generation) this.copying = value; }, awaitCopyOutbound: async () => void (await this.copyOutbound), forgetReplaced: () => this.forgetReplaced(looked, generation),
+      getInbound: () => (this.inbound ??= new Inbound({ newFilePermit: (path) => this.draftInbound(() => this.on).renames.permitUnrelated(path), ports: this.ports, state: this.state, activity: this.activity, holds: this.holds, notices: this.notices, isLiveDeleted: (path) => this.isLiveDeleted(path), isRemoteRoom: (path, sha) => this.roomWrites.matches(path, sha), isOwnBlob: (path, sha) => this.ownBlobs.matches(path, sha), onSettled: (path, sha) => this.ownBlobs.settled(path, sha), onRebasedSent: (path, sha) => this.ownBlobs.noteRebasedSent(path, sha), ...(this.options?.quietWaitMs ? { quietWaitMs: this.options.quietWaitMs } : {}), current: () => this.current(generation), onResolved: (path) => this.clearConflictState(path) })),
+      getDraftInbound: () => this.draftInbound(() => this.current(generation)), getPutBack: () => (this.putBack ??= new PutBack({ ports: this.ports, activity: this.activity, state: this.state, holds: this.holds })),
+      getAway: () => this.away, clearAway: () => void (this.away = null), resetYield: () => void (this.yieldRequested = false), setHydratingDrafts: (value) => void (this.hydratingDrafts = value),
+      flushHeardDrafts: (draftIn, handled) => this.flushHeardDrafts(looked, generation, draftIn, handled), laterInbound: (ms) => this.later("inbound", ms, () => this.ports.lookAgain()), soonerDrafts: (ms) => this.sooner("drafts", ms, () => this.ports.lookAgain()),
+      keepBases: () => this.keepBases(looked, generation), outbound: (partial, sentPaths) => this.outbound(looked, generation, partial, sentPaths), markPassed: () => this.markPassed(generation),
+    });
   }
 
   private markPassed(generation: number): void {
@@ -852,6 +740,7 @@ export class StayConnected {
     const { looked } = this;
     return this.holds.why(looked, path, this.on, this.attachments.note(path)) ?? (this.on && !this.startedOutbound && looked !== null ? this.launchBurst.why(looked, path, () => this.planFor(looked, {}).plan) : null);
   }
+  caseHeldPaths(): string[] { return this.holds.caseHeldPaths(this.looked); }
   private launchBurst = new LaunchBurstWhy();
   private isLaunchPending(): boolean {
     const { data } = this.state;
@@ -888,8 +777,8 @@ export class StayConnected {
   createNew(path: string, text: string): ReturnType<StayVault["create"]> { const permit = this.newFilePermit(path); return permit === null ? Promise.resolve("exists") : this.ports.vault.create(path, text, permit); }
 
   clearHoldFor(path: string): void { this.holds.clearHoldFor(path); this.notices.hide(path, "reopened-deleted"); this.refreshBurstNotice(path); }
-  noteLocalRename(from: string, to: string): void {
-    this.draftIn?.noteLocalRename(from, to);
+  noteLocalRename(from: string, to: string, isMoved = false): void {
+    this.draftIn?.noteLocalRename(from, to, isMoved);
     this.holds.clearHoldFor(to);
     const key = changeKey({ kind: "new", path: to });
     this.retryAt.delete(key);
@@ -909,6 +798,7 @@ export class StayConnected {
     const reason = this.holds.editHoldReason(path);
     if (reason === "github" || reason === "removedOnBranch") this.holds.clearEditHold(path);
     if (this.state.data.endedOwn?.[path] !== undefined) { delete this.state.data.endedOwn[path]; this.state.save(); }
+    this.ports.onDraftResolved?.(path);
   }
 
   private clearConflictState(path: string, head?: string): void {
@@ -923,6 +813,13 @@ export class StayConnected {
   conflictResolved(path: string, head?: string, settled?: ConflictResolvedMeta): void {
     this.ownBlobs.recordResolvedConflict(path, this.looked, settled);
     this.clearConflictState(path, head);
+  }
+
+  reopenMainSeen(path: string, fromSha: string): void {
+    if (!this.on || !this.state.data.seen) return;
+    this.state.data.seen[path] = fromSha;
+    this.inbound?.release(path);
+    this.state.save();
   }
 
   private followed(looked: Looked, row: Looked["rows"][number], committed: ReadonlySet<string>, blockedNew: BlockedNew): boolean {
@@ -967,7 +864,7 @@ export class StayConnected {
     const blockedNew: BlockedNew = { baseline: new Set(data.baseline), held: new Set(data.held), kept: partial ? keptPathsReadOnly(looked, data) : new Set(data.kept) };
     const env: PlanEnv = {
       ports: this.ports, data, activity: this.activity, roomWrites: this.roomWrites, draftIn: this.draftIn, retryAt: this.retryAt, released: this.releasedAtStart,
-      policyFor: (path, draft) => this.policyFor(path, draft), isLiveDeleted: (path) => this.isLiveDeleted(path), followed: (row, held, blocked) => this.followed(looked, row, held, blocked),
+      policyFor: (path, draft) => this.policyFor(path, draft), isLiveDeleted: (path) => this.isLiveDeleted(path), followed: (row, held, blocked) => this.followed(looked, row, held, blocked), waitsToGoBack: (path) => looked.followed?.has(path) === true && this.putBack?.holds(path) !== false,
     };
     const use: PlanUse = { startHold, atStart: !this.startedOutbound, editsAtStart: edits !== null && !this.startedEdits, edits, committed, blockedNew, ...(partial ? { partial } : {}), ...(sentPaths ? { sentPaths } : {}) };
     const plan = planOutbound(buildPlanInput(env, looked, use));

@@ -4,25 +4,24 @@ import type { EditorView, PluginValue, ViewUpdate } from "@codemirror/view";
 import { editorInfoField } from "obsidian";
 import { baseBelongsToRepo } from "../disk/bases";
 import { withoutFinalBreaks } from "../disk/diff";
-import { type Eol, toLf } from "../disk/line-endings";
+import { toLf } from "../disk/line-endings";
 import { type DocumentRef, docKey, noteName } from "../mapping";
 import { holdsLineage, lineageOf } from "../room/lineage";
 import { RoomPool } from "../room/pool";
 import type { Room } from "../room/room";
 import type { RoomSteps } from "../token-source";
 import type { Stop } from "../room/transport";
-import { DRAFT_SAID } from "../stay/words";
 import { Binding, ROOM_CHANGE } from "./binding";
 import { Join, type Outcome, TOO_LARGE_MESSAGE, tooLargeDoc } from "./join";
-import { isNoteEditor } from "./kind";
-import { announceCameIn, BackgroundParkController, classifyDocUpdate, createLinkSink, detachLiveUi, LiveRemoteController, notifyDeletedOnSpecgit, PhaseFocusController, recordEditorBase, resolveFollowerBind, seedAuthoredLinks, storedEditorBase, typesWhileJoining, typingWords, RENAME_SETTLES_MS } from "./note-editor-helpers";
-import { later, NoteEditorBase } from "./note-editor-base";
+import { isLoadedLeafUpdate, LeafLoadGuard } from "./leaf-load-guard";
+import { announceCameIn, BackgroundParkController, classifyDocUpdate, createLinkSink, detachLiveUi, LiveRemoteController, notifyDeletedOnSpecgit, PhaseFocusController, recordEditorBase, resolveFollowerBind, rowRescueNotice, seedAuthoredLinks, storedEditorBase, typesWhileJoining, typingWords, RENAME_SETTLES_MS } from "./note-editor-helpers";
+import { later, NoteEditorBase, type SelectionRange } from "./note-editor-base";
 import { LOCAL_FALLBACK_MS, MAX_REBINDS, SAID } from "./note-words";
-import { movedMeanwhile } from "./resume-branch";
+import { choiceFailureNotice } from "./resume-branch";
 import { device } from "../network/device";
 import { OwnWrites } from "./own-write";
 import { NoteNotices } from "./note-notices";
-import { setDeleted, setReader } from "./phase";
+import { setDeleted } from "./phase";
 import { NoteRegistry } from "./registry";
 import { Review } from "./review";
 import type { EditorServices } from "./services";
@@ -43,6 +42,7 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
   ) {
     super(view, services, registry);
     this.ownWrites = new OwnWrites(view);
+    this.leafLoad = new LeafLoadGuard(view, services.vault, () => this.destroyed);
     this.phaseFocus = new PhaseFocusController(view, () => (this.leads() && this.ref !== null ? services.connections.pressedFrom(this.ref) : null));
     this.join = new Join(services, {
       path: () => this.path,
@@ -71,8 +71,9 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
     });
     this.liveRemote = new LiveRemoteController(services, {
       active: () => {
-        if (this.destroyed || !this.room || !this.ref || !this.leads() || this.review.open || this.resolvingRemote) return null;
+        if (this.destroyed || !this.room || !this.ref || !this.leads() || this.review.open || this.resolvingRemote || this.deferredRemote !== null) return null;
         if (this.phase !== "live" && !(this.phase === "joining" && this.room.bridgeBehind)) return null;
+        if (this.phase === "joining" && !this.room.readOnly && !this.mayOnlyRead) this.flushBufferedKeepingCapture();
         const text = this.view.state.doc.toString();
         const base = this.session?.recorded ?? this.room.vouched ?? this.session?.boundBase ?? storedEditorBase(services, this.path);
         return { room: this.room, ref: this.ref, path: this.path, text, base, locallyEdited: this.room.localEdited || this.locallyEdited || (base !== null && toLf(text) !== toLf(base)), settlesAt: this.phase === "live" ? this.settlesAt : 0 };
@@ -81,7 +82,7 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
       applyMerged: (room, path, ref, text, base) => {
         this.unbind();
         const applied = this.applyRemoteResolution(room, text, null, base, false);
-        this.saveRemoteResolution(room, path, ref, applied, base);
+        if (this.deferredRemote === null) this.saveRemoteResolution(room, path, ref, applied, base);
       },
       review: (outcome) => (this.unbind(), void this.chooseWhatToKeep(outcome)),
       markBehind: () => this.markBehind(),
@@ -97,6 +98,10 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
 
   update(update: ViewUpdate): void {
     if (this.syncLeafFile(update)) return;
+    if (this.leafLoad.active) {
+      this.leafLoad.onUpdate(update);
+      return;
+    }
     let flags = { sawLocal: false, sawSet: false, sawRoom: false };
     if (update.docChanged) {
       this.ownWrites.remember(update.state.doc);
@@ -120,6 +125,8 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
 
   destroy(): void {
     this.destroyed = true;
+    this.joiningBuffer.discard();
+    this.leafLoad.cancel();
     this.background.clear();
     this.liveRemote.cancel();
     this.clearLocalHold();
@@ -136,21 +143,24 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
     if (active === this.file) {
       if (active !== null && active.path !== this.filePath) {
         this.filePath = active.path;
-        if (this.watching.length > 0) this.placeAt(active.path);
+        if (this.leafLoad.active) {
+          this.path = active.path;
+          this.leafLoad.retarget(active, active.path);
+        } else if (this.watching.length > 0) this.placeAt(active.path);
         else this.path = active.path;
       }
       return false;
     }
-    this.switchLeafFile(active, update.state.doc);
+    this.switchLeafFile(active, update);
     return true;
   }
 
-  private switchLeafFile(nextFile: { path: string } | null, doc: EditorView["state"]["doc"]): void {
+  private switchLeafFile(nextFile: { path: string } | null, update: ViewUpdate): void {
+    this.joiningBuffer.discard();
+    this.leafLoad.cancel();
     this.renames.clear();
     this.leave();
     this.resetDocument();
-    this.ownWrites = new OwnWrites(this.view);
-    this.ownWrites.remember(doc);
     this.announce = false;
     this.rebinds = 0;
     this.lostFrom = null;
@@ -160,12 +170,33 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
     this.filePath = nextFile?.path ?? "";
     this.path = nextFile?.path ?? "";
     this.moveTo("off");
+    const loaded = nextFile !== null && isLoadedLeafUpdate(update);
+    this.ownWrites = new OwnWrites(this.view, false);
     if (nextFile === null) return;
+    if (!loaded) {
+      this.leafLoad.fence(nextFile, nextFile.path, (ready) => {
+        if (this.file !== nextFile) return;
+        if (ready.docChanged || ready.sawLocalEdit) this.textVersion += 1;
+        if (ready.sawLocalEdit) {
+          this.locallyEdited = true;
+          this.preLoadDoc = ready.initialDoc;
+          if (this.path !== "") this.services.roomWrote?.(this.path, null);
+        }
+        this.ownWrites.remember(this.view.state.doc);
+        this.enterCurrentLeaf();
+      }, update);
+      return;
+    }
+    this.ownWrites.remember(update.state.doc);
+    this.enterCurrentLeaf();
+  }
+
+  private enterCurrentLeaf(): void {
     if (!this.attached) {
       this.whenAttached(() => this.attach());
       return;
     }
-    if (this.watching.length === 0) return;
+    if (this.watching.length === 0 || this.leafLoad.active) return;
     const ref = this.services.documentFor(this.path);
     if (ref) this.enter(ref);
   }
@@ -176,20 +207,6 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
     if (this.phase === "local" && !this.localFallback && this.ref) later(() => this.matchChoice());
     later(() => this.bindIfReady());
     for (const editor of this.registry.editorsOf(this.path)) if (editor !== this) later(() => editor.bindIfReady());
-  }
-
-  private whenAttached(run: () => void, frames = 0): void {
-    const tryAttach = (): boolean => {
-      if (this.destroyed || this.attached || !this.view.dom.isConnected) return false;
-      this.attached = true;
-      this.waitLayout?.();
-      this.waitLayout = null;
-      if (isNoteEditor(this.view.dom)) run();
-      return true;
-    };
-    if (this.destroyed || this.attached || tryAttach()) return;
-    if (frames < 30) window.requestAnimationFrame(() => this.whenAttached(run, frames + 1));
-    else if (this.waitLayout === null && this.services.onLayout) this.waitLayout = this.services.onLayout(() => void tryAttach());
   }
 
   private attach(): void {
@@ -221,6 +238,7 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
   private renamedWhileTyping = false;
 
   private enter(ref: DocumentRef, seamless = false, moved: Pick<Held, "base" | "sure"> | null = null): void {
+    if (this.leafLoad.active) return;
     if (moved !== null && moved.base !== null) {
       if (moved.sure === moved.base) this.join.cutOff(moved.base, false);
       else this.join.cutOffEither((room) => (room.tookCarried ? moved.base : moved.sure), null);
@@ -246,17 +264,6 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
     }
     this.moveTo("local");
     this.matchChoice();
-  }
-
-  private fencedFor(ref: DocumentRef): boolean {
-    if (this.services.isPickerFenced?.() === true) return true;
-    return this.services.isSwitchFenced?.() === true && !this.services.connections.hasExplicitConnect?.(ref);
-  }
-
-  private openGitBase(ref: DocumentRef): void {
-    if (this.baseOpened || this.services.isLocalOnlyNew?.(this.path) === true) return;
-    this.baseOpened = true;
-    this.services.gitBases.opened(this.path, ref);
   }
 
   private matchChoice(wokeFromPark = false): void {
@@ -326,12 +333,13 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
     }
     this.background.reset();
     this.patienceTimedOut = false;
-    this.behind = false;
+    this.behind = this.behindFromSave = false;
     this.announce = true;
     this.join.prepareResume(this.services.connections, ref);
     if (!this.services.rooms.hasActive(ref) && this.services.rooms.activeCount >= PRESSURE_ROOM_THRESHOLD) evictForNewRoom(this.registry.allEditors(), this.path, () => this.services.rooms.activeCount);
-    const editable = (this.leads() || this.renamedWhileTyping) && !this.mayOnlyRead && (options.reconnecting === true || typesWhileJoining(this.services, this.path));
-    this.join.enterJoining(editable ? this.view.state.doc.toString() : null);
+    const editable = (this.leads() || this.renamedWhileTyping) && !this.mayOnlyRead && (options.reconnecting === true || typesWhileJoining(this.services, this.path, this.view.state.doc.length === 0));
+    this.join.enterJoining(this.preLoadDoc ?? (editable ? this.view.state.doc.toString() : null));
+    this.preLoadDoc = null;
     this.joinRoom(this.services.rooms.acquire(ref));
     this.waitForRoom();
     this.moveTo("joining", editable);
@@ -359,6 +367,7 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
   }
 
   private dropRoom(now: boolean): void {
+    this.deferredRemote = null;
     this.review.withdraw();
     this.clearPatience();
     this.stops.splice(0).forEach((stop) => stop());
@@ -395,7 +404,7 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
 
   private roomChanged(): void {
     const room = this.room;
-    if (this.destroyed || !room) return;
+    if (this.destroyed || !room || this.leafLoad.active) return;
     if (room.successor) return this.follow(room.successor);
     if (!this.localFallback || room.state === "ready") this.keepToAccess(room);
     if (room.stopped) {
@@ -404,11 +413,12 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
       return this.halt(room.stopped);
     }
     if (room.bridgeBehind) {
-      if (!this.resolvingRemote && !this.join.hasResolved && room.state !== "connecting" && (this.phase === "live" || (this.phase === "joining" && !room.bindable && !this.review.open))) {
+      if (this.deferredRemote !== null && this.leads()) this.handleDeferredRemote(() => this.review.open, () => this.finishDeferredRemote(), () => { this.waitForRoom(); this.bindIfReady(); });
+      else if (!this.resolvingRemote && !this.join.hasResolved && this.deferredRemote === null && room.state !== "connecting" && (this.phase === "live" || (this.phase === "joining" && !room.bindable && !this.review.open))) {
         if (this.services.remoteBranchState) void this.liveRemote.check();
         else this.markBehind();
       }
-    } else if (this.behind) {
+    } else if (this.behind && !this.behindFromSave) {
       this.behind = false;
       if (room.state === "ready" && room.bindable) later(() => this.meet());
     }
@@ -454,6 +464,7 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
   }
 
   private deletedOnSpecgit(nothingTyped = false): void {
+    if (!nothingTyped) this.flushBufferedForReview();
     const text = this.view.state.doc.toString();
     const typed = !nothingTyped && this.takenText !== null && text !== this.takenText;
     const edited = !nothingTyped && (typed || this.locallyEdited);
@@ -469,7 +480,7 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
     const ref = this.ref;
     this.resetRuntime();
     if (ref) RoomPool.dropFor(ref);
-    this.takenText = this.answered = null;
+    this.takenText = this.answered = this.preLoadDoc = null;
     this.join.forget();
     if (this.documentDeleted) {
       this.documentDeleted = false;
@@ -488,6 +499,7 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
           deleted: this.documentDeleted,
           editable: this.joiningEditable,
           readerOnly: this.mayOnlyRead,
+          buffered: this.joiningBuffer.isBuffering,
           copyKept: () => {
             if (!this.services.bases.intact(this.path)) return false;
             const read = this.services.bases.read(this.path);
@@ -507,10 +519,10 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
     const wasLive = this.phase === "live";
     const keepResolved = this.join.hasResolved;
     this.review.withdraw();
-    this.resetRuntime();
+    this.resetRuntime(true);
     const key = this.ref ? docKey(this.ref) : null;
     const agreed = this.binding && this.room ? (this.room.vouched ?? "") : null;
-    const keepEditable = (this.leads() || (isBeingRenamed(this.path) && !this.view.state.readOnly)) && !this.mayOnlyRead && !next.readOnly && (wasLive || keepResolved || (this.phase === "joining" && this.joiningEditable && agreed === null && typesWhileJoining(this.services, this.path)));
+    const keepEditable = this.deferredRemote === null && (this.leads() || (isBeingRenamed(this.path) && !this.view.state.readOnly)) && !this.mayOnlyRead && !next.readOnly && (wasLive || keepResolved || (this.phase === "joining" && this.joiningEditable && agreed === null && typesWhileJoining(this.services, this.path, this.view.state.doc.length === 0)));
     if (agreed !== null && agreed !== "" && this.path !== "") this.services.roomAcked?.(this.path, agreed, true);
     this.takenText = this.room ? (this.room.vouched ?? this.room.text.toJSON()) : null;
     const leaving = this.room?.steps ?? null;
@@ -521,7 +533,8 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
     this.carets?.destroy();
     if (keepEditable) this.join.enterJoining(this.view.state.doc.toString());
     this.joinRoom(next);
-    this.waitForRoom();
+    if (this.joiningBuffer.isComposing) this.deferComposedFollow(() => this.review.open, () => this.finishDeferredRemote(), () => { this.waitForRoom(); this.bindIfReady(); });
+    else this.waitForRoom();
     this.moveTo("joining", keepEditable);
     later(() => this.roomChanged());
     if (wasFallback) {
@@ -592,48 +605,36 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
   }
 
   private lostFrom: { path: string; base: string } | null = null;
-  private settlesAt = 0;
-
-  private tellOtherPanes(): void {
-    const note = this.view.state.field(editorInfoField, false) as { data?: string | null; onInternalDataChange?(): void } | undefined;
-    if (note?.data !== null) note?.onInternalDataChange?.();
-  }
 
   private bindIfReady(): void {
     const room = this.room;
-    if (this.destroyed || !room?.bindable || this.left || this.binding || this.review.open || !this.showsItsNote()) return;
+    if (this.destroyed || !room?.bindable || this.left || this.binding || this.review.open || this.leafLoad.active || !this.showsItsNote()) return;
     if (!this.leads()) return this.bindToLead(room);
+    if (this.deferredRemote !== null) return void this.handleDeferredRemote(() => this.review.open, () => this.finishDeferredRemote(), () => { this.waitForRoom(); this.bindIfReady(); });
+    if (room.bridgeBehind && !room.readOnly && !this.mayOnlyRead) this.flushBufferedKeepingCapture();
     const outcome = this.join.meet(this.view.state.doc.toString(), room);
     switch (outcome.kind) {
-      case "wait":
-        return;
-      case "behind":
-        return this.markBehind();
-      case "lock":
-        return this.lock(outcome.why);
-      case "block":
-        return this.block(outcome.why);
-      case "apart":
-        return this.stayLocal(outcome.why);
-      case "retire":
-        return this.retireLocal();
+      case "wait": return;
+      case "behind": return this.markBehind();
+      case "lock": return this.lock(outcome.why);
+      case "block": return this.block(outcome.why);
+      case "apart": return this.stayLocal(outcome.why);
+      case "retire": return this.retireLocal();
       case "review":
+        if (this.flushBufferedForReview()) return this.bindIfReady();
         return void this.chooseWhatToKeep(outcome);
-      case "bind":
-        this.bindTo(room, outcome.text, outcome.notice, outcome.kept, outcome.git, outcome.base, outcome.fromRemote === true);
-        if (outcome.remoteSynced && this.ref) this.saveRemoteResolution(room, this.path, this.ref, outcome.text, outcome.base, outcome.fromRemote === true && !room.bridgeBehind);
+      case "bind": {
+        const reconciled = this.reconcileBufferedForBind(room, outcome, () => this.bindIfReady());
+        if (reconciled.kind === "wait") return;
+        if (reconciled.kind === "review") return void this.chooseWhatToKeep(reconciled.outcome);
+        this.bindTo(room, reconciled.text, outcome.notice, outcome.kept || reconciled.mergedBuffer, outcome.git, outcome.base, outcome.fromRemote === true && !reconciled.mergedBuffer, reconciled.selection);
+        if (outcome.remoteSynced && this.ref) this.saveRemoteResolution(room, this.path, this.ref, reconciled.text, outcome.base, outcome.fromRemote === true && !room.bridgeBehind && !reconciled.mergedBuffer);
         return;
+      }
     }
   }
 
-  private preferredEol(): Eol | undefined {
-    if (!this.services.bases.intact(this.path)) return undefined;
-    const read = this.services.bases.read(this.path);
-    const docRepo = this.ref?.repo ?? this.services.documentFor(this.path)?.repo;
-    return read.status === "found" && (!docRepo || baseBelongsToRepo(read.base, docRepo)) ? read.base.eol : undefined;
-  }
-
-  private bindTo(room: Room, text: string, notice: string | null, kept = false, git?: string | null, base: string | null = null, fromRemote = false): void {
+  private bindTo(room: Room, text: string, notice: string | null, kept = false, git?: string | null, base: string | null = null, fromRemote = false, selection?: SelectionRange): void {
     const wasFallback = this.localFallback;
     this.resetRuntime();
     if (!this.carets) this.startCarets(room);
@@ -652,10 +653,12 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
     };
     this.locallyEdited = false;
     seedAuthoredLinks(this.services, this.path, before, roomBefore, base, git, text);
-    const binding = Binding.bind(this.view, room, (base) => later(() => this.lost(binding, base)), text, createLinkSink(this.services, () => this.path), this.filePath || this.path, this.preferredEol());
+    const binding = Binding.bind(this.view, room, (base) => later(() => this.lost(binding, base)), text, createLinkSink(this.services, () => this.path), this.filePath || this.path, this.preferredEol(), rowRescueNotice(this.services, () => this.path));
     this.binding = binding;
+    this.applySelection(selection);
     this.lostFrom = null;
     const written = toLf(this.view.state.doc.toString());
+    room.noteBound(written);
     if (room.localEdited) this.services.roomWrote?.(this.path, null);
     else if (toLf(before) !== written) this.services.roomWrote?.(this.path, written);
     this.join.bound();
@@ -683,24 +686,32 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
   }
 
   private async chooseWhatToKeep(outcome: Extract<Outcome, { kind: "review" }>): Promise<void> {
+    if (this.flushBufferedForReview()) {
+      if (outcome.other === "github") later(() => void this.liveRemote.check());
+      else this.bindIfReady();
+      return;
+    }
+    this.joiningBuffer.stopCapture();
     if (this.services.isModalBusy?.(this.path)) return this.retireLocal();
     for (const editor of this.registry.editorsOf(this.path)) { editor.clearLocalHold(); editor.localFallback = false; }
     this.choosing = outcome.other === "github" ? "github" : "live";
     this.setAll("joining");
     for (const editor of this.registry.editorsOf(this.path)) editor.clearPatience();
     if (outcome.other === "github") this.services.notify(SAID.changedInBoth(noteName(this.path)), this.path);
+    const startRoom = this.room;
     let verdict: Awaited<ReturnType<Review["ask"]>>;
     try { verdict = await this.review.ask(outcome); } finally { this.choosing = "none"; }
     const room = this.room;
-    if (verdict === "blocked") return this.retireLocal();
-    if (verdict === "withdrawn" || !room) return this.report();
-    if (verdict === "closed") return this.stayLocal(SAID.declined(this.services.stayOn?.() !== false), this.services.stayOn?.() !== false);
+    if (verdict === "blocked") return ((this.deferredRemote = null), this.retireLocal());
+    if (verdict === "withdrawn" || !room) return ((!room || room === startRoom) && (this.deferredRemote = null), this.report());
+    if (verdict === "closed") return ((this.deferredRemote = null), this.stayLocal(SAID.declined(this.services.stayOn?.() !== false), this.services.stayOn?.() !== false));
     if (outcome.other === "github" && this.ref) {
-      this.behind = false;
+      this.behind = this.behindFromSave = false;
       const applied = this.applyRemoteResolution(room, verdict.applied, null, outcome.base, false);
       this.saveRemoteResolution(room, this.path, this.ref, applied, outcome.base, false, true);
       return;
     }
+    if (this.deferredRemote !== null) return this.finishDeferredRemote(verdict.applied);
     this.bindTo(room, verdict.applied, null, false, undefined, outcome.base);
   }
 
@@ -721,31 +732,39 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
       .catch((error: unknown) => {
         this.resolvingRemote = false;
         if (bestEffort || this.destroyed || this.room !== room) return;
-        this.markBehind();
-        if (chosen && movedMeanwhile(error)) this.services.notify(DRAFT_SAID.notApplied(noteName(path)), path);
+        this.markBehind(true);
+        if (chosen) this.services.notify(choiceFailureNotice(error, noteName(path)), path);
       });
   }
 
-  private applyRemoteResolution(room: Room, text: string, notice: string | null, base: string | null, fromRemote: boolean): string {
+  private finishDeferredRemote(chosenText?: string): void {
+    const room = this.room;
+    if (!room || this.destroyed) return;
+    const settled = chosenText === undefined ? this.resolveDeferredRemote(room) : this.resolveDeferredAfterLiveChoice(room, chosenText);
+    if (!settled) return;
+    if (settled.kind === "bind") return this.bindIfReady();
+    if (settled.kind === "review") return void this.chooseWhatToKeep(settled.outcome);
+    const applied = this.applyRemoteResolution(room, settled.text, settled.notice, settled.base, settled.fromRemote, settled.selection);
+    if (!settled.fromRemote && this.ref) this.saveRemoteResolution(room, this.path, this.ref, applied, settled.base);
+  }
+  private applyRemoteResolution(room: Room, text: string, notice: string | null, base: string | null, fromRemote: boolean, selection?: SelectionRange): string {
+    if (this.deferRemoteIfComposingConflict(room, text, notice, base, fromRemote, () => this.finishDeferredRemote())) return text;
     if (room.bindable && (!room.bridgeBehind || fromRemote || !this.services.saveResolved)) {
-      this.bindTo(room, text, notice, false, undefined, base, fromRemote);
-      const actual = toLf(this.view.state.doc.toString());
-      if (this.path !== "") void Promise.resolve(this.services.writeResolved?.(this.path, actual)).catch(() => undefined);
-      return actual;
+      this.bindTo(room, text, notice, false, undefined, base, fromRemote, this.composingSelectionFor(text, selection));
+      return this.syncResolvedDoc();
     }
-    const cur = this.view.state.doc.toString();
-    if (cur !== text) this.view.dispatch({ changes: { from: 0, to: cur.length, insert: text }, annotations: ROOM_CHANGE });
-    const actual = toLf(this.view.state.doc.toString());
-    if (this.path !== "") void Promise.resolve(this.services.writeResolved?.(this.path, actual)).catch(() => undefined);
+    const actual = this.writeResolvedView(text, selection);
     if (notice !== null) this.services.notify(notice);
-    this.behind = false;
+    this.behind = this.behindFromSave = false;
     this.moveTo("joining");
     this.waitForRoom();
     return actual;
   }
 
-  private markBehind(): void {
+  private markBehind(fromSave = false): void {
+    this.deferredRemote = null;
     this.behind = true;
+    if (fromSave) this.behindFromSave = true;
     this.clearPatience();
     this.unbind();
     this.moveTo("offline");
@@ -758,7 +777,7 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
       this.phase === "offline" ||
       (this.room !== null && (this.room.bridgeBehind || this.room.state === "failed" || (this.phase === "joining" && !this.binding)));
     if (!needsRecovery) return;
-    this.behind = false;
+    this.behind = this.behindFromSave = false;
     if (!this.leads()) {
       if (this.room === null && this.services.connections.wants(this.ref)) this.connect(this.ref, { reconnecting: true });
       return;
@@ -774,13 +793,10 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
       this.locallyEdited = false;
     }
     this.join.resolveWith(resolvedText, resolvedBase);
-    if (this.room === null) {
-      if (this.services.connections.wants(this.ref)) {
-        this.connect(this.ref, { reconnecting: true });
-        this.join.resolveWith(resolvedText, resolvedBase);
+      if (this.room === null) {
+        if (this.services.connections.wants(this.ref)) { this.connect(this.ref, { reconnecting: true }); this.join.resolveWith(resolvedText, resolvedBase); }
+        return;
       }
-      return;
-    }
     if (this.room.bridgeBehind || this.room.state === "failed" || this.room.stopped !== null) {
       this.services.rooms.rejoin(this.ref);
       return;
@@ -791,23 +807,10 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
     else this.room.nudgeBridge(true);
   }
 
-  isEditorVisible(): boolean {
-    return this.background.isVisible();
-  }
-
-  parkForBackground(): void {
-    this.background.park();
-  }
-
-  parkForCap(): void {
-    this.background.parkForCap(this.phase === "live");
-  }
-
   private stayLocal(why: string, asked = false): void {
     this.clearPatience();
-    if (this.ref && asked) {
-      this.services.connections.leaveAsked(this.ref);
-    } else if (this.ref) this.services.connections.choose(this.ref, false, false);
+    if (this.ref && asked) this.services.connections.leaveAsked(this.ref);
+    else if (this.ref) this.services.connections.choose(this.ref, false, false);
     this.services.notify(why);
   }
 
@@ -844,12 +847,12 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
       room.markLocalEdit();
       this.services.roomWrote?.(this.path, null);
       seedAuthoredLinks(this.services, this.path, followerText, roomText, plan.base, undefined, plan.kept);
-      const binding = Binding.bind(this.view, room, (base) => later(() => this.lost(binding, base)), plan.kept, createLinkSink(this.services, () => this.path), this.filePath || this.path, this.preferredEol());
+      const binding = Binding.bind(this.view, room, (base) => later(() => this.lost(binding, base)), plan.kept, createLinkSink(this.services, () => this.path), this.filePath || this.path, this.preferredEol(), rowRescueNotice(this.services, () => this.path));
       this.binding = binding;
       if (plan.both > 0) this.services.notify(SAID.followerKeptBoth, this.path);
     } else {
       if (plan.replaced) this.services.notify(SAID.followerReplaced, this.path);
-      const binding = Binding.follow(this.view, room, (base) => later(() => this.lost(binding, base)), createLinkSink(this.services, () => this.path), this.filePath || this.path, this.preferredEol());
+      const binding = Binding.follow(this.view, room, (base) => later(() => this.lost(binding, base)), createLinkSink(this.services, () => this.path), this.filePath || this.path, this.preferredEol(), rowRescueNotice(this.services, () => this.path));
       this.binding = binding;
     }
     this.pausedFromLive = false;
@@ -870,6 +873,7 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
   }
 
   private saved(): void {
+    if (this.leafLoad.active) return;
     this.ownWrites.takeSave(this.registry.editorsOf(this.path).map((editor) => editor.ownWrites));
     if (this.binding) this.rebinds = 0;
     void this.record();
@@ -915,10 +919,21 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
 
   private placeAt(to: string): void {
     const from = this.path;
+    if (this.leafLoad.active) {
+      if (from !== to) {
+        this.path = to;
+        this.syncFilePath();
+        this.leafLoad.retarget(this.file, to);
+      }
+      return;
+    }
     const next = this.services.documentFor(to), current = this.ref ?? (from === to ? this.renames.heldAt(from) : null);
     if (current && next && next.repo === current.repo && next.path === current.path) {
       if (from === to) {
-        if (this.phase === "local" && this.isPausedOffline() !== this.lastReportedPaused) this.report();
+        if (this.room?.gone === true) {
+          this.disconnect();
+          this.matchChoice();
+        } else if (this.phase === "local" && this.isPausedOffline() !== this.lastReportedPaused) this.report();
         return;
       }
       this.registry.move(from, to);
@@ -963,27 +978,17 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
       const moving: Held = { path: to, ref: next, base: lf(priorBase), sure: lf(sureBase), room: oldRoom, waiting: held?.waiting ?? null };
       this.renames.hold(from, moving, (at) => this.services.renameOutcome?.(at) ?? null, (moved) => {
         if (this.destroyed || this.ref !== null || this.path !== to || this.phase === "off") return;
-        if (oldRoom) this.services.rooms.carry(next, oldRoom);
+        if (moved && oldRoom) this.services.rooms.carry(next, oldRoom);
         this.settlesAt = Date.now() + RENAME_SETTLES_MS;
         this.enter(next, seamless(), moved ? moving : null);
       });
     }
     else if (next) this.enter(next, seamless());
   }
-  private resetDocument(): void {
-    this.resetRuntime();
-    this.settlesAt = 0;
-    this.baseOpened = this.locallyEdited = this.refusedTold = false;
-    this.takenText = this.answered = null;
-    this.join.forget();
-    if (!this.mayOnlyRead && !this.documentDeleted) return;
-    const clearReader = this.mayOnlyRead;
-    const clearDeleted = this.documentDeleted;
-    this.mayOnlyRead = this.documentDeleted = false;
-    later(() => { if (!this.destroyed) this.view.dispatch({ effects: [...(clearReader ? [setReader.of(false)] : []), ...(clearDeleted ? [setDeleted.of(false)] : [])] }); });
-  }
   private deleted(path: string): void {
     if (path !== this.path) return;
+    this.joiningBuffer.discard();
+    this.leafLoad.cancel();
     this.renames.clear();
     const old = this.ref;
     this.leave(true);
@@ -991,5 +996,4 @@ export class NoteEditor extends NoteEditorBase implements PluginValue {
     this.services.ownLinks?.forget(path);
     this.moveTo("off");
   }
-
 }

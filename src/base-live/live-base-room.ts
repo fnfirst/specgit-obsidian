@@ -3,12 +3,17 @@ import * as Y from "yjs";
 import { retryAfterFromError } from "../api/retry-after";
 import { AuthError, type AuthErrorCode } from "../auth/errors";
 import type { DocumentRef } from "../mapping";
+import { device } from "../network/device";
+import { rejoinDelay } from "../network/sockets";
 import { type Here, type Identity, otherPeople, othersIn, publishIdentity, whoIsThere } from "../presence";
 import { isTerminalBridgeError } from "../room/bridge-requests";
 import { outdatedRooms, PLUGIN_OUTDATED_BANNER } from "../room/outdated";
 import type { OpenTransport, Stop, Transport } from "../room/transport";
-import { applyBaseRoomEdit, baseRoomBaseline, readBaseSource, reconcileBaseRoom } from "../shared/base/base-room";
-import { personClientId } from "../shared/review-flow";
+import { applyBaseRoomEdit, baseRoomBaseline, readBaseSource, viewsRenamedInRoom } from "../shared/base/base-room";
+import { isBaseFillClient, personClientId } from "../shared/review-flow";
+import type { RoomSteps } from "../token-source";
+import { arrivedIn, type Unconfirmed } from "./carry-over";
+import { reconcileFromGitHub } from "./room-fill";
 
 type BaseRoomState = "connecting" | "settling" | "ready" | "failed";
 
@@ -22,6 +27,8 @@ interface BaseRoomProblem {
 const SEED_WAIT_MS = 400;
 
 const BASE_RETRY_WAITS_MS: readonly number[] = [5_000, 10_000, 20_000, 30_000];
+
+const typedIn = (doc: Y.Doc): number[] => [...Y.decodeStateVector(Y.encodeStateVector(doc)).keys()].filter((client) => !isBaseFillClient(client));
 
 export class LiveBaseRoom {
   readonly doc = Object.assign(new Y.Doc(), { clientID: personClientId() });
@@ -38,6 +45,11 @@ export class LiveBaseRoom {
   private retryTimer: number | null = null;
   private failedTries = 0;
   private lastSeen = "";
+  private lost = false;
+  private changedHere = false;
+  private readonly confirmed = new Y.Doc();
+  private sent: Unconfirmed["sent"] = [];
+  private readonly stopWatchingDevice: () => void;
   private readonly listeners = new Set<() => void>();
   private readonly sourceListeners = new Set<() => void>();
 
@@ -46,10 +58,12 @@ export class LiveBaseRoom {
     private readonly open: OpenTransport,
     identity: Identity,
     private readonly readGit: (ref: DocumentRef) => Promise<string | null>,
+    private readonly isAfterCut = false,
   ) {
     publishIdentity(this.awareness, identity);
     this.awareness.on("update", this.onAwareness);
     this.doc.on("update", this.onUpdate);
+    this.stopWatchingDevice = device.subscribe(() => this.refresh());
     void this.connect();
   }
 
@@ -66,8 +80,16 @@ export class LiveBaseRoom {
     return refusal ? { reason: "refused", message: refusal } : null;
   }
 
+  get retrying(): boolean {
+    return this.retryTimer !== null;
+  }
+
   get online(): boolean {
     return this.transport?.online ?? false;
+  }
+
+  get steps(): RoomSteps | null {
+    return this.transport?.steps ?? null;
   }
 
   get following(): boolean {
@@ -79,7 +101,28 @@ export class LiveBaseRoom {
   }
 
   get acknowledged(): boolean {
-    return this.transport?.acknowledged ?? false;
+    const isAcknowledged = this.transport?.acknowledged ?? false;
+    if (isAcknowledged && this.changedHere) {
+      this.changedHere = false;
+      this.sent = [];
+      Y.applyUpdate(this.confirmed, Y.encodeStateAsUpdate(this.doc));
+    }
+    return isAcknowledged;
+  }
+
+  isCutOff(): boolean {
+    if (!this.ready) return false;
+    if (device.away || !this.online) this.lost = true;
+    else if (this.acknowledged) this.lost = false;
+    return this.lost;
+  }
+
+  get unsent(): boolean {
+    return this.changedHere && !this.acknowledged;
+  }
+
+  get leftUnsent(): boolean {
+    return this.ready && this.unsent && this.transport !== null && !this.transport.synced;
   }
 
   get startOver(): boolean {
@@ -100,6 +143,40 @@ export class LiveBaseRoom {
 
   source(): string {
     return readBaseSource(this.doc);
+  }
+
+  renamedViews(): ReadonlyMap<string, string> {
+    return viewsRenamedInRoom(this.doc);
+  }
+
+  private confirm(update: Uint8Array): void {
+    Y.applyUpdate(this.confirmed, update);
+    const buildsOnUnseen = (): boolean => this.confirmed.store.pendingStructs !== null || this.confirmed.store.pendingDs !== null;
+    while (buildsOnUnseen() && this.sent.length > 0) {
+      Y.applyUpdate(this.confirmed, this.sent[0]!.update);
+      this.sent = this.sent.slice(1);
+    }
+  }
+
+  confirmedSource(): string {
+    return readBaseSource(this.confirmed);
+  }
+
+  typedBefore(): number[] {
+    return [...typedIn(this.confirmed), ...(this.sent.length > 0 ? [this.doc.clientID] : [])];
+  }
+
+  unconfirmed(): Unconfirmed {
+    return { client: this.doc.clientID, confirmed: Y.encodeStateAsUpdate(this.confirmed), sent: this.sent };
+  }
+
+  arrivedOf(left: Unconfirmed): ReturnType<typeof arrivedIn> {
+    return arrivedIn(this.doc, left);
+  }
+
+  knows(clients: readonly number[]): boolean {
+    const here = typedIn(this.doc);
+    return clients.some((client) => here.includes(client));
   }
 
   apply(prev: string, next: string): boolean {
@@ -129,6 +206,7 @@ export class LiveBaseRoom {
 
   destroy(): void {
     this.destroyed = true;
+    this.stopWatchingDevice();
     outdatedRooms.clear(this.ref, this);
     this.stopTimers();
     this.listeners.clear();
@@ -138,6 +216,7 @@ export class LiveBaseRoom {
     this.dropTransport();
     this.awareness.destroy();
     this.doc.destroy();
+    this.confirmed.destroy();
   }
 
   private async connect(): Promise<void> {
@@ -147,7 +226,6 @@ export class LiveBaseRoom {
       if (this.destroyed || attempt !== this.attempt) return transport.destroy();
       this.transport = transport;
       this.stopWatchingTransport = transport.subscribe(() => this.refresh());
-      this.failedTries = 0;
       outdatedRooms.clearRef(this.ref);
     } catch (error) {
       if (this.destroyed || attempt !== this.attempt) return;
@@ -174,7 +252,7 @@ export class LiveBaseRoom {
 
   private retryLater(retryAfterMs?: number): void {
     if (this.retryTimer !== null) window.clearTimeout(this.retryTimer);
-    const base = BASE_RETRY_WAITS_MS[Math.min(this.failedTries, BASE_RETRY_WAITS_MS.length - 1)] ?? 0;
+    const base = this.isAfterCut ? rejoinDelay(this.failedTries) : (BASE_RETRY_WAITS_MS[Math.min(this.failedTries, BASE_RETRY_WAITS_MS.length - 1)] ?? 0);
     this.failedTries += 1;
     this.retryTimer = window.setTimeout(() => {
       this.retryTimer = null;
@@ -216,15 +294,20 @@ export class LiveBaseRoom {
     if (overtaken() || this.ready || this.readOnly) return;
     if (baseRoomBaseline(this.doc) === null) {
       if (text === null) this.fail("no_copy");
-      else if (reconcileBaseRoom(this.doc, text).kind === "unseedable") this.fail("bad_copy");
+      else if (reconcileFromGitHub(this.doc, text).kind === "unseedable") this.fail("bad_copy");
     }
     this.refresh();
   }
 
   private readonly onAwareness = (): void => this.refresh();
 
-  private readonly onUpdate = (_update: Uint8Array, _origin: unknown, _doc: Y.Doc, transaction: Y.Transaction): void => {
+  private readonly onUpdate = (update: Uint8Array, _origin: unknown, _doc: Y.Doc, transaction: Y.Transaction): void => {
+    if (!transaction.local) this.confirm(update);
     this.refresh();
+    if (transaction.local) {
+      this.changedHere = true;
+      this.sent = [...this.sent, { upTo: Y.getState(this.doc.store, this.doc.clientID), update }];
+    }
     if (!transaction.local && this.ready) [...this.sourceListeners].forEach((listener) => listener());
   };
 
@@ -232,7 +315,7 @@ export class LiveBaseRoom {
     if (this.destroyed) return;
     if (this.transport?.outdated && this.failure?.reason !== "plugin_outdated") return this.failOutdated(this.transport.outdated);
     if (!this.ready) this.join();
-    const seen = `${this.state}/${this.problem?.reason ?? ""}/${this.online}/${this.readOnly}/${this.acknowledged}/${this.startOver}/${this.stopped}/${this.others}/${whoIsThere(this.awareness)}/${this.following}`;
+    const seen = `${this.state}/${this.problem?.reason ?? ""}/${this.online}/${this.readOnly}/${this.acknowledged}/${this.startOver}/${this.stopped}/${this.others}/${whoIsThere(this.awareness)}/${this.following}/${this.isCutOff()}/${this.leftUnsent}`;
     if (seen === this.lastSeen) return;
     this.lastSeen = seen;
     [...this.listeners].forEach((listener) => listener());
@@ -243,6 +326,7 @@ export class LiveBaseRoom {
     if (this.settled) {
       if (baseRoomBaseline(this.doc) === null) return;
       this.failure = null;
+      this.failedTries = 0;
       this.ready = true;
     } else {
       this.settleTimer ??= window.setTimeout(() => {

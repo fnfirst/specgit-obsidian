@@ -23,6 +23,7 @@ import { DRAFT_AUTHOR_PATIENCE_MS, SAID } from "./note-words";
 import type { OwnWrites } from "./own-write";
 import { joiningEditableField, pausedOfflineField, type Phase, phaseField, setJoiningEditable, setPausedOffline, setPhase } from "./phase";
 import { choiceUsedUp, reconcileRemoteBranch, type RemoteBranchEvent, type RemoteBranchState } from "./resume-branch";
+import { type DeletedRowRescue, notifyRowDeleted } from "./row-rescue";
 import type { EditorServices } from "./services";
 import { BACKGROUND_RELEASE_MS, isDomVisible } from "./visibility";
 import { shownDom } from "./reading-view";
@@ -32,6 +33,10 @@ export interface BoundSession {
   readonly boundBase: string | null;
   diskText: string | null;
   recorded: string | null;
+}
+
+export function rowRescueNotice(services: EditorServices, currentPath: () => string): (rescue: DeletedRowRescue) => void {
+  return (rescue) => void notifyRowDeleted(services, currentPath(), rescue);
 }
 
 export function notifyDeletedOnSpecgit(services: EditorServices, told: NoteNotices, path: string, text: string, typed: boolean): void {
@@ -53,8 +58,8 @@ export function notifyDeletedOnSpecgit(services: EditorServices, told: NoteNotic
   told.deletedRaised(path, services.notifyActions(words, typed ? [copy, close] : [close], path, typed));
 }
 
-export function typesWhileJoining(services: Pick<EditorServices, "canTypeWhileJoining" | "isLocalOnlyNew" | "bases"> & Partial<Pick<EditorServices, "documentFor">>, path: string): boolean {
-  if ((services.canTypeWhileJoining?.(path) ?? services.isLocalOnlyNew?.(path)) === true) return true;
+export function typesWhileJoining(services: Pick<EditorServices, "canTypeWhileJoining" | "isLocalOnlyNew" | "bases"> & Partial<Pick<EditorServices, "documentFor">>, path: string, emptyDoc = false): boolean {
+  if ((services.canTypeWhileJoining?.(path, emptyDoc) ?? services.isLocalOnlyNew?.(path)) === true) return true;
   if (!services.bases.intact(path)) return false;
   const doc = services.documentFor?.(path);
   if (!doc) return true;
@@ -62,10 +67,10 @@ export function typesWhileJoining(services: Pick<EditorServices, "canTypeWhileJo
   return read.status === "found" && baseBelongsToRepo(read.base, doc.repo);
 }
 
-export function typingWords(input: { phase: Phase; deleted: boolean; editable: boolean; readerOnly: boolean; copyKept: () => boolean }): string | null {
+export function typingWords(input: { phase: Phase; deleted: boolean; editable: boolean; readerOnly: boolean; buffered?: boolean; copyKept: () => boolean }): string | null {
   if (input.deleted && input.phase === "locked") return DELETED_WORDS.typing;
   if (input.phase !== "joining" || input.readerOnly) return null;
-  if (!input.editable) return SAID.joining;
+  if (!input.editable) return input.buffered ? SAID.joiningKept : SAID.joining;
   return input.copyKept() ? SAID.joiningKept : null;
 }
 
@@ -465,6 +470,14 @@ export class PhaseFocusController {
     this.claim = null;
   }
 
+  hasActiveClaim(): boolean {
+    return this.claim?.fresh === true;
+  }
+
+  holdsClaim(element: Element | null): boolean {
+    return this.claim?.holds(element) === true;
+  }
+
   transition(input: {
     prevPhase: Phase;
     prevEditable: boolean;
@@ -473,12 +486,16 @@ export class PhaseFocusController {
     mayOnlyRead: boolean;
     commit: (phase: Phase, editable: boolean) => void;
     current: () => { phase: Phase; editable: boolean; destroyed: boolean };
+    onHeldJoining?: () => void;
+    isBufferFocused?: () => boolean;
+    beforeRefocus?: () => boolean;
+    onUnlocked?: (phase: Phase) => void;
   }): void {
-    const { prevPhase, prevEditable, nextPhase, nextEditable, mayOnlyRead, commit, current } = input;
+    const { prevPhase, prevEditable, nextPhase, nextEditable, mayOnlyRead, commit, current, onHeldJoining, isBufferFocused, beforeRefocus, onUnlocked } = input;
     const wasHeldJoining = prevPhase === "joining" && !prevEditable && !mayOnlyRead;
     if (prevPhase !== nextPhase || prevEditable !== nextEditable) {
       const checkHold = !wasHeldJoining && nextPhase === "joining" && !nextEditable && !mayOnlyRead;
-      const checkLive = wasHeldJoining && (nextPhase === "live" || nextPhase === "offline");
+      const checkLive = wasHeldJoining && (nextPhase === "live" || nextPhase === "offline" || nextPhase === "local" || nextPhase === "off" || (nextPhase === "joining" && nextEditable));
       if (checkHold || checkLive) {
         const doc = this.view.dom.ownerDocument;
         const active = doc.activeElement;
@@ -486,7 +503,7 @@ export class PhaseFocusController {
         const canFocusNow = canRefocusView(this.view);
         const focused = canFocusNow && (inBody || (this.view.hasFocus && (active === null || active === doc.body)));
         if (checkHold) this.restoreFocus = focused;
-        if (checkLive && canFocusNow && (focused || (this.restoreFocus && (active === null || active === doc.body)))) this.pendingRefocus = true;
+        if (checkLive && canFocusNow && (focused || (this.restoreFocus && (active === null || active === doc.body || isBufferFocused?.() === true)))) this.pendingRefocus = true;
       }
       if (nextPhase === "joining" && prevPhase !== "joining" && prevPhase !== "live") this.claim = this.pressedBy();
       if (nextPhase !== "joining" && nextPhase !== "live") this.claim = null;
@@ -503,15 +520,21 @@ export class PhaseFocusController {
           if (this.view.state.field(phaseField, false) !== state.phase || this.view.state.field(joiningEditableField, false) !== state.editable) {
             this.view.dispatch({ effects: [setJoiningEditable.of(state.editable), setPhase.of(state.phase)] });
           }
+          if (state.phase === "joining" && !state.editable) {
+            onHeldJoining?.();
+            return;
+          }
           const claim = state.phase === "live" ? this.claim : null;
           if (claim !== null) this.claim = null;
+          const wasInBufferField = beforeRefocus?.() === true;
           const dom = this.view.dom;
           if (claim?.spend(dom.ownerDocument) === true && dom.isConnected && dom.offsetParent !== null) this.view.focus();
-          else if (refocus && (state.phase === "live" || state.phase === "offline") && canRefocusView(this.view)) {
+          else if ((refocus || wasInBufferField) && (state.phase === "live" || state.phase === "offline" || state.phase === "local" || state.phase === "off" || (state.phase === "joining" && state.editable)) && canRefocusView(this.view)) {
             const currentDoc = this.view.dom.ownerDocument;
             const activeEl = currentDoc.activeElement;
             if (activeEl === null || activeEl === currentDoc.body || this.view.contentDOM.contains(activeEl)) this.view.focus();
           }
+          onUnlocked?.(state.phase);
         });
       }
     }

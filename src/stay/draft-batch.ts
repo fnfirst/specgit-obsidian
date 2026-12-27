@@ -31,6 +31,12 @@ export const allowsOutbound = (ports: { phaseOf(path: string): NotePhase; status
   return phase === "blocked" && ports.statusOf?.(path)?.why === "too-large";
 };
 
+export const blocksInboundNow = (ports: { phaseOf(path: string): NotePhase; bound?: (path: string) => boolean }, path: string): boolean =>
+  ports.bound?.(path) === true || NOTE_PHASE_POLICY[ports.phaseOf(path)].blocksInbound;
+
+export const blocksMoveFromNow = (ports: { phaseOf(path: string): NotePhase; bound?: (path: string) => boolean }, path: string): boolean =>
+  ports.bound?.(path) === true || NOTE_PHASE_POLICY[ports.phaseOf(path)].blocksInboundAllowLive;
+
 export const holdsOpenDeletedNote = (ports: { statusOf?(path: string): { phase: NotePhase; why?: string } | undefined }, path: string): boolean => {
   const status = ports.statusOf?.(path);
   return status?.phase === "locked" && status.why === "deleted";

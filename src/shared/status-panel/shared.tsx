@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState
 import { anonymousDisplayName, COMMENT_ONLY_DETAIL, faceInitials, publishRenamedWords, renamedToWords, STATUS_DOING, STATUS_LABELS, STATUS_NO_STEP, STATUS_PILL_WORDS, STATUS_TIPS, statusControlMoreTip, statusControlSelectTip, STATUS_OTHER_STEP, statusOtherStepLine, statusWho, type ActiveOperation, type StatusPillState } from "../review-flow";
 import { entityLabelOf } from "./command-state";
 import { inNote, PANEL_ARRIVE_MS } from "./doing";
-import { loginsOf, type Checkable } from "./logic";
+import { shownPeopleOf, type Checkable } from "./logic";
 import type { Tips, TipContent } from "./tips";
 import { DotsIcon, RobotIcon } from "./icons";
 import { useSay } from "./say";
@@ -41,6 +41,8 @@ export interface Ctx {
   memberMenuFor: (group: string, member: string, anchor: HTMLElement) => void;
   resolveMember?: (group: string, member: StatusGroupMember) => void;
   openItems: (items: readonly PanelMenuItem[], anchor: HTMLElement, id: string) => void;
+  syncMenu?: (id: string, items: readonly PanelMenuItem[]) => void;
+  closeMenuIf?: (id: string) => void;
   openNoteItems?: (id: string) => readonly PanelMenuItem[];
   act: (action: PanelAction) => void;
   now: () => Pick<Ctx, "offline" | "busy" | "operations"> & { saving?: boolean };
@@ -127,13 +129,18 @@ export interface PillStep {
   label: string;
 }
 
-export const stepMenu = (reason: string | null | undefined, step: Omit<PanelMenuItem, "run"> & { run: () => void }): PanelMenuItem[] => [...(reason ? [{ label: reason, reason: true as const, run: () => undefined }] : []), step];
+export const stepMenu = (reason: string | null | undefined, step: Omit<PanelMenuItem, "run"> & { run: () => void }): PanelMenuItem[] => [...(reason ? [{ key: "reason", label: reason, reason: true as const, run: () => undefined }] : []), step];
 
 export function StepPill({ className, text, step, ctx, disabled }: { className: string; text: string; step: PillStep; ctx: Ctx; disabled?: boolean }) {
   const ref = useRef<HTMLButtonElement | null>(null);
   const arriving = useArriving(ref, `${step.menuId}:${text}`);
   const inactive = arriving || Boolean(disabled);
   const say = useSay();
+  const { syncMenu, closeMenuIf } = ctx;
+  useLayoutEffect(() => {
+    syncMenu?.(step.menuId, step.items);
+  }, [syncMenu, step.menuId, step.items]);
+  useEffect(() => () => closeMenuIf?.(step.menuId), [closeMenuIf, step.menuId]);
   return (
     <button
       ref={ref}
@@ -146,7 +153,7 @@ export function StepPill({ className, text, step, ctx, disabled }: { className: 
       aria-disabled={inactive ? true : undefined}
       data-sp-menu={step.menuId}
       onClick={(event) => {
-        if (inactive) return;
+        if (disabled || (arriving && event.detail > 0)) return;
         ctx.tips.hide();
         ctx.openItems(step.items, event.currentTarget, step.menuId);
       }}
@@ -156,10 +163,10 @@ export function StepPill({ className, text, step, ctx, disabled }: { className: 
   );
 }
 
-export function Pill({ state, tipPeople, reason, asksYou, autoPublish, approved, teammate, author, unassignedReview, behind, id, ctx, step, doing }: { state: StatusPillState; tipPeople?: readonly string[]; reason?: string; asksYou?: boolean; autoPublish?: boolean; approved?: boolean; teammate?: boolean; author?: string; unassignedReview?: boolean; behind?: boolean; id: string; ctx: Ctx; step?: PillStep; doing?: string | undefined }) {
+export function Pill({ state, word: given, tipPeople, reason, asksYou, autoPublish, approved, teammate, author, unassignedReview, behind, id, ctx, step, doing }: { state: StatusPillState; word?: string; tipPeople?: readonly string[]; reason?: string; asksYou?: boolean; autoPublish?: boolean; approved?: boolean; teammate?: boolean; author?: string; unassignedReview?: boolean; behind?: boolean; id: string; ctx: Ctx; step?: PillStep; doing?: string | undefined }) {
   const say = useSay();
   if (doing !== undefined) return <DoingPill words={doing} />;
-  const word = STATUS_PILL_WORDS[state];
+  const word = given ?? STATUS_PILL_WORDS[state];
   if (step) return <StepPill className={`sp-pill-${state}`} text={word} step={step} ctx={ctx} />;
   const tip = pillTip(state, tipPeople, reason, asksYou, autoPublish, approved, ctx.publishQuotaExhausted, ctx.publishResetLabel, { teammate, author, unassignedReview, behind });
   if (!tip) return <span className={`sp-pill sp-pill-${state}`} title={say(word)}>{say(word)}</span>;
@@ -180,8 +187,9 @@ function noStepTip(item: StatusDoc | StatusGroup, noun: StatusNoun): TipContent 
   const card = (words: { name: string; line: string }): TipContent => ({ picture: "ladder", lit: item.state, name: words.name, line: words.line });
   if (item.kind === "doc" && item.renamedTo) return card({ name: renamedToWords(item.renamedTo.name), line: publishRenamedWords(noun, item.renamedTo.name) });
   if (item.kind === "doc" && item.teammate) {
+    if (item.state === "ready") return card({ name: STATUS_NO_STEP.teammate.name, line: STATUS_NO_STEP.teammateReady(noun) });
     const step = item.state === "draft" || item.state === "edited" ? "submit" : "publish";
-    return card({ name: STATUS_NO_STEP.teammate.name, line: STATUS_NO_STEP.teammate.line(statusWho(loginsOf(item.people)), step) });
+    return card({ name: STATUS_NO_STEP.teammate.name, line: STATUS_NO_STEP.teammate.line(statusWho(shownPeopleOf(item.people)), step) });
   }
   if (item.kind === "doc" && item.bringIn && item.state === "draft") return card(STATUS_NO_STEP.notInVault);
   if (item.kind === "doc" && item.propose && (item.state === "draft" || item.state === "edited")) {

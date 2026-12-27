@@ -1,4 +1,4 @@
-import { useState } from "preact/hooks";
+import { useId, useState } from "preact/hooks";
 import { serializeValidCanvas } from "../disk/structured-merge";
 import { wordDiff } from "../disk/word-diff";
 import { canvasCleanSummary, canvasConflictGroups, chooseAllCanvasConflicts } from "../shared/canvas/canvas-conflicts";
@@ -18,6 +18,7 @@ export interface CanvasConflictReviewProps {
 }
 
 export function CanvasConflictReview(props: CanvasConflictReviewProps) {
+  const baseId = useId();
   const words = wordsOf(props.other ?? "live", "board");
   const [choices, setChoices] = useState<Record<string, CanvasConflictChoice>>({});
   const [error, setError] = useState<string | null>(null);
@@ -70,6 +71,7 @@ export function CanvasConflictReview(props: CanvasConflictReviewProps) {
       ) : (
         items.map(({ kind, title, row }, at) => {
           const number = at + 1;
+          const headingId = `${baseId}-conflict-${number}`;
           const key = row.conflict.key;
           const choice = Object.prototype.hasOwnProperty.call(choices, key) ? choices[key] : undefined;
           const oursText = row.ours.empty ? "" : row.ours.text;
@@ -79,10 +81,10 @@ export function CanvasConflictReview(props: CanvasConflictReviewProps) {
             <section
               key={key}
               class={`specgit-card${choice !== undefined ? " is-resolved" : ""}`}
-              aria-label={MERGE.conflictOf(number, total)}
+              aria-labelledby={headingId}
             >
               <header class="specgit-card-head">
-                <span>{`${kind}: ${title} · ${row.label}`}</span>
+                <span id={headingId}>{MERGE.conflictOf(number, total, `${kind}: ${title} · ${row.label}`)}</span>
                 {choice !== undefined && <span class="specgit-card-mark">{MERGE.keep(choice, words.keeps)}</span>}
               </header>
               <p class="specgit-review-intro">{row.reason}</p>
@@ -102,7 +104,7 @@ export function CanvasConflictReview(props: CanvasConflictReviewProps) {
                   words={marks?.theirs}
                 />
               </div>
-              <div class="specgit-card-actions" role="group" aria-label={`Choose for conflict ${number}`}>
+              <div class="specgit-card-actions" role="group" aria-labelledby={headingId}>
                 <button type="button" class="specgit-button" aria-pressed={choice === "ours"} onClick={() => pick(key, "ours")}>
                   {MERGE.keep("ours", words.keeps)}
                 </button>

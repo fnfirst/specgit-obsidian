@@ -1,8 +1,10 @@
 import type { App, Plugin } from "obsidian";
 import { vaultLoadedEntries } from "../disk/guarded-vault";
 import { DRAFT_SAID } from "../stay/words";
-import { type NameProblem, nameHoldsLine, renameToSaveLine } from "../shared/review-flow";
+import { type NameProblem, type OperationLedger, nameHoldsLine, renameToSaveLine, STATUS_ROW_BUTTONS } from "../shared/review-flow";
+import { isCaseCollisionHold } from "../status/held-rows";
 import { type HoldRename, holdRenameOf, nameNounOf } from "./name-hold";
+import { RENAMING_WORDS } from "./words";
 
 declare module "obsidian" {
   interface App {
@@ -17,23 +19,45 @@ export const holdLineOf = (problem: NameProblem | null, path: string): string | 
 interface HoldModel {
   nameProblem(path: string): NameProblem | null;
   vaultPathFor(path: string): string;
+  holdOf?(path: string): string | null;
+}
+
+interface RenameHoldModel extends HoldModel {
+  readonly operations: OperationLedger;
 }
 
 export const holdRenameFor = (app: App, model: HoldModel, path: string): HoldRename | null => {
   const problem = model.nameProblem(path);
-  return problem === null ? null : holdRenameOf(path, problem, (repoPath) => model.vaultPathFor(repoPath), vaultLoadedEntries(app.vault));
+  if (problem !== null) return holdRenameOf(path, problem, (repoPath) => model.vaultPathFor(repoPath), vaultLoadedEntries(app.vault));
+  if (isCaseCollisionHold(model.holdOf?.(path) ?? null)) return { kind: "edit", label: STATUS_ROW_BUTTONS.rename };
+  return null;
 };
 
-export async function renameHeldNote(app: App, model: HoldModel, path: string): Promise<void> {
+export async function renameHeldNote(app: App, model: RenameHoldModel, path: string): Promise<void> {
   const how = holdRenameFor(app, model, path);
   const file = app.vault.getFileByPath(path);
   if (how === null || file === null) return;
-  if (how.kind === "rename") {
-    await app.fileManager.renameFile(file, how.to);
-    return;
-  }
-  await app.workspace.getLeaf("tab").openFile(file);
-  app.commands.executeCommandById(how.kind === "edit" ? "workspace:edit-file-title" : "file-explorer:reveal-active-file");
+  const entities = how.kind === "rename" ? [path, how.to] : [path];
+  await model.operations.run(
+    {
+      kind: "custom",
+      scope: "note",
+      entities,
+      label: RENAMING_WORDS,
+      target: `row:${path}`,
+      source: "user",
+      phase: "executing",
+    },
+    async () => {
+      if (how.kind === "rename") {
+        await app.fileManager.renameFile(file, how.to);
+        return;
+      }
+      await app.workspace.getLeaf("tab").openFile(file);
+      const edited = how.kind === "edit" && app.commands?.executeCommandById("workspace:edit-file-title") === true;
+      if (!edited) app.commands?.executeCommandById("file-explorer:reveal-active-file");
+    },
+  );
 }
 
 export interface NoticeHandle {

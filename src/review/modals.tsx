@@ -27,6 +27,10 @@ abstract class ScreenModal extends SpecgitModal {
 }
 
 class ConflictModal extends ScreenModal {
+  private interacted = false;
+  private closed = false;
+  private stopInteract: (() => void) | null = null;
+
   constructor(
     app: App,
     private readonly request: ReviewRequest,
@@ -40,6 +44,44 @@ class ConflictModal extends ScreenModal {
           ? MERGED_REVIEW.title
           : `Choose what to keep in ${request.name}`,
     );
+  }
+
+  private focusSafe(): void {
+    const target = this.titleEl ?? this.modalEl;
+    if (!target) return;
+    target.setAttribute("tabindex", "-1");
+    target.focus({ preventScroll: true });
+  }
+
+  override open(): void {
+    this.stopInteract?.();
+    this.stopInteract = null;
+    this.interacted = false;
+    this.closed = false;
+    super.open();
+    this.focusSafe();
+    const modalEl = this.modalEl;
+    const markInteracted = (): void => {
+      this.interacted = true;
+    };
+    modalEl.addEventListener("pointerdown", markInteracted, true);
+    modalEl.addEventListener("keydown", markInteracted, true);
+    this.stopInteract = () => {
+      modalEl.removeEventListener("pointerdown", markInteracted, true);
+      modalEl.removeEventListener("keydown", markInteracted, true);
+    };
+    queueMicrotask(() => {
+      if (this.closed || this.interacted) return;
+      const active = modalEl.ownerDocument?.activeElement;
+      if (active !== null && active !== undefined && active.tagName === "BUTTON" && typeof this.contentEl.contains === "function" && this.contentEl.contains(active)) {
+        this.focusSafe();
+      }
+    });
+  }
+
+  override onOpen(): void {
+    super.onOpen();
+    this.focusSafe();
   }
 
   protected screen(): VNode {
@@ -75,6 +117,9 @@ class ConflictModal extends ScreenModal {
   }
 
   override onClose(): void {
+    this.closed = true;
+    this.stopInteract?.();
+    this.stopInteract = null;
     super.onClose();
     this.done(null);
   }

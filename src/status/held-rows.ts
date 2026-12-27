@@ -110,7 +110,7 @@ export function classifyLocalHold(rawHold: string | null): HeldDecoration | null
   ) {
     return { reason: STATUS_HELD_REASONS.notSavedYet, button: "save-now" };
   }
-  if (rawHold === STATUS_HELD_REASONS.needsNewName) {
+  if (isUnsavableNameHold(rawHold)) {
     return { reason: rawHold, button: "rename", stripCheck: true };
   }
   if (rawHold === STAY_HELD.group || rawHold === RENAMING_WORDS) {
@@ -118,6 +118,12 @@ export function classifyLocalHold(rawHold: string | null): HeldDecoration | null
   }
   return { reason: rawHold, button: "save-now" };
 }
+
+export const isCaseCollisionHold = (rawHold: string | null): boolean =>
+  rawHold === STATUS_HELD_REASONS.caseCollision || (rawHold !== null && rawHold.startsWith(`${STATUS_HELD_REASONS.caseCollision} `));
+
+export const isUnsavableNameHold = (rawHold: string | null): boolean =>
+  rawHold === STATUS_HELD_REASONS.needsNewName || isCaseCollisionHold(rawHold);
 
 export function isModelReviewOpen(
   model: {

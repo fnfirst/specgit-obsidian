@@ -5,12 +5,17 @@ import * as Y from "yjs";
 import { fileAttachmentLinks } from "../changes/attachment-links";
 import { Budget, splices, WorkBudget } from "../disk/diff";
 import { type Eol, eolOf, LineEndingMap, toLf } from "../disk/line-endings";
-import { narrowed } from "./narrow";
+import { narrowFrontmatterEdits, splicesWithFrontmatter } from "./frontmatter-sync";
+import { insertTyped, typedOrPadding, type Written, writeEdits } from "./cell-letters";
+import { narrowed, stripSyntheticTablePadding, tableStateAfter } from "./narrow";
+import { reconcileStrippedEdit } from "./reconcile-stripped";
 import { differsByPaddingAndAdditions, lineByLine, onlyMadeByObsidian, samePadded, type Removed, removedBy, retypedNumbers, touchedBy } from "./refused";
 import { heldKeys, holdKeys, redraws } from "./held-keys";
 import { carriedOver, type RoomChange } from "./row-changes";
+import { type DeletedRowRescue, startRowRescue } from "./row-rescue";
 import type { Splice } from "./splice";
-import { type CellFocus, cellFocus, endLeave, escaped, inCellText, mapCellFocus, redrawing, restoreCellFocus, rowsKept, stopWaiting, stuckToRow, waitingFocus, writeIntoCell } from "./table-focus";
+import { type CellFocus, cellFocus, endLeave, escaped, inCellText, isFocusTableRagged, isTableLine, mapCellFocus, redrawing, restoreCellFocus, rowGoneBy, rowsKept, stopWaiting, stuckToRow, syncWaiting, waitingFocus, writeIntoCell } from "./table-focus";
+import { cellAround, currentCaret, editsTouchCaret, TypingAnchor } from "./typing-run";
 import type { RoomUndo } from "./undo";
 
 export interface LocalLinkSink {
@@ -79,16 +84,7 @@ const KEY_WAIT_MS = 1_200;
 
 const INDENT = /^[ \t>]*/;
 
-const ROW = /^[ \t>]*\|/;
-
 const PADDED_ROW = /^( +)\|/;
-
-function write(text: Y.Text, changes: readonly Splice[]): void {
-  for (const { from, to, insert } of [...changes].reverse()) {
-    if (to > from) text.delete(from, to - from);
-    if (insert !== "") text.insert(from, insert);
-  }
-}
 
 class Lens {
   private map = new LineEndingMap("");
@@ -118,6 +114,11 @@ class Lens {
     return this.map.toTextSplice(change, this.eol);
   }
 
+  written(edits: readonly Splice[], caret: number | null = null): Written[] {
+    const typed = typedOrPadding(edits, caret);
+    return edits.map((edit, index) => ({ ...this.toRoom(edit), typed: typed[index]! }));
+  }
+
   changed(inserted: string): void {
     if (this.map.crlf || inserted.includes("\r")) this.read();
   }
@@ -135,6 +136,8 @@ const spliced = (changes: ChangeSet): Splice[] => {
   return edits;
 };
 
+const cellByCell = (from: Text, to: string, budget: Budget): Splice[] => narrowed(from, ChangeSet.of(lineByLine(from.toString(), to, budget), from.length), budget);
+
 function writtenBeforeBlank(doc: Y.Doc, room: string, { item: id }: Y.RelativePosition): boolean {
   const item = id === null ? null : Y.getItem(doc.store, id);
   if (!(item instanceof Y.Item)) return false;
@@ -143,26 +146,26 @@ function writtenBeforeBlank(doc: Y.Doc, room: string, { item: id }: Y.RelativePo
   return next !== null && /^(?:[ |\r\n]|$)/.test(room.slice(next.index, next.index + 1));
 }
 
+function sameClientBefore(text: Y.Text, room: string, at: number, space: Y.RelativePosition): boolean {
+  const client = space.item?.client;
+  if (client === undefined || at <= 0) return false;
+  const prevChar = room[at - 1];
+  if (prevChar === undefined || prevChar === "|" || prevChar === "\n") return false;
+  const before = Y.createRelativePositionFromTypeIndex(text, at - 1);
+  return before.item?.client === client;
+}
+
 function otherRowTouched(text: string, at: number, touched: readonly number[]): boolean {
   const lines = text.split("\n");
   let start = 0;
   let row = 0;
   while (start + lines[row]!.length < at) start += lines[row++]!.length + 1;
-  const isRow = (line: number): boolean => ROW.test(lines[line] ?? "");
+  const isRow = (line: number): boolean => isTableLine(lines[line] ?? "");
   if (!isRow(row)) return false;
   let [from, to] = [start, start + lines[row]!.length];
   for (let above = row - 1; isRow(above); above--) from -= lines[above]!.length + 1;
   for (let below = row + 1; isRow(below); below++) to += lines[below]!.length + 1;
   return touched.some((place) => place >= from && place <= to && (place < start || place > start + lines[row]!.length));
-}
-
-function cellAround(text: string, at: number): { from: number; to: number } | null {
-  const start = at === 0 ? 0 : text.lastIndexOf("\n", at - 1) + 1;
-  const end = text.indexOf("\n", at) < 0 ? text.length : text.indexOf("\n", at);
-  if (!ROW.test(text.slice(start, end))) return null;
-  const bars = [...text.slice(start, end).matchAll(/\\.|\|/g)].filter((found) => found[0] === "|").map((found) => start + found.index);
-  const from = bars.filter((bar) => bar < at).at(-1);
-  return from === undefined ? null : { from: from + 1, to: bars.find((bar) => bar >= at) ?? end };
 }
 
 interface Repair {
@@ -192,8 +195,11 @@ export class Binding {
   private typed: Array<{ at: number; clock: number }> = [];
   private mates: ReadonlyArray<{ head: number }> = [];
   private padding: Y.RelativePosition[] = [];
+  private readonly typing: TypingAnchor;
+  private rowRescue: DeletedRowRescue | null = null;
   private awaitingKey: { longest: number; after: number | null } | null = null;
-  private stale: { before: Text; landed: ChangeSet; theirs: ChangeSet; mine: ChangeSet; adopt: boolean; replay: ChangeSet | null; focus: CellFocus | null; aimed: Text } | null = null;
+  private remoteRaggedUntil = 0;
+  private stale: { before: Text; landed: ChangeSet; theirs: ChangeSet; gap: ChangeSet; mine: ChangeSet; adopt: boolean; replay: ChangeSet | null; focus: CellFocus | null; origin: CellFocus | null; aimed: Text; caret: number | null; stripped: { kept: Text; remote: ChangeSet } | null } | null = null;
 
   private constructor(
     private readonly view: EditorView,
@@ -203,11 +209,13 @@ export class Binding {
     private boundFile: object | null,
     private boundPath: string | null,
     private readonly links?: LocalLinkSink,
+    private readonly onRowDeleted?: (rescue: DeletedRowRescue) => void,
   ) {
+    this.typing = new TypingAnchor(room, lens, this);
     room.text.observe(this.onRoomChange);
   }
 
-  static bind(view: EditorView, room: BoundRoom, lost: (base?: string) => void, note: string, links?: LocalLinkSink, expectedPath?: string, preferredEol?: Eol): Binding {
+  static bind(view: EditorView, room: BoundRoom, lost: (base?: string) => void, note: string, links?: LocalLinkSink, expectedPath?: string, preferredEol?: Eol, onRowDeleted?: (rescue: DeletedRowRescue) => void): Binding {
     const { text } = room;
     const active = view.state.field(editorInfoField, false)?.file ?? null;
     const boundPath = expectedPath ?? active?.path ?? null;
@@ -216,10 +224,10 @@ export class Binding {
     const [inRoom, editor] = [lens.projected, view.state.doc.toString()];
     const budget = new Budget(JOIN_MS);
     const target = room.readOnly ? inRoom : note;
-    const toRoom = splices(inRoom, target, budget);
+    const toRoom = splicesWithFrontmatter(inRoom, target, budget);
     if (toRoom.length > 0) {
-      const changes = toRoom.map((change) => lens.toRoom(change));
-      text.doc?.transact(() => write(text, changes), JOINING);
+      const changes = lens.written(toRoom);
+      text.doc?.transact((joining) => writeEdits(text, joining, changes), JOINING);
       lens.changed(changes.map((change) => change.insert).join(""));
     }
     const toEditor = splices(editor, target, budget);
@@ -236,20 +244,20 @@ export class Binding {
     if (!room.readOnly && afterEditor !== target) {
       const joining = ChangeSet.of(toEditor, started.length);
       if (onlyMadeByObsidian(target, afterEditor, retypedNumbers(started, joining), removedBy(started, joining), budget)) {
-        const changes = splices(lens.projected, afterEditor, budget).map((change) => lens.toRoom(change));
+        const changes = lens.written(splicesWithFrontmatter(lens.projected, afterEditor, budget));
         if (changes.length > 0) {
-          text.doc?.transact(() => write(text, changes), JOINING);
+          text.doc?.transact((joining) => writeEdits(text, joining, changes), JOINING);
           lens.changed(changes.map((change) => change.insert).join(""));
         }
       } else refused = true;
     }
-    const binding = new Binding(view, room, lost, lens, active, boundPath, links);
+    const binding = new Binding(view, room, lost, lens, active, boundPath, links, onRowDeleted);
     if (refused) binding.fail(afterEditor);
     return binding;
   }
 
-  static follow(view: EditorView, room: BoundRoom, lost: (base?: string) => void, links?: LocalLinkSink, expectedPath?: string, preferredEol?: Eol): Binding {
-    return Binding.bind(view, room, lost, toLf(room.text.toJSON()), links, expectedPath, preferredEol);
+  static follow(view: EditorView, room: BoundRoom, lost: (base?: string) => void, links?: LocalLinkSink, expectedPath?: string, preferredEol?: Eol, onRowDeleted?: (rescue: DeletedRowRescue) => void): Binding {
+    return Binding.bind(view, room, lost, toLf(room.text.toJSON()), links, expectedPath, preferredEol, onRowDeleted);
   }
 
   retarget(file: object | null, path: string | null): void {
@@ -263,7 +271,11 @@ export class Binding {
       for (const transaction of update.transactions) this.landing.push(transaction.changes);
       return;
     }
-    if (!this.bound || !update.docChanged) return;
+    if (!this.bound) return;
+    if (!update.docChanged) {
+      if (update.selectionSet) this.typing.onSelectionOnly(this.view, update.state);
+      return;
+    }
     if (!this.matchesView(update.state)) {
       this.stop();
       return;
@@ -282,19 +294,26 @@ export class Binding {
 
   private hold(transaction: Transaction): void {
     const stale = this.stale!;
+    const inCell = cellFocus(this.view);
+    if (stale.replay === null && inCell !== null && (transaction.isUserEvent("input") || transaction.isUserEvent("delete"))) syncWaiting(this.view, inCell);
+    const caret = currentCaret(this.view, inCell, transaction.state);
+    if (stale.focus?.isBlank === true && inCell?.isBlank === false) stale.focus = { ...stale.focus, isBlank: false };
     if (stale.replay !== null && samePadded(stale.replay.map(stale.mine).apply(transaction.startState.doc).toString(), transaction.newDoc.toString())) {
       const was = stale.replay.apply(stale.before);
       const budget = new WorkBudget(NARROW_ROUNDS);
-      const upTo = (to: Text): ChangeSet => ChangeSet.of(splices(was.toString(), to.toString(), budget), was.length);
+      const upTo = (to: Text): ChangeSet => ChangeSet.of(cellByCell(was, to.toString(), budget), was.length);
       const now = upTo(transaction.newDoc);
       stale.theirs = upTo(stale.theirs.apply(stale.before));
       stale.landed = stale.mine.empty ? now : ChangeSet.empty(was.length);
+      stale.gap = this.narrowGap(was, stale.landed, stale.theirs);
       stale.mine = stale.mine.empty ? ChangeSet.empty(now.newLength) : now;
       stale.before = was;
       stale.replay = null;
+      if (caret !== null) stale.caret = caret;
       return;
     }
     stale.mine = stale.mine.compose(transaction.changes);
+    if (caret !== null) stale.caret = caret;
   }
 
   stop(): void {
@@ -306,9 +325,15 @@ export class Binding {
     }
     const { stale } = this;
     this.stale = null;
-    if (stale !== null && !stale.mine.empty && !this.room.readOnly) this.send(spliced(this.planned(stale).own), true);
+    if (stale !== null && !stale.mine.empty && !this.room.readOnly) {
+      const { own, coming } = this.planned(stale);
+      this.send(spliced(own), true, stale.caret === null ? null : coming.mapPos(stale.caret, -1));
+    }
     this.room.text.unobserve(this.onRoomChange);
     heldKeys(this.view)?.flush();
+    this.rowRescue?.stop();
+    this.rowRescue = null;
+    this.typing.clear();
     this.bound = false;
     endLeave(this.view);
   }
@@ -324,30 +349,63 @@ export class Binding {
 
   private writeLocal(transaction: Transaction, carets: readonly number[]): void {
     const before = transaction.startState.doc;
-    const edits = narrowed(before, transaction.changes, new WorkBudget(NARROW_ROUNDS), carets);
-    if (edits.length === 0) return;
+    const inCell = cellFocus(this.view);
+    if (inCell !== null && (transaction.isUserEvent("input") || transaction.isUserEvent("delete"))) syncWaiting(this.view, inCell);
+    const stripped = stripSyntheticTablePadding(before, transaction.changes, inCell !== null, this.allowPurePaddingStrip());
+    const effectiveChanges = stripped ? stripped.changes : transaction.changes;
+    const effectiveDoc = stripped ? stripped.doc : transaction.newDoc;
+    const rawCaret = currentCaret(this.view, inCell, transaction.state);
+    const caret = stripped && rawCaret !== null ? stripped.mapPos(rawCaret) : rawCaret;
+    const budget = new WorkBudget(NARROW_ROUNDS);
+    const edits = narrowFrontmatterEdits(before, effectiveChanges, narrowed(before, effectiveChanges, budget, carets, caret ?? undefined, this.typing.hasAbsorbed), budget, transaction);
+    if (edits.length === 0) {
+      if (stripped) this.reconcileStripped(before, transaction.changes, effectiveChanges, effectiveDoc);
+      if (caret !== null && caret > 0 && effectiveDoc.sliceString(caret - 1, caret) === " ") this.typing.noteAbsorbed(effectiveDoc, caret);
+      else this.typing.onUnchangedCaret(caret);
+      return;
+    }
     this.room.markLocalEdit?.();
     this.room.undo.remember(transaction.startState.selection);
-    const changes = edits.map((edit) => this.lens.toRoom(edit));
+    const changes = this.lens.written(edits, caret);
     this.noteTyping();
     this.room.text.doc?.transact((written) => {
       written.meta.set(this, true);
-      write(this.room.text, changes);
+      writeEdits(this.room.text, written, changes);
     }, this.room.origin);
     this.lens.changed(changes.map((change) => change.insert).join(""));
-    this.watchRemovedRows(transaction, edits);
+    this.typing.afterEdits(edits, caret, before, effectiveDoc);
+    this.watchRemovedRows(before, effectiveDoc, edits);
+    if (stripped) this.reconcileStripped(before, transaction.changes, effectiveChanges, effectiveDoc);
     if (this.links) {
       const added = addedAttachmentLinks(this.links.path, transaction);
       if (added.length > 0) this.links.added(added);
     }
   }
 
-  private watchRemovedRows(transaction: Transaction, edits: readonly Splice[]): void {
+  private reconcileStripped(before: Text, landed: ChangeSet, keptChanges: ChangeSet, keptDoc: Text): void {
+    this.stale = {
+      before,
+      landed,
+      theirs: keptChanges,
+      gap: this.narrowGap(before, landed, keptChanges),
+      mine: ChangeSet.empty(landed.newLength),
+      adopt: false,
+      replay: null,
+      focus: null,
+      origin: null,
+      aimed: keptDoc,
+      caret: null,
+      stripped: { kept: keptDoc, remote: ChangeSet.empty(keptDoc.length) },
+    };
+    queueMicrotask(() => this.mend(true));
+  }
+
+  private watchRemovedRows(before: Text, after: Text, edits: readonly Splice[]): void {
     let shift = 0;
     for (const { from, to, insert } of edits) {
-      const gone = transaction.startState.doc.sliceString(from, to);
-      const line = transaction.state.doc.lineAt(from + shift);
-      if (insert === "" && gone.endsWith("\n") && gone.slice(0, -1).split("\n").every((row) => ROW.test(row)) && line.from === from + shift && ROW.test(line.text)) {
+      const gone = before.sliceString(from, to);
+      const line = after.lineAt(from + shift);
+      if (insert === "" && gone.endsWith("\n") && gone.slice(0, -1).split("\n").every((row) => isTableLine(row)) && line.from === from + shift && isTableLine(line.text)) {
         const offset = this.lens.toRoom({ from: line.from, to: line.from, insert: "" }).from;
         this.gaps.push({ at: Y.createRelativePositionFromTypeIndex(this.room.text, offset, -1), indent: INDENT.exec(line.text)![0], until: Date.now() + GAP_MS });
       }
@@ -387,13 +445,13 @@ export class Binding {
     let at = 0;
     let now = 0;
     let inserted = "";
-    const touched: number[] = [];
+    const realTouched: number[] = [];
     const spaces: number[] = [];
     for (const op of event.delta) {
       if (typeof op.insert === "string") {
         changes.push({ from: this.lens.toEditor(at), insert: toLf(op.insert) });
         inserted += op.insert;
-        touched.push(now);
+        if (!/^[ \t-]+$/.test(op.insert)) realTouched.push(now);
         if (/^ +$/.test(op.insert)) for (let i = 0; i < op.insert.length; i++) spaces.push(now + i);
         now += op.insert.length;
       } else if (op.insert !== undefined) {
@@ -401,7 +459,6 @@ export class Binding {
         return;
       } else if (op.delete !== undefined) {
         changes.push({ from: this.lens.toEditor(at), to: this.lens.toEditor(at + op.delete) });
-        touched.push(now);
         at += op.delete;
       } else if (op.retain !== undefined) {
         at += op.retain;
@@ -410,45 +467,90 @@ export class Binding {
     }
     if (changes.length === 0) return;
     this.lens.changed(inserted);
-    this.expectPadding(spaces, touched);
+    this.expectPadding(spaces, realTouched);
     if (this.stale !== null) {
       const further = ChangeSet.of(rowsKept(this.stale.focus, this.stale.aimed, changes), this.stale.theirs.newLength);
       if (this.stale.focus !== null) this.stale.focus = mapCellFocus(this.stale.focus, further, this.stale.aimed);
       this.stale.aimed = further.apply(this.stale.aimed);
       this.stale.theirs = this.stale.theirs.compose(further);
+      this.stale.gap = this.stale.gap.compose(further);
+      if (this.stale.stripped !== null) this.stale.stripped.remote = this.stale.stripped.remote.compose(further);
       return;
     }
     const inCell = cellFocus(this.view);
     try {
       const before = this.view.state.doc;
       const held = inCell ?? waitingFocus(this.view);
-      const shaped = redrawing(before, rowsKept(held, before, changes));
-      const wanted = ChangeSet.of(shaped, before.length);
-      const focus = held === null ? null : mapCellFocus(held, wanted, before);
+      let shaped = redrawing(before, rowsKept(held, before, changes));
+      let wanted = ChangeSet.of(shaped, before.length);
       if (inCell?.composing) {
+        this.typing.clearAbsorbed();
         this.holdFor(before, wanted);
         this.mendOnceComposed(inCell.element);
         return;
       }
+      const hadAbsorbed = this.typing.hasAbsorbed;
+      const absorbed = this.typing.resolveAbsorbed(this.view, held, before, wanted, () => this.noteTyping());
+      if (absorbed?.extra) {
+        wanted = wanted.compose(absorbed.extra);
+        shaped = redrawing(before, spliced(wanted));
+        wanted = ChangeSet.of(shaped, before.length);
+      }
+      const activePos = absorbed !== null ? absorbed.activePos : this.typing.activePos(this.view, held);
+      const srcSel = this.view.state.selection.main;
+      const srcLine =
+        held === null &&
+        this.onRowDeleted &&
+        !this.room.readOnly &&
+        (this.view.hasFocus || this.view.dom.contains(this.view.dom.ownerDocument.activeElement)) &&
+        (this.typing.active || hadAbsorbed || this.typedLately())
+          ? before.lineAt(srcSel.head)
+          : null;
+      const srcGone = srcLine !== null && isTableLine(srcLine.text) ? rowGoneBy({ from: srcLine.from, text: srcLine.text }, wanted, before) : null;
+      const focus = held === null ? null : mapCellFocus(held, wanted, before, activePos);
       const keys = heldKeys(this.view);
       if (keys === null && Platform.isMobile && this.typedLately() && this.redrawsAround(inCell, focus, wanted)) {
         this.holdFor(before, wanted);
         this.awaitingKey = { longest: window.setTimeout(() => this.landAfterKey(), KEY_WAIT_MS), after: null };
         return;
       }
-      if (keys) keys.quiet = true;
-      else if (this.redrawsAround(inCell, focus, wanted)) this.catchKeys(focus!);
-      const through = inCell !== null && inCellText(inCell, wanted) ? this.writeCell(inCell, wanted, before.length) : null;
-      const landed = through ?? this.land(shaped, before.length);
+      if (keys) {
+        keys.quiet = true;
+        if (held !== null && held.start >= 0 && focus?.gone === null && redraws(before, wanted, held.start)) keys.extend();
+      } else if (this.redrawsAround(inCell, focus, wanted)) this.catchKeys(focus!);
+      const through = inCell !== null && inCellText(inCell, wanted) ? this.writeCell(inCell, wanted, before.length, focus) : null;
+      const landed = through ?? this.land(shaped, before.length, focus === null ? activePos : null);
+      this.noteRemoteTableState(this.view.state.doc, landed);
       if (!sameChanges(landed, wanted)) {
         const redrawn = through === null && inCell !== null && landed.empty;
-        this.stale = { before, landed, theirs: wanted, mine: ChangeSet.empty(this.view.state.doc.length), adopt: through !== null || redrawn, replay: redrawn ? wanted : null, focus, aimed: wanted.apply(before) };
+        this.stale = {
+          before,
+          landed,
+          theirs: wanted,
+          gap: this.narrowGap(before, landed, wanted),
+          mine: ChangeSet.empty(this.view.state.doc.length),
+          adopt: through !== null || redrawn,
+          replay: redrawn ? wanted : null,
+          focus,
+          origin: held,
+          aimed: wanted.apply(before),
+          caret: null,
+          stripped: null,
+        };
         if (redrawn) window.setTimeout(() => this.mend(), 0);
         else queueMicrotask(() => this.mend());
         this.dropCarried(before, wanted, held);
         return;
       }
-      if (focus && !restoreCellFocus(this.view, focus)) this.dropStray(focus);
+      const caught = heldKeys(this.view)?.field.value ?? "";
+      if (focus && !restoreCellFocus(this.view, focus, through === null)) {
+        this.dropStray(focus);
+        if (focus.gone?.cut === true && focus.gone.to < 0 && held?.line) {
+          this.rescueDeletedRow(before, wanted, held.line, held.start >= 0 ? held.start - held.line.from : 0, held.anchor, held.head, caught);
+        }
+      } else if (held === null && srcLine !== null && srcGone?.cut === true && srcGone.to < 0) {
+        this.rescueDeletedRow(before, wanted, { from: srcLine.from, text: srcLine.text }, 0, srcSel.anchor - srcLine.from, srcSel.head - srcLine.from, "");
+      }
       this.dropPadding(before, wanted);
       this.dropCarried(before, wanted, held);
     } catch {
@@ -456,6 +558,16 @@ export class Binding {
       return;
     }
     this.checkLength();
+  }
+
+  private allowPurePaddingStrip(): boolean {
+    return Date.now() < this.remoteRaggedUntil || heldKeys(this.view) !== null;
+  }
+
+  private noteRemoteTableState(doc: Text, changes: ChangeSet): void {
+    const state = tableStateAfter(doc, changes);
+    if (state === "ragged") this.remoteRaggedUntil = Date.now() + GAP_MS;
+    else if (state === "rectangular") this.remoteRaggedUntil = 0;
   }
 
   private catchKeys(focus: CellFocus): void {
@@ -467,6 +579,7 @@ export class Binding {
       this.view,
       (typed) => this.writeCaught(typed, from, to),
       () => stopWaiting(this.view),
+      () => isFocusTableRagged(this.view),
     );
   }
 
@@ -476,13 +589,35 @@ export class Binding {
     if (!this.bound || this.room.readOnly || !doc) return;
     const [start, end] = [from, to].map((position) => Y.createAbsolutePositionFromRelativePosition(position, doc)?.index);
     if (start === undefined || end === undefined) return;
+    const inserted = escaped(typed.replace(/[\r\n]+/g, " "));
     this.room.markLocalEdit?.();
     this.room.undo.remember(this.view.state.selection);
     this.noteTyping();
-    doc.transact(() => {
+    this.typing.clear();
+    doc.transact((written) => {
       if (end > start) text.delete(start, end - start);
-      text.insert(start, escaped(typed.replace(/[\r\n]+/g, " ")));
+      insertTyped(text, written, start, inserted);
     }, this.room.origin);
+    if (inserted.length > 0) {
+      const after = this.lens.toEditor(start + inserted.length);
+      this.typing.pin(after);
+      const waiting = waitingFocus(this.view);
+      if (waiting !== null && waiting.start >= 0 && waiting.gone === null) {
+        const offset = Math.max(0, after - waiting.start);
+        restoreCellFocus(this.view, { ...waiting, anchor: offset, head: offset, isBlank: inserted.trim() === "" ? waiting.isBlank : false, tail: undefined });
+      } else if (cellFocus(this.view) === null && after >= 0 && after <= this.view.state.doc.length) {
+        this.capture(() => this.view.dispatch({ selection: { anchor: after }, annotations: ROOM_CHANGE }), this.view.state.doc.length);
+      }
+    }
+  }
+
+  private rescueDeletedRow(before: Text, changes: ChangeSet, line: { from: number; text: string }, cellOffsetInLine: number, anchor: number, head: number, caught: string): void {
+    if (!this.onRowDeleted) return;
+    const rescue = startRowRescue({ view: this.view, room: this.room, lens: this.lens, before, changes, line, cellOffsetInLine, anchor, head, caught, isBound: () => this.bound });
+    if (!rescue) return;
+    this.rowRescue?.stop();
+    this.rowRescue = rescue;
+    this.onRowDeleted(rescue);
   }
 
   private typedByUs(): ((at: number) => boolean) | null {
@@ -520,7 +655,9 @@ export class Binding {
     const room = text.toJSON();
     for (const at of spaces) {
       const space = Y.createRelativePositionFromTypeIndex(text, at);
-      if (writtenBeforeBlank(doc, room, space) && otherRowTouched(room, at, touched)) this.padding.push(space);
+      if (writtenBeforeBlank(doc, room, space) && otherRowTouched(room, at, touched) && !sameClientBefore(text, room, at, space)) {
+        this.padding.push(space);
+      }
     }
   }
 
@@ -629,8 +766,15 @@ export class Binding {
     else this.mend(true);
   }
 
+  private narrowGap(before: Text, landed: ChangeSet, wanted: ChangeSet): ChangeSet {
+    const raw = landed.invert(before).compose(wanted);
+    if (landed.empty) return raw;
+    const shown = landed.apply(before);
+    return ChangeSet.of(narrowed(shown, raw, new WorkBudget(NARROW_ROUNDS)), shown.length);
+  }
+
   private holdFor(before: Text, theirs: ChangeSet): void {
-    this.stale = { before, landed: ChangeSet.empty(before.length), theirs, mine: ChangeSet.empty(before.length), adopt: false, replay: null, focus: null, aimed: theirs.apply(before) };
+    this.stale = { before, landed: ChangeSet.empty(before.length), theirs, gap: theirs, mine: ChangeSet.empty(before.length), adopt: false, replay: null, focus: null, origin: null, aimed: theirs.apply(before), caret: null, stripped: null };
   }
 
   private mendOnceComposed(target: Element, catching = false): void {
@@ -657,12 +801,38 @@ export class Binding {
       const was = this.view.state.doc;
       const here = stale.focus === null ? (cellFocus(this.view) ?? waitingFocus(this.view)) : null;
       const focus = here === null ? stale.focus : mapCellFocus(here, repair.coming, this.view.state.doc);
-      this.send(spliced(repair.own), true);
+      const roomBefore = Text.of(this.lens.projected.split("\n"));
+      const ownEdits = spliced(repair.own);
+      const targetCaret = stale.caret === null ? null : repair.coming.mapPos(stale.caret, -1);
+      this.send(ownEdits, true, targetCaret);
+      const caretEdited = targetCaret !== null && editsTouchCaret(ownEdits, targetCaret, roomBefore, Text.of(repair.target.split("\n")));
+      const absorbedHeld = !stale.mine.empty && stale.caret !== null && !caretEdited;
+      if (caretEdited) this.typing.clearAbsorbed();
+      if (absorbedHeld) this.typing.clearRun();
       sent = !this.room.readOnly || stale.mine.empty;
       if (catching && here !== null && heldKeys(this.view) === null && this.redrawsAround(here, focus, repair.coming) && redraws(this.view.state.doc, this.changesTo(repair), here.start)) this.catchKeys(focus!);
-      if (!(stale.adopt && this.adopted(stale.before)) && !this.repaired(repair)) return this.fail(sent ? this.shown() : undefined);
-      const at = focus !== null && here === null ? this.followed(focus, stale.aimed) : focus;
-      if (at && !restoreCellFocus(this.view, at)) this.dropStray(at);
+      const adopted = stale.adopt && this.adopted(stale.before);
+      if (!adopted && !this.repaired(repair)) return this.fail(sent ? this.shown() : undefined);
+      const docCaret = stale.caret === null ? null : adopted ? stale.caret : targetCaret;
+      if (caretEdited && docCaret !== null) this.typing.pin(docCaret);
+      const mended = this.typing.reconcileMended(this.view.state.doc, focus !== null && here === null ? this.followed(focus, stale.aimed) : focus, absorbedHeld ? docCaret : null);
+      const { at } = mended;
+      const caught = heldKeys(this.view)?.field.value ?? "";
+      if (at && !restoreCellFocus(this.view, at, !adopted)) {
+        this.dropStray(at);
+        const orig = here ?? stale.origin ?? stale.focus;
+        const line = orig?.line ?? null;
+        if (at.gone?.cut === true && at.gone.to < 0 && orig !== null && line !== null) {
+          const beforeDoc = here !== null ? was : stale.before;
+          const delta = here !== null ? repair.coming : stale.theirs;
+          this.rescueDeletedRow(beforeDoc, delta, line, orig.start >= 0 ? orig.start - line.from : 0, orig.anchor, orig.head, caught);
+        }
+      } else if (mended.sourceCaret !== null) {
+        const sel = this.view.state.selection.main;
+        if (sel.empty && sel.head !== mended.sourceCaret) {
+          this.capture(() => this.view.dispatch({ selection: { anchor: mended.sourceCaret! }, annotations: ROOM_CHANGE }), this.view.state.doc.length);
+        }
+      }
       this.dropPadding(was, repair.coming);
       this.dropCarried(was, repair.coming, here);
       this.dropMisplaced();
@@ -674,7 +844,7 @@ export class Binding {
 
   private followed(focus: CellFocus, from: Text): CellFocus {
     if (focus.start < 0) return focus;
-    const drift = ChangeSet.of(splices(from.toString(), this.view.state.doc.toString(), new WorkBudget(NARROW_ROUNDS)), from.length);
+    const drift = ChangeSet.of(cellByCell(from, this.view.state.doc.toString(), new WorkBudget(NARROW_ROUNDS)), from.length);
     const gone = focus.gone && { ...focus.gone, to: focus.gone.to < 0 ? -1 : drift.mapPos(focus.gone.to, 1) };
     return { ...focus, gone, start: drift.mapPos(focus.start, 1) };
   }
@@ -690,13 +860,20 @@ export class Binding {
     return landing.reduce((all, one) => all.compose(one), ChangeSet.empty(length));
   }
 
-  private land(changes: ChangeSpec[], length: number): ChangeSet {
-    return this.capture(() => this.view.dispatch({ changes, annotations: ROOM_CHANGE }), length);
+  private land(changes: ChangeSpec[], length: number, activePos: number | null = null): ChangeSet {
+    if (activePos === null) {
+      return this.capture(() => this.view.dispatch({ changes, annotations: ROOM_CHANGE }), length);
+    }
+    return this.capture(() => {
+      const target = ChangeSet.of(changes, length);
+      const selection = activePos >= 0 && activePos <= target.newLength ? { anchor: activePos } : undefined;
+      this.view.dispatch({ changes, selection, annotations: ROOM_CHANGE });
+    }, length);
   }
 
-  private writeCell(focus: CellFocus, wanted: ChangeSet, length: number): ChangeSet | null {
+  private writeCell(focus: CellFocus, wanted: ChangeSet, length: number, moved?: CellFocus | null): ChangeSet | null {
     let wrote = false;
-    const landed = this.capture(() => (wrote = writeIntoCell(focus, wanted)), length);
+    const landed = this.capture(() => (wrote = writeIntoCell(focus, wanted, moved)), length);
     return wrote ? landed : null;
   }
 
@@ -712,20 +889,36 @@ export class Binding {
     const budget = new WorkBudget(NARROW_ROUNDS);
     const [room, now] = [this.lens.projected, this.shown()];
     if (this.room.readOnly || !differsByPaddingAndAdditions(before.toString(), room, now, budget)) return false;
-    this.send(lineByLine(room, now, budget), false);
+    const roomDoc = Text.of(room.split("\n"));
+    const edits = cellByCell(roomDoc, now, budget);
+    if (stripSyntheticTablePadding(roomDoc, ChangeSet.of(edits, roomDoc.length), true, this.allowPurePaddingStrip()) !== null) return false;
+    this.send(edits, false);
     return true;
   }
 
-  private planned(stale: { before: Text; landed: ChangeSet; theirs: ChangeSet; mine: ChangeSet }): Repair {
+  private planned(stale: { before: Text; landed: ChangeSet; theirs: ChangeSet; gap: ChangeSet; mine: ChangeSet; caret: number | null; stripped: { kept: Text; remote: ChangeSet } | null }): Repair {
     const budget = new WorkBudget(NARROW_ROUNDS);
     const room = this.lens.projected;
     const shown = stale.landed.apply(stale.before);
-    const mine = ChangeSet.of(narrowed(shown, stale.mine, budget), shown.length);
-    const theirs = stale.landed.invert(stale.before).compose(stale.theirs);
-    const own = this.room.readOnly ? ChangeSet.empty(room.length) : mine.map(theirs);
+    if (stale.stripped !== null && !stale.mine.empty) {
+      const roomDoc = Text.of(room.split("\n"));
+      const reconciled = reconcileStrippedEdit(stale.stripped.kept, shown, stale.mine, stale.stripped.remote, roomDoc, budget, stale.caret, this.typing.hasAbsorbed, this.room.readOnly, this.allowPurePaddingStrip());
+      if (reconciled !== null) {
+        const { own, coming, target, mineOnKept, onTarget } = reconciled;
+        return { own, coming, target, budget, touched: () => touchedBy(stale.before, stale.theirs, stale.stripped!.kept, mineOnKept, own, onTarget) };
+      }
+    }
+    const stripped = stripSyntheticTablePadding(shown, stale.mine, cellFocus(this.view) !== null, this.allowPurePaddingStrip());
+    const mineChanges = stripped ? stripped.changes : stale.mine;
+    const caret = stripped && stale.caret !== null ? stripped.mapPos(stale.caret) : stale.caret;
+    const mine = ChangeSet.of(narrowFrontmatterEdits(shown, mineChanges, narrowed(shown, mineChanges, budget, [], caret ?? undefined, this.typing.hasAbsorbed), budget), shown.length);
+    const theirs = stale.gap;
+    const midRun = this.typing.active;
+    const own = this.room.readOnly ? ChangeSet.empty(room.length) : mine.map(theirs, midRun);
     const target = own.apply(Text.of(room.split("\n"))).toString();
-    const coming = theirs.map(mine, true);
-    return { own, coming, target, budget, touched: () => touchedBy(stale.before, stale.theirs, shown, mine, own, coming) };
+    const onTarget = theirs.map(mine, !midRun);
+    const coming = stripped ? stale.mine.invert(shown).compose(mine).compose(onTarget) : onTarget;
+    return { own, coming, target, budget, touched: () => touchedBy(stale.before, stale.theirs, shown, mine, own, onTarget) };
   }
 
   private changesTo({ target, budget }: Repair): ChangeSet {
@@ -746,15 +939,15 @@ export class Binding {
     return true;
   }
 
-  private send(edits: readonly Splice[], own: boolean): void {
+  private send(edits: readonly Splice[], own: boolean, caret: number | null = null): void {
     if (edits.length === 0 || this.room.readOnly) return;
-    const changes = edits.map((edit) => this.lens.toRoom(edit));
+    const changes = this.lens.written(edits, caret);
     if (own) this.room.markLocalEdit?.();
     if (own) this.noteTyping();
     this.room.text.doc?.transact(
       (written) => {
         written.meta.set(this, true);
-        write(this.room.text, changes);
+        writeEdits(this.room.text, written, changes);
       },
       own ? this.room.origin : JOINING,
     );

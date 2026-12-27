@@ -15,15 +15,16 @@ import { CasePathIndex, casePathKey, type DocumentRef, fileName, lookedNoticeNam
 import { ACTION_MS } from "../notices";
 import type { Activity } from "./activity";
 import { rewriteCanvasFileRefsOnRename } from "./canvas-rename";
-import { BRANCH_READ_CONCURRENCY, heldDeletesWords, holdsOpenDeletedNote, leftToOpenEditor, NOTE_PHASE_POLICY, type NotePhasePolicy, prefetchBranchDrafts, READS_PER_PASS, trashedWords } from "./draft-batch";
+import { blocksInboundNow, blocksMoveFromNow, BRANCH_READ_CONCURRENCY, heldDeletesWords, holdsOpenDeletedNote, leftToOpenEditor, NOTE_PHASE_POLICY, type NotePhasePolicy, prefetchBranchDrafts, READS_PER_PASS, trashedWords } from "./draft-batch";
 import { notifyChoiceWithDedupe } from "./draft-hydrate";
-import { caseCollisionWords, StayHolds, vaultCaseIndex } from "./holds";
+import { caseCollisionNotice, StayHolds, vaultCaseIndex } from "./holds";
 import { BURST_FILES } from "./limits";
 import type { StayNoticeDedupe } from "./notice-dedupe";
 import { yieldQuiet } from "./outbound-pass";
 import type { NewFilePermit } from "./rename-verdicts";
 import { pairTrailingNewlineMoves, type PairedMove, trailingNewlineMatch } from "./text-match";
 import { CHOOSE_UNREADABLE, runMainSettleNow } from "./settle-choice";
+import { KeptDeleted } from "./kept-deleted";
 import { CHOICE_WORDS, changedInBothWords, DRAFT_SAID, renamedPhrase } from "./words";
 import type { StayState } from "./state";
 import type { Said, StayPorts } from "./types";
@@ -74,6 +75,7 @@ export class Inbound {
   private readonly abort = new AbortController();
   private readonly waiting: BackoffWaits<string>;
   private readonly holds: StayHolds;
+  private readonly kept: KeptDeleted;
   private readonly announced = new Map<string, string>();
   private readonly cues = new Map<string, { sha: string; since: number; told: boolean }>();
   private readonly opening = new Set<string>();
@@ -94,10 +96,8 @@ export class Inbound {
 
   constructor(private readonly ctx: InboundContext) {
     this.holds = ctx.holds ?? new StayHolds(ctx.state, ctx.activity, ctx.ports);
-    this.waiting = new BackoffWaits(
-      () => this.ctx.ports.now(),
-      (strikes) => Math.min(MAX_WAIT_MS, FIRST_WAIT_MS * 2 ** strikes),
-    );
+    this.kept = new KeptDeleted(ctx, this.holds);
+    this.waiting = new BackoffWaits(() => this.ctx.ports.now(), (strikes) => Math.min(MAX_WAIT_MS, FIRST_WAIT_MS * 2 ** strikes));
   }
 
   private isPaused(path: string): boolean {
@@ -126,7 +126,7 @@ export class Inbound {
       this.settled(from, null);
     }
     this.clearPending(path);
-    if (this.holds.holdCaseCollision(path, sha)) this.ctx.ports.notify(caseCollisionWords(lookedNoticeName(this.looked, path, from !== undefined ? [path, from] : [path])));
+    if (this.holds.holdCaseCollision(path, sha)) this.ctx.ports.notify(caseCollisionNotice(this.looked, path, this.caseIndex.collision(path, from), from !== undefined ? [from] : undefined));
   }
 
   release(path: string): void {
@@ -175,7 +175,7 @@ export class Inbound {
       const entry = looked.files.get(path);
       if (entry?.base === sha) {
         this.settleOwnSent(looked, path, entry, sha);
-        this.caughtUp(path, sha);
+        this.caughtUp(path, sha, !this.holds.isMadeAgain(path));
       } else added.push([path, sha]);
     }
     const removed = Object.entries(seen).filter(([path]) => !looked.repo.has(path));
@@ -254,6 +254,7 @@ export class Inbound {
     }
     this.tellStuck();
     state.save();
+    this.kept.tell(looked);
     if (!silent) this.tell(said);
     return { changed: said.updated.length + said.merged.length + said.created.length + said.moved.length + said.trashed.length + said.trashedSpecgit.length, rescan: this.rescan, more: this.cut, wake: this.wake.value() };
   }
@@ -421,7 +422,7 @@ export class Inbound {
   private readonly choices = new Set<string>();
 
   private announceLiveConflict(path: string, sha: string, respectReviewTold = true): void {
-    if (this.declined.get(path) === sha || this.announced.get(path) === sha || (respectReviewTold && this.reviewTold.get(path) === sha) || this.deciding.has(path)) return;
+    if (this.ctx.ports.bound?.(path) || this.declined.get(path) === sha || this.announced.get(path) === sha || (respectReviewTold && this.reviewTold.get(path) === sha) || this.deciding.has(path)) return;
     this.announced.set(path, sha);
     const cue = this.cues.get(path);
     if (cue) cue.told = true;
@@ -446,14 +447,14 @@ export class Inbound {
   private tellStuck(): void {
     const now = this.ctx.ports.now();
     for (const [path, cue] of this.cues) {
-      if (cue.told || now - cue.since < STUCK_MS || this.declined.get(path) === cue.sha || this.announced.get(path) === cue.sha || this.reviewTold.get(path) === cue.sha || this.deciding.has(path)) continue;
+      if (this.ctx.ports.bound?.(path) || cue.told || now - cue.since < STUCK_MS || this.declined.get(path) === cue.sha || this.announced.get(path) === cue.sha || this.reviewTold.get(path) === cue.sha || this.deciding.has(path)) continue;
       cue.told = true;
       this.askConflict(path, cue.sha, () => this.settleNow(path, cue.sha));
     }
   }
 
   private settleNow(path: string, sha: string): Promise<void> {
-    if (!this.ctx.current()) return Promise.resolve();
+    if (!this.ctx.current() || this.ctx.ports.bound?.(path)) return Promise.resolve();
     const looked = this.looked;
     if (!looked) {
       this.ctx.ports.notify(CHOOSE_UNREADABLE);
@@ -538,17 +539,18 @@ export class Inbound {
 
   private async freeForMove(path: string, doc: DocumentRef, sha: string): Promise<boolean> {
     const { ports } = this.ctx;
-    const why = NOTE_PHASE_POLICY[ports.phaseOf(path)].blocksInboundAllowLive ? "live" : (await ports.vault.hasUnsavedText(path)) ? "typing" : null;
+    const why = ports.bound?.(path) || NOTE_PHASE_POLICY[ports.phaseOf(path)].blocksInboundAllowLive ? "live" : (await ports.vault.hasUnsavedText(path)) ? "typing" : null;
     if (why !== null) {
       if (why === "typing") this.deferredUnsaved.add(path);
       return this.notFree(path, sha);
     }
     this.deferredUnsaved.delete(path);
-    return (await this.openReview(path, doc)) === "none" ? true : this.notFree(path, sha);
+    return !ports.bound?.(path) && (await this.openReview(path, doc)) === "none" ? true : this.notFree(path, sha);
   }
 
   private async free(path: string, doc: DocumentRef, sha: string, allowOpenReview = false): Promise<boolean> {
     const { ports } = this.ctx;
+    if (ports.bound?.(path)) return this.notFree(path, sha);
     const why = NOTE_PHASE_POLICY[ports.phaseOf(path)].blocksInbound || holdsOpenDeletedNote(ports, path) ? "live" : (await ports.vault.hasUnsavedText(path)) ? "typing" : null;
     if (why !== null) {
       if (this.opening.has(path) && why === "live" && ports.phaseOf(path) === "live") {
@@ -557,24 +559,22 @@ export class Inbound {
           this.deferredUnsaved.add(path);
           return this.notFree(path, sha);
         }
-        if ((await this.openReview(path, doc)) === "open") {
+        if ((await this.openReview(path, doc)) === "open" && !ports.bound?.(path)) {
           this.settleReason.set(path, "review");
           await this.ctx.ports.settleReview(path);
           return false;
         }
       }
-      if (!this.opening.has(path) && why === "live" && ports.phaseOf(path) === "live") {
-        await this.checkLiveOverlap(path, doc, sha);
-      }
+      if (!this.opening.has(path) && why === "live" && ports.phaseOf(path) === "live" && !ports.bound?.(path)) await this.checkLiveOverlap(path, doc, sha);
       if (this.opening.has(path)) this.settleReason.set(path, "blocked");
       if (why === "typing") this.deferredUnsaved.add(path);
       return this.notFree(path, sha);
     }
     this.deferredUnsaved.delete(path);
-    if (allowOpenReview) return true;
+    if (allowOpenReview) return ports.bound?.(path) ? this.notFree(path, sha) : true;
     const review = await this.openReview(path, doc);
-    if (review === "none") return true;
-    if (review === "open") {
+    if (review === "none" && !ports.bound?.(path)) return true;
+    if (review === "open" && !ports.bound?.(path)) {
       if (this.opening.has(path)) {
         this.settleReason.set(path, "review");
         await this.ctx.ports.settleReview(path);
@@ -624,7 +624,7 @@ export class Inbound {
   private tellReview(path: string, sha: string): void {
     const entry = this.looked?.files.get(path);
     const seen = this.ctx.state.data.seen?.[path];
-    if (!entry || entry.sha === sha || entry.sha === seen || this.isUnchanged(path, entry) || this.reviewTold.get(path) === sha) return;
+    if (this.ctx.ports.bound?.(path) || !entry || entry.sha === sha || entry.sha === seen || this.isUnchanged(path, entry) || this.reviewTold.get(path) === sha) return;
     this.reviewTold.set(path, sha);
     const name = lookedNoticeName(this.looked, path);
     this.askChoice(path, CHOICE_WORDS.review, CHOICE_WORDS.catchUp, () => this.ctx.ports.settleReview(path), `${name} is in review and was also changed on GitHub. Catch up adds the GitHub changes, and asks only about places you both changed.`, `${name} changed on GitHub while in review. Click Catch up to bring the changes in.`);
@@ -685,10 +685,8 @@ export class Inbound {
     const { ports } = this.ctx;
     const doc = ports.documentFor(path);
     if (!doc) return this.settled(path, sha);
-    if (!explicit && ports.disconnected(doc)) {
-      if (this.opening.has(path)) this.settleReason.set(path, "blocked");
-      return;
-    }
+    if (ports.bound?.(path)) return this.wait(path, sha);
+    if (!explicit && ports.disconnected(doc)) return void (this.opening.has(path) && this.settleReason.set(path, "blocked"));
     const entry = looked.files.get(path);
     if (entry !== undefined && (entry.sha === sha || entry.base === sha || (entry.same === sha && entry.sameBy !== "server"))) {
       if (this.opening.has(path)) this.settleReason.set(path, "matched");
@@ -702,7 +700,7 @@ export class Inbound {
       if (entry.base === sha) this.ctx.onResolved?.(path);
       return this.settled(path, sha);
     }
-    if (!entry && looked.deleted.some((gone) => gone.path === path)) return this.settled(path, sha);
+    if (!entry && (looked.deleted.some((gone) => gone.path === path) || looked.rows.some((row) => row.change.kind === "renamed" && row.change.from === path) || ports.movedAway?.(path) === true)) return this.settled(path, sha);
     if (!entry && this.caseIndex.collision(path) !== null) return this.holdCaseCollision(path, sha);
     const seenBefore = this.ctx.state.data.seen?.[path] ?? null;
     const asked = explicit && !this.opening.has(path);
@@ -758,7 +756,7 @@ export class Inbound {
   private async create(path: string, doc: DocumentRef, main: MainText, said: Said): Promise<void> {
     const { ports, activity } = this.ctx;
     await yieldQuiet(this.ctx);
-    if (!this.ctx.current()) return this.wait(path, main.sha);
+    if (!this.ctx.current() || blocksInboundNow(ports, path)) return this.wait(path, main.sha);
     const permit = this.ctx.newFilePermit(path);
     if (permit === null) return this.wait(path, main.sha);
     activity.ownWrite(path);
@@ -792,13 +790,13 @@ export class Inbound {
   private async update(path: string, doc: DocumentRef, expected: string, main: MainText, said: Said): Promise<void> {
     const { ports, activity } = this.ctx;
     await yieldQuiet(this.ctx);
-    if (!this.ctx.current()) return this.wait(path, main.sha);
+    if (!this.ctx.current() || blocksInboundNow(ports, path)) return this.wait(path, main.sha);
     activity.ownWrite(path);
     let before = "";
     let after = main.text;
     const written = await ports.vault.process(path, (current) => {
       before = current;
-      if (gitBlobShaOfText(current, hashAlgorithmOfOid(expected)) !== expected) return null;
+      if (blocksInboundNow(ports, path) || gitBlobShaOfText(current, hashAlgorithmOfOid(expected)) !== expected) return null;
       after = withBomAndEol(toLf(main.text), current);
       return after;
     });
@@ -832,11 +830,12 @@ export class Inbound {
     const result = mergeFile(path, base === null ? null : stripBom(base), stripBom(toLf(mine)), stripBom(toLf(main.text)), new Budget(400));
     if (result.kind === "conflict") return this.askPerson(path, doc, main, mine, result.review);
     const merged = withBomAndEol(result.text, mine);
+    if (blocksInboundNow(ports, path)) return this.wait(path, main.sha);
     if (merged !== mine) {
       await yieldQuiet(this.ctx);
-      if (!this.ctx.current()) return this.wait(path, main.sha);
+      if (!this.ctx.current() || blocksInboundNow(ports, path)) return this.wait(path, main.sha);
       activity.ownWrite(path);
-      const written = await ports.vault.process(path, (current) => (current === mine ? merged : null));
+      const written = await ports.vault.process(path, (current) => (current === mine && !blocksInboundNow(ports, path) ? merged : null));
       if (written !== "written") return this.refusedWrite(path, main.sha, written);
       await this.bring(path, merged);
       said.merged.push(path);
@@ -852,6 +851,7 @@ export class Inbound {
   }
 
   private askPerson(path: string, doc: DocumentRef, main: MainText, mine: string, review: ReviewPayload): void {
+    if (this.ctx.ports.bound?.(path)) return this.wait(path, main.sha);
     if (this.declined.get(path) === main.sha || this.deciding.has(path)) return;
     if (!this.opening.has(path)) {
       this.announceLiveConflict(path, main.sha, false);
@@ -863,9 +863,10 @@ export class Inbound {
     this.queue = this.queue.then(async () => {
       try {
         if (!this.ctx.current() || this.abort.signal.aborted) return;
+        if (ports.bound?.(path)) return void this.opening.add(path);
         const chosen = await ports.chooseWhatToKeep(buildReviewRequest(path, review, { other: "github", signal: this.abort.signal }));
         if (chosen === null) return void this.declined.set(path, main.sha);
-        if (!this.ctx.current()) return;
+        if (!this.ctx.current() || ports.bound?.(path)) return;
         const text = withBomAndEol(chosen, mine);
         activity.ownWrite(path);
         if ((await ports.vault.process(path, (current) => (current === mine ? text : null), { confirmed: true })) !== "written") {
@@ -900,12 +901,12 @@ export class Inbound {
     }
     this.holds.clearPausedRename(move.from);
     if (this.caseIndex.collision(move.to, move.from) !== null) return this.holdCaseCollision(move.to, move.sha, move.from);
-    if (NOTE_PHASE_POLICY[ports.phaseOf(move.to)].blocksInbound || !(await this.freeForMove(move.from, from, move.sha))) return this.wait(move.from, move.sha);
+    if (ports.bound?.(move.from) || ports.bound?.(move.to) || NOTE_PHASE_POLICY[ports.phaseOf(move.to)].blocksInbound || !(await this.freeForMove(move.from, from, move.sha))) return this.wait(move.from, move.sha);
     await yieldQuiet(this.ctx);
     const mirror = this.looked?.repo;
     if (!mirror || mirror.has(move.from) || mirror.get(move.to) !== move.sha || !this.ctx.current()) return this.wait(move.from, move.sha);
     const current = await ports.vault.read(move.from);
-    if (current === null || gitBlobShaOfText(current, hashAlgorithmOfOid(move.held)) !== move.held || ports.vault.exists(move.to)) return this.wait(move.from, move.sha);
+    if (blocksMoveFromNow(ports, move.from) || blocksInboundNow(ports, move.to) || current === null || gitBlobShaOfText(current, hashAlgorithmOfOid(move.held)) !== move.held || ports.vault.exists(move.to)) return this.wait(move.from, move.sha);
     activity.ownWrite(move.from, move.to);
     const moved = await ports.vault.rename(move.from, move.to);
     if (moved === "exists" && !ports.vault.exists(move.to)) {
@@ -913,35 +914,32 @@ export class Inbound {
       return this.holdCaseCollision(move.to, move.sha, move.from);
     }
     if (moved !== "renamed") return this.unwritten(move.from, move.sha, move.to);
-    let finalText = current;
-    let baseText = current;
-    if (move.sha !== move.held) {
+    let [baseText, sha] = [current, move.sha];
+    if (sha !== move.held) {
       const targetText = move.targetText ?? this.texts.get(move.sha) ?? trailingNewlineMatch(current, move.sha);
       if (targetText !== null) {
-        baseText = targetText;
-        if (targetText !== current) {
+        if (targetText === current || !blocksInboundNow(ports, move.to)) baseText = targetText; else sha = move.held;
+        if (targetText !== current && sha === move.sha) {
           activity.ownWrite(move.to);
-          if ((await ports.vault.process(move.to, (disk) => (disk === current ? targetText : null))) === "written") {
-            finalText = targetText;
-          } else {
+          if ((await ports.vault.process(move.to, (disk) => (disk === current && !blocksInboundNow(ports, move.to) ? targetText : null))) !== "written") {
             activity.notWritten(move.to);
+            if (blocksInboundNow(ports, move.to)) [baseText, sha] = [current, move.held];
           }
         }
       }
     }
-    this.keepAsBase(move.to, to, { kind: "file", text: baseText, sha: move.sha });
-    void finalText;
+    this.keepAsBase(move.to, to, { kind: "file", text: baseText, sha });
     await rewriteCanvasFileRefsOnRename(ports.vault, activity, this.ctx.state, ports.now(), move.from, move.to, (canvasPath) => {
       const pending = this.looked?.drafts?.byPath.get(canvasPath);
       if (!pending || pending.blob === null) return false;
       const cur = this.looked?.files.get(canvasPath);
       return cur === undefined || (cur.sha !== pending.blob && cur.same !== pending.blob);
-    }, hashAlgorithmOfOid(move.sha));
+    }, hashAlgorithmOfOid(sha));
     this.caseIndex.removeFile(move.from, (dir) => ports.vault.exists(dir));
     this.caseIndex.add(move.to);
     if (move.from !== move.to) ports.forgetDelete(move.from);
     this.settled(move.from, null);
-    this.settled(move.to, move.sha);
+    this.settled(move.to, sha);
     this.holds.landPendingMove(move.from);
     said.moved.push({ from: move.from, to: move.to });
   }
@@ -955,13 +953,15 @@ export class Inbound {
       return this.settled(path, null);
     }
     if (!doc) return this.settled(path, null);
-    if (ports.disconnected(doc)) return;
+    if (ports.disconnected(doc) || ports.bound?.(path)) return;
     if (entry.sha !== sha && !this.isUnchanged(path, entry)) {
       if (!state.data.kept.includes(path)) state.data.kept.push(path);
       const moved = this.pendingRenames.get(path);
       if (moved !== undefined && moved.sha === sha && state.noteRenameTold(path, moved.to, sha, ports.now())) {
         ports.notify(DRAFT_SAID.renameKept(...lookedRenamedNames(looked, path, moved.to), true));
       }
+      this.reads++;
+      if (moved === undefined && !(await this.kept.keep(looked, path, doc))) return this.wait(path, sha);
       return this.settled(path, null);
     }
     if (!(await this.free(path, doc, sha))) return;

@@ -1,46 +1,27 @@
 import type { RenamedTarget } from "../auth/git-copy";
-import { EMPTY_BLOB_SHA1, EMPTY_BLOB_SHA256, gitBlobShaOfText, hashAlgorithmOfOid, isEmptyBlob } from "../changes/blob-sha";
+import { gitBlobShaOfText, hashAlgorithmOfOid, isEmptyBlob } from "../changes/blob-sha";
 import { agreedOf, clearSent, RACY_MS, type CacheEntry } from "../changes/cache";
 import type { Looked } from "../changes/model";
 import { unchangedHere } from "../changes/unchanged-here";
 import { type DocumentRef, lookedRenamedNames } from "../mapping";
 import { sameLogin } from "../shared/review-flow";
 import type { NotePhase } from "../status";
+import { isBoilerplateBlob } from "./boilerplate-blobs";
+import { blocksInboundNow } from "./draft-batch";
 import type { DraftContext } from "./draft-inbound";
 import { type Draft, draftKey, draftWriter, follows, isClean, type LeftAlone, matchesDraftIdentity } from "./draft-state";
 import { EMPTY_BLOB, READS_PER_PASS } from "./inbound";
 import { changeKey } from "./outbound";
-import { BLANK_BASE_SHAS, BLANK_CANVAS_SHAS } from "./outbound-pass";
 import { rewriteCanvasFileRefsOnRename } from "./canvas-rename";
 import { renamedWords } from "./rename-notice";
 import { type NewFilePermit, RenameVerdicts, type Verdict } from "./rename-verdicts";
+import { baseHeldByDraft } from "./same-base-draft";
 import { runTellSiblingRename } from "./sibling-rename";
 import { sameIgnoringTrailingNewlines, trailingNewlineMatch, trailingNewlineVariants } from "./text-match";
 import { DRAFT_SAID } from "./words";
 
 export const RENAME_HOLD_MS = 120_000;
 export const RENAME_MISS_TTL_MS = 5 * 60_000;
-
-const TRIVIAL_BOILERPLATE_SHAS: ReadonlySet<string> = new Set([
-  EMPTY_BLOB_SHA1,
-  EMPTY_BLOB_SHA256,
-  ...BLANK_CANVAS_SHAS,
-  ...BLANK_BASE_SHAS,
-  ...[
-    "\n",
-    "\r\n",
-    '{"nodes": [], "edges": []}',
-    '{"nodes": [], "edges": []}\n',
-    '{\n  "nodes": [],\n  "edges": []\n}\n',
-    '{\n  "nodes": [],\n  "edges": []\n}\r\n',
-    '{\n\t"nodes": [],\n\t"edges": []\n}\n',
-    '{\n\t"nodes": [],\n\t"edges": []\n}\r\n',
-    '{\n\t"nodes":[],\n\t"edges":[]\n}',
-    '{\n\t"nodes":[],\n\t"edges":[]\n}\n',
-  ].flatMap((text) => [gitBlobShaOfText(text, "sha1"), gitBlobShaOfText(text, "sha256")]),
-]);
-
-const isBoilerplateBlob = (blob: string | null, extra?: (sha: string) => boolean): boolean => blob === null || TRIVIAL_BOILERPLATE_SHAS.has(blob) || extra?.(blob) === true;
 
 const isOwnDraftAuthor = (draft: Pick<Draft, "by" | "lastBy">, login: string): boolean =>
   sameLogin(draft.by, login) && (draft.lastBy == null || sameLogin(draft.lastBy, login));
@@ -66,6 +47,8 @@ const branchFromSentTo = (sentTo: string | undefined): string | null => {
   return branch !== "" ? branch : null;
 };
 
+export const sentReview = (sentTo: string | undefined): Pick<RetiredInboundSource, "prNumber" | "branch"> => ({ prNumber: prNumberFromSentTo(sentTo), branch: branchFromSentTo(sentTo) });
+
 export const captureRetiredInboundSource = (
   looked: Looked | null,
   path: string,
@@ -82,8 +65,8 @@ export const captureRetiredInboundSource = (
   return {
     at: now,
     blobs,
-    prNumber: oldDraft?.prNumber ?? prNumberFromSentTo(entry?.sentTo),
-    branch: oldDraft?.branch ?? branchFromSentTo(entry?.sentTo),
+    prNumber: oldDraft?.prNumber ?? sentReview(entry?.sentTo).prNumber,
+    branch: oldDraft?.branch ?? sentReview(entry?.sentTo).branch,
     author: sourceDraft ? (draftWriter(sourceDraft) ?? sourceDraft.by) : null,
   };
 };
@@ -599,7 +582,8 @@ export class DraftRenames {
         out.changed += await this.repairPair(looked, byPath, byBytes, to, draft, out.paths, noticeLooked);
         continue;
       }
-      if (looked.repo.has(to) || (deletedPaths?.has(to) ?? false) || ports.wasDeletedLocally?.(to) === true || ports.inGroup(to)) continue;
+      if (ports.movedAway?.(to) === true) { out.paths.add(to); continue; }
+      if (looked.repo.has(to) || (deletedPaths?.has(to) ?? false) || ports.wasDeletedLocally?.(to) === true || ports.isMoving?.(to) === true || ports.inGroup(to)) continue;
       const hold = (): void => {
         const since = this.since.get(to);
         if (since !== undefined && ports.now() - since > RENAME_HOLD_MS) return;
@@ -755,8 +739,15 @@ export class DraftRenames {
         out.paths.add(to);
         continue;
       }
+      if (ports.bound?.(from) && this.holding(to)) {
+        pendingTargets.set(to, { from, paused: false });
+        out.paths.add(to);
+        if (!byPath.has(from)) out.heldFrom.add(from);
+        continue;
+      }
       const probed = await this.probeAbsent(from, fromDoc, draft.branch);
       if (!this.ctx.current()) break;
+      if (ports.movedAway?.(to) === true || ports.isMoving?.(to) === true) { out.paths.add(to); continue; }
       if (probed !== "absent") {
         if (probed === "wait") {
           pendingTargets.set(to, { from, paused: false });
@@ -784,6 +775,18 @@ export class DraftRenames {
           exactBlob = true;
           clean = true;
         }
+      }
+      if (!clean && !concurrentAtSource) {
+        const held = await baseHeldByDraft(ports, this.host, from, entry, toDoc, draft);
+        if (!this.ctx.current()) break;
+        if (held === "wait" && this.holding(to)) {
+          this.host.wait(from);
+          pendingTargets.set(to, { from, paused: false });
+          out.paths.add(to);
+          if (!byPath.has(from)) out.heldFrom.add(from);
+          continue;
+        }
+        if (held === true) exactBlob = clean = true;
       }
       const wasPaused = this.host.pausedRenameTarget?.(from) === to;
       if (!clean) {
@@ -824,6 +827,7 @@ export class DraftRenames {
         this.keepBothOnRename(looked, byPath, from, to, entry, draft, out, left === "unsaved", noticeLooked);
         continue;
       }
+      if (ports.movedAway?.(to) === true || ports.isMoving?.(to) === true) { out.paths.add(to); continue; }
       activity.ownWrite(from, to);
       const moved = await ports.vault.rename(from, to);
       if (moved !== "renamed") {
@@ -844,9 +848,9 @@ export class DraftRenames {
       if (nlMatchedText !== null) {
         const targetText = nlMatchedText;
         const afterMove = await ports.vault.read(to);
-        if (afterMove !== null && afterMove !== targetText && trailingNewlineMatch(afterMove, draft.blob) === targetText) {
+        if (!blocksInboundNow(ports, to) && afterMove !== null && afterMove !== targetText && trailingNewlineMatch(afterMove, draft.blob) === targetText) {
           activity.ownWrite(to);
-          if ((await ports.vault.process(to, (cur) => (cur === afterMove ? targetText : null))) === "written") {
+          if ((await ports.vault.process(to, (cur) => (cur === afterMove && !blocksInboundNow(ports, to) ? targetText : null))) === "written") {
             finalSha = gitBlobShaOfText(targetText, hashAlgorithmOfOid(draft.blob));
           } else {
             activity.notWritten(to);

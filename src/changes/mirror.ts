@@ -4,7 +4,8 @@ import type { LocalState } from "../disk/bases";
 import { hashText } from "../hash";
 import { splitRepo, type SpecgitApi } from "../api";
 import { retryAfterFromError } from "../api/retry-after";
-import { GIT_PROVIDER, NOTE_BRANCH } from "../auth/config";
+import { GIT_PROVIDER } from "../auth/config";
+import { noteBranch } from "../auth/note-branch";
 import { type HashAlgorithm, hashAlgorithmOfOid, isGitOid, parseHashAlgorithm } from "./blob-sha";
 
 export const ADDED_KEPT = 2_000;
@@ -16,6 +17,7 @@ interface PersistedMirrorSnapshot {
   version: number;
   headSha: string | null;
   etag: string | null;
+  repoId?: number;
   hashAlgorithm?: HashAlgorithm;
   files: Array<[string, string]>;
 }
@@ -87,6 +89,7 @@ export type MirrorState =
       version: number;
       files: Map<string, string>;
       headSha: string | null;
+      repoId?: number;
       hashAlgorithm?: HashAlgorithm;
       added: Set<string>;
       retryAfterMs?: number | null;
@@ -101,10 +104,16 @@ export type MirrorState =
   | { kind: "rate_limited"; retryAfterMs: number | null; by: PauseCause }
   | { kind: "unknown"; status: number | null };
 
+interface MirrorPlace {
+  key: string;
+  hadCommits(repoId: number | undefined): boolean;
+}
+
 export class MirrorClient {
   private version: number | null = null;
   private files = new Map<string, string>();
   private headSha: string | null = null;
+  private repoId: number | undefined;
   private algo: HashAlgorithm = "sha1";
   private knownAlgo: HashAlgorithm | null = null;
   private etag: string | null = null;
@@ -115,6 +124,7 @@ export class MirrorClient {
   private pausedCheckedAt: number | null = null;
   private pausedCount = 0;
   private snapshotDirty = false;
+  private readonly branch: string;
   private readonly snapshotKey: string;
   private readonly algoKey: string;
 
@@ -125,8 +135,10 @@ export class MirrorClient {
     private readonly state?: LocalState,
     private readonly now: () => number = Date.now,
     private readonly snapshotState?: LocalState,
+    private readonly place: MirrorPlace = { key: `${repo}\n${folder}`, hadCommits: () => false },
   ) {
-    const placeHash = hashText(`${repo}\n${folder}`);
+    this.branch = noteBranch(repo);
+    const placeHash = hashText(place.key);
     this.key = `specgit-mirror-added-${placeHash}`;
     this.snapshotKey = `specgit-mirror-snapshot-${placeHash}`;
     this.algoKey = `specgit-mirror-algo-${placeHash}`;
@@ -183,12 +195,13 @@ export class MirrorClient {
       }
       this.version = snap.version;
       this.headSha = snap.headSha;
+      this.repoId = typeof snap.repoId === "number" ? snap.repoId : undefined;
       const detected = detectMirrorHashAlgorithm(snap.hashAlgorithm, snap.headSha, files);
       if (detected !== undefined) {
         this.knownAlgo = detected;
         this.algo = detected;
       }
-      this.etag = typeof snap.etag === "string" && snap.etag !== "" ? snap.etag : null;
+      this.etag = this.repoId !== undefined && typeof snap.etag === "string" && snap.etag !== "" ? snap.etag : null;
       this.files = files;
       if (this.kept.size > 0) {
         this.added = new Map([...this.kept].filter(([path]) => this.files.has(path)));
@@ -208,6 +221,7 @@ export class MirrorClient {
         version: this.version,
         headSha: this.headSha,
         etag: this.etag,
+        ...(this.repoId === undefined ? {} : { repoId: this.repoId }),
         hashAlgorithm: this.algo,
         files: [...this.files.entries()],
       };
@@ -243,7 +257,7 @@ export class MirrorClient {
     return state.kind === "files" && state.version !== before;
   }
 
-  async read(options: { fresh?: boolean; signal?: AbortSignal } = {}): Promise<MirrorState> {
+  async read(options: { fresh?: boolean; signal?: AbortSignal; deferSave?: boolean } = {}): Promise<MirrorState> {
     const named = splitRepo(this.repo);
     if (!named) return { kind: "unknown", status: null };
     const started = this.now();
@@ -251,7 +265,7 @@ export class MirrorClient {
       const retryAfterMs = clampMirrorRetry(this.pausedUntil - started);
       return this.pausedWithFiles && this.version !== null ? this.answered(this.version, retryAfterMs) : { kind: "rate_limited", retryAfterMs, by: this.pausedBy };
     }
-    const query: Record<string, string> = { branch: NOTE_BRANCH, folder: "", ...(options.fresh === true ? { fresh: "1" } : {}) };
+    const query: Record<string, string> = { branch: this.branch, folder: "", empty: "1", ...(options.fresh === true ? { fresh: "1" } : {}) };
     if (this.version !== null) query.since = String(this.version);
     let answer;
     try {
@@ -301,6 +315,9 @@ export class MirrorClient {
     }
     const body = answer.body;
     if (answer.status !== 200 || !body || typeof body.version !== "number") return { kind: "unknown", status: answer.status };
+    const nextHeadSha = typeof body.headSha === "string" ? body.headSha : null;
+    const nextRepoId = typeof body.repoId === "number" ? body.repoId : this.repoId;
+    if (nextHeadSha === null && this.place.hadCommits(nextRepoId)) return { kind: "unknown", status: answer.status };
     const now = this.now();
     const paused = pausedUntilOf(body, now);
     const pausedUntil = paused?.until ?? null;
@@ -328,7 +345,6 @@ export class MirrorClient {
         this.apply(change);
       }
     }
-    const nextHeadSha = typeof body.headSha === "string" ? body.headSha : null;
     const detected = detectMirrorHashAlgorithm(body.hashAlgorithm, nextHeadSha, this.files);
     const nextAlgo = detected ?? this.algo;
     if (detected !== undefined && this.knownAlgo !== detected) {
@@ -336,15 +352,15 @@ export class MirrorClient {
       this.saveAlgo();
     }
     const nextEtag = pausedUntil === null && typeof answer.etag === "string" && answer.etag !== "" ? answer.etag : null;
-    if (filesChanged || this.version !== body.version || this.headSha !== nextHeadSha || this.algo !== nextAlgo || this.etag !== nextEtag) {
+    if (filesChanged || this.version !== body.version || this.headSha !== nextHeadSha || this.algo !== nextAlgo || this.etag !== nextEtag || this.repoId !== nextRepoId) {
       this.snapshotDirty = true;
     }
     this.version = body.version;
     this.algo = nextAlgo;
     this.etag = nextEtag;
-    this.remember();
     this.headSha = nextHeadSha;
-    this.saveSnapshot();
+    this.repoId = nextRepoId;
+    if (options.deferSave !== true) this.flushSave();
     return this.answered(body.version, pausedUntil === null ? undefined : clampMirrorRetry(pausedUntil - now));
   }
 
@@ -354,6 +370,7 @@ export class MirrorClient {
       version,
       files: new Map(this.files),
       headSha: this.headSha,
+      ...(this.repoId === undefined ? {} : { repoId: this.repoId }),
       hashAlgorithm: this.algo,
       added: new Set(this.added.keys()),
       ...(retryAfterMs === undefined ? {} : { retryAfterMs, by: this.pausedBy, checkedAt: this.pausedCheckedAt }),
@@ -361,6 +378,11 @@ export class MirrorClient {
   }
 
   private changed = false;
+
+  flushSave(): void {
+    this.remember();
+    this.saveSnapshot();
+  }
 
   settle(inVault: ReadonlySet<string>): void {
     for (const path of [...this.added.keys()]) {

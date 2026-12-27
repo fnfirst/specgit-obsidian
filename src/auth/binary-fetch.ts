@@ -3,7 +3,8 @@ import { GIT_OID_RE } from "../changes/blob-sha";
 import type { DocumentRef } from "../mapping";
 import { MAX_ATTACHMENT_BYTES, TRY_AGAIN, type VaultPackMeta } from "../shared/review-flow";
 import { type Bearer, withBearer } from "./bearer";
-import { GIT_PROVIDER, HASH_ALGORITHMS_HEADER, NOTE_BRANCH, normalizeServer, PLUGIN_OUTDATED_CODE, SUPPORTED_HASH_ALGORITHMS, VERSION_HEADER } from "./config";
+import { GIT_PROVIDER, HASH_ALGORITHMS_HEADER, normalizeServer, PLUGIN_OUTDATED_CODE, SUPPORTED_HASH_ALGORITHMS, VERSION_HEADER } from "./config";
+import { noteBranch } from "./note-branch";
 import { NETWORK_MESSAGE } from "./errors";
 import type { AttachmentFile } from "./git-copy";
 import { base64Url } from "./pkce";
@@ -197,7 +198,7 @@ export class SpecgitBinaryFetch {
       provider: GIT_PROVIDER,
       owner: named.owner,
       repo: named.repo,
-      branch: NOTE_BRANCH,
+      branch: noteBranch(input.note.repo),
       path: input.note.path,
       filePath: input.filePath,
       blobSha: input.blobSha,

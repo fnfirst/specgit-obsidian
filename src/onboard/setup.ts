@@ -6,10 +6,11 @@ import { MARK_ICON } from "../brand/mark";
 import { gitBlobSha } from "../changes/blob-sha";
 import { hashVaultBinary, readVaultBinaryBlob, STREAM_HASH_THRESHOLD } from "../disk/vault-binary";
 import { openExternalUrl } from "../links";
+import { isVaultTarget } from "../mapping";
 import { showNotice, showNoticeWithAction, showProgress } from "../notices";
 import { VaultOnboarding } from "./flow";
 import { OnboardWindow } from "./modal";
-import { planVault } from "./plan";
+import { cleanFolder, planVault } from "./plan";
 import { UploadRecords } from "./record";
 import { type UploadDeps, VaultUpload } from "./upload";
 import { ONBOARD } from "./words";
@@ -44,7 +45,11 @@ export function vaultReads(app: App): Pick<UploadDeps, "listed" | "config" | "ow
     configDir,
     listed: () => vault.getFiles().map((file): Sized => ({ path: file.path, size: file.stat.size })),
     config: () => listConfig(configDir, true),
-    ownGitignore: async () => ((await adapter.exists(".gitignore")) ? adapter.read(".gitignore") : null),
+    ownGitignore: async (folder = "") => {
+      const scope = cleanFolder(folder);
+      const target = scope === "" ? ".gitignore" : `${scope}/.gitignore`;
+      return (await adapter.exists(target)) ? adapter.read(target) : null;
+    },
     read: async (path) => {
       const file: TFile | null = isVaultFile(path) ? vault.getFileByPath(path) : null;
       return new Uint8Array(file ? await vault.readBinary(file) : await adapter.readBinary(path));
@@ -78,9 +83,15 @@ export function setUpOnboard(plugin: Plugin, deps: OnboardSetupDeps): VaultOnboa
   const wait = (ms: number): Promise<void> => new Promise((resume) => window.setTimeout(resume, ms));
   const call = (action: string, body: Record<string, unknown>) => deps.api.call("POST", "/api/vault-upload", { body: { action, ...body } });
   const ui = new OnboardWindow(app);
+  const listFolders = (): string[] => {
+    const raw = typeof app.vault.getAllFolders === "function" ? app.vault.getAllFolders(false).map((folder) => folder.path) : [];
+    return [...new Set(raw.map(cleanFolder).filter((folder) => folder !== "" && isVaultTarget(folder, app.vault.configDir)))].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  };
   const onboarding = new VaultOnboarding({
     ui,
     confirmPublic: (repo) => ui.confirmPublic(repo),
+    folders: listFolders,
+    pickFolder: () => ui.pickFolder(listFolders()),
     signedIn: deps.signedIn,
     signIn: (options) =>
       new Promise((resolve) => {
@@ -103,10 +114,14 @@ export function setUpOnboard(plugin: Plugin, deps: OnboardSetupDeps): VaultOnboa
         );
       }),
     call,
-    plan: async () => planVault(reads.listed(), await reads.config(), reads.configDir, await reads.ownGitignore()),
+    plan: async (folder = "") => {
+      const scope = cleanFolder(folder);
+      return planVault(reads.listed(), scope === "" ? await reads.config() : [], reads.configDir, await reads.ownGitignore(scope), scope);
+    },
     upload: (repo, control) =>
       new VaultUpload({
         ...reads,
+        ...(control.folder ? { folder: control.folder } : {}),
         call,
         blobSha: gitBlobSha,
         ...(deps.binary ? { sendPack: (meta, blobs) => deps.binary!.uploadVaultPack(meta, blobs) } : {}),

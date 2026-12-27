@@ -1,9 +1,11 @@
-import { type Extension, Prec } from "@codemirror/state";
+import { EditorState, type Extension, Prec, StateField } from "@codemirror/state";
 import { EditorView, keymap, ViewPlugin } from "@codemirror/view";
 import { Platform } from "obsidian";
 import { markedRanges, marksChanged } from "../comments/marks";
 import { renderedLayer } from "../cursors/rendered";
+import { fromRoom } from "./binding";
 import { roomChangesReachProperties } from "./hidden-properties";
+import { stripSyntheticTablePadding, tableStateAfter } from "./narrow";
 import { NoteEditor } from "./note-editor";
 import { NoteNotices } from "./note-notices";
 import { linkField } from "./link-lost";
@@ -13,10 +15,31 @@ import { NoteRegistry } from "./registry";
 import type { EditorServices } from "./services";
 import type { RoomUndo } from "./undo";
 
+const REMOTE_RAGGED_MS = 10_000;
+
 function isEditKey(event: KeyboardEvent): boolean {
   if (event.ctrlKey || event.metaKey || event.altKey) return false;
   return event.key.length === 1 || event.key === "Backspace" || event.key === "Delete" || event.key === "Enter" || event.key === "Tab";
 }
+
+const remoteRaggedField = StateField.define<number>({
+  create: () => 0,
+  update(value, tr) {
+    if (!tr.docChanged || tr.annotation(fromRoom) === undefined) return value;
+    const state = tableStateAfter(tr.newDoc, tr.changes);
+    if (state === "ragged") return Date.now() + REMOTE_RAGGED_MS;
+    if (state === "rectangular") return 0;
+    return value;
+  },
+});
+
+const stripRaggedTablePadding: Extension = EditorState.transactionFilter.of((tr) => {
+  if (!tr.docChanged || tr.annotation(fromRoom) !== undefined || tr.startState.field(phaseField, false) !== "live") return tr;
+  if ((tr.startState.field(remoteRaggedField, false) ?? 0) <= Date.now()) return tr;
+  const stripped = stripSyntheticTablePadding(tr.startState.doc, tr.changes, false, true);
+  if (stripped !== null && stripped.changes.empty && tr.effects.length === 0) return [];
+  return tr;
+});
 
 export function liveEditor(services: EditorServices): Extension {
   const registry = new NoteRegistry<NoteEditor>();
@@ -30,6 +53,8 @@ export function liveEditor(services: EditorServices): Extension {
     linkField,
     openStatusFacet.of(services.openStatus ? () => services.openStatus?.() : undefined),
     phaseField,
+    remoteRaggedField,
+    stripRaggedTablePadding,
     roomChangesReachProperties,
     readingView,
     Platform.isMobile ? phaseBadge : [],

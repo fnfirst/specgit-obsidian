@@ -9,10 +9,15 @@ import { discardAsk, type DiscardCounts, type DiscardResult, type DiscardWorld, 
 import type { Dialogs, FlowDeps } from "./flow-deps";
 import type { ChangeRow, ChangesModel, Doing as BusyDoing } from "./model";
 import { isRoomed } from "./roomed";
-import { isAnotherAuthor } from "./review-owner";
+import { inTheirReview, isAnotherAuthor } from "./review-owner";
 import type { ReviewKey } from "./review-key";
 import type { SentMemory } from "./sent-memory";
 import { withModalConfirm } from "../status/op-wiring";
+
+interface DiscardAbandonOptions {
+  expectHeadSha?: string;
+  onlyIfLastCommitMine?: boolean;
+}
 
 export interface DiscardHost {
   readonly deps: FlowDeps;
@@ -22,19 +27,25 @@ export interface DiscardHost {
   alert(options: Parameters<Dialogs["alert"]>[0]): Promise<void>;
   readReviews(files: readonly ChangeRow[]): Promise<ChangeRow[]>;
   readReviewsFromMap(files: readonly ChangeRow[]): Promise<ChangeRow[]>;
-  inReviewOfSomeoneElse(row: ChangeRow): boolean;
-  closeReviews(rows: readonly ChangeRow[], step?: string, expectPr?: number | null): Promise<{ closed: ChangeRow[]; failed: { row: ChangeRow; result: Extract<StepResult, { ok: false }> } | null }>;
+  closeReviews(rows: readonly ChangeRow[], step?: string, expectPr?: number | null, options?: DiscardAbandonOptions): Promise<{ closed: ChangeRow[]; failed: { row: ChangeRow; result: Extract<StepResult, { ok: false }> } | null }>;
   suppressLocalDelete?<T>(path: string, run: () => Promise<T>, trashed: (result: T) => boolean): Promise<T>;
   stayOn?(): boolean;
 }
 
+interface DiscardExpect {
+  prNumber: number | null;
+  headSha: string | null;
+  warnedOthers: readonly string[];
+  otherNames: readonly string[];
+}
+
 type Plan = Doing | { kind: "skip"; row: ChangeRow; why: SkipReason };
-type StillOpen = { why: "review" | "reviewChanged" | "reviewUnsure"; pr: number; elsewhere: boolean; grouped: boolean };
+type StillOpen = { why: "review" | "reviewChanged" | "reviewUnsure"; pr: number; elsewhere: boolean; grouped: boolean; keptLocal?: true };
 type Doing =
-  | { kind: "restore"; row: ChangeRow; original: DocumentRef; mine: string; roomed: boolean }
-  | { kind: "recreate"; row: ChangeRow; original: DocumentRef; roomed: boolean }
-  | { kind: "trash"; row: ChangeRow; original: DocumentRef; mine: string; roomed: boolean }
-  | { kind: "rename"; row: ChangeRow; original: DocumentRef; mine: string; roomed: boolean };
+  | { kind: "restore"; row: ChangeRow; original: DocumentRef; mine: string; roomed: boolean; expect: DiscardExpect }
+  | { kind: "recreate"; row: ChangeRow; original: DocumentRef; roomed: boolean; expect: DiscardExpect }
+  | { kind: "trash"; row: ChangeRow; original: DocumentRef; mine: string; roomed: boolean; expect: DiscardExpect }
+  | { kind: "rename"; row: ChangeRow; original: DocumentRef; mine: string; roomed: boolean; expect: DiscardExpect };
 
 export function discardFiles(asked: readonly ChangeRow[]): ChangeRow[] {
   const seen = new Set<string>();
@@ -62,11 +73,15 @@ const defaultSchedule = (fn: () => void, ms: number): (() => void) => {
 const isTransientCloseFailure = (result: Extract<StepResult, { ok: false }>): boolean =>
   result.code !== "review_changed" && (result.status === 0 || result.status === 429 || result.status >= 500);
 
+const prHeadShaOf = (headSha: string | undefined): string | null =>
+  typeof headSha === "string" && headSha !== "" ? headSha : null;
+
 interface CloseRetryTask {
   row: ChangeRow;
   own: number;
   kind: Doing["kind"];
   expectedSha: string | null;
+  abandonOptions?: DiscardAbandonOptions;
   place: string;
   attempt: number;
   retryAfterMs?: number | undefined;
@@ -147,38 +162,60 @@ export class Discard {
     return files !== undefined && CasePathIndex.fromPaths(files, deps.vault.loadedEntries?.()).collision(target, excludeFrom) !== null;
   }
 
-  private async plan(row: ChangeRow): Promise<Plan> {
+  private inTheirs(row: ChangeRow): boolean {
+    return inTheirReview(this.host.model.groupOf(row.change.path) ?? row, this.host.deps.viewerLogin());
+  }
+
+  theirs(row: ChangeRow): boolean {
+    const { deps, model } = this.host;
+    const { path } = row.change;
+    if (!this.inTheirs(row)) return false;
+    return row.unchanged === true || model.groupOf(path) !== undefined || (!this.isLockedDeleted(path) && isRoomed(deps, path));
+  }
+
+  private snapshotFor(row: ChangeRow): DiscardExpect {
+    const grouped = this.host.model.groupOf(row.change.path) !== undefined;
+    if (grouped || !reviewed(row)) return { prNumber: null, headSha: null, warnedOthers: [], otherNames: [] };
+    const prNumber = row.entry?.prNumber ?? (row.review?.pr && row.review.pr.number > 0 ? row.review.pr.number : null);
+    const branch = row.review?.reviewBranch ?? null;
+    const snap = this.host.model.draftReviewSnapshot(row.change.path, prNumber, branch);
+    const rowHeadSha = typeof row.review?.pr?.headSha === "string" && row.review.pr.headSha !== "" ? row.review.pr.headSha : null;
+    return { prNumber: prNumber !== null && prNumber > 0 ? prNumber : null, headSha: rowHeadSha ?? snap.headSha, warnedOthers: snap.otherLogins, otherNames: snap.otherNames };
+  }
+
+  private async plan(asked: ChangeRow): Promise<Plan> {
     const { deps } = this.host;
+    const row = this.inTheirs(asked) ? { ...asked, entry: null, review: null } : asked;
     const { change } = row;
     const original = change.kind === "renamed" && change.from ? deps.documentFor(change.from) : row.doc;
     if (!original) return { kind: "skip", row, why: "unmapped" };
     if (row.unread) return { kind: "skip", row, why: "unchecked" };
-    if (this.host.inReviewOfSomeoneElse(row)) return { kind: "skip", row, why: "theirs" };
+    if (this.theirs(asked)) return { kind: "skip", row, why: "theirs" };
     const lockedDeleted = this.isLockedDeleted(change.path);
     const roomed = lockedDeleted ? false : isRoomed(deps, change.path);
-    if (roomed && row.theirs) return { kind: "skip", row, why: "theirs" };
     if (roomed && this.host.model.offline()) return { kind: "skip", row, why: "unreachable" };
+    const expect = lockedDeleted ? { prNumber: null, headSha: null, warnedOthers: [], otherNames: [] } : this.snapshotFor(row);
     if (change.kind === "deleted") {
       if (deps.vault.exists(change.path) || this.collidesCase(change.path)) return { kind: "skip", row, why: "exists" };
-      return { kind: "recreate", row, original, roomed };
+      return { kind: "recreate", row, original, roomed, expect };
     }
     const why = await this.allowed(change.path);
     if (why !== null) return { kind: "skip", row, why };
     const mine = await deps.readText(change.path);
     if (mine === null) return { kind: "skip", row, why: "gone" };
     if (lockedDeleted) {
-      return { kind: "trash", row, original, mine, roomed: false };
+      return { kind: "trash", row, original, mine, roomed: false, expect };
     }
     switch (change.kind) {
       case "new":
-        return { kind: "trash", row, original, mine, roomed };
+        return { kind: "trash", row, original, mine, roomed, expect };
       case "renamed": {
         const back = change.from!;
         if (deps.vault.exists(back) || this.collidesCase(back, change.path)) return { kind: "skip", row, why: "exists" };
-        return { kind: "rename", row, original, mine, roomed };
+        return { kind: "rename", row, original, mine, roomed, expect };
       }
       default:
-        return { kind: "restore", row, original, mine, roomed };
+        return { kind: "restore", row, original, mine, roomed, expect };
     }
   }
 
@@ -186,7 +223,37 @@ export class Discard {
     const rows = plans.map((plan) => plan.row);
     const roomedPlans = plans.filter((plan) => plan.roomed);
     const of = (kind: ChangeRow["change"]["kind"]): number => rows.filter((row) => row.change.kind === kind).length;
-    return { edited: of("edited"), renamed: of("renamed"), added: of("new"), addedReviewed: rows.filter((row) => row.change.kind === "new" && reviewed(row)).length, deleted: of("deleted"), reviews: rows.filter(reviewed).length, roomed: roomedPlans.length, roomedNew: roomedPlans.filter((plan) => plan.row.change.kind === "new").length, others: roomedPlans.reduce((sum, plan) => sum + this.host.deps.othersHere(plan.row.change.path), 0), grouped: rows.filter((row) => this.host.model.groupOf(row.change.path) !== undefined).length };
+    const indexByKey = new Map<string, number>();
+    const teammateNames: string[] = [];
+    let teammateNotes = 0;
+    for (const plan of plans) {
+      if (plan.expect.otherNames.length === 0) continue;
+      teammateNotes += 1;
+      for (let i = 0; i < plan.expect.otherNames.length; i += 1) {
+        const shown = plan.expect.otherNames[i]!;
+        const key = (plan.expect.warnedOthers[i] ?? shown).toLowerCase();
+        const at = indexByKey.get(key);
+        if (at === undefined) {
+          indexByKey.set(key, teammateNames.length);
+          teammateNames.push(shown);
+        } else if (teammateNames[at]!.toLowerCase() === key && shown.toLowerCase() !== key) {
+          teammateNames[at] = shown;
+        }
+      }
+    }
+    return {
+      edited: of("edited"),
+      renamed: of("renamed"),
+      added: of("new"),
+      addedReviewed: rows.filter((row) => row.change.kind === "new" && reviewed(row)).length,
+      deleted: of("deleted"),
+      reviews: rows.filter(reviewed).length,
+      roomed: roomedPlans.length,
+      roomedNew: roomedPlans.filter((plan) => plan.row.change.kind === "new").length,
+      others: roomedPlans.reduce((sum, plan) => sum + this.host.deps.othersHere(plan.row.change.path), 0),
+      grouped: rows.filter((row) => this.host.model.groupOf(row.change.path) !== undefined).length,
+      ...(teammateNames.length > 0 ? { teammateNames, teammateNotes } : {}),
+    };
   }
 
   private async prefetch(plans: readonly Plan[]): Promise<Map<string, { text: string; sha: string }>> {
@@ -264,7 +331,7 @@ export class Discard {
         if (deps.vault.exists(path)) return;
       }
       if (model.placeNow() !== task.place) return;
-      const { failed } = await this.host.closeReviews([task.row], undefined, task.own);
+      const { failed } = await this.host.closeReviews([task.row], undefined, task.own, task.abandonOptions);
       if (!failed || failed.result.status === 404) {
         if (failed?.result.status === 404) {
           model.learn(path, { reviewBranch: null, pr: null });
@@ -322,19 +389,36 @@ export class Discard {
     const lockedDeleted = this.isLockedDeleted(change.path);
     const roomed = lockedDeleted ? false : plan.roomed || isRoomed(deps, change.path);
     let own: number | null = lockedDeleted ? null : (row.entry?.prNumber ?? null);
+    let headSha: string | null = plan.expect.headSha;
     if (own !== null && own > 0) {
-      const checked = await this.checkOwn(row);
-      if (typeof checked === "string") return checked;
+      const checked = await this.checkOwn(row, plan.expect);
+      if (typeof checked === "string" || "why" in checked) return checked;
       own = checked.pr;
+      headSha = headSha ?? checked.headSha;
     }
+    const grouped = this.host.model.groupOf(change.path) !== undefined;
+    const makeAbandonOptions = (sha: string | null): DiscardAbandonOptions | undefined => {
+      if (grouped) return undefined;
+      const opts: DiscardAbandonOptions = {
+        ...(sha !== null ? { expectHeadSha: sha } : {}),
+        ...(plan.expect.warnedOthers.length === 0 ? { onlyIfLastCommitMine: true } : {}),
+      };
+      return opts.expectHeadSha !== undefined || opts.onlyIfLastCommitMine === true ? opts : undefined;
+    };
     if (roomed && own === null) {
-      const whose = await this.whose(row);
-      if (typeof whose === "object") own = whose.pr;
-      else if (whose !== "none" && whose !== "draft") return whose;
+      const whose = await this.whose(row, plan.expect);
+      if (typeof whose === "object") {
+        if ("why" in whose) return whose;
+        own = whose.pr;
+        headSha = headSha ?? whose.headSha;
+      } else if (whose !== "none" && whose !== "draft") return whose;
       else {
         const live = deps.phaseOf(change.path) === "live";
-        const { failed } = await this.host.closeReviews([row], undefined, null);
-        if (failed) return "notReset";
+        const { failed } = await this.host.closeReviews([row], undefined, null, makeAbandonOptions(headSha));
+        if (failed) {
+          if (failed.result.code === "review_changed") return { why: "reviewChanged", pr: 0, elsewhere: false, grouped: false, keptLocal: true };
+          return "notReset";
+        }
         const refused = (await this.write(plan, github, result, false)).skip;
         if ((refused === "changed" || refused === "held") && plan.kind === "restore" && live) {
           result.restored++;
@@ -343,6 +427,7 @@ export class Discard {
         return refused;
       }
     }
+    const abandonOptions = makeAbandonOptions(headSha);
     const preCache = own !== null ? this.host.model.cacheEntry(change.path) : null;
     const preDraft = own !== null ? this.host.model.draftFor(change.path) : null;
     const closingDiscard = own !== null && (plan.kind === "trash" || plan.kind === "rename");
@@ -351,7 +436,7 @@ export class Discard {
       const done = await this.write(plan, github, result, own !== null);
       if (done.skip !== null) return done.skip;
       if (own !== null) {
-        const { failed } = await this.host.closeReviews([row], undefined, own > 0 ? own : undefined);
+        const { failed } = await this.host.closeReviews([row], undefined, own > 0 ? own : undefined, abandonOptions);
         if (!failed) {
           if (plan.kind === "trash" || plan.kind === "rename") {
             this.host.model.settledDelete(change.path);
@@ -361,7 +446,6 @@ export class Discard {
           result.reviewsClosed++;
           return null;
         }
-        const grouped = this.host.model.groupOf(change.path) !== undefined;
         const changed = failed.result.code === "review_changed";
         if (plan.kind === "restore") {
           const diskSha = done.diskSha ?? github!.sha;
@@ -378,6 +462,7 @@ export class Discard {
             own,
             kind: plan.kind,
             expectedSha: plan.kind === "restore" ? (done.diskSha ?? github!.sha) : null,
+            ...(abandonOptions ? { abandonOptions } : {}),
             place,
             attempt: 0,
             retryAfterMs: failed.result.retryAfterMs,
@@ -396,24 +481,45 @@ export class Discard {
     }
   }
 
-  private async checkOwn(row: ChangeRow): Promise<{ pr: number | null } | SkipReason> {
+  private checkExpected(expect: DiscardExpect, prNum: number | null, prHeadSha: string | null): StillOpen | null {
+    if (expect.prNumber !== null && expect.prNumber > 0 && prNum !== null && prNum !== expect.prNumber) {
+      return { why: "reviewChanged", pr: prNum, elsewhere: false, grouped: false, keptLocal: true };
+    }
+    if (expect.headSha !== null && prHeadSha !== null && prHeadSha.toLowerCase() !== expect.headSha.toLowerCase()) {
+      return { why: "reviewChanged", pr: prNum ?? expect.prNumber ?? 0, elsewhere: false, grouped: false, keptLocal: true };
+    }
+    return null;
+  }
+
+  private async checkOwn(row: ChangeRow, expect: DiscardExpect): Promise<{ pr: number | null; headSha: string | null } | SkipReason | StillOpen> {
     const { deps } = this.host;
     const status = await deps.review.status(row.doc);
     if (status === null) return "unchecked";
-    if (!reviewIsOpen(status)) return { pr: null };
+    if (!reviewIsOpen(status)) return { pr: null, headSha: null };
     const author = status.pr?.authorLogin;
     if (status.pr && author != null && isAnotherAuthor(author, deps.viewerLogin())) return "theirs";
-    return { pr: status.pr && status.pr.number > 0 ? status.pr.number : null };
+    const prNum = status.pr && status.pr.number > 0 ? status.pr.number : null;
+    const prHeadSha = prHeadShaOf(status.pr?.headSha);
+    const changed = this.checkExpected(expect, prNum, prHeadSha);
+    if (changed !== null) return changed;
+    return { pr: prNum, headSha: prHeadSha };
   }
 
-  private async whose(row: ChangeRow): Promise<{ pr: number } | "draft" | "none" | SkipReason> {
+  private async whose(row: ChangeRow, expect: DiscardExpect): Promise<{ pr: number; headSha: string | null } | "draft" | "none" | SkipReason | StillOpen> {
     const { deps } = this.host;
     if (row.theirs) return "theirs";
     const status = await deps.review.status(row.doc);
     if (status === null) return "unchecked";
     if (!reviewIsOpen(status)) return "none";
     const author = status.pr?.authorLogin;
-    if (status.pr && author != null) return isAnotherAuthor(author, deps.viewerLogin()) ? "theirs" : { pr: status.pr.number };
+    if (status.pr && author != null) {
+      if (isAnotherAuthor(author, deps.viewerLogin())) return "theirs";
+      const prNum = status.pr.number > 0 ? status.pr.number : null;
+      const prHeadSha = prHeadShaOf(status.pr.headSha);
+      const changed = this.checkExpected(expect, prNum, prHeadSha);
+      if (changed !== null) return changed;
+      return { pr: status.pr.number, headSha: prHeadSha };
+    }
     if (deps.phaseOf(row.change.path) === "live") return "draft";
     return status.reviewBranch === null ? "unsure" : this.draftBy(row.doc, status.reviewBranch);
   }

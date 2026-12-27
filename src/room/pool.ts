@@ -1,6 +1,8 @@
+import { JOIN_PATIENCE_MS } from "../editor/note-words";
 import { type DocumentRef, docKey as keyOf } from "../mapping";
 import { type Identity, publishIdentity } from "../presence";
 import { Room } from "./room";
+import { type RoomWatch, RoomWatchLedger } from "./room-seen";
 import type { TokenSource } from "../token-source";
 import type { OpenTransport } from "./transport";
 
@@ -34,6 +36,7 @@ export class RoomPool {
   private readonly keptPaths = new Map<string, number>();
   private readonly roomListeners = new Set<() => void>();
   private readonly carried = new Map<string, { update: Uint8Array; at: number }>();
+  private readonly watches = new RoomWatchLedger();
 
   constructor(
     private readonly open: OpenTransport,
@@ -59,6 +62,24 @@ export class RoomPool {
   static hasRoomFor(ref: DocumentRef): boolean {
     for (const pool of RoomPool.activePools) if (pool.hasRoom(ref)) return true;
     return false;
+  }
+
+  static watchFor(ref: DocumentRef): RoomWatch {
+    const watches = [...RoomPool.activePools].map((pool) => pool.watchRoom(ref));
+    if (watches.length === 1) return watches[0]!;
+    return {
+      saw: (spec) => watches.some((one) => one.saw(spec)),
+      stop: () => watches.forEach((one) => one.stop()),
+    };
+  }
+
+  watchRoom(ref: DocumentRef): RoomWatch {
+    const key = keyOf(ref);
+    const current: Room[] = [];
+    const active = this.entries.get(key);
+    if (active && active.holders > 0) current.push(active.room);
+    for (const old of this.retired) if (old.holders > 0 && keyOf(old.room.ref) === key) current.push(old.room);
+    return this.watches.watch(ref, current);
   }
 
   hasRoom(ref: DocumentRef): boolean {
@@ -201,6 +222,18 @@ export class RoomPool {
       this.entries.delete(key);
       this.retired.add(entry);
       entry = undefined;
+    } else if (
+      entry &&
+      entry.holders <= 0 &&
+      (entry.room.state === "failed" || entry.room.bridgeStopped) &&
+      entry.room.failureCode !== "plugin_outdated" &&
+      entry.room.failureCode !== "document_deleted"
+    ) {
+      if (entry.closing !== null) window.clearTimeout(entry.closing);
+      this.entries.delete(key);
+      entry.room.destroy();
+      this.closed(ref);
+      entry = undefined;
     }
     const existing = entry !== undefined;
     if (!entry) {
@@ -212,6 +245,7 @@ export class RoomPool {
     if (entry.closing !== null) {
       window.clearTimeout(entry.closing);
       entry.closing = null;
+      entry.room.setHeld(true);
     }
     entry.holders++;
     if (existing && entry.room.state === "joining") entry.room.nudgeBridge();
@@ -232,7 +266,10 @@ export class RoomPool {
         this.notifyRooms();
       };
       if (now || entry.noLinger === true) close();
-      else entry.closing = window.setTimeout(close, LINGER_MS);
+      else {
+        current.setHeld(false);
+        entry.closing = window.setTimeout(close, LINGER_MS);
+      }
       return;
     }
     for (const old of this.retired) {
@@ -248,12 +285,13 @@ export class RoomPool {
     const key = keyOf(ref);
     const create = !this.tokens.keeps?.(ref) && this.draftHooks?.hasOpenDraft?.(ref) !== true && (this.isRetired(key) || this.wasRecentlyClosed?.(ref) === true);
     const ask = this.tokens.askForBridge as (doc: DocumentRef, options?: { session?: string | null; active?: boolean }) => Promise<unknown>;
+    const seen = this.watches.sinkFor(ref);
     const room = new Room(
       ref,
       this.open,
       this.identity(),
       (session) => ask.call(this.tokens, ref, { session, ...(this.isActive?.(ref) ? { active: true } : {}) }),
-      create ? { create: true, onCreated: () => { this.retiredPaths.delete(key); this.draftHooks?.onCreatedClosed?.(ref); } } : {},
+      create ? { create: true, onCreated: () => { this.retiredPaths.delete(key); this.draftHooks?.onCreatedClosed?.(ref); }, now: this.now, seen } : { now: this.now, seen },
     );
     const carried = this.carried.get(key);
     if (carried && this.now() - carried.at <= KEPT_ENDED_MS) room.carry(carried.update);
@@ -295,6 +333,7 @@ export class RoomPool {
 
   retryFailed(gap = RETRY_AFTER_MS): void {
     const now = this.now();
+    const explicit = gap === 0;
     for (const [key, entry] of [...this.entries]) {
       if (now - entry.lastTried < gap) continue;
       if (entry.room.bridgeBehind && entry.room.stopped === null && !entry.room.startOver) {
@@ -302,14 +341,32 @@ export class RoomPool {
         this.replace(key, entry, entry.room);
         continue;
       }
+      const unrecoverable = entry.room.failureCode === "plugin_outdated" || entry.room.failureCode === "document_deleted";
+      if (explicit && !unrecoverable && entry.room.stopped === null && !entry.room.startOver) {
+        const stuckConnecting =
+          entry.room.state === "connecting" &&
+          entry.room.connectingSince !== null &&
+          now - entry.room.connectingSince >= JOIN_PATIENCE_MS;
+        if (stuckConnecting || (entry.room.state !== "failed" && entry.room.bridgeStopped)) {
+          entry.lastTried = now;
+          this.replace(key, entry, entry.room);
+          continue;
+        }
+      }
       if (entry.room.state === "joining" || (entry.room.state === "ready" && !entry.room.bridgeHere)) {
+        if (entry.room.bridgeStopped) continue;
         entry.lastTried = now;
-        entry.room.nudgeBridge(gap === 0);
+        entry.room.nudgeBridge(explicit);
         continue;
       }
-      if (entry.room.state !== "failed" || entry.room.failureCode === "plugin_outdated" || entry.room.failureCode === "document_deleted") continue;
+      if (entry.room.state !== "failed" || unrecoverable) continue;
+      if (!explicit && entry.room.terminalFailed) continue;
       entry.lastTried = now;
-      entry.room.retry();
+      if (explicit && (entry.room.terminalFailed || entry.room.bridgeStopped)) {
+        this.replace(key, entry, entry.room);
+      } else {
+        entry.room.retry();
+      }
     }
   }
 
@@ -328,6 +385,7 @@ export class RoomPool {
     this.retired.clear();
     this.retiredPaths.clear();
     this.roomListeners.clear();
+    this.watches.clear();
   }
 
   private watch(key: string, entry: Entry): void {

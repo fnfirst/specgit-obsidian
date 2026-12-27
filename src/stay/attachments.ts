@@ -16,7 +16,7 @@ export interface AttachmentProblem {
 }
 
 export interface AttachmentRetryContext {
-  ports: Pick<StayPorts, "retryAttachments" | "hidden" | "personBusy" | "offline" | "now" | "later" | "holdsChanged">;
+  ports: Pick<StayPorts, "retryAttachments" | "hidden" | "personBusy" | "offline" | "now" | "later" | "holdsChanged" | "bound">;
   state: StayState;
   activity: Activity;
   budget: WriteBudget;
@@ -163,6 +163,14 @@ export class StayAttachments {
           this.problems(path, []);
           continue;
         }
+        if (this.ctx.ports.bound?.(path)) {
+          this.queue.shift();
+          if (this.left.has(path)) {
+            this.timers.get(path)?.();
+            this.timers.set(path, this.ctx.ports.later(() => this.enqueue(path, generation), ATTACHMENT_BACKOFF_MS[0]!));
+          }
+          continue;
+        }
         if (this.ctx.ports.hidden() || this.ctx.ports.personBusy() || this.ctx.ports.offline()) {
           this.scheduleWake(ATTACHMENT_BACKOFF_MS[0]!, generation);
           return;
@@ -177,6 +185,7 @@ export class StayAttachments {
         this.reported.delete(path);
         const hooks = {
           edit: true as const,
+          ...(this.ctx.ports.bound ? { bound: this.ctx.ports.bound } : {}),
           notWritten: (one: string) => this.ctx.activity.notWritten(one),
           during: <T,>(paths: string[], run: () => Promise<T>, left?: (result: T) => Readonly<Record<string, string>> | null) => this.ctx.activity.during(paths, run, left),
         };
@@ -193,6 +202,14 @@ export class StayAttachments {
           this.ctx.budget.limited(sent.retryAfterMs, sent.by);
           this.scheduleWake(Math.max(0, this.ctx.budget.backoff().until - this.ctx.ports.now()), generation);
           return;
+        }
+        if (sent.result === "later" && this.ctx.ports.bound?.(path)) {
+          this.retrying.delete(path);
+          if (!this.reported.has(path) && this.left.has(path)) {
+            this.timers.get(path)?.();
+            this.timers.set(path, this.ctx.ports.later(() => this.enqueue(path, generation), ATTACHMENT_BACKOFF_MS[0]!));
+          }
+          continue;
         }
         if (sent.result === "later" && (this.ctx.ports.offline() || this.ctx.ports.hidden() || this.ctx.ports.personBusy())) {
           this.retrying.delete(path);

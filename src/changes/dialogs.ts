@@ -1,6 +1,6 @@
 import { type App, Setting, setIcon } from "obsidian";
 import { h, render } from "preact";
-import { buttonRow, SpecgitModal } from "../brand/modal";
+import { type ButtonRow, buttonRow, SpecgitModal } from "../brand/modal";
 import { openExternalUrl, plansPageUrl, publishCopyUrl, publishUpgradeUrl, safeExternalUrl, safeRelativeBillingPath, serverBaseFromUrl } from "../links";
 import { Face } from "../people/face";
 import { keepAboveKeyboard } from "../phone/above-keyboard";
@@ -39,7 +39,7 @@ class AskModal extends SpecgitModal {
 
   constructor(
     app: App,
-    private readonly options: { title: string; confirmLabel: string; cancelLabel?: string; destructive?: boolean; href?: string | null; hrefLabel?: string; server?: string; alertOnly?: boolean; reportThis?: () => void } & DialogWords,
+    private readonly options: { title: string; confirmLabel: string; cancelLabel?: string; destructive?: boolean; href?: string | null; hrefLabel?: string; server?: string; alertOnly?: boolean; confirmFirst?: boolean; onConfirm?: () => void; reportThis?: () => void } & DialogWords,
     private readonly done: (answer: Answer) => void,
   ) {
     super(app);
@@ -83,6 +83,7 @@ class AskModal extends SpecgitModal {
         button.buttonEl.addClass("mod-secondary");
       });
     }
+    if (options.confirmFirst) this.addConfirm(row);
     if (!options.alertOnly) {
       row.addButton((button) => {
         button.setButtonText(options.cancelLabel ?? "Cancel").onClick(() => {
@@ -92,10 +93,16 @@ class AskModal extends SpecgitModal {
         button.buttonEl.addClass("mod-cancel");
       });
     }
+    if (!options.confirmFirst) this.addConfirm(row);
+  }
+
+  private addConfirm(row: ButtonRow): void {
+    const { options } = this;
     row.addButton((button) => {
       button.setButtonText(options.confirmLabel).onClick(() => {
         this.answered = "confirm";
         this.close();
+        options.onConfirm?.();
       });
       if (options.destructive) button.buttonEl.addClass("mod-warning");
       else button.setCta();
@@ -580,6 +587,9 @@ class ReviewerModal extends SpecgitModal {
     this.done(this.picked);
   }
 }
+
+export const askWithFirst = (app: App, options: { title: string; description: string; confirmLabel: string; cancelLabel: string; onConfirm: () => void }): Promise<Answer> =>
+  new Promise((resolve) => new AskModal(app, { ...options, confirmFirst: true }, resolve).open());
 
 export function obsidianDialogs(
   app: App,

@@ -1,8 +1,8 @@
 {
   "name": "specgit-obsidian",
-  "version": "0.3.44",
+  "version": "0.3.45",
   "private": true,
-  "description": "Real-time multiplayer collaboration and GitHub sync for notes, Canvas boards, and Bases. Co-edit live with cursors, comment inline, auto-sync your vault, resolve conflicts visually, and review or publish changes to GitHub.",
+  "description": "Collaborate live and sync your vault or one folder to GitHub across desktop and mobile. Share notes, Canvas boards, and Bases in a browser, comment inline, and review or publish without learning Git. Local-first, solo or team.",
   "license": "MIT",
   "author": "FnFirst",
   "type": "module",

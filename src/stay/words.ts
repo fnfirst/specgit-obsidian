@@ -1,4 +1,4 @@
-import { STATUS_NOTE_HINT } from "../shared/review-flow";
+import { CHOICE_SAVE_FAILED, STATUS_HELD_REASONS, STATUS_NOTE_HINT } from "../shared/review-flow";
 
 export const STAY = {
   name: STATUS_NOTE_HINT.stay.name,
@@ -11,7 +11,7 @@ export const STAY = {
 
 export const OFFER = {
   title: `${STATUS_NOTE_HINT.stay.name}?`,
-  description: (repo: string): string => `Saves your edits to ${repo} for review as you go, and brings in other people's. Nothing is published until you click Publish.`,
+  description: (repo: string): string => `Saves your edits to a GitHub draft in ${repo} as you go, and brings in other people's. Nothing publishes until you click Publish.`,
   confirm: "Turn on",
   cancel: "Not now",
 } as const;
@@ -28,10 +28,26 @@ export const CHOICE_WORDS = {
 
 export const changedInBothWords = (name: string): string => `${name} changed in both your vault and GitHub. Choose what to keep.`;
 
+const CASE_NOTICE_MAX = 140;
+const CASE_NOTICE_NAME_BUDGET = 30;
+const clipCaseName = (name: string, max: number): string => (name.length <= max ? name : `${name.slice(0, Math.max(1, max - 1)).trimEnd()}…`);
+
+export function caseCollisionWords(name: string, existingName?: string): string {
+  const other = existingName ?? "a file here";
+  const full = `${name} wasn't copied in because ${other} uses different capital letters. Rename one of them.`;
+  if (full.length <= CASE_NOTICE_MAX) return full;
+  return `${clipCaseName(name, CASE_NOTICE_NAME_BUDGET)} wasn't copied in because ${clipCaseName(other, CASE_NOTICE_NAME_BUDGET)} uses different capital letters. Rename one of them.`;
+}
+
+export const renamedNotesWords = (count: number): string => `Renamed ${count} notes to match GitHub.`;
+
 export const renamedPhrase = (from: string, to: string): string => (from === to ? `Moved ${to}` : `Renamed ${from} to ${to}`);
 
 export const DRAFT_SAID = {
   notApplied: (name: string): string => `${name} changed while you were choosing, so nothing was overwritten. Try again.`,
+  choiceWaitingOnline: CHOICE_SAVE_FAILED.waitingOnline,
+  choiceWaitingRetry: CHOICE_SAVE_FAILED.waitingRetry,
+  choiceNotSaved: CHOICE_SAVE_FAILED.notSaved,
   discarded: (name: string): string => `The unpublished changes to ${name} were dropped, so it shows the published version again.`,
   offer: (by: string, name: string): string => `${by} has unpublished changes to ${name}.`,
   offerButton: "Add to my note",
@@ -62,6 +78,7 @@ export const DRAFT_SAID = {
   removedOnBranch: (name: string): string => `${name} was removed from its review on GitHub. Your note stays here.`,
   reopenedAfterDelete: (name: string): string => `${name} was deleted here, then reopened on GitHub. Choose what to keep.`,
   deletedKept: (name: string): string => `${name} was deleted on GitHub. Your note keeps your changes. Submit it to bring it back.`,
+  deletedKeptMany: (count: number): string => `${count} notes were deleted on GitHub. They keep your changes. Submit them to bring them back.`,
 } as const;
 
 export const STAY_HELD = {
@@ -78,6 +95,7 @@ export const STAY_HELD = {
   tries: "Couldn't save after three tries. Edit it to try again.",
   deleted: "Deleted on GitHub. Submit it to bring it back.",
   baseline: "Here before Stay connected was turned on. Not saved yet.",
+  caseCollision: STATUS_HELD_REASONS.caseCollision,
   held: "Not saved automatically. Edit it to try again.",
   offline: "Working offline on this note. Resume sync to reconnect.",
 } as const;
@@ -94,6 +112,8 @@ export const STAY_DRAFTS_WORDS = {
 } as const;
 
 export const STAY_PAUSED_NOTICE = `${STATUS_NOTE_HINT.stay.name} is paused here because this vault's repository changed on another device.`;
+
+export const stayPausedReplaced = (repo: string): string => `${STATUS_NOTE_HINT.stay.name} is paused here because ${repo} is now a different repository on GitHub.`;
 
 export const customServerQuestion = (host: string): string => `Sign in to ${host} instead of specgit.com?`;
 

@@ -1,8 +1,8 @@
 import type { ApiAnswer } from "../api";
 import { type HashAlgorithm, hashAlgorithmOfOid, isGitOid, parseHashAlgorithm } from "../changes/blob-sha";
-import { isRepoName } from "../mapping";
+import { isRepoName, isVaultTarget } from "../mapping";
 import { type PauseCause, VAULT_MAX_FILES, VAULT_MAX_TOTAL_BYTES, type VaultNextStep } from "../shared/review-flow";
-import { type VaultPlan, safeRepoName } from "./plan";
+import { type VaultPlan, cleanFolder, safeRepoName, suggestedRepoName } from "./plan";
 import type { UploadRecord } from "./record";
 import type { UploadProgress } from "./upload";
 import {
@@ -11,16 +11,19 @@ import {
   changed,
   CONTINUE,
   CREATE_FAILED,
+  DONE_FOLDER_TITLE,
   DONE_TITLE,
   FAILED,
   gone,
   isPublic,
   LINK_FAILED,
+  LINK_FOLDER_FAILED,
   nameTaken,
   notEmpty,
   OPEN_ON_GITHUB,
   SIGN_IN_UNFINISHED,
   STOPPED,
+  STOPPED_FOLDER,
   underWay,
   VAULT_UNREAD,
 } from "./words";
@@ -51,17 +54,33 @@ export interface UploadView {
   slowBy?: PauseCause;
 }
 
+export type OnboardScope = "vault" | "folder";
+
 export type OnboardView =
-  | { step: "name"; typed: string; private: boolean; plan: VaultPlan | null;  unread: boolean; account: OnboardAccount | null; signedIn: boolean; problem: string | null }
+  | {
+      step: "name";
+      scope: OnboardScope;
+      folder: string;
+      hasFolders: boolean;
+      typed: string;
+      private: boolean;
+      plan: VaultPlan | null;
+      unread: boolean;
+      account: OnboardAccount | null;
+      signedIn: boolean;
+      problem: string | null;
+    }
   | { step: "creating"; name: string }
   | { step: "waiting"; why: "install" | "accept"; name: string; notSeen: boolean }
-  | { step: "form"; name: string; canGiveAccess: boolean; notSeen: boolean }
-  | { step: "upload"; progress: UploadView }
-  | { step: "done"; repo: string }
+  | { step: "form"; name: string; canGiveAccess: boolean; notSeen: boolean; folder?: string }
+  | { step: "upload"; progress: UploadView; folder?: string }
+  | { step: "done"; repo: string; folder?: string }
   | { step: "problem"; why: "changed" | "gone" | "not_empty" | "public" | "failed" | "link"; line: string; action: "start_again" | "try_again" | null };
 
 export interface OnboardEvents {
   edit(typed: string, isPrivate: boolean): void;
+  chooseScope(scope: OnboardScope): void;
+  pickFolder(): void;
   press(typed: string, isPrivate: boolean): void;
   closed(): void;
   openAgain(): void;
@@ -85,17 +104,20 @@ export interface UploadControl {
   isCurrent(): boolean;
   expectPrivate?: boolean;
   hashAlgorithm?: HashAlgorithm;
+  folder?: string;
 }
 
 export interface OnboardDeps {
   ui: OnboardUi;
   confirmPublic?(repo: string): Promise<boolean>;
+  folders?(): readonly string[];
+  pickFolder?(): Promise<string | null>;
   signedIn(): boolean;
   signIn(options: { install: boolean }): Promise<"signed_in" | "unfinished">;
   call(action: string, body: Record<string, unknown>): Promise<ApiAnswer>;
-  plan(): Promise<VaultPlan>;
+  plan(folder?: string): Promise<VaultPlan>;
   upload(repo: string, control: UploadControl): Promise<void>;
-  record: { read(): UploadRecord | null; write(repo: string, isPrivate?: boolean, hashAlgorithm?: HashAlgorithm): void; markUploaded(): void; clear(): void };
+  record: { read(): UploadRecord | null; write(repo: string, isPrivate?: boolean, hashAlgorithm?: HashAlgorithm, folder?: string): void; markUploaded(): void; clear(): void };
   openUrl(url: string): void;
   onFront(listener: () => void): () => void;
   wait(ms: number): Promise<void>;
@@ -108,12 +130,20 @@ export interface OnboardDeps {
   progressNotice(message: string): { set(message: string): void; hide(): void };
 }
 
-export type OnboardState = { kind: "idle" } | { kind: "running"; phase: "reading" | "uploading"; done: number; total: number } | { kind: "stopped" };
+export type OnboardState =
+  | { kind: "idle" }
+  | { kind: "running"; phase: "reading" | "uploading"; done: number; total: number; folder?: string }
+  | { kind: "stopped"; folder?: string };
 
 const LOOK_EVERY_MS = 3_000;
 const LOOK_FOR_MS = 10 * 60_000;
 
 interface Session {
+  scope: OnboardScope;
+  folder: string;
+  nameEdited: boolean;
+  planSeq: number;
+  pickSeq: number;
   typed: string;
   private: boolean;
   confirmedPublic: string | null;
@@ -146,8 +176,18 @@ export class VaultOnboarding {
   state(): OnboardState {
     const s = this.session;
     const counts = s?.upload?.counts ?? { kind: "reading", done: 0, total: 0 };
-    const next: OnboardState = s && this.running(s) ? { kind: "running", phase: counts.kind, done: counts.done, total: counts.total } : this.deps.record.read() !== null && !this.deps.repoChosen() ? { kind: "stopped" } : { kind: "idle" };
-    const same = next.kind === this.current.kind && (next.kind !== "running" || (this.current.kind === "running" && next.phase === this.current.phase && next.done === this.current.done && next.total === this.current.total));
+    const isRunning = s !== null && this.running(s);
+    const record = isRunning ? null : this.deps.record.read();
+    const next: OnboardState = isRunning
+      ? { kind: "running", phase: counts.kind, done: counts.done, total: counts.total, ...(s.folder !== "" ? { folder: s.folder } : {}) }
+      : record !== null && !this.deps.repoChosen()
+        ? { kind: "stopped", ...(record.folder ? { folder: record.folder } : {}) }
+        : { kind: "idle" };
+    const same =
+      next.kind === this.current.kind &&
+      (next.kind === "idle" ||
+        (next.kind === "stopped" && this.current.kind === "stopped" && next.folder === this.current.folder) ||
+        (next.kind === "running" && this.current.kind === "running" && next.phase === this.current.phase && next.done === this.current.done && next.total === this.current.total && next.folder === this.current.folder));
     if (!same) this.current = next;
     return this.current;
   }
@@ -169,7 +209,7 @@ export class VaultOnboarding {
   start(): void {
     if (this.deps.repoChosen()) return;
     if (this.session && this.again(this.session)) return;
-    const typed = safeRepoName(this.deps.vaultName()) ?? "";
+    const typed = suggestedRepoName(this.deps.vaultName());
     const s = this.newSession(typed);
     this.session = s;
     this.emit();
@@ -183,6 +223,9 @@ export class VaultOnboarding {
     if (record === null) return;
     const s = this.newSession(nameOf(record.repo));
     s.private = record.private ?? true;
+    s.folder = record.folder ?? "";
+    s.scope = s.folder !== "" ? "folder" : "vault";
+    s.nameEdited = true;
     this.session = s;
     if (!this.deps.signedIn() && (await this.deps.signIn({ install: false })) !== "signed_in") {
       this.end(s);
@@ -209,14 +252,20 @@ export class VaultOnboarding {
   }
 
   onLoad(): void {
-    if (this.deps.record.read() === null) return;
+    const record = this.deps.record.read();
+    if (record === null) return;
     if (this.deps.repoChosen()) this.deps.record.clear();
-    else this.deps.notifyWithAction(STOPPED, CONTINUE, () => void this.resume());
+    else this.deps.notifyWithAction(record.folder ? STOPPED_FOLDER : STOPPED, CONTINUE, () => void this.resume());
     this.emit();
   }
 
   private newSession(typed: string): Session {
     return {
+      scope: "vault",
+      folder: "",
+      nameEdited: false,
+      planSeq: 0,
+      pickSeq: 0,
       typed,
       private: true,
       confirmedPublic: null,
@@ -283,11 +332,17 @@ export class VaultOnboarding {
     const live = (run: () => void | Promise<void>) => () => void (!s.ended && this.session === s ? run() : undefined);
     return {
       edit: (typed, isPrivate) => {
+        if (typed !== s.typed) s.nameEdited = true;
         s.typed = typed;
         s.private = isPrivate;
         if (isPrivate) s.confirmedPublic = null;
       },
+      chooseScope: (scope) => {
+        if (!s.ended && this.session === s) this.chooseScope(s, scope);
+      },
+      pickFolder: live(() => this.pickFolder(s)),
       press: (typed, isPrivate) => {
+        if (typed !== s.typed) s.nameEdited = true;
         s.typed = typed;
         s.private = isPrivate;
         if (isPrivate) s.confirmedPublic = null;
@@ -326,8 +381,24 @@ export class VaultOnboarding {
     if (s.account?.installUrl) this.deps.openUrl(s.account.installUrl);
   }
 
+  private hasFolders(): boolean {
+    return (this.deps.folders?.().length ?? 0) > 0;
+  }
+
   private nameView(s: Session): OnboardView {
-    return { step: "name", typed: s.typed, private: s.private, plan: s.plan, unread: s.planFailed, account: s.account, signedIn: this.deps.signedIn(), problem: s.problem };
+    return {
+      step: "name",
+      scope: s.scope,
+      folder: s.folder,
+      hasFolders: this.hasFolders(),
+      typed: s.typed,
+      private: s.private,
+      plan: s.plan,
+      unread: s.planFailed,
+      account: s.account,
+      signedIn: this.deps.signedIn(),
+      problem: s.problem,
+    };
   }
 
   private showName(s: Session): void {
@@ -338,21 +409,69 @@ export class VaultOnboarding {
     if (s.windowOpen && s.view?.step === "name") this.showName(s);
   }
 
+  private chooseScope(s: Session, scope: OnboardScope): void {
+    if (s.scope === scope) return;
+    s.scope = scope;
+    s.problem = null;
+    if (scope === "vault") {
+      s.folder = "";
+      if (!s.nameEdited) s.typed = suggestedRepoName(this.deps.vaultName(), "");
+      this.loadPlan(s);
+      return;
+    }
+    this.loadPlan(s);
+    if (s.folder === "" && this.hasFolders()) void this.pickFolder(s);
+  }
+
+  private async pickFolder(s: Session): Promise<void> {
+    if (!this.deps.pickFolder) return;
+    const seq = ++s.pickSeq;
+    const picked = await this.deps.pickFolder();
+    if (s.ended || this.session !== s || s.pickSeq !== seq || picked === null) return;
+    const cleaned = cleanFolder(picked);
+    if (cleaned === "") {
+      s.scope = "vault";
+      s.folder = "";
+    } else {
+      if (!isVaultTarget(cleaned)) return;
+      s.scope = "folder";
+      s.folder = cleaned;
+    }
+    s.problem = null;
+    if (!s.nameEdited) s.typed = suggestedRepoName(this.deps.vaultName(), s.folder);
+    this.loadPlan(s);
+  }
+
+  private loadPlan(s: Session): void {
+    const seq = ++s.planSeq;
+    s.plan = null;
+    s.planFailed = false;
+    if (s.scope === "folder" && s.folder === "") {
+      this.redrawName(s);
+      return;
+    }
+    const folder = s.scope === "folder" ? s.folder : "";
+    this.redrawName(s);
+    void this.deps.plan(folder).then(
+      (plan) => {
+        if (s.ended || s.planSeq !== seq) return;
+        s.plan = plan;
+        this.redrawName(s);
+      },
+      () => {
+        if (s.ended || s.planSeq !== seq) return;
+        s.planFailed = true;
+        s.problem = VAULT_UNREAD;
+        this.redrawName(s);
+      },
+    );
+  }
+
   private load(s: Session): void {
-    if (s.plan === null)
-      void this.deps.plan().then(
-        (plan) => {
-          s.plan = plan;
-          this.redrawName(s);
-        },
-        () => {
-          s.planFailed = true;
-          s.problem = VAULT_UNREAD;
-          this.redrawName(s);
-        },
-      );
+    if (s.plan === null) this.loadPlan(s);
     if (this.deps.signedIn() && s.account === null)
       void this.account().then((account) => {
+        if (s.ended) return;
         s.account = account;
         this.redrawName(s);
       });
@@ -378,11 +497,11 @@ export class VaultOnboarding {
 
   private async press(s: Session): Promise<void> {
     if (s.pressing) return;
+    if (s.scope === "folder" && s.folder === "") return;
     if (s.planFailed) {
-      s.planFailed = false;
       s.problem = null;
-      this.showName(s);
-      return this.load(s);
+      this.load(s);
+      return;
     }
     if (s.plan === null) return;
     const name = safeRepoName(s.typed);
@@ -424,6 +543,12 @@ export class VaultOnboarding {
     return this.deps.confirmPublic(repo);
   }
 
+  private writeRecord(s: Session, repo: string, isPrivate: boolean, hashAlgorithm?: HashAlgorithm): void {
+    if (s.folder !== "") this.deps.record.write(repo, isPrivate, hashAlgorithm, s.folder);
+    else if (hashAlgorithm !== undefined) this.deps.record.write(repo, isPrivate, hashAlgorithm);
+    else this.deps.record.write(repo, isPrivate);
+  }
+
   private async handlePublicMismatch(s: Session, repo: string): Promise<void> {
     const ok = await this.confirmPublicRepo(s, repo);
     if (s.ended) return;
@@ -431,8 +556,7 @@ export class VaultOnboarding {
       s.private = false;
       s.confirmedPublic = repo;
       const algo = s.upload?.hashAlgorithm;
-      if (algo === undefined) this.deps.record.write(repo, false);
-      else this.deps.record.write(repo, false, algo);
+      this.writeRecord(s, repo, false, algo);
       this.beginUpload(s, repo, algo);
       return;
     }
@@ -469,10 +593,7 @@ export class VaultOnboarding {
     const answer = await this.ask("create", { name, private: s.private, hashAlgorithm: "sha256" });
     const made = answer?.status === 200 && typeof answer.body?.repo === "string" && isRepoName(answer.body.repo) ? answer.body.repo : null;
     const hashAlgorithm = parseHashAlgorithm(answer?.body?.hashAlgorithm);
-    if (made !== null) {
-      if (hashAlgorithm === undefined) this.deps.record.write(made, s.private);
-      else this.deps.record.write(made, s.private, hashAlgorithm);
-    }
+    if (made !== null) this.writeRecord(s, made, s.private, hashAlgorithm);
     if (s.ended) return;
     if (made !== null) {
       s.refused = false;
@@ -520,7 +641,8 @@ export class VaultOnboarding {
   private lookForRepository(s: Session, account: OnboardAccount): void {
     const { name } = s;
     const repo = `${account.login}/${name}`;
-    this.show(s, { step: "form", name, canGiveAccess: account.installUrl !== null, notSeen: false });
+    const folderProp = s.folder !== "" ? { folder: s.folder } : {};
+    this.show(s, { step: "form", name, canGiveAccess: account.installUrl !== null, notSeen: false, ...folderProp });
     this.watch(
       s,
       async (live) => {
@@ -534,8 +656,7 @@ export class VaultOnboarding {
         if (answer.status === 200) {
           const workHead = typeof answer.body?.workHead === "string" ? answer.body.workHead : "";
           const hashAlgorithm = parseHashAlgorithm(answer.body?.hashAlgorithm) ?? (isGitOid(workHead) ? hashAlgorithmOfOid(workHead) : undefined);
-          if (hashAlgorithm === undefined) this.deps.record.write(repo, s.private);
-          else this.deps.record.write(repo, s.private, hashAlgorithm);
+          this.writeRecord(s, repo, s.private, hashAlgorithm);
           this.beginUpload(s, repo, hashAlgorithm);
           return true;
         }
@@ -543,7 +664,7 @@ export class VaultOnboarding {
         this.show(s, { step: "problem", why: "not_empty", line: notEmpty(name), action: null });
         return true;
       },
-      () => this.show(s, { step: "form", name, canGiveAccess: account.installUrl !== null, notSeen: true }),
+      () => this.show(s, { step: "form", name, canGiveAccess: account.installUrl !== null, notSeen: true, ...folderProp }),
     );
   }
 
@@ -582,12 +703,16 @@ export class VaultOnboarding {
 
   private uploadView(s: Session): OnboardView {
     const counts = s.upload?.counts ?? { kind: "reading", done: 0, total: 0 };
-    return { step: "upload", progress: { ...counts, waiting: s.upload?.waiting ?? null, ...(s.upload?.waiting === "slow" && s.upload.slowBy ? { slowBy: s.upload.slowBy } : {}) } };
+    return {
+      step: "upload",
+      progress: { ...counts, waiting: s.upload?.waiting ?? null, ...(s.upload?.waiting === "slow" && s.upload.slowBy ? { slowBy: s.upload.slowBy } : {}) },
+      ...(s.folder !== "" ? { folder: s.folder } : {}),
+    };
   }
 
   private noticeLine(s: Session): string {
     const { kind, done, total } = s.upload?.counts ?? { kind: "reading", done: 0, total: 0 };
-    return underWay(kind, done, total);
+    return underWay(kind, done, total, s.folder);
   }
 
   private beginUpload(s: Session, repo: string, hashAlgorithm?: HashAlgorithm): void {
@@ -600,6 +725,7 @@ export class VaultOnboarding {
       isCurrent: () => !s.ended && !s.stopRequested && !this.unloaded,
       expectPrivate: s.private,
       ...(hashAlgorithm === undefined ? {} : { hashAlgorithm }),
+      ...(s.folder !== "" ? { folder: s.folder } : {}),
     });
   }
 
@@ -637,18 +763,18 @@ export class VaultOnboarding {
 
   private async link(s: Session, repo: string): Promise<void> {
     try {
-      await this.deps.apply({ repo, folder: "" });
+      await this.deps.apply({ repo, folder: s.folder });
     } catch {
-      return this.problem(s, "link", LINK_FAILED, "try_again");
+      return this.problem(s, "link", s.folder !== "" ? LINK_FOLDER_FAILED : LINK_FAILED, "try_again");
     }
     this.deps.record.clear();
     if (s.ended) return;
     if (s.windowOpen) {
-      this.show(s, { step: "done", repo });
+      this.show(s, { step: "done", repo, ...(s.folder !== "" ? { folder: s.folder } : {}) });
       this.emit();
       return;
     }
-    this.deps.notifyWithAction(DONE_TITLE, OPEN_ON_GITHUB, () => this.deps.openUrl(`https://github.com/${repo}`));
+    this.deps.notifyWithAction(s.folder !== "" ? DONE_FOLDER_TITLE : DONE_TITLE, OPEN_ON_GITHUB, () => this.deps.openUrl(`https://github.com/${repo}`));
     this.end(s);
   }
 
@@ -676,6 +802,7 @@ export class VaultOnboarding {
     if (s.ended) return;
     this.deps.record.clear();
     s.upload = null;
+    s.plan = null;
     s.problem = null;
     s.confirmedPublic = null;
     this.showName(s);

@@ -14,36 +14,44 @@ export function knownIdsOf(entries: readonly { item: StatusItem }[]): ReadonlySe
 
 type Listed = { id: string; kind?: string; members?: readonly { id: string }[] };
 
-function isKnown(item: Listed, known: ReadonlySet<string> | null): boolean {
+export function isKnownItem(item: Listed, known: ReadonlySet<string> | null): boolean {
   if (!known) return false;
   if (known.has(item.id)) return true;
   return item.kind === "group" && !!item.members && item.members.length > 0 && item.members.every((member) => known.has(member.id));
 }
 
-export function stabilizeEntries<T extends { item: Listed }>(entries: readonly T[], order: readonly string[] | null, known: ReadonlySet<string> | null = null): readonly T[] {
+export function stabilizeEntries<T extends { item: Listed }>(
+  entries: readonly T[],
+  order: readonly string[] | null,
+  known: ReadonlySet<string> | null = null,
+  heldEntries: ReadonlyMap<string, T> | null = null,
+): readonly T[] {
   if (!order || order.length === 0) return entries;
   const byId = new Map(entries.map((entry) => [entry.item.id, entry] as const));
   const out: T[] = [];
   for (const id of order) {
-    const entry = byId.get(id);
+    const entry = byId.get(id) ?? heldEntries?.get(id);
     if (!entry) continue;
     out.push(entry);
     byId.delete(id);
   }
-  if (known && known.size > 0) for (const entry of entries) if (byId.has(entry.item.id) && isKnown(entry.item, known)) out.push(entry);
+  if (known && known.size > 0) for (const entry of entries) if (byId.has(entry.item.id) && isKnownItem(entry.item, known)) out.push(entry);
   return out;
 }
 
 export function newSinceLock<T extends { item: Listed }>(entries: readonly T[], order: readonly string[] | null, known: ReadonlySet<string> | null = null): number {
   if (!order || order.length === 0) return 0;
   const locked = new Set(order);
-  return entries.reduce((count, entry) => count + (locked.has(entry.item.id) || isKnown(entry.item, known) ? 0 : 1), 0);
+  return entries.reduce((count, entry) => count + (locked.has(entry.item.id) || isKnownItem(entry.item, known) ? 0 : 1), 0);
 }
 
 export function useStableListOrder(scopeKey: string, root?: { current: HTMLElement | null }, holdLocked = false, incomplete = false) {
   const [lockedOrder, setLockedOrder] = useState<readonly string[] | null>(null);
+  const [, bump] = useState(0);
   const hoveringRef = useRef(false);
   const pressingRef = useRef(false);
+  const pressedEntriesRef = useRef<ReadonlyMap<string, { item: StatusItem }> | null>(null);
+  const heldRemovedRef = useRef(false);
   const holdRef = useRef(holdLocked);
   holdRef.current = holdLocked;
   const incompleteRef = useRef(incomplete);
@@ -66,6 +74,7 @@ export function useStableListOrder(scopeKey: string, root?: { current: HTMLEleme
 
   const unlock = useCallback(() => {
     clearTimer();
+    heldRemovedRef.current = false;
     if (lockedRef.current === null) return;
     lockedRef.current = null;
     knownRef.current = null;
@@ -77,12 +86,20 @@ export function useStableListOrder(scopeKey: string, root?: { current: HTMLEleme
     if (!pressingRef.current && !holdRef.current && (incompleteRef.current || !hoveringRef.current)) unlock();
   }, [unlock]);
 
+  const releasePress = useCallback(() => {
+    const dropped = heldRemovedRef.current;
+    heldRemovedRef.current = false;
+    pressedEntriesRef.current = null;
+    pressingRef.current = false;
+    if (dropped) bump((n) => n + 1);
+    unlockIfFree();
+  }, [unlockIfFree]);
+
   const detachWindowRelease = useCallback(() => {
-    const listener = windowReleaseRef.current;
-    if (!listener) return;
+    const cleanup = windowReleaseRef.current;
+    if (!cleanup) return;
     windowReleaseRef.current = null;
-    window.removeEventListener("pointerup", listener, true);
-    window.removeEventListener("pointercancel", listener, true);
+    cleanup();
   }, []);
 
   const attachWindowRelease = useCallback(() => {
@@ -93,24 +110,40 @@ export function useStableListOrder(scopeKey: string, root?: { current: HTMLEleme
       clearTimer();
       releaseTimer.current = window.setTimeout(() => {
         releaseTimer.current = null;
-        pressingRef.current = false;
-        unlockIfFree();
+        releasePress();
       }, 0);
     };
-    windowReleaseRef.current = onWindowUp;
+    const onWindowCancel = () => {
+      detachWindowRelease();
+      if (!pressingRef.current) return;
+      clearTimer();
+      releasePress();
+    };
     window.addEventListener("pointerup", onWindowUp, true);
     window.addEventListener("pointercancel", onWindowUp, true);
-  }, [clearTimer, detachWindowRelease, unlockIfFree]);
+    window.addEventListener("blur", onWindowCancel);
+    window.addEventListener("contextmenu", onWindowCancel, true);
+    windowReleaseRef.current = () => {
+      window.removeEventListener("pointerup", onWindowUp, true);
+      window.removeEventListener("pointercancel", onWindowUp, true);
+      window.removeEventListener("blur", onWindowCancel);
+      window.removeEventListener("contextmenu", onWindowCancel, true);
+    };
+  }, [clearTimer, detachWindowRelease, releasePress]);
 
   useEffect(() => {
     hoveringRef.current = false;
     pressingRef.current = false;
+    pressedEntriesRef.current = null;
+    heldRemovedRef.current = false;
     detachWindowRelease();
     unlock();
   }, [scopeKey, detachWindowRelease, unlock]);
 
   useEffect(
     () => () => {
+      pressedEntriesRef.current = null;
+      heldRemovedRef.current = false;
       detachWindowRelease();
       clearTimer();
     },
@@ -158,28 +191,47 @@ export function useStableListOrder(scopeKey: string, root?: { current: HTMLEleme
           hoveringRef.current = false;
           unlockIfFree();
         },
-        onPointerDown: () => {
+        onPointerDown: (event: { button?: number }) => {
+          if (event.button !== undefined && event.button !== 0) return;
           clearTimer();
-          pressingRef.current = true;
+          if (!pressingRef.current) {
+            pressingRef.current = true;
+            heldRemovedRef.current = false;
+            pressedEntriesRef.current = new Map(visible.map((entry) => [entry.item.id, entry] as const));
+          }
           attachWindowRelease();
           lockIds(visibleIds);
         },
         onPointerCancel: () => {
           detachWindowRelease();
           clearTimer();
-          pressingRef.current = false;
-          unlockIfFree();
+          releasePress();
         },
         onClick: () => {
           detachWindowRelease();
           if (!pressingRef.current) return;
           clearTimer();
-          pressingRef.current = false;
-          unlockIfFree();
+          releasePress();
         },
       };
     },
-    [attachWindowRelease, clearTimer, detachWindowRelease, lockIds, scopeKey, unlockIfFree],
+    [attachWindowRelease, clearTimer, detachWindowRelease, lockIds, releasePress, scopeKey, unlockIfFree],
+  );
+
+  const heldEntries = useCallback(
+    <T extends { item: StatusItem }>(entries: readonly T[]): ReadonlyMap<string, T> | null => {
+      const held = pressedEntriesRef.current as ReadonlyMap<string, T> | null;
+      if (!held) return null;
+      const present = new Set(entries.map((entry) => entry.item.id));
+      for (const id of held.keys()) {
+        if (!present.has(id)) {
+          heldRemovedRef.current = true;
+          break;
+        }
+      }
+      return held;
+    },
+    [],
   );
 
   const takeIn = useCallback(
@@ -199,7 +251,7 @@ export function useStableListOrder(scopeKey: string, root?: { current: HTMLEleme
     [clearTimer, unlock],
   );
 
-  return { lockedOrder, lockedKnown, bind, takeIn };
+  return { lockedOrder, lockedKnown, bind, heldEntries, takeIn };
 }
 
 export function NewRowsPill<T extends { item: StatusItem }>({ entries, order, known, takeIn }: { entries: readonly T[]; order: readonly string[] | null; known: ReadonlySet<string> | null; takeIn: (entries: readonly T[]) => void }) {

@@ -1,5 +1,6 @@
 import { withEol } from "../disk/line-endings";
 import { type DocumentRef, pathKind } from "../mapping";
+import { holdsCommentsOf } from "../shared/base/base-comments";
 import { opensUnclosedFence, sameCanvasText, sameDocumentText } from "../shared/review-flow";
 import { gitBlobSha, gitBlobShaOfText, type HashAlgorithm, hashAlgorithmOfOid } from "./blob-sha";
 import { sameBaseText } from "./same-base";
@@ -55,6 +56,13 @@ export function* cleanFileTexts(text: string): Generator<string> {
   for (const layout of layoutTexts(text)) if (fresh(layout)) yield layout;
 }
 
+export function matchesCleanFile(text: string, repoSha: string, diskSha: string | null): boolean {
+  const algo = hashAlgorithmOfOid(repoSha);
+  const same = (sha: string): boolean => sha === repoSha || (diskSha !== null && sha === diskSha);
+  for (const candidate of cleanFileTexts(text)) if (same(gitBlobShaOfText(candidate, algo))) return true;
+  return false;
+}
+
 const hasFrontMatter = (text: string): boolean => /^---[ \t]*\r?\n/.test(text.replace(/^\uFEFF/, ""));
 
 export interface SameTextDeps {
@@ -62,15 +70,17 @@ export interface SameTextDeps {
   readBlob(doc: DocumentRef, sha: string): Promise<string | null>;
 }
 
+const holdsBase = (theirs: string, ours: string): boolean => sameBaseText(theirs, ours) && holdsCommentsOf(theirs, ours);
+
 export function sameStructuredText(path: string, theirs: string, ours: string): boolean {
   const kind = pathKind(path);
-  return kind === "board" ? sameCanvasText(theirs, ours) : kind === "base" && sameBaseText(theirs, ours);
+  return kind === "board" ? sameCanvasText(theirs, ours) : kind === "base" && holdsBase(theirs, ours);
 }
 
 export function sameFileText(path: string, theirs: string, ours: string): boolean {
   const kind = pathKind(path);
   if (kind === "board") return sameCanvasText(theirs, ours);
-  if (kind === "base") return sameBaseText(theirs, ours);
+  if (kind === "base") return holdsBase(theirs, ours);
   return kind === "note" && sameDocumentText(theirs, ours);
 }
 

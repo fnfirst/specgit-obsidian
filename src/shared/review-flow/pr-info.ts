@@ -20,6 +20,8 @@ export interface PrReviewPolicy {
   requiredApprovals: number | null;
   requiresCodeOwnerReview: boolean;
   reviewers?: PrReviewer[];
+  viewerCanMergeAsAdmin?: boolean;
+  viewerCanEnableAutoMerge?: boolean;
 }
 
 export type PrState = "draft" | "open" | "merged" | "closed";
@@ -35,6 +37,7 @@ export interface GroupLabel {
 
 export interface PrInfo {
   closedBy?: string | null;
+  closedAt?: string | null;
   viewerWrote?: boolean | "unknown";
   number: number;
   url: string;

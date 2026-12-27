@@ -149,6 +149,7 @@ export interface LookFacts {
   repo: ReadonlyMap<string, string>;
   deleted: readonly Gone[];
   renamed?: ReadonlyMap<string, string>;
+  localRenamed?: ReadonlySet<string>;
   foreign?: ReadonlyMap<string, string>;
   keptFromMain?: (path: string) => boolean;
   added?: ReadonlySet<string>;
@@ -196,14 +197,15 @@ export function vaultStates(looked: LookFacts): VaultStates {
   const reservedFrom = new Set<string>();
   for (const [to, from] of looked.renamed ?? []) {
     const target = files.get(to);
+    const local = looked.localRenamed?.has(to) === true;
+    const fromReady = local ? repo.has(from) && !files.has(from) : lost.has(from) && repo.get(from) === lost.get(from)!.sha;
     if (
       to !== from &&
       target !== undefined &&
       !repo.has(to) &&
       looked.foreign?.get(to) !== target.sha &&
       !looked.leftOut?.(to) &&
-      lost.has(from) &&
-      repo.get(from) === lost.get(from)!.sha &&
+      fromReady &&
       !reservedFrom.has(from)
     ) {
       explicitFrom.set(to, from);
@@ -215,7 +217,7 @@ export function vaultStates(looked: LookFacts): VaultStates {
     if (!reservedFrom.has(gone.path) && repo.get(gone.path) === gone.sha) sources.add(gone.sha, gone.path);
   }
   const arrivals = new Unpaired<string>();
-  for (const [path, sha] of repo) if (!files.has(path) && !lost.has(path)) arrivals.add(sha, path);
+  for (const [path, sha] of repo) if (!files.has(path) && !lost.has(path) && !reservedFrom.has(path)) arrivals.add(sha, path);
   const renamedFrom = new Set<string>();
   const movedTo = new Set<string>();
   for (const [path, vault] of files) {
@@ -239,7 +241,11 @@ export function vaultStates(looked: LookFacts): VaultStates {
     const repoSha = repo.get(gone.path)!;
     found.set(gone.path, { path: gone.path, state: stateOf(gone.path, { gone, repoSha }), sha: gone.sha, repoSha, base: gone.base });
   }
-  const missing = missingNotes(repo.keys(), files.keys(), deleted.map((gone) => gone.path));
+  const missing = missingNotes(
+    repo.keys(),
+    files.keys(),
+    renamedFrom.size > 0 ? [...deleted.map((gone) => gone.path), ...renamedFrom] : deleted.map((gone) => gone.path),
+  );
   const onGitHub = (path: string, nameTaken: boolean): void => {
     if (movedTo.has(path)) return;
     const repoSha = repo.get(path)!;

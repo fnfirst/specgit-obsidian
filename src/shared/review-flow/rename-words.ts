@@ -4,6 +4,11 @@ import type { NewFileNoun } from "./review-state";
 import type { StatusNoun } from "./status-panel-words";
 
 export const renamedFromWords = (name: string): string => `Renamed from ${name}.`;
+const fromFolderWords = (folder: string): string => (folder === "" ? "the top folder" : `${folder}/`);
+const movedFromWords = (folder: string): string => `Moved from ${fromFolderWords(folder)}.`;
+const movedAndRenamedFromWords = (folder: string, name: string): string => `Moved from ${fromFolderWords(folder)} and renamed from ${name}.`;
+export const cameFromWords = ({ name, folder }: { name?: string; folder?: string }): string | null =>
+  folder === undefined ? (name === undefined ? null : renamedFromWords(name)) : name === undefined ? movedFromWords(folder) : movedAndRenamedFromWords(folder, name);
 export const renamedToWords = (name: string): string => `Renamed to ${name}.`;
 export const openRenamedWords = (name: string): string => `Open ${name}`;
 export const publishRenamedWords = (noun: StatusNoun, name: string): string => `This ${noun} was renamed, so publish ${name} instead.`;

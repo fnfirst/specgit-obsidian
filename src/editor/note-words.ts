@@ -11,11 +11,14 @@ export const MAX_REBINDS = 3;
 
 export const DRAFT_AUTHOR_PATIENCE_MS = 5_000;
 
+const KEEP_WRITING = "Keep writing, and your changes are shared when it's back.";
+
 export const SAID = {
   outOfStep: (stayOn = true): string =>
     `Live editing stopped because this note got out of sync. Click ${stayOn ? STATUS_CARD.workOffline : STATUS_CARD.disconnect}, then ${stayOn ? STATUS_CARD.resumeSync : STATUS_CARD.connect}.`,
   paused: "specgit is updating this note, so you can't type in it for a moment.",
-  stillPaused: "Reconnecting. Keep writing, and your changes are shared when it's back.",
+  keepWriting: KEEP_WRITING,
+  stillPaused: `Reconnecting. ${KEEP_WRITING}`,
   readOnly: "You can read this note but not change it. You don't have write access on GitHub.",
   diverged: (stayOn = true): string =>
     `Some of your changes couldn't be shared, so this note is read-only. Click ${stayOn ? STATUS_CARD.workOffline : STATUS_CARD.disconnect}, then ${stayOn ? STATUS_CARD.resumeSync : STATUS_CARD.connect} to add them.`,
@@ -34,4 +37,7 @@ export const SAID = {
   changedInBoth: changedInBothWords,
   updatedOnGithub: (name: string): string => `${name} was updated on GitHub.`,
   capEvicted: (name: string): string => `${name} paused live sync because 10 live notes are already open.`,
+  rowDeleted: "A teammate deleted the row you were typing in.",
+  putRowBack: "Put it back",
+  copyRow: "Copy",
 };

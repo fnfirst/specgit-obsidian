@@ -24,6 +24,10 @@ export class PressClaim {
     return this.held && Date.now() - this.at < PRESS_CLAIM_MS;
   }
 
+  holds(element: Element | null): boolean {
+    return this.fresh && element !== null && (element === this.control || this.control.contains(element));
+  }
+
   spend(doc: Document): boolean {
     const held = this.held && this.control.ownerDocument === doc;
     this.drop();

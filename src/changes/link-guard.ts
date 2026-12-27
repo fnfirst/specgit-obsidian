@@ -1,4 +1,4 @@
-import { type Editor, MarkdownView, type Plugin, type TAbstractFile, TFile, type Workspace } from "obsidian";
+import { type App, type Editor, MarkdownView, type Plugin, type TAbstractFile, TFile, type Workspace } from "obsidian";
 
 interface LinkChange {
   reference: { original: string; position: { start: { offset: number }; end: { offset: number } } };
@@ -186,17 +186,30 @@ function isPlaced(one: unknown): one is LinkChange {
   return typeof reference.position?.start?.offset === "number" && typeof reference.position.end?.offset === "number";
 }
 
+interface LinkHost {
+  updateInternalLinks?: unknown;
+}
+
+function pickLinkHost(app: App): { host: LinkHost; obsidians: (...all: unknown[]) => unknown } | null {
+  for (const candidate of [app.metadataCache, app.fileManager]) {
+    const host = candidate as object as LinkHost | null | undefined;
+    const obsidians = host?.updateInternalLinks;
+    if (host && typeof obsidians === "function") return { host, obsidians: obsidians as (...all: unknown[]) => unknown };
+  }
+  return null;
+}
+
 export function guardLinkUpdates(plugin: Plugin, ports: LinkGuardPorts): void {
   const { vault } = plugin.app;
   const workspace = plugin.app.workspace as Workspace | undefined;
-  const cache = plugin.app.metadataCache as object as { updateInternalLinks?: unknown } | undefined;
-  const obsidians = cache?.updateInternalLinks;
   let said = false;
   const sayUnknown = (): void => {
     if (!said) console.warn("specgit: Obsidian's link update has changed, so specgit leaves it alone.");
     said = true;
   };
-  if (!cache || typeof obsidians !== "function") return sayUnknown();
+  const picked = pickLinkHost(plugin.app);
+  if (!picked) return sayUnknown();
+  const { host, obsidians } = picked;
 
   const moves = new WeakMap<TFile, Move>();
   const renamedAt = new WeakMap<object, number>();
@@ -388,9 +401,9 @@ export function guardLinkUpdates(plugin: Plugin, ports: LinkGuardPorts): void {
     );
   }
 
-  const owned = Object.prototype.hasOwnProperty.call(cache, "updateInternalLinks");
+  const owned = Object.prototype.hasOwnProperty.call(host, "updateInternalLinks");
   const guarded = async function (this: unknown, ...args: unknown[]): Promise<unknown> {
-    const passOn = (passed: unknown[]): unknown => (obsidians as (...all: unknown[]) => unknown).apply(this, passed);
+    const passOn = (passed: unknown[]): unknown => obsidians.apply(this ?? host, passed);
     if (unloaded) return passOn(args);
     const changes = args.length === 1 ? (args[0] as Partial<LinkChanges> | null | undefined) : undefined;
     if (typeof changes?.keys !== "function" || typeof changes.get !== "function") {
@@ -422,13 +435,13 @@ export function guardLinkUpdates(plugin: Plugin, ports: LinkGuardPorts): void {
     if (left.size === 0) return undefined;
     return passOn([{ keys: () => [...left.keys()], get: (path: unknown) => left.get(path) ?? null }]);
   };
-  cache.updateInternalLinks = guarded;
+  host.updateInternalLinks = guarded;
 
   plugin.register(() => {
     unloaded = true;
     followed.clear();
-    if (cache.updateInternalLinks !== guarded) return;
-    if (owned) cache.updateInternalLinks = obsidians;
-    else delete cache.updateInternalLinks;
+    if (host.updateInternalLinks !== guarded) return;
+    if (owned) host.updateInternalLinks = obsidians;
+    else delete host.updateInternalLinks;
   });
 }
