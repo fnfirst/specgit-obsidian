@@ -6,7 +6,7 @@ import { branchNamespace, isSaveBranchFor, SHARED_NAMESPACE, userNamespace, type
 export const CHANGE_GRACE_MS = 45_000;
 
 export type InFlightChange =
-  | { kind: "grouped"; id: string; name: string; prNumber: number; prUrl: string; paths: readonly string[]; viewer: string | null; at: string; branches?: readonly string[] }
+  | { kind: "grouped"; id: string; name: string; nameFromServer?: true; prNumber: number; prUrl: string; paths: readonly string[]; viewer: string | null; at: string; branches?: readonly string[] }
   | {
       kind: "released";
       id: string;
@@ -170,7 +170,8 @@ export function applyChange(response: InFlightResponse, change: InFlightChange):
       }
       const existing = groups[branch]?.prNumber === change.prNumber ? groups[branch] : undefined;
       const members = [...new Set([...(existing?.paths ?? []), ...change.paths])];
-      const overview: GroupOverview = { isDraft: true, mergeableState: null, hold: null, holdPaths: [], ...existing, id: change.id, name: change.name, prNumber: change.prNumber, prUrl: change.prUrl, paths: members };
+      const name = change.nameFromServer ? change.name : (existing?.name ?? change.name);
+      const overview: GroupOverview = { isDraft: true, mergeableState: null, hold: null, holdPaths: [], ...existing, id: change.id, name, prNumber: change.prNumber, prUrl: change.prUrl, paths: members };
       groups[branch] = overview;
       const explicitBranches = change.branches && change.branches.length > 0 ? new Set(change.branches) : null;
       const paths: InFlightMap = { ...response.paths };
@@ -203,7 +204,7 @@ export function applyChange(response: InFlightResponse, change: InFlightChange):
           changedStatus: old?.changedStatus ?? "modified",
           ...(old?.docBlobSha ? { docBlobSha: old.docBlobSha } : {}),
           prNumber: change.prNumber,
-          prTitle: change.name,
+          prTitle: overview.name,
           prUrl: change.prUrl,
           prIsDraft: overview.isDraft,
         };
@@ -412,7 +413,7 @@ function undoes(later: InFlightChange, earlier: InFlightChange): "wholly" | "par
     if (later.kind === "released" && later.id === earlier.id && later.ended) return "wholly";
     if (later.kind === "gone" && later.groupIds?.includes(earlier.id)) return "wholly";
     if (later.kind === "renamed" && later.id === earlier.id && later.name !== earlier.name) return "wholly";
-    if (later.kind === "grouped" && later.id === earlier.id && later.name !== earlier.name) return "wholly";
+    if (later.kind === "grouped" && later.nameFromServer && later.id === earlier.id && later.name !== earlier.name) return "wholly";
     return null;
   }
   if (earlier.kind === "endingStopped") {
@@ -487,18 +488,23 @@ function prOfGroupAt(all: readonly PendingChange[], at: number, id: string): num
 function endedGroups(all: readonly PendingChange[], at: number, ids: readonly string[], later: readonly InFlightChange[]): Set<string> {
   const ended = new Set<string>();
   const goneNumbers = new Set<number>();
+  const groupedPrs = new Map<string, Set<number>>();
   for (const one of later) {
     if (one.kind === "released" && one.ended) ended.add(one.id);
     else if (one.kind === "gone") {
       for (const n of one.prNumbers) goneNumbers.add(n);
       if (one.groupIds) for (const id of one.groupIds) ended.add(id);
+    } else if (one.kind === "grouped") {
+      let prs = groupedPrs.get(one.id);
+      if (!prs) groupedPrs.set(one.id, (prs = new Set()));
+      prs.add(one.prNumber);
     }
   }
-  if (goneNumbers.size > 0) {
+  if (goneNumbers.size > 0 || groupedPrs.size > 0) {
     for (const id of ids) {
       if (ended.has(id)) continue;
       const pr = prOfGroupAt(all, at, id);
-      if (pr !== null && goneNumbers.has(pr)) ended.add(id);
+      if (pr !== null && (goneNumbers.has(pr) || [...(groupedPrs.get(id) ?? [])].some((next) => next !== pr))) ended.add(id);
     }
   }
   return ended;

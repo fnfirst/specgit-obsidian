@@ -1,6 +1,6 @@
 # specgit for Obsidian
 
-Collaborate live and sync your vault or one folder to GitHub across desktop and mobile without learning Git. Teammates join from Obsidian, from any browser on [specgit.com](https://specgit.com) across notes, Canvas boards, and Bases (Table, Kanban, Cards, List, Calendar, and Timeline views), or through a connected agent while your GitHub repository stays the source of truth. The plugin is free and open source (MIT), specgit includes a Free plan, and Zero Content Retention means we never keep a copy of your documents or comments.
+Collaborate live and sync your vault or one folder to GitHub across desktop and mobile without manual commits, branches, or raw Markdown diffs. Teammates join from Obsidian, from any browser on [specgit.com](https://specgit.com) across notes, Canvas boards, and Bases (Table, Kanban, Cards, List, Calendar, and Timeline views), or through a connected agent while your GitHub repository stays the source of truth. The plugin is free and open source (MIT), specgit includes a Free plan, and Zero Content Retention means we never keep a copy of your documents or comments.
 
 ![The specgit panel on the right side of Obsidian, showing the open note card with Submit for review and a list of other changed notes below](docs/images/panel.png)
 

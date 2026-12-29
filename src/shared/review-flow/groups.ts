@@ -7,6 +7,12 @@ export const isGroupBranch = (branch: string): boolean => branch.startsWith(GROU
 export const groupIdOfBranch = (branch: string): string | null =>
   isGroupBranch(branch) && /^[0-9a-f]{12}$/.test(branch.slice(GROUP_BRANCH_PREFIX.length)) ? branch.slice(GROUP_BRANCH_PREFIX.length) : null;
 
+export const nonBlankGroupName = (value: unknown): string | null => {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed === "" ? null : trimmed;
+};
+
 export type GroupHold = "overlap" | "outside" | "behind";
 
 export const heldKind = (hold: GroupHold | null | undefined): hold is "overlap" | "outside" => hold === "overlap" || hold === "outside";

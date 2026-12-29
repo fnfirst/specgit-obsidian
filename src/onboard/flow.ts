@@ -11,6 +11,7 @@ import {
   changed,
   CONTINUE,
   CREATE_FAILED,
+  creating,
   DONE_FOLDER_TITLE,
   DONE_TITLE,
   FAILED,
@@ -132,7 +133,7 @@ export interface OnboardDeps {
 
 export type OnboardState =
   | { kind: "idle" }
-  | { kind: "running"; phase: "reading" | "uploading"; done: number; total: number; folder?: string }
+  | { kind: "running"; phase: "creating" | "reading" | "uploading"; done: number; total: number; name?: string; folder?: string }
   | { kind: "stopped"; folder?: string };
 
 const LOOK_EVERY_MS = 3_000;
@@ -179,7 +180,9 @@ export class VaultOnboarding {
     const isRunning = s !== null && this.running(s);
     const record = isRunning ? null : this.deps.record.read();
     const next: OnboardState = isRunning
-      ? { kind: "running", phase: counts.kind, done: counts.done, total: counts.total, ...(s.folder !== "" ? { folder: s.folder } : {}) }
+      ? s.view?.step === "creating"
+        ? { kind: "running", phase: "creating", done: 0, total: 0, name: s.view.name, ...(s.folder !== "" ? { folder: s.folder } : {}) }
+        : { kind: "running", phase: counts.kind, done: counts.done, total: counts.total, ...(s.folder !== "" ? { folder: s.folder } : {}) }
       : record !== null && !this.deps.repoChosen()
         ? { kind: "stopped", ...(record.folder ? { folder: record.folder } : {}) }
         : { kind: "idle" };
@@ -187,7 +190,13 @@ export class VaultOnboarding {
       next.kind === this.current.kind &&
       (next.kind === "idle" ||
         (next.kind === "stopped" && this.current.kind === "stopped" && next.folder === this.current.folder) ||
-        (next.kind === "running" && this.current.kind === "running" && next.phase === this.current.phase && next.done === this.current.done && next.total === this.current.total && next.folder === this.current.folder));
+        (next.kind === "running" &&
+          this.current.kind === "running" &&
+          next.phase === this.current.phase &&
+          next.done === this.current.done &&
+          next.total === this.current.total &&
+          next.name === this.current.name &&
+          next.folder === this.current.folder));
     if (!same) this.current = next;
     return this.current;
   }
@@ -289,12 +298,16 @@ export class VaultOnboarding {
   private forward(s: Session): boolean {
     if (this.deps.ui.bringForward()) return true;
     if (!this.running(s)) return false;
+    if (s.view?.step === "creating") {
+      this.show(s, s.view);
+      return true;
+    }
     this.show(s, this.uploadView(s));
     return true;
   }
 
   private running(s: Session): boolean {
-    return s.upload !== null && s.view?.step === "upload";
+    return s.view?.step === "creating" || (s.upload !== null && s.view?.step === "upload");
   }
 
   private again(s: Session): boolean {
@@ -351,7 +364,7 @@ export class VaultOnboarding {
       closed: live(() => {
         const step = s.view?.step;
         s.windowOpen = false;
-        if (step === "upload") this.hide(s);
+        if (step === "creating" || step === "upload") this.hide(s);
         else this.end(s);
       }),
       openAgain: live(() => this.openInstall(s)),
@@ -490,9 +503,11 @@ export class VaultOnboarding {
   }
 
   private back(s: Session, problem: string | null): void {
+    const wasCreating = s.view?.step === "creating";
     s.problem = problem;
     s.pressing = false;
     this.showName(s);
+    if (wasCreating) this.emit();
   }
 
   private async press(s: Session): Promise<void> {
@@ -590,11 +605,15 @@ export class VaultOnboarding {
   private async create(s: Session): Promise<void> {
     const { name } = s;
     this.show(s, { step: "creating", name });
+    this.emit();
     const answer = await this.ask("create", { name, private: s.private, hashAlgorithm: "sha256" });
     const made = answer?.status === 200 && typeof answer.body?.repo === "string" && isRepoName(answer.body.repo) ? answer.body.repo : null;
     const hashAlgorithm = parseHashAlgorithm(answer?.body?.hashAlgorithm);
     if (made !== null) this.writeRecord(s, made, s.private, hashAlgorithm);
-    if (s.ended) return;
+    if (s.ended) {
+      if (made !== null) this.emit();
+      return;
+    }
     if (made !== null) {
       s.refused = false;
       return this.beginUpload(s, made, hashAlgorithm);
@@ -613,8 +632,10 @@ export class VaultOnboarding {
   private look(s: Session): void {
     const account = s.account;
     if (account === null || (account.next !== "install" && account.next !== "accept")) return;
+    const wasCreating = s.view?.step === "creating";
     const why = account.next;
     this.show(s, { step: "waiting", why, name: s.name, notSeen: false });
+    if (wasCreating) this.emit();
     this.watch(
       s,
       async (live) => {
@@ -639,10 +660,12 @@ export class VaultOnboarding {
   }
 
   private lookForRepository(s: Session, account: OnboardAccount): void {
+    const wasCreating = s.view?.step === "creating";
     const { name } = s;
     const repo = `${account.login}/${name}`;
     const folderProp = s.folder !== "" ? { folder: s.folder } : {};
     this.show(s, { step: "form", name, canGiveAccess: account.installUrl !== null, notSeen: false, ...folderProp });
+    if (wasCreating) this.emit();
     this.watch(
       s,
       async (live) => {
@@ -711,14 +734,21 @@ export class VaultOnboarding {
   }
 
   private noticeLine(s: Session): string {
+    if (s.view?.step === "creating") return creating(s.view.name);
     const { kind, done, total } = s.upload?.counts ?? { kind: "reading", done: 0, total: 0 };
     return underWay(kind, done, total, s.folder);
   }
 
   private beginUpload(s: Session, repo: string, hashAlgorithm?: HashAlgorithm): void {
+    const keepHidden = s.view?.step === "creating" && !s.windowOpen;
     s.upload = { repo, counts: null, waiting: null, ...(hashAlgorithm === undefined ? {} : { hashAlgorithm }) };
     s.watching = null;
-    this.show(s, this.uploadView(s));
+    if (keepHidden) {
+      s.view = this.uploadView(s);
+      s.notice?.set(this.noticeLine(s));
+    } else {
+      this.show(s, this.uploadView(s));
+    }
     this.emit();
     void this.deps.upload(repo, {
       progress: (state) => this.progressed(s, state),

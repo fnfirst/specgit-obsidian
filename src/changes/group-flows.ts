@@ -31,6 +31,7 @@ import {
   type GroupPlan,
   type InFlightChange,
   newGroupName,
+  nonBlankGroupName,
   NOTHING_TO_GROUP,
   nothingToGroupWords,
   refusalFacts,
@@ -154,12 +155,13 @@ export class GroupFlows {
     return body && typeof body.prUrl === "string" && body.prUrl !== "" ? body.prUrl : `https://github.com/${repo}/pull/${prNumber}`;
   }
 
-  private emitGrouped(repo: string, id: string, name: string, prNumber: number, prUrl: string, paths: readonly string[]): void {
+  private emitGrouped(repo: string, id: string, name: string, prNumber: number, prUrl: string, paths: readonly string[], nameFromServer = false): void {
     if (paths.length === 0 || prNumber <= 0) return;
     this.host.model.change({
       kind: "grouped",
       id,
       name,
+      ...(nameFromServer ? { nameFromServer: true as const } : {}),
       prNumber,
       prUrl: prUrl || this.groupPrUrl(repo, null, prNumber),
       paths,
@@ -185,7 +187,8 @@ export class GroupFlows {
       const prNumber = typeof made.body.prNumber === "number" ? made.body.prNumber : undefined;
       if (id && prNumber !== undefined) {
         const left = new Set((Array.isArray(made.body.left) ? (made.body.left as GroupLeftOut[]) : []).map((one) => one.path));
-        this.emitGrouped(repo, id, name, prNumber, this.groupPrUrl(repo, made.body, prNumber), paths.filter((path) => !left.has(path)));
+        const serverName = nonBlankGroupName(made.body.name);
+        this.emitGrouped(repo, id, serverName ?? name, prNumber, this.groupPrUrl(repo, made.body, prNumber), paths.filter((path) => !left.has(path)), serverName !== null);
       }
       const words = this.leftOutWords(read, same, made.body);
       if (words) this.host.deps.dialogs.toast("Some files weren't grouped", words);
@@ -339,13 +342,15 @@ export class GroupFlows {
       const prNumber = overview?.prNumber ?? (typeof added.body.prNumber === "number" ? added.body.prNumber : undefined);
       if (prNumber !== undefined) {
         const left = new Set((Array.isArray(added.body.left) ? (added.body.left as GroupLeftOut[]) : []).map((one) => one.path));
+        const serverName = nonBlankGroupName(added.body.name);
         this.emitGrouped(
           repo,
           id,
-          overview?.name ?? name,
+          serverName ?? overview?.name ?? name,
           prNumber,
           overview?.prUrl || this.groupPrUrl(repo, added.body, prNumber),
           paths.filter((path) => !left.has(path)),
+          serverName !== null,
         );
       }
       const words = this.leftOutWords(read, same, added.body);

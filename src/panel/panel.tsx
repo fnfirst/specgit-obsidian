@@ -195,7 +195,7 @@ export function Panel({ model, actions, badges = NO_BADGES, comments }: { model:
         <Top repo={state.signedIn ? (state.copyingIn?.repo || state.repo) : ""}>{note && <p class="specgit-state-note" title={note.name}>{note.name}</p>}</Top>
         <div class="specgit-panel-body">
           {onboarding.kind === "running" ? (
-            <OnboardProgress phase={onboarding.phase} done={onboarding.done} total={onboarding.total} folder={onboarding.folder} show={actions.onboard} />
+            <OnboardProgress phase={onboarding.phase} done={onboarding.done} total={onboarding.total} name={onboarding.name} folder={onboarding.folder} show={actions.onboard} />
           ) : state.signedIn && state.copyingIn ? (
             <CopyInProgress done={state.copyingIn.done} total={state.copyingIn.total} />
           ) : state.signedIn ? (

@@ -12,6 +12,7 @@ import {
   type Pair,
 } from "yaml";
 import { applyBaseEdit, baseView, writtenLike } from "./base";
+import { keepEndComments } from "./base-end-comments";
 import {
   filterNodeToYamlData,
   viewConfigToYamlData,
@@ -28,7 +29,7 @@ import {
   type BaseViewConfig,
   type BaseViewType,
 } from "./base-schema";
-import { emptyDocComments, handCommentsDown, handDownFrom, handDownViews, inlineEmptyFlow, matchSeqItems, removeSetting, setViewFilters, setViewList } from "./base-patch-filters";
+import { emptyDocComments, handCommentsDown, handDownFrom, handDownViews, inlineEmptyFlow, liftViewsTailComments, matchSeqItems, removeSetting, rescueRemovedSeqItemComments, setViewFilters, setViewList, viewsTailEnd, yamlComments } from "./base-patch-filters";
 import { createSaidNotes } from "./base-patch-notes";
 
 export interface BaseViewPatch {
@@ -269,6 +270,7 @@ function semanticMeaning(text: string): string | null {
 
 interface CapturedViewsSnapshot {
   prefix: string;
+  suffix: string;
   items: SeqItemSlice[];
   dashIndent: string | null;
   mapEntries: Map<YAMLMap, { entries: MapEntrySlice[]; continuationIndent: string | null }>;
@@ -280,16 +282,20 @@ function captureViewsSnapshot(
   sectionStart: number,
   sectionEnd: number,
 ): CapturedViewsSnapshot | null {
-  const captured = captureSeqItems(text, seq, sectionStart, sectionEnd);
-  if (!captured) return null;
   const starts = seqItemStarts(text, seq, sectionStart, sectionEnd);
-  if (!starts) return null;
+  const firstStart = starts?.[0];
+  const lastStart = starts?.at(-1);
+  if (!starts || firstStart === undefined || lastStart === undefined) return null;
+  const dashIndent = detectSeqDashIndent(text.slice(firstStart, starts[1] ?? sectionEnd));
+  const itemsEnd = viewsTailEnd(text, lastStart, sectionEnd, dashIndent, seq.items.at(-1));
+  const captured = captureSeqItems(text, seq, sectionStart, itemsEnd);
+  if (!captured) return null;
   const mapEntries = new Map<YAMLMap, { entries: MapEntrySlice[]; continuationIndent: string | null }>();
   for (let i = 0; i < seq.items.length; i++) {
     const node = seq.items[i];
     if (!isMap(node)) continue;
     const itemStart = starts[i]!;
-    const itemEnd = starts[i + 1] ?? sectionEnd;
+    const itemEnd = starts[i + 1] ?? itemsEnd;
     const entries = captureMapEntries(text, node, itemStart, itemEnd);
     if (entries) {
       mapEntries.set(node, {
@@ -300,8 +306,9 @@ function captureViewsSnapshot(
   }
   return {
     prefix: captured.prefix,
+    suffix: text.slice(itemsEnd, sectionEnd),
     items: captured.items,
-    dashIndent: detectSeqDashIndent(captured.items[0]?.bytes ?? ""),
+    dashIndent,
     mapEntries,
   };
 }
@@ -362,17 +369,20 @@ function spliceViewsFieldPiece(
   writtenViewsSeq: YAMLSeq,
   mutatedViewsSeq: YAMLSeq,
 ): string | null {
-  const writtenCaptured = captureSeqItems(writtenText, writtenViewsSeq, writtenViewsStart, writtenViewsEnd);
-  if (!writtenCaptured) return null;
-  if (writtenCaptured.items.length !== mutatedViewsSeq.items.length) return null;
   const writtenStarts = seqItemStarts(writtenText, writtenViewsSeq, writtenViewsStart, writtenViewsEnd);
-  if (!writtenStarts) return null;
+  const firstWrittenStart = writtenStarts?.[0];
+  const lastWrittenStart = writtenStarts?.at(-1);
+  if (!writtenStarts || firstWrittenStart === undefined || lastWrittenStart === undefined) return null;
+  const origItemIndent = origSnapshot.dashIndent;
+  const writtenItemIndent = detectSeqDashIndent(writtenText.slice(firstWrittenStart, writtenStarts[1] ?? writtenViewsEnd));
+  const writtenItemsEnd = origSnapshot.suffix
+    ? viewsTailEnd(writtenText, lastWrittenStart, writtenViewsEnd, writtenItemIndent, writtenViewsSeq.items.at(-1))
+    : writtenViewsEnd;
+  const writtenCaptured = captureSeqItems(writtenText, writtenViewsSeq, writtenViewsStart, writtenItemsEnd);
+  if (!writtenCaptured || writtenCaptured.items.length !== mutatedViewsSeq.items.length) return null;
 
   const byNode = new Map<unknown, SeqItemSlice>();
   for (const slice of origSnapshot.items) byNode.set(slice.node, slice);
-
-  const origItemIndent = origSnapshot.dashIndent;
-  const writtenItemIndent = detectSeqDashIndent(writtenCaptured.items[0]?.bytes ?? "");
 
   const said = createSaidNotes(origSnapshot.prefix);
   const pieces = writtenCaptured.items.map((wItem, idx) => {
@@ -384,7 +394,7 @@ function spliceViewsFieldPiece(
         const mapSnapshot = origSnapshot.mapEntries.get(was.node);
         if (mapSnapshot) {
           const wStart = writtenStarts[idx]!;
-          const wEnd = writtenStarts[idx + 1] ?? writtenViewsEnd;
+          const wEnd = writtenStarts[idx + 1] ?? writtenItemsEnd;
           const patchedMap = spliceViewMapPiece(
             mapSnapshot,
             wItem.node,
@@ -394,7 +404,7 @@ function spliceViewsFieldPiece(
             mutatedNode,
             origSnapshot.prefix,
           );
-          if (patchedMap !== null) return said.keep(patchedMap, patchedMap);
+          if (patchedMap !== null) return said.keep(patchedMap, wItem.bytes);
         }
       }
     }
@@ -404,8 +414,10 @@ function spliceViewsFieldPiece(
     }
     return bytes;
   });
-
-  return origSnapshot.prefix + pieces.map((piece) => (piece.endsWith("\n") ? piece : `${piece}\n`)).join("");
+  const writtenSuffix = writtenText.slice(writtenItemsEnd, writtenViewsEnd);
+  const suffixNotes = (text: string): string => yamlComments(text).map((comment) => comment.text).join("\n");
+  const tail = origSnapshot.suffix && suffixNotes(writtenSuffix) === suffixNotes(origSnapshot.suffix) ? origSnapshot.suffix : writtenSuffix;
+  return origSnapshot.prefix + pieces.map((piece) => (piece.endsWith("\n") ? piece : `${piece}\n`)).join("") + tail;
 }
 
 function detectSeqDashIndent(itemText: string): string | null {
@@ -538,6 +550,7 @@ export function editBaseDocument(raw: string, mutate: (doc: Document.Parsed, roo
 
   const root = doc.contents as YAMLMap;
   if (origFields) {
+    if (origViewsSnapshot?.suffix) liftViewsTailComments(root.get("views", true), origViewsSnapshot.suffix, doc);
     handCommentsDown(root.items);
     handDownViews(root.get("views", true));
   }
@@ -549,7 +562,7 @@ export function editBaseDocument(raw: string, mutate: (doc: Document.Parsed, roo
     return raw;
   }
 
-  const finalShown = preserveUntouchedBytes(shown, origFields, origViewsSnapshot, doc, written);
+  const finalShown = keepEndComments(shown, preserveUntouchedBytes(shown, origFields, origViewsSnapshot, doc, written));
   return applyBaseEdit(raw, finalShown);
 }
 
@@ -806,12 +819,9 @@ export function upsertBaseView(
       if (!isSeq(existingViews)) return false;
       const targetIndex = findViewIndexInSeq(existingViews, view.name, options);
       if (targetIndex < 0) return false;
-      const [removed] = existingViews.items.splice(targetIndex, 1);
-      if (isNode(removed) && removed.commentBefore) {
-        const nextView = existingViews.items[targetIndex];
-        if (isNode(nextView)) nextView.commentBefore = [removed.commentBefore, nextView.commentBefore].filter(Boolean).join("\n");
-        else existingViews.comment = [existingViews.comment, removed.commentBefore].filter(Boolean).join("\n");
-      }
+      const before = [...existingViews.items];
+      existingViews.items.splice(targetIndex, 1);
+      rescueRemovedSeqItemComments(existingViews, before, doc);
       return true;
     }
     let seq: YAMLSeq;

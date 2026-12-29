@@ -46,14 +46,98 @@ function both(base: string, mine: string, theirs: string): string {
   return theirs.slice(0, at) + mergeTyped(before ?? "", own, other) + theirs.slice(at + other.length);
 }
 
+function colonEnd(property: string): number {
+  const nl = property.indexOf("\n");
+  const head = nl < 0 ? property : property.slice(0, nl);
+  const named = KEY.exec(head.trimEnd());
+  return named ? named[0].length : -1;
+}
+
+const EMPTY_RAW = /^(?:|null|~|"[ \t]*"|'[ \t]*'|\[\s*\]|\{\s*\})$/i;
+
+function valueSignature(property: string): string | null {
+  const end = colonEnd(property);
+  if (end < 0) return null;
+  const list = itemsOf(property);
+  if (list) return list.items.length > 0 ? `list:${JSON.stringify(list.items)}` : null;
+  const trimmed = property.slice(end).replace(/\r\n/g, "\n").trim();
+  if (EMPTY_RAW.test(trimmed)) return null;
+  return `raw:${trimmed}`;
+}
+
+function rekeyProperty(renamed: string, edited: string): string {
+  const renamedEnd = colonEnd(renamed);
+  const editedEnd = colonEnd(edited);
+  if (renamedEnd < 0 || editedEnd < 0) return edited;
+  const combined = renamed.slice(0, renamedEnd) + edited.slice(editedEnd);
+  return renamed.endsWith("\n") && !combined.endsWith("\n") ? `${combined}\n` : combined;
+}
+
+function findRenames(base: Properties, side: Properties): Map<string, string> {
+  const removed: Array<[string, string]> = [];
+  const removedCounts = new Map<string, number>();
+  for (const [key, prop] of base) {
+    if (side.has(key)) continue;
+    const sig = valueSignature(prop);
+    if (sig === null) continue;
+    removed.push([key, sig]);
+    removedCounts.set(sig, (removedCounts.get(sig) ?? 0) + 1);
+  }
+  const addedCounts = new Map<string, number>();
+  const addedBySig = new Map<string, string>();
+  for (const [key, prop] of side) {
+    if (base.has(key)) continue;
+    const sig = valueSignature(prop);
+    if (sig === null) continue;
+    addedCounts.set(sig, (addedCounts.get(sig) ?? 0) + 1);
+    addedBySig.set(sig, key);
+  }
+  const renames = new Map<string, string>();
+  for (const [oldKey, sig] of removed) {
+    if (removedCounts.get(sig) === 1 && addedCounts.get(sig) === 1) renames.set(oldKey, addedBySig.get(sig)!);
+  }
+  return renames;
+}
+
+function remapProperties(source: Properties, updates: ReadonlyMap<string, [string, string]>): Properties {
+  if (updates.size === 0) return source;
+  const out: Properties = new Map();
+  for (const [key, value] of source) {
+    const mapped = updates.get(key);
+    if (mapped) out.set(mapped[0], mapped[1]);
+    else out.set(key, value);
+  }
+  return out;
+}
+
 export function mergeFrontMatter(base: string, mine: string, theirs: string): string {
   if (mine === base || mine === theirs) return theirs;
   if (theirs === base) return mine;
   const [was, own, other] = [base, mine, theirs].map(propertiesOf);
   if (!was || !own || !other) return theirs;
+  const wasMap = new Map<string, [string, string]>();
+  const ownMap = new Map<string, [string, string]>();
+  const otherMap = new Map<string, [string, string]>();
+  for (const [oldKey, newKey] of findRenames(was, other)) {
+    if (own.has(oldKey) && !own.has(newKey)) {
+      const target = other.get(newKey)!;
+      wasMap.set(oldKey, [newKey, target]);
+      ownMap.set(oldKey, [newKey, rekeyProperty(target, own.get(oldKey)!)]);
+    }
+  }
+  for (const [oldKey, newKey] of findRenames(was, own)) {
+    if (other.has(oldKey) && !other.has(newKey)) {
+      const target = own.get(newKey)!;
+      wasMap.set(oldKey, [newKey, target]);
+      otherMap.set(oldKey, [newKey, rekeyProperty(target, other.get(oldKey)!)]);
+    }
+  }
+  const sWas = remapProperties(was, wasMap);
+  const sOwn = remapProperties(own, ownMap);
+  const sOther = remapProperties(other, otherMap);
   let text = "";
-  for (const key of new Set([...other.keys(), ...own.keys()])) {
-    const [b, m, t] = [was.get(key), own.get(key), other.get(key)];
+  for (const key of new Set([...sOther.keys(), ...sOwn.keys()])) {
+    const [b, m, t] = [sWas.get(key), sOwn.get(key), sOther.get(key)];
     if (m === t || m === b) text += t ?? "";
     else if (t === b) text += m ?? "";
     else text += m === undefined ? t! : t === undefined ? m : both(b ?? "", m, t);

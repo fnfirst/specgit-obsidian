@@ -77,6 +77,13 @@ import {
 type NameView = Extract<OnboardView, { step: "name" }>;
 
 export const MAX_SHOWN_TOO_LARGE = 5;
+const BACKDROP_GUARD_MS = 600;
+
+function isModalBackdrop(target: EventTarget | null): boolean {
+  if (typeof Element !== "undefined" && target instanceof Element) return target.classList.contains("modal-bg");
+  const classList = (target as { classList?: { contains?: (name: string) => boolean } } | null)?.classList;
+  return typeof classList?.contains === "function" && classList.contains("modal-bg");
+}
 
 export function mainLabel(view: Pick<NameView, "signedIn" | "account" | "unread">): string {
   if (view.unread) return TRY_AGAIN;
@@ -123,6 +130,8 @@ export class OnboardModal extends SpecgitModal {
   private quiet = false;
   private opened = false;
   private nameStep: NameStep | null = null;
+  private pressedAt = 0;
+  private stopBackdropGuard: (() => void) | null = null;
 
   constructor(
     app: App,
@@ -149,14 +158,38 @@ export class OnboardModal extends SpecgitModal {
   }
 
   override onOpen(): void {
+    this.stopBackdropGuard?.();
+    this.stopBackdropGuard = null;
+    const container = this.containerEl;
+    if (typeof container?.addEventListener === "function") {
+      const guard = (event: Event): void => {
+        if (this.view.step !== "creating") return;
+        if (Date.now() - this.pressedAt >= BACKDROP_GUARD_MS) return;
+        if (!isModalBackdrop(event.target)) return;
+        event.stopImmediatePropagation();
+        event.preventDefault();
+      };
+      const types = ["pointerdown", "mousedown", "click"] as const;
+      for (const type of types) container.addEventListener(type, guard, true);
+      this.stopBackdropGuard = () => {
+        for (const type of types) container.removeEventListener(type, guard, true);
+      };
+    }
     this.draw();
   }
 
   override onClose(): void {
+    this.stopBackdropGuard?.();
+    this.stopBackdropGuard = null;
     this.contentEl.empty();
     this.opened = false;
     this.gone();
     if (!this.quiet) this.on?.closed();
+  }
+
+  private triggerPress(typed: string, isPrivate: boolean): void {
+    this.pressedAt = Date.now();
+    this.on?.press(typed, isPrivate);
   }
 
   private titleFor(view: OnboardView): string {
@@ -265,7 +298,7 @@ export class OnboardModal extends SpecgitModal {
         this.on?.edit(value, isPrivate);
       });
       text.inputEl.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" && this.view.step === "name" && !isBlocked(this.view)) this.on?.press(text.getValue(), isPrivate);
+        if (event.key === "Enter" && this.view.step === "name" && !isBlocked(this.view)) this.triggerPress(text.getValue(), isPrivate);
       });
     });
     const hint = contentEl.createEl("p", { cls: "specgit-hint" });
@@ -362,7 +395,7 @@ export class OnboardModal extends SpecgitModal {
     this.drawButtons(
       [
         { label: CANCEL, run: () => this.close(), cancel: true },
-        { label: mainLabel(view), run: () => this.on?.press(step.value(), step.isPrivate()), main: true, disabled: isBlocked(view) },
+        { label: mainLabel(view), run: () => this.triggerPress(step.value(), step.isPrivate()), main: true, disabled: isBlocked(view) },
       ],
       step.buttons,
     );

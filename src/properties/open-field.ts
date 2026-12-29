@@ -3,15 +3,26 @@ import { Budget, diffTokens } from "../disk/diff";
 import { watchWindows } from "../windows";
 import { mergeTyped, typedInto, words } from "./merge-words";
 import { type DateWidget, type Field, fieldOf, isEditor, isRow, isSidePane, type ListWidget, type NoteView, type OpenEntry, type PropertiesEditor, type PropertyRow } from "./shapes";
-import type { Values } from "./merge-values";
-import { openNoteOf, saveKeepingBoth, toldByNote, valuesIn } from "./side-pane";
+import { findRenamedKey, type Values } from "./merge-values";
+import { muted, openNoteOf, type RenameTrack, saveKeepingBoth, toldByNote, valuesIn } from "./side-pane";
 
 interface Hook {
   latest: Record<string, unknown> | null;
   base: Values | null;
+  renames: Map<string, RenameTrack>;
+  ghostRow: PropertyRow | null;
+  listWrapped: boolean;
+  resetList: (() => void) | null;
   refreshing: boolean;
   leftover: (() => void) | null;
   restore(): void;
+}
+
+interface CapturedDraft {
+  kind: Field["kind"];
+  text: string;
+  caret: Caret | null;
+  last?: { text: string; at: number };
 }
 
 interface Open {
@@ -34,18 +45,6 @@ const listOf = (value: unknown): string[] => {
   if (value === null || value === undefined || value === "") return [];
   return (Array.isArray(value) ? value : [value]).filter((item) => item !== null && item !== undefined).map(String);
 };
-
-function muted<Target extends object, Key extends keyof Target>(target: Target, key: Key, value: Target[Key], run: () => void): void {
-  const own = Object.prototype.hasOwnProperty.call(target, key);
-  const before = target[key];
-  target[key] = value;
-  try {
-    run();
-  } finally {
-    if (own) target[key] = before;
-    else delete target[key];
-  }
-}
 
 function withoutCommits(editor: PropertiesEditor, field: Field, run: () => void): void {
   muted(editor, "save", () => undefined, () => {
@@ -177,26 +176,43 @@ export function keepOpenPropertiesCurrent(plugin: Plugin, linked: (path: string)
     if (editingEntry(open)) {
       const at = Array.from(list.rootEl.children).indexOf(focused);
       const old = String(list.values[at]);
-      const confirm = hook.leftover ? null : list.changeCallback;
+      const confirm = hook.listWrapped ? null : list.changeCallback;
       if (!confirm) return;
-      list.changeCallback = (values) => {
+      hook.listWrapped = true;
+      const resetList = () => {
+        hook.listWrapped = false;
+        hook.resetList = null;
         list.changeCallback = confirm;
-        hook.leftover = null;
+        widget.setValue([...listOf(row.entry.value)]);
+      };
+      hook.resetList = resetList;
+      list.changeCallback = (values) => {
+        hook.listWrapped = false;
+        hook.resetList = null;
+        list.changeCallback = confirm;
+        if (hook.leftover === resetList) {
+          hook.leftover = null;
+          hook.ghostRow = null;
+        }
         const now = listOf(row.entry.value);
         const written = String(values[at]);
         const merged = now.includes(old) ? now.map((item) => (item === old ? written : item)) : [...now, written];
+        const track = hook.renames.get(row.entry.key);
+        if (track) track.base = [...now];
         list.values = merged;
         list.renderValues();
         confirm([...merged]);
       };
-      hook.leftover = () => {
-        list.changeCallback = confirm;
-        widget.setValue([...listOf(row.entry.value)]);
-      };
+      if (!hook.leftover) {
+        hook.ghostRow = row;
+        hook.leftover = resetList;
+      }
       return;
     }
     const pill = list.elements.includes(focused) ? (focused.textContent ?? "") : null;
     widget.setValue([...latest]);
+    const track = hook.renames.get(row.entry.key);
+    if (track) track.base = [...latest];
     row.entry.value = value;
     if (pill !== null) (list.elements.find((one) => one.textContent === pill) ?? list.inputEl).focus();
   };
@@ -222,6 +238,8 @@ export function keepOpenPropertiesCurrent(plugin: Plugin, linked: (path: string)
         if (typed) lastTyped.set(widget, { text: theirs, at: typed.went });
         const text = typed?.text ?? mergeTyped(widget.value, mine, theirs);
         widget.value = theirs;
+        const track = hook.renames.get(row.entry.key);
+        if (track) track.base = theirs;
         rewrite(widget.inputEl, text, typed?.moved);
       } else if (field.kind === "number") {
         const theirs = textOf(value) ?? "";
@@ -246,24 +264,154 @@ export function keepOpenPropertiesCurrent(plugin: Plugin, linked: (path: string)
     return Object.fromEntries(entries);
   };
 
+  const captureDraft = ({ field, focused }: Open): CapturedDraft | null => {
+    const caret = caretIn(focused);
+    if (field.kind === "text") return { kind: "text", text: field.widget.inputEl.textContent ?? "", caret, last: lastTyped.get(field.widget) };
+    if (field.kind === "number") return { kind: "number", text: field.widget.inputEl.value, caret: null };
+    if (field.kind === "date") return { kind: "date", text: field.widget.inputEl.value, caret: null };
+    if (field.kind === "list") return { kind: "list", text: field.widget.multiselect.inputEl.textContent ?? "", caret };
+    return null;
+  };
+
+  const restoreDraft = (field: Field, saved: CapturedDraft): boolean => {
+    if (field.kind !== saved.kind) return false;
+    let target: HTMLElement | null = null;
+    if (field.kind === "text") {
+      field.widget.inputEl.textContent = saved.text;
+      if (saved.last) lastTyped.set(field.widget, saved.last);
+      target = field.widget.inputEl;
+    } else if (field.kind === "number") {
+      numbers.set(field.widget, field.widget.inputEl.value);
+      field.widget.inputEl.value = saved.text;
+      target = field.widget.inputEl;
+    } else if (field.kind === "date") {
+      field.widget.inputEl.value = saved.text;
+      field.widget.parse(saved.text);
+      field.widget.dirty = true;
+      target = field.widget.inputEl;
+    } else if (field.kind === "list") {
+      field.widget.multiselect.inputEl.textContent = saved.text;
+      target = field.widget.multiselect.inputEl;
+    }
+    if (!target || !target.isConnected) return false;
+    refocusing = true;
+    target.focus();
+    if (saved.caret) placeCaret(target, saved.caret);
+    refocusing = false;
+    return true;
+  };
+
+  const copyValue = (value: unknown): unknown => (Array.isArray(value) ? Array.from<unknown>(value) : value);
+
+  const runLeftover = (editor: PropertiesEditor, hook: Hook): void => {
+    const leftover = hook.leftover;
+    if (!leftover) return;
+    hook.leftover = null;
+    hook.ghostRow = null;
+    const nowOpen = openIn(editor);
+    const caret = nowOpen ? caretIn(nowOpen.focused) : null;
+    muted(editor, "save", () => undefined, leftover);
+    if (nowOpen && nowOpen.focused.isConnected && nowOpen.focused.ownerDocument.activeElement !== nowOpen.focused) {
+      refocusing = true;
+      nowOpen.focused.focus();
+      if (caret) placeCaret(nowOpen.focused, caret);
+      refocusing = false;
+    }
+  };
+
+  const syncPreservingSavingText = (editor: PropertiesEditor, original: PropertiesEditor["synchronize"], values: Record<string, unknown> | null): void => {
+    if (values === null) return original.call(editor, values);
+    const saving = new Map<string, unknown>();
+    for (const one of editor.rendered) {
+      if (!isRow(one)) continue;
+      const f = fieldOf(one.rendered);
+      if (f?.kind === "text" && f.widget._saving && Object.prototype.hasOwnProperty.call(values, one.entry.key) && typeof values[one.entry.key] === "string") {
+        saving.set(one.entry.key, values[one.entry.key]);
+      }
+    }
+    if (saving.size === 0) return original.call(editor, values);
+    const shielded: Record<string, unknown> = { ...values };
+    for (const one of editor.rendered) {
+      if (isRow(one) && saving.has(one.entry.key)) shielded[one.entry.key] = one.entry.value;
+    }
+    original.call(editor, shielded);
+    for (const one of editor.rendered) {
+      if (isRow(one) && saving.has(one.entry.key)) one.entry.value = saving.get(one.entry.key);
+    }
+  };
+
   const sync = (editor: PropertiesEditor, hook: Hook, original: PropertiesEditor["synchronize"], given: Record<string, unknown> | null): void => {
+    const prevBase = hook.base ?? valuesOf(editor);
     const note = noteOf(editor);
     const told = hook.refreshing || toldByNote(editor, note, given);
     const values = told && given !== null && isSidePane(editor.owner) && note?.dirty ? (valuesIn(note) ?? given) : given;
     hook.latest = values;
     if (told) hook.base = values === null ? null : copied(values);
     const open = linkedNote(editor) ? openIn(editor) : null;
-    if (!open || (open.field.kind === "text" && open.field.widget._saving)) return original.call(editor, values);
+    if (!open || (open.field.kind === "text" && open.field.widget._saving)) return syncPreservingSavingText(editor, original, values);
     const { row, field, focused } = open;
     const typed = typedIn(open);
     if (typed && values === null) return;
-    const gone = typed && values !== null && !Object.prototype.hasOwnProperty.call(values, row.entry.key);
+    const gone = (typed || hook.renames.has(row.entry.key)) && values !== null && !Object.prototype.hasOwnProperty.call(values, row.entry.key);
+    const existing = gone ? hook.renames.get(row.entry.key) : undefined;
+    let track: RenameTrack | null = null;
+    if (gone && values !== null) {
+      if (existing) {
+        if (Object.prototype.hasOwnProperty.call(values, existing.to)) {
+          track = existing;
+        } else {
+          const { [row.entry.key]: _old, ...baseWithoutOld } = prevBase;
+          const chained = findRenamedKey({ ...baseWithoutOld, [existing.to]: existing.base }, values, existing.to);
+          track = chained !== null ? { to: chained, base: existing.base } : null;
+        }
+      } else {
+        const renamedTo = findRenamedKey(prevBase, values, row.entry.key);
+        if (renamedTo !== null) track = { to: renamedTo, base: copyValue(prevBase[row.entry.key]) };
+      }
+    }
+    const armGhost = (targetRow: PropertyRow, targetField: Field, activeTrack: RenameTrack | null): void => {
+      if (activeTrack) hook.renames.set(targetRow.entry.key, activeTrack);
+      else hook.renames.delete(targetRow.entry.key);
+      hook.ghostRow = targetRow;
+      hook.leftover = () => {
+        hook.renames.delete(targetRow.entry.key);
+        hook.ghostRow = null;
+        hook.resetList?.();
+        withoutCommits(editor, targetField, () => original.call(editor, hook.latest));
+      };
+    };
+    if (!existing && track !== null && values !== null && !(composing && row.valueEl.contains(composing)) && !editingEntry(open)) {
+      const saved = captureDraft(open);
+      if (saved) {
+        const kept = withKept(editor, values, row.entry);
+        withoutCommits(editor, field, () => original.call(editor, values));
+        const movedRow = editor.rendered.find((one): one is PropertyRow => isRow(one) && one.entry.key === track.to);
+        const movedField = movedRow ? fieldOf(movedRow.rendered) : null;
+        if (movedRow && movedField && restoreDraft(movedField, saved)) return;
+        withoutCommits(editor, field, () => original.call(editor, kept));
+        const keptRow = editor.rendered.find((one): one is PropertyRow => isRow(one) && one.entry.key === row.entry.key);
+        const keptField = keptRow ? fieldOf(keptRow.rendered) : null;
+        if (keptRow && keptField) {
+          restoreDraft(keptField, saved);
+          armGhost(keptRow, keptField, track);
+        }
+        return;
+      }
+    }
     const next = gone ? withKept(editor, values, row.entry) : values;
-    if (gone) hook.leftover = () => withoutCommits(editor, field, () => original.call(editor, hook.latest));
+    if (gone) armGhost(row, field, track);
+    else {
+      hook.renames.delete(row.entry.key);
+      if (!hook.listWrapped && hook.ghostRow === row) {
+        hook.leftover = null;
+        hook.ghostRow = null;
+      }
+    }
     const caret = caretIn(focused);
     withoutCommits(editor, field, () => original.call(editor, next));
     if (!editor.rendered.includes(row) || row.rendered !== field.widget) return;
-    if (next && Object.prototype.hasOwnProperty.call(next, row.entry.key)) row.entry.value = next[row.entry.key];
+    if (track && values !== null && Object.prototype.hasOwnProperty.call(values, track.to)) row.entry.value = values[track.to];
+    else if (next && Object.prototype.hasOwnProperty.call(next, row.entry.key)) row.entry.value = next[row.entry.key];
     if (focused.isConnected && focused.ownerDocument.activeElement !== focused) {
       refocusing = true;
       focused.focus();
@@ -280,10 +428,33 @@ export function keepOpenPropertiesCurrent(plugin: Plugin, linked: (path: string)
     const original: PropertiesEditor["synchronize"] = Reflect.get(editor, "synchronize");
     let stopped = false;
     const wrapped = (values: Record<string, unknown> | null): void => (stopped ? original.call(editor, values) : sync(editor, hook, original, values));
-    const restoreSave = saveKeepingBoth(editor, () => noteOf(editor), () => hook.base);
+    const renames = new Map<string, RenameTrack>();
+    const stillOpen = (key: string): boolean => {
+      const active = openIn(editor);
+      return active?.row.entry.key === key && !(active.field.kind === "text" && active.field.widget._saving);
+    };
+    const restoreSave = saveKeepingBoth(
+      editor,
+      () => noteOf(editor),
+      () => hook.base,
+      () => hook.renames,
+      stillOpen,
+      (kept) => {
+        hook.refreshing = true;
+        try {
+          muted(editor, "save", () => undefined, () => editor.synchronize(copied(kept)));
+        } finally {
+          hook.refreshing = false;
+        }
+      },
+    );
     const hook: Hook = {
       latest: null,
       base: valuesOf(editor),
+      renames,
+      ghostRow: null,
+      listWrapped: false,
+      resetList: null,
       refreshing: false,
       leftover: null,
       restore: () => {
@@ -319,6 +490,7 @@ export function keepOpenPropertiesCurrent(plugin: Plugin, linked: (path: string)
     const editor = editorAt(target);
     if (!editor || !linkedNote(editor)) return;
     const hook = hookFor(editor);
+    if (hook.leftover && (!hook.ghostRow || !hook.ghostRow.valueEl.contains(target))) runLeftover(editor, hook);
     if (isSidePane(editor.owner) && noteOf(editor)?.dirty) {
       hook.refreshing = true;
       try {
@@ -338,10 +510,10 @@ export function keepOpenPropertiesCurrent(plugin: Plugin, linked: (path: string)
     for (const [editor, hook] of hooks) {
       if (!hook.leftover || !editor.containerEl.contains(target)) continue;
       queueMicrotask(() => {
-        const leftover = hook.leftover;
-        if (!leftover || openIn(editor)) return;
-        hook.leftover = null;
-        muted(editor, "save", () => undefined, leftover);
+        if (!hook.leftover) return;
+        const nowOpen = openIn(editor);
+        if (nowOpen && hook.ghostRow && nowOpen.row === hook.ghostRow) return;
+        runLeftover(editor, hook);
       });
     }
   };
